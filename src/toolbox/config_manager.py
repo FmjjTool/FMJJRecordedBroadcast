@@ -584,6 +584,7 @@ class RenameConfig:
         "抖音", "B站", "微博", "小红书", "快手"
     ])
     default_platform: str = "抖音"
+    preview_defaults: Dict[str, Any] = field(default_factory=dict)
 
 
 DEFAULT_RENAME_CONFIG_DICT = {
@@ -603,6 +604,7 @@ DEFAULT_RENAME_CONFIG_DICT = {
     "append_extra_info": True,
     "platform_list": ["抖音", "B站", "微博", "小红书", "快手"],
     "default_platform": "抖音",
+    "preview_defaults": {},
     "launcher_items": [],
 }
 
@@ -673,7 +675,8 @@ def _recording_config_locations():
 def save_rename_config_settings(patch):
     """Atomically patch naming fields, preserving all unrelated configuration."""
     from .convert_cache_store import save_rename_settings
-    user = save_rename_settings(*_recording_config_locations(), patch)
+    user = save_rename_settings(*_recording_config_locations(), patch,
+                                default_live_types=RenameConfig().live_types)
     config = RenameConfig()
     for key, value in user.items():
         if key in config.__dataclass_fields__:
@@ -759,6 +762,8 @@ def save_rename_config(config: RenameConfig):
     global _rename_config
     _rename_config = config
     data = _read_json(_cfg_path())
+    # 默认参数由专用补丁保存，常规设置或旧页面快照不能把它写回旧值。
+    existing = data.get("rename", {})
     data["rename"] = {
         "account_list": config.account_list,
         "live_types": config.live_types,
@@ -777,6 +782,9 @@ def save_rename_config(config: RenameConfig):
         "platform_list": config.platform_list,
         "default_platform": config.default_platform,
     }
+    if isinstance(existing, dict) and "preview_defaults" in existing:
+        config.preview_defaults = existing["preview_defaults"]
+        data["rename"]["preview_defaults"] = config.preview_defaults
     _write_json(_cfg_path(), data)
 
 

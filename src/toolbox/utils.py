@@ -457,7 +457,32 @@ def is_media_file(filepath: str) -> bool:
 
 # ==================== 视频信息 (ffprobe) ====================
 
-def get_video_info(file_path: str, *, cancel=None) -> dict:
+def _display_orientation(stream, width, height):
+    """按播放时的像素宽高比与旋转矩阵判断，方形画面不归到横屏。"""
+    if width <= 0 or height <= 0:
+        return "未知"
+    ratio = stream.get("sample_aspect_ratio")
+    if isinstance(ratio, str) and re.fullmatch(r"[1-9]\d{0,8}:[1-9]\d{0,8}", ratio):
+        x, y = map(int, ratio.split(":"))
+        width, height = width * x, height * y
+    tags = stream.get("tags") or {}
+    rotation = tags.get("rotate", 0) if isinstance(tags, dict) else 0
+    for side in stream.get("side_data_list") or ():
+        if isinstance(side, dict) and "rotation" in side:
+            rotation = side["rotation"]
+            break
+    try:
+        angle = float(rotation) % 360
+    except (TypeError, ValueError, OverflowError):
+        return "未知"
+    if angle in (90, 270):
+        width, height = height, width
+    elif angle not in (0, 180):
+        return "未知"
+    return "竖屏" if height > width else "横屏" if width > height else "方形"
+
+
+def get_video_info(file_path: str, *, cancel=None, display_orientation=False) -> dict:
     """获取视频详细信息（分辨率、时长、编码等）"""
     import math
     from .media_process import run_media
@@ -480,6 +505,8 @@ def get_video_info(file_path: str, *, cancel=None) -> dict:
         audio_stream = None
         for stream in data.get("streams", []):
             if stream.get("codec_type") == "video" and video_stream is None:
+                if display_orientation and (stream.get("disposition") or {}).get("attached_pic"):
+                    continue
                 video_stream = stream
             elif stream.get("codec_type") == "audio" and audio_stream is None:
                 audio_stream = stream
@@ -503,6 +530,8 @@ def get_video_info(file_path: str, *, cancel=None) -> dict:
 
         file_size = int(data.get("format", {}).get("size", 0))
         orientation = "竖屏" if height > width else "横屏"
+        if display_orientation:
+            orientation = _display_orientation(video_stream, width, height)
 
         info = {
             "width": width,

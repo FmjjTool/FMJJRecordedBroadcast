@@ -19,6 +19,7 @@ import re
 import threading
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 
 _MAX_BYTES = 16 * 1024 * 1024
@@ -795,8 +796,29 @@ def save_subtitle_settings(primary, fallback, formats, same_dir, date_folder):
             raise ConvertCacheError() from None
 
 
+@dataclass(frozen=True)
+class RenamePreviewDefaults:
+    """config.json / rename.preview_defaults 的可选字段，旧配置无需迁移。"""
+
+    portrait: str = "聊天"
+    landscape: str = "游戏"
+    edge_min: int = 2
+    edge_max: int = 10
+    center_range: int = 10
+    MAX_SECONDS = 600
+
+    def __post_init__(self):
+        for name in (self.portrait, self.landscape):
+            if type(name) is not str or len(name) > 120 or (name and not _component(name)):
+                raise ValueError("invalid_rename_defaults")
+        if (any(type(v) is not int or not 0 <= v <= self.MAX_SECONDS
+                for v in (self.edge_min, self.edge_max, self.center_range))
+                or self.edge_min > self.edge_max):
+            raise ValueError("invalid_rename_defaults")
+
+
 def _rename_patch(patch):
-    allowed = {"account_list", "live_types", "platform_list", "video_suffix",
+    allowed = {"account_list", "live_types", "platform_list", "video_suffix", "preview_defaults",
                "subtitle_match_threshold", "extra_info", "append_extra_info"}
     if type(patch) is not dict or not patch or set(patch) - allowed:
         raise ValueError("invalid_rename_settings")
@@ -808,6 +830,10 @@ def _rename_patch(patch):
                            or not _component(item) for item in value)
                     or len({item.casefold() for item in value}) != len(value)):
                 raise ValueError("invalid_rename_settings")
+        elif key == "preview_defaults":
+            if type(value) is not dict or value.keys() != RenamePreviewDefaults.__dataclass_fields__.keys():
+                raise ValueError("invalid_rename_defaults")
+            RenamePreviewDefaults(**value)
         elif key == "video_suffix":
             if type(value) is not str or not re.fullmatch(r"\.[a-zA-Z0-9]{1,12}", value):
                 raise ValueError("invalid_rename_settings")
@@ -828,7 +854,7 @@ def _rename_patch(patch):
     return copy.deepcopy(patch)
 
 
-def save_rename_settings(primary, fallback, patch):
+def save_rename_settings(primary, fallback, patch, *, default_live_types=None):
     """Patch only public naming fields under the shared config-document lock."""
     patch = _rename_patch(patch)
     with _open_document_transaction(primary, fallback, filename="config.json",
@@ -837,6 +863,12 @@ def save_rename_settings(primary, fallback, patch):
         rename = document.get("rename", {})
         if type(rename) is not dict:
             raise ConvertCacheError()
+        if "preview_defaults" in patch:
+            types = patch.get("live_types", rename.get("live_types", default_live_types))
+            defaults = patch["preview_defaults"]
+            names = defaults["portrait"], defaults["landscape"]
+            if type(types) is not list or any(name and name not in types for name in names):
+                raise ValueError("invalid_rename_defaults")
         document["rename"] = dict(rename, **patch)
         try:
             session._save_document(document)

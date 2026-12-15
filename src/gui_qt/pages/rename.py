@@ -5,11 +5,11 @@
   * 栏1 两级列表：日期文件夹 + 文件夹内视频文件（点击跳转、当前项高亮）
   * 栏2 直播账户（单选）+ 直播类型（多选，按点击顺序编号 [N]，数字键 1-9 快捷切换）
   * 栏3 视频信息（ffprobe）+ 版本（无/有弹幕）+ 平台（配置单选）+ 标题三模式
-    （自动提取/手动输入/不保留）+ 预览截图 + 新文件名预览 + 确认/跳过 + 版权开关
+    （自动提取/手动输入/不保留）+ 首中尾三帧预览 + 新文件名预览 + 确认/跳过 + 版权开关
   * Enter=确认（已标准命名则跳过）；Esc=跳过；标准命名文件提示「重新命名」
   * 重命名后用 ffmpeg 写入版权元数据
 - Tab「参数设置」：账户/类型/平台卡片（上移/下移/删除/添加）、视频后缀、
-  匹配阈值、附加信息、写入版权开关、保存设置
+  匹配阈值、附加信息、写入版权开关、横竖屏与抽帧默认参数、保存设置
 """
 
 import errno
@@ -38,16 +38,19 @@ from toolbox.rename_engine import (
     rebase_companions, rebase_timeline_paths,
 )
 from toolbox.utils import (
-    capture_video_frame, clean_special_chars, extract_date_range_from_filename,
-    extract_start_datetime, get_video_info, is_video_file, video_end_date,
+    clean_special_chars, extract_date_range_from_filename,
+    extract_start_datetime, is_video_file, video_end_date,
 )
 
-from gui_qt.common import FlowLayout, run_bg
+from toolbox.rename_preview import (
+    default_live_type, inspect_rename_video, load_rename_frames, preview_defaults,
+)
+from gui_qt.common import FlowLayout, post_to_main, run_bg
 from gui_qt import theme
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from toolbox import bili_upload as BU
-from toolbox.image_safety import image_raster
+from toolbox.image_safety import ImageSafetyError
 from gui_qt.safe_image import qimage_from_raster
 
 
@@ -130,6 +133,51 @@ class _LiveTypeCheckBox(QCheckBox):
         self.update()
 
 
+class _PreviewFrame(QLabel):
+    """单个预览位的布局由父级决定，图片缩放不反过来挤占相邻预览位。"""
+
+    def __init__(self, position):
+        super().__init__(position)
+        self.position = position
+        self.source = None
+        self.setAccessibleName(position + "预览")
+        self.setAlignment(Qt.AlignCenter)
+        self.setMinimumHeight(150)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.setStyleSheet("background: palette(alternate-base); border-radius: 6px;"
+                           " color: palette(placeholder-text);")
+
+    def reset(self, message=""):
+        self.source = None
+        self.setText(message or self.position)
+        self.setToolTip("")
+
+    def show_frame(self, timestamp, raster):
+        try:
+            pixmap = QPixmap.fromImage(qimage_from_raster(raster)) if raster is not None else QPixmap()
+        except ImageSafetyError:
+            pixmap = QPixmap()
+        if pixmap.isNull():
+            self.reset("截图失败")
+            return
+        self.source = pixmap
+        minutes, seconds = divmod(timestamp / 1000, 60)
+        hours, minutes = divmod(int(minutes), 60)
+        self.setToolTip(f"{self.position}  {hours:02d}:{minutes:02d}:{seconds:06.3f}")
+        self._scale()
+
+    def _scale(self):
+        if self.source is not None and not self.size().isEmpty():
+            ratio = self.devicePixelRatioF()
+            pixmap = self.source.scaled(self.size() * ratio, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            pixmap.setDevicePixelRatio(ratio)
+            self.setPixmap(pixmap)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._scale()
+
+
 class RenamePage(BasePage):
     post_progress = Signal(str)
 
@@ -144,9 +192,10 @@ class RenamePage(BasePage):
         self.title_mode = "none"  # none / auto / manual
         self.auto_title = ""
         self._load_token = None   # 防止过期截图/信息覆盖新文件
-        self._thumb_pm = None     # 保持 QPixmap 引用避免被回收
-        self._thumb_source = None
-        self._thumb_size = None
+        self._preview_path = None
+        self._inspected = None
+        self._types_edited = False
+        self._defaults_dialog = None
         self._busy = False
         self._loaded_root = None
         self._params_loaded = False
@@ -283,6 +332,7 @@ class RenamePage(BasePage):
         ic.setSpacing(6)
         ic.addWidget(self._section_label("视频信息"))
         self.video_info_label = QLabel("请选择左侧文件夹")
+        self.video_info_label.setTextFormat(Qt.PlainText)
         self.video_info_label.setWordWrap(True)
         self.video_info_label.setStyleSheet("font-size: 12px;")
         self.video_info_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -344,14 +394,12 @@ class RenamePage(BasePage):
 
         # 预览截图（占满剩余高度）
         c3.addWidget(self._section_label("预览截图"))
-        self.thumb_label = QLabel("（选择视频后显示）")
-        self.thumb_label.setAlignment(Qt.AlignCenter)
-        self.thumb_label.setMinimumHeight(150)
-        self.thumb_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.thumb_label.setStyleSheet(
-            "background: palette(alternate-base); border-radius: 6px;"
-            " color: palette(placeholder-text);")
-        c3.addWidget(self.thumb_label, 1)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.preview_frames = [_PreviewFrame(name) for name in ("开头", "中间", "结尾")]
+        for frame in self.preview_frames:
+            row.addWidget(frame, 1)
+        c3.addLayout(row, 1)
 
         # 新文件名预览
         c3.addWidget(self._section_label("新文件名"))
@@ -425,7 +473,6 @@ class RenamePage(BasePage):
 
     def _rebuild_type_checkboxes(self):
         """直播类型按可用宽度换行，勾选顺序仍决定命名顺序。"""
-        self.type_order.clear()
         while self.type_grid.count():
             item = self.type_grid.takeAt(0)
             if item.widget():
@@ -439,6 +486,10 @@ class RenamePage(BasePage):
             self.type_checks[t] = box
         self.type_grid.invalidate()
         self.type_box.updateGeometry()
+        if self._types_edited:
+            self._set_type_selection(self.type_order)
+        else:
+            self._apply_default_type()
 
     def _rebuild_platform_radios(self):
         cfg = get_rename_config()
@@ -470,6 +521,7 @@ class RenamePage(BasePage):
             box.set_selection_number(positions.get(name, 0))
 
     def _on_type_toggled(self, name, checked):
+        self._types_edited = True
         if checked and name not in self.type_order:
             self.type_order.append(name)
         elif not checked and name in self.type_order:
@@ -490,18 +542,25 @@ class RenamePage(BasePage):
         if 0 <= idx < len(types):
             self._on_type_click(types[idx])
 
-    def _reset_type_selection(self):
-        for box in getattr(self, "type_checks", {}).values():
-            box.blockSignals(True)
-            box.setChecked(False)
-            box.blockSignals(False)
-        self.type_order.clear()
+    def _set_type_selection(self, names):
+        self.type_order = [name for name in names if name in self.type_checks]
+        for name, box in self.type_checks.items():
+            blocked = box.blockSignals(True)
+            box.setChecked(name in self.type_order)
+            box.blockSignals(blocked)
         self._refresh_type_labels()
         self._update_preview()
 
+    def _apply_default_type(self):
+        if self._types_edited:
+            return
+        orientation = self._inspected[0]["orientation"] if self._inspected else ""
+        name = default_live_type(orientation, preview_defaults())
+        self._set_type_selection([name] if name else [])
+
     def _clear_all_types(self):
-        """一键清除所有类型选择"""
-        self._reset_type_selection()
+        self._types_edited = True
+        self._set_type_selection([])
 
     # ==================== 按键处理 ====================
 
@@ -538,11 +597,11 @@ class RenamePage(BasePage):
     def _refresh(self):
         if self._busy:
             return
-        self._load_token = object()
         self._loaded_root = self.app.work_dir
         self.current_folder = None
         self.current_videos = []
         self.current_video_idx = 0
+        self._clear_preview()
         self.confirm_btn.setEnabled(False)
         self.skip_btn.setEnabled(False)
         self.folders = scan_date_folders(self.app.work_dir)
@@ -590,13 +649,13 @@ class RenamePage(BasePage):
 
         self.file_list.clear()
         if not self.current_videos:
+            self._clear_preview()
             self.file_list.addItem("（无匹配视频）")
             return
         for fp in self.current_videos:
             self.file_list.addItem(f"{os.path.basename(fp)}")
 
         self.current_video_idx = 0
-        self._reset_type_selection()
         self._load_current()
 
     def _on_file_click(self, item):
@@ -621,6 +680,7 @@ class RenamePage(BasePage):
             total = len(self.current_videos)
             folder_name = os.path.basename(self.current_folder) if self.current_folder else ""
             self._log(f"文件夹处理完毕: {folder_name}（共 {total} 个）")
+            self._clear_preview()
             self.video_info_label.setText(f"全部完成！（{total}/{total}）")
             self.confirm_btn.setEnabled(False)
             self.skip_btn.setEnabled(False)
@@ -657,6 +717,11 @@ class RenamePage(BasePage):
         self._ctx_date = format_date_range(
             date_str, self._ctx_end_compact or date_str, dashed=True)
         self._ctx_time = time_str
+        if self._preview_path != video_path:
+            self._types_edited = False
+            self._set_type_selection([])
+        self._preview_path = video_path
+        self._inspected = None
         self._set_title_mode("none")  # 默认不保留
 
         total = len(self.current_videos)
@@ -671,76 +736,36 @@ class RenamePage(BasePage):
         self.file_list.scrollToItem(
             self.file_list.item(self.current_video_idx) if self.current_video_idx < self.file_list.count() else None)
 
-        # 后台获取视频信息 + 截图
-        token = object()
-        self._load_token = token
-        self._clear_thumb()
-        self.video_info_label.setText(f"{filename}\n加载中...")
+        # 先释放探测文件句柄并完成跨天目录扩展，再用同一视频的新路径抽帧。
+        token = self._load_token = object()
+        root = self._loaded_root
+        for frame in self.preview_frames:
+            frame.reset("加载中…")
+        self.video_info_label.setText(f"{filename}\n加载中…")
 
         def cancelled():
             return self._load_token is not token
 
-        def checkpoint():
+        def done(inspected, error):
             if cancelled():
-                raise RuntimeError("已停止加载预览")
-
-        def work():
-            info = get_video_info(video_path, cancel=cancelled)
-            checkpoint()
-            thumb = capture_video_frame(video_path, cancel=cancelled)
-            checkpoint()
-            raster = None
-            if thumb:
-                try:
-                    raster = image_raster(thumb, max_frames=1,
-                                          max_total_pixels=40_000_000,
-                                          allowed_formats=("JPEG",), check=checkpoint)
-                except Exception:
-                    checkpoint()
-            return info, raster
-
-        def done(result, err):
-            if self._load_token is not token:
-                return  # 已切换文件，丢弃过期结果
-            info, thumb = result if result else ({}, None)
-            duration = 0.0
-            if isinstance(info, dict) and not info.get("error"):
-                try:
-                    duration = float(info.get("duration") or 0)
-                except (TypeError, ValueError):
-                    duration = 0.0
-                info_text = (
-                    f"{filename}\n时间: {time_str}\n"
-                    f"{info.get('resolution', '?')} | {info.get('orientation', '?')}\n"
-                    f"{info.get('duration_str', '?')} | {info.get('fps', '?')} fps\n"
-                    f"{info.get('file_size_str', '?')} | {info.get('audio_codec', '?')}"
-                )
+                return
+            self._inspected = inspected
+            info = inspected[0] if inspected else None
+            if info:
+                text = (f"{filename}\n时间: {time_str}\n"
+                        f"{info['resolution']} | {info['orientation']}\n"
+                        f"{info['duration_str']} | {info['fps']} fps\n"
+                        f"{info['file_size_str']} | {info['audio_codec']}")
             else:
-                info_text = f"{filename}\n时间: {time_str}\n无法获取视频信息"
-            self.video_info_label.setText(info_text)
-            self._apply_video_date_range(video_path, duration)
-
-            if thumb is not None:
-                try:
-                    pm = QPixmap.fromImage(qimage_from_raster(thumb))
-                except Exception:
-                    pm = QPixmap()
-                if not pm.isNull():
-                    self._thumb_source = pm
-                    self._thumb_pm = pm
-                    self._thumb_size = None
-                    self._apply_thumb()
-                else:
-                    self._thumb_pm = None
-                    self._thumb_source = None
-                    self.thumb_label.setText("（截图失败）")
-            else:
-                self._thumb_pm = None
-                self._thumb_source = None
-                self.thumb_label.setText("（无法截图）")
+                text = f"{filename}\n时间: {time_str}\n无法获取视频信息"
+            self.video_info_label.setText(text)
+            self._apply_video_date_range(video_path, info["duration"] if info else 0)
+            self._preview_path = self.current_videos[self.current_video_idx]
+            self._apply_default_type()
             self._update_preview()
+            self._load_frames()
 
-        run_bg(work, done)
+        run_bg(lambda: inspect_rename_video(root, video_path, cancel=cancelled), done, owner=self)
 
         # 检测是否已标准命名
         if self._is_standard_named(filename):
@@ -924,29 +949,46 @@ class RenamePage(BasePage):
     def _update_preview(self):
         self.new_name_label.setText(self._build_filename())
 
-    def _clear_thumb(self):
-        self._thumb_pm = None
-        self._thumb_source = None
-        self._thumb_size = None
-        self.thumb_label.clear()
+    def _clear_preview(self):
+        self._load_token = object()
+        self._preview_path = self._inspected = None
+        self._types_edited = False
+        self._set_type_selection([])
+        self.progress_label.clear()
+        self.video_info_label.setText("请选择视频")
+        self.new_name_label.clear()
+        for frame in self.preview_frames:
+            frame.reset()
 
-    def _apply_thumb(self):
-        """按预览区当前尺寸等比缩放；尺寸没变就跳过，避免布局来回触发。"""
-        src = self._thumb_source
-        if src is None or src.isNull():
+    def _load_frames(self):
+        inspected = self._inspected
+        if not inspected or inspected[0]["duration"] <= 0:
+            for frame in self.preview_frames:
+                frame.reset("无法截图")
             return
-        target = self.thumb_label.size()
-        if target.width() <= 4 or target.height() <= 4:
-            return
-        if target == self._thumb_size:
-            return
-        self._thumb_size = target
-        self.thumb_label.setPixmap(
-            src.scaled(target, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        token = self._load_token = object()
+        root, video, defaults = self._loaded_root, self._preview_path, preview_defaults()
+        for frame in self.preview_frames:
+            frame.reset("加载中…")
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._apply_thumb()
+        def cancelled():
+            return self._load_token is not token
+
+        def display(index, timestamp, raster):
+            if not cancelled():
+                self.preview_frames[index].show_frame(timestamp, raster)
+
+        def work():
+            load_rename_frames(root, video, inspected, defaults, cancel=cancelled,
+                               on_frame=lambda *args: post_to_main(display, *args))
+
+        def done(result, error):
+            if not cancelled():
+                for frame in self.preview_frames:
+                    if frame.source is None:
+                        frame.reset("无法截图")
+
+        run_bg(work, done, owner=self)
 
     # ==================== 重命名执行 ====================
 
@@ -1020,6 +1062,7 @@ class RenamePage(BasePage):
                 return
             metadata_ok, message, sidecars, sidecar_skipped = result
             self.current_videos[index] = dst
+            self._preview_path = dst
             item = self.file_list.item(index)
             if item:
                 item.setText(f"{new_name}")
@@ -1160,6 +1203,12 @@ class RenamePage(BasePage):
             "会同时写一份到「备注」，属性 → 详细信息 → 备注 可看到")
         first.addWidget(self.append_extra_check)
         first.addStretch(1)
+        defaults_btn = QPushButton("默认参数")
+        defaults_btn.setProperty("handlesPageReturn", True)
+        defaults_btn.setAutoDefault(True)
+        defaults_btn.setToolTip("设置竖屏和横屏的默认直播类型、预览抽帧范围")
+        defaults_btn.clicked.connect(self._open_defaults)
+        first.addWidget(defaults_btn)
         save_btn = QPushButton("保存设置")
         save_btn.setProperty("variant", "primary")
         save_btn.clicked.connect(self._save_params)
@@ -1176,6 +1225,25 @@ class RenamePage(BasePage):
 
         outer.addWidget(footer)
         return w
+
+    def _open_defaults(self):
+        from gui_qt.rename_defaults_dialog import RenameDefaultsDialog
+        if self._defaults_dialog is None:
+            dialog = RenameDefaultsDialog(self)
+            dialog.saved.connect(self._defaults_saved)
+            dialog.finished.connect(lambda: setattr(self, "_defaults_dialog", None))
+            self._defaults_dialog = dialog
+        self._defaults_dialog.showNormal()
+        self._defaults_dialog.raise_()
+        self._defaults_dialog.activateWindow()
+
+    def _defaults_saved(self, config, resample):
+        self.rename_config = config
+        if self._inspected and not self._busy:
+            self._apply_default_type()
+            if resample:
+                self._load_frames()
+        self.app.toast("默认参数已保存", "success")
 
     def _build_card_column(self, title, card_type):
         w = QWidget()
@@ -1417,5 +1485,7 @@ class RenamePage(BasePage):
     def shutdown(self):
         self._post_cancel.set()
         self._load_token = object()
-        self._thumb_pm = None
-        self._clear_thumb()
+        if self._defaults_dialog is not None:
+            self._defaults_dialog.close()
+        for frame in self.preview_frames:
+            frame.reset()
