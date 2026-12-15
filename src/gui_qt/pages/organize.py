@@ -449,12 +449,6 @@ class OrganizePage(BasePage):
         source_row.addWidget(self.recursive)
         source_row.addStretch(1)
         sources_card.content_layout.addLayout(source_row)
-        rename_row = QHBoxLayout()
-        rename_row.addWidget(QLabel("下一步：在命名投稿页完成命名后，再投稿"), 1)
-        rename_button = QPushButton("前往命名投稿")
-        rename_button.clicked.connect(self._open_rename)
-        rename_row.addWidget(rename_button)
-        sources_card.content_layout.addLayout(rename_row)
         layout.addWidget(sources_card)
 
         # 控制按钮
@@ -568,10 +562,6 @@ class OrganizePage(BasePage):
             for item in self.sources.selectedItems():
                 self.sources.takeItem(self.sources.row(item))
             self._save_sources()
-
-    def _open_rename(self):
-        if not self.busy:
-            self.app.show_page("toolbox_rename")
 
     def _set_busy(self, busy):
         self.busy = busy
