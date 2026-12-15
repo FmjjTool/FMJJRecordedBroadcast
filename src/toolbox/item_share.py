@@ -284,48 +284,126 @@ def _ticket_lineup(f, artists, guests):
         f.add("演出阵容", (people + (" 等" if len(lineup) > _GUEST_MAX else ""),))
 
 
-def _ticket_notes(f, value, notices, inconsistent, state, hide_sale):
-    notes = []
-    if state in _SALE_STATES:
-        notes.append("售票状态  " + state)
-    sale = f.short(value("sale_start"))
-    if sale and not hide_sale and not sale.isdigit():
-        notes.append("开售时间  " + _ticket_date(sale))
-    duration = f.short(value("show_duration"))
-    if duration and "以现场为准" not in duration and not duration.isdigit():
-        notes.append("演出时长  " + duration)
-    policy = f.short(value("refund_policy"), 100)
-    if inconsistent(policy):
-        policy = ""
-    # serviceTerm 可能混合实名、电子票和退票标签，不能整体称为退票政策。
-    tags = " / " in policy or any(k in policy for k in ("实名", "电子票", "发票"))
-    if tags:
-        notes.append("  ·  ".join(dict.fromkeys(p.strip() for p in policy.split(" / ") if p.strip())))
+_NOTICE_FIELDS = (
+    ("演出时长", ("演出时长", "活动时长")),
+    ("主办方", ("主办方", "主办单位")),
+    ("限购规则", ("限购", "购票限制")),
+    ("退换规则", ("退票", "退款", "退换", "换票")),
+    ("儿童政策", ("儿童", "未成年")),
+    ("入场证件", ("证件", "实名")),
+    ("携带限制", ("禁带", "禁止携带", "禁止带入")),
+    ("入场方式", ("入场", "检票")),
+    ("座位安排", ("座位", "选座", "座席")),
+    ("取票方式", ("取票", "取纸质票")),
+    ("购票提示", ("购票须知", "票务说明")),
+)
+
+
+def _ticket_text(f, raw):
+    # 先完整检查，再选取摘要。跳过结构化原文、链接、联系方式和无实质内容的占位。
+    text = " ".join(f.text(raw).split())
+    if (text.isdigit() or text.rstrip("。.") in ("以现场为准", "以实际演出为准", "暂无", "待定", "无", "-")
+            or text.startswith(("[{", "{", "['", '["'))
+            or re.search(r"[<>]|https?://|\[(?:已隐藏敏感信息|本地路径已隐藏|链接已省略)\]|"
+                         r"联系方式|联系电话|客服热线|微信号|\d{11,}|@\S{1,80}\.", text, re.I)):
+        return ""
+    return text
+
+
+def _ticket_excerpt(text, limit):
+    if len(text) <= limit:
+        return text
+    # 优先在完整句后收尾，避免把句中的限制条件截成一句承诺。
+    end = max(text.rfind(p, 0, limit) for p in "。！？；") + 1
+    return text[:end or limit].rstrip() + "…"
+
+
+def _ticket_notices(notices, policy, omit):
+    # 同类内容在截短前去重。会员购经常把退款详情拼在政策后，又单独下发一次。
+    facts = {}
     for label, content in notices:
-        if not content or inconsistent(content) or inconsistent(label):
+        if not content or omit(content) or omit(label):
             continue
-        if not any(key in label for key in ("限购", "入场", "儿童", "证件", "退票", "退款", "换票")):
-            continue
-        if ("退" in label or "换" in label) and policy:
-            if not tags or ("退" in policy and "为准" in content and not re.search(r"\d", content)):
-                continue
-        if content not in policy and not any(content in row for row in notes):
-            notes.append(label + "  " + content)
-        if len(notes) >= 5:
-            break
-    if policy and not tags:
-        notes.append("退换说明  " + policy)
-    f.add("购票须知", notes)
+        for field, words in _NOTICE_FIELDS:
+            if any(word in label for word in words):
+                previous = facts.get(field, "")
+                if field == "退换规则" and content in policy:
+                    break
+                if not previous or previous in content:
+                    facts[field] = content
+                elif content not in previous and len(previous) < 100:
+                    facts[field] = previous.rstrip("。；") + "；" + content
+                break
+
+    # 大麦 serviceTerm 是混合标签，不能整体归为退款政策，也不能取代详细条款。
+    refund = facts.get("退换规则", "")
+    if " / " in policy or (len(policy) <= 16 and any(k in policy for k in ("实名", "电子票", "发票"))):
+        tags = dict.fromkeys(t.strip() for t in policy.split(" / ") if t.strip())
+        facts["票务服务"] = "  ·  ".join(t for t in tags if t not in refund)
+    elif policy and policy not in refund:
+        policy = policy.replace("支持有条件退款（详见退款说明）；", "支持有条件退款，")
+        facts["退换规则"] = policy.rstrip("。；") + "；" + refund if refund else policy
+    return facts
+
+
+def _ticket_overview(f, detail, title, facts):
+    def key(text):
+        return re.sub(r"[\W_]", "", text).casefold()
+
+    intro = detail("description_text")
+    intro = re.sub(r"^(?:演出介绍|演出简介|项目介绍|活动介绍)\s*[:：]?\s*", "", intro)
+    intro = intro.removeprefix(title).lstrip(" ：:·—-")
+    if not intro or key(intro) in key(title):
+        intro = detail("subtitle")
+        if key(intro) in key(title) or key(title) in key(intro):
+            intro = ""
+    overview = [_ticket_excerpt(intro, 110)]
+    for label, attr in (("演出类型", "category"), ("演出时长", "show_duration"), ("主办方", "merchant")):
+        text = detail(attr) or facts.get(label, "")
+        if text and text not in overview[0]:
+            overview.append(label + "  " + _ticket_excerpt(text, 64))
+    f.add("演出概况", overview)
+
+
+def _ticket_details(f, value, title, notices, inconsistent, state, hide_sale, conflict):
+    def omit(text):
+        # 有日期争议时不让简介或须知重新给出未经确认的日期和在售提示。
+        return (inconsistent(text) or conflict and _DATE.search(text)
+                or hide_sale and any(k in text for k in ("正在售票", "售票中", "预售中", "立即购票", "即将开售")))
+
+    def detail(attr):
+        text = _ticket_text(f, value(attr))
+        return "" if omit(text) else text
+
+    facts = _ticket_notices(notices, detail("refund_policy"), omit)
+    _ticket_overview(f, detail, title, facts)
+    if state in _SALE_STATES:
+        facts["售票状态"] = state
+    if not hide_sale:
+        facts["开售时间"] = _ticket_date(_ticket_text(f, value("sale_start")))
+
+    # 按用途归类，避免售票信息挤掉靠后的限购、退换与入场条件。
+    seen = set()
+
+    def rows(labels):
+        for label in labels:
+            text = facts.get(label, "")
+            if text and text not in seen:
+                seen.add(text)
+                yield label + "  " + _ticket_excerpt(text, 140 if label == "退换规则" else 96)
+
+    f.add("购票须知", rows(("售票状态", "开售时间", "票务服务", "限购规则", "退换规则", "取票方式", "购票提示")))
+    f.add("入场须知", rows(("入场方式", "入场证件", "儿童政策", "座位安排", "携带限制")))
 
 
 def _ticket_sections(f, value):
     """Project a public event snapshot into three lead fields and grouped detail rows."""
     title = f.short(value("title"), 32768) or "未命名演出"
     show = _ticket_date(f.short(value("show_time")))
-    notices = [(f.short(n.get("标题", ""), 24), f.short(n.get("内容", ""), 96))
+    notices = [(f.short(n.get("标题", ""), 24), _ticket_text(f, n.get("内容", "")))
                for n in f.sequence(value("notice_items")) if type(n) is dict]
     for label, content in notices:
-        if label == "演出时间" and _DATE.search(content):
+        if label == "演出时间" and len(content) <= 96 and _DATE.search(content):
             precise = _ticket_date(content)
             if not show or (re.fullmatch(r"\d{4}-\d\d-\d\d", show) and precise.startswith(show + " ")):
                 show = precise
@@ -368,7 +446,7 @@ def _ticket_sections(f, value):
     f.add("参考票价", (price or "暂无数据",))
     _ticket_lineup(f, value("artists"), value("guests_detail"))
     f.add("场次与票档", groups)
-    _ticket_notes(f, value, notices, inconsistent, state, hide_sale)
+    _ticket_details(f, value, title, notices, inconsistent, state, hide_sale, conflict)
     return title
 
 
@@ -661,7 +739,7 @@ def _notify(callback, value):
 
 
 _FIT_DROP = {
-    **{platform: ("购票须知",) for platform in _TICKETS},
+    **{platform: ("演出概况", "场次与票档", "演出阵容", "入场须知", "购票须知") for platform in _TICKETS},
     # 商品：保留价格与公开链接
     "taobao": ("店铺评分", "物流", "商品描述", "商品参数", "规格参数", "选购规格",
                "原价", "销量", "店铺", "优惠券"),
@@ -692,19 +770,22 @@ def _fit_single_page(doc, render, check, *, has_cover=True):
     if page_count(sections) <= 1:
         return doc
     for name in _FIT_DROP.get(doc.platform, ()):
+        if ticket and name == "场次与票档":
+            # 只保留完整的场次，继续精简时也不能恢复已省略的长票档再从中截断。
+            for i, (heading, rows) in enumerate(sections):
+                if heading != name:
+                    continue
+                for count in range(min(len(rows), _SESSION_MAX) - 1, -1, -1):
+                    sections[i] = (heading, rows[:count] + ("更多票档详见演出页面",))
+                    if page_count(sections) == 1:
+                        return replace(doc, sections=tuple(sections))
+            continue
         trimmed = [(h, rows) for h, rows in sections if h != name]
         if len(trimmed) == len(sections) or not trimmed:
             continue
         sections = trimmed
         if page_count(sections) <= 1:
             return replace(doc, sections=tuple(sections))
-    if ticket:
-        # 超长票档先以完整场次为单位精简，避免截断价格或把票种挂在其他场次下。
-        for count in range(_SESSION_MAX - 1, -1, -1):
-            compact = [(h, rows[:count] + ("更多票档详见演出页面",) if h == "场次与票档" else rows)
-                       for h, rows in sections]
-            if page_count(compact) == 1:
-                return replace(doc, sections=tuple(compact))
     for limit, cap in _FIT_LEVELS:
         compact = [(h, tuple(r[:limit] + ("…" if len(r) > limit else "")
                              for r in rows[:cap])) for h, rows in sections]

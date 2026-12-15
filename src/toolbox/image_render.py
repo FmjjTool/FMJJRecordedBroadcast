@@ -496,6 +496,7 @@ def draw_share_codes(image, y, theme="light", *, codes=None, mobile=False):
 
 _POSTER_W = 354
 _TICKET_INNER = WIDTH - 2 * (MARGIN + CARD_PADDING)
+_TICKET_DETAILS = ("演出概况", "购票须知", "入场须知")
 
 
 def _ticket_lines(part, heading, face, emoji, width, check):
@@ -503,6 +504,17 @@ def _ticket_lines(part, heading, face, emoji, width, check):
     if heading == "演出时间" and " 至 " in part and rich_text_width(part, face, emoji) > width:
         start, end = part.split(" 至 ", 1)
         part = start + "\n至 " + end
+    if heading in _TICKET_DETAILS:
+        # 先测量最少行数，再从后往前将断点移到标点，避免为半句多排一整行。
+        lines = wrap_rich_text(part, face, emoji, width, check=check)
+        for i in range(len(lines) - 1, 0, -1):
+            previous = lines[i - 1]
+            cut = max(previous.rfind(p) for p in "，、。；！？") + 1
+            if (0 < cut < len(previous) and rich_text_width(previous[:cut], face, emoji) >= width * 0.4
+                    and rich_text_width(previous[cut:] + lines[i], face, emoji) <= width):
+                lines[i - 1], lines[i] = previous[:cut], previous[cut:] + lines[i]
+        yield from lines
+        return
     sep = "、" if heading == "演出阵容" else "    ·    "
     current = ""
     for token in part.split(sep):
@@ -527,7 +539,6 @@ def _ticket_blocks(sections, has_cover, check):
         link = heading == "公开链接"
         inline = (lead and not has_cover) or link
         indent = 158 if inline else _POSTER_W + 36 if lead else 0
-        width = _TICKET_INNER - indent
         lines = []
         y = 0
 
@@ -558,12 +569,21 @@ def _ticket_blocks(sections, has_cover, check):
                     tone = "accent"
             if n and not lead:
                 y += 12
+            # 摘要正文已合并空白，字段名和内容间的双空格仅由票务映射写入。
+            # 简介占整行，规则换行后仍与首行内容对齐。
+            offset = indent
+            if heading in _TICKET_DETAILS:
+                label, sep, detail = row.partition("  ")
+                if sep and 0 < len(label) <= 4 and detail:
+                    lines.append((0, y + 3, label, 28, False, "muted"))
+                    offset = 136
+                    row = detail
             parts = row.splitlines()
             for i, part in enumerate(parts):
                 bold = primary or (heading == "场次与票档" and i == 0 and len(parts) > 1)
                 face, emoji = font(size, bold), font(size, emoji=True)
-                for piece in _ticket_lines(part, heading, face, emoji, width, check):
-                    line(indent, piece, size, bold, tone)
+                for piece in _ticket_lines(part, heading, face, emoji, _TICKET_INNER - offset, check):
+                    line(offset, piece, size, bold, tone)
         blocks.append((heading, lines, y))
     lead_height = sum(b[2] for b in blocks[:3]) + 2 * SECTION_GAP
     if has_cover:
