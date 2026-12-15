@@ -1,4 +1,4 @@
-"""Windows 计划任务唯一命令适配：九类任务共用注册、查询和静默启动。
+"""Windows 计划任务唯一命令适配：十类任务共用注册、查询和静默启动。
 
 task_center 仍是计划设置的业务入口；旧 *_task 模块仅兼容转发。
 本模块不读取配置、凭据或业务数据，不生成每任务 CMD / BAT 文件。
@@ -32,13 +32,14 @@ TASK_NAMES = {
     "info": "FengMingInfoCollect",
     "chaohua": "FengMingChaohuaCollect",
     "douyin_index": "FengMingDouyinIndexCollect",
+    "netease_fans": "FengMingNeteaseFansCollect",
 }
 CLI_FLAGS = {
     "tcdoc": "--tcdoc-collect", "tracker": "--tracker-collect",
     "music": "--music-collect", "quark": "--quark-backup",
     "webwiki": "--webwiki-analytics", "fangroups": "--fan-groups-snapshot",
     "info": "--info-collect", "chaohua": "--chaohua-collect",
-    "douyin_index": "--douyin-index-collect",
+    "douyin_index": "--douyin-index-collect", "netease_fans": "--netease-fans-collect",
 }
 WEBWIKI_TASK_NAMES = tuple(TASK_NAMES["webwiki"] + suffix for suffix in ("", "_2", "_3"))
 _ACTIONS = {"quark": "备份", "fangroups": "保存粉丝群快照", "info": "增量采集作品"}
@@ -118,7 +119,7 @@ def operation_scope(*, deadline=None, is_cancelled=None):
 def prepare_headless(argv=None) -> bool:
     """仅任务进程补空流、静默启动默认控制台子进程；重复调用不叠套。
 
-    argv=None 用于已经确定的独立任务入口；传 argv 时只匹配既有九个参数。
+    argv=None 用于已经确定的独立任务入口；传 argv 时只匹配既有十个参数。
     显式请求独立控制台或分离进程的调用保留其创建标志。
     """
     if argv is not None and not any(flag in argv for flag in CLI_FLAGS.values()):
@@ -483,7 +484,7 @@ def _schtasks_exe() -> str:
 
 
 def _checked_command(args: list[str]) -> list[str]:
-    """Only the nine owned tasks and the existing command shapes are accepted."""
+    """Only the ten owned tasks and the existing command shapes are accepted."""
     if (type(args) is not list or not args or len(args) > 13
             or any(type(value) is not str or not value or len(value) > 32767
                    or any(ord(char) < 32 for char in value) for value in args)
@@ -848,7 +849,7 @@ def _uninstall_task(task_id: str) -> tuple[bool, str]:
     ok, error = _apply_owned_schedule((), names, require_existing=True)
     if not ok:
         return False, error
-    if task_id in ("chaohua", "douyin_index"):
+    if task_id in ("chaohua", "douyin_index", "netease_fans"):
         return True, "定时任务已删除，订阅和采集历史保留"
     return True, "定时任务已删除"
 

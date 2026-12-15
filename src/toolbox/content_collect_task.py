@@ -2,7 +2,8 @@
 
 from toolbox import task_scheduler as _scheduler
 
-TASK_NAMES = {key: _scheduler.TASK_NAMES[key] for key in ('chaohua', 'douyin_index')}
+TASK_NAMES = {key: _scheduler.TASK_NAMES[key]
+              for key in ('chaohua', 'douyin_index', 'netease_fans')}
 FLAGS = {key: _scheduler.CLI_FLAGS[key] for key in TASK_NAMES}
 
 _run = _scheduler._run

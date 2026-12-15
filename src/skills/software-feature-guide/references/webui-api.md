@@ -67,7 +67,7 @@
 下表由当前 app.py 的路由注册静态整理，并补充了服务端直接处理的认证路由和循环注册的动态路由。app.py 后续增删接口时，应在同一提交中更新本节。
 
 <!-- ROUTE_INDEX_START -->
-当前索引包含 373 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。2026-12-04 的独立静态清单展开为 430 个唯一 method/path；展示记录数与展开接口数采用不同口径，均不代表业务验收通过数。
+当前索引包含 375 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。2026-12-04 的独立静态清单展开为 430 个唯一 method/path；展示记录数与展开接口数采用不同口径，均不代表业务验收通过数。
 
 ### 账号配置（account-config）
 
@@ -356,6 +356,13 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 | POST | /api/netdisk/mappings |
 | POST | /api/netdisk/mappings/delete |
 | POST | /api/netdisk/mappings/enabled |
+
+### 网易云乐迷团（netease-fans）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/netease-fans |
+| POST | /api/netease-fans/fetch |
 
 ### 性能诊断（performance）
 

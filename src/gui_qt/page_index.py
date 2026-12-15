@@ -71,6 +71,11 @@ PAGE_INDEX = {
         module="gui_qt.pages.douyin_emoji_page", cls="DouyinEmojiPage",
         aliases="抖音表情包 表情收集 会员表情",
         preload=False, tab_of="info_tools", card_note="会员表情、直播收集与导出"),
+    "netease_fans": PageMeta(
+        "乐迷团统计", "信息工具",
+        module="gui_qt.pages.netease_fans", cls="NeteaseFansPage",
+        aliases="网易云乐迷团 乐迷团 听歌统计 今日听歌",
+        preload=False, tab_of="info_tools", card_note="乐迷团今日听歌与成员统计"),
 
     # ---- 资产管理 ----
     "asset": PageMeta(

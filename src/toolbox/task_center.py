@@ -1,6 +1,6 @@
 """本软件注册的 Windows 计划任务总览（供「定时任务」管理页使用）。
 
-九类任务各自独立，互不影响：
+十类任务各自独立，互不影响：
 - FengMingTCDocMonitor         腾讯文档监控（每天 / 按间隔）
 - FengMingTrackerMonitor       网媒账号追踪（每天 / 按间隔）
 - FengMingMusicTrackerMonitor  音乐账号追踪（每天 / 按间隔）
@@ -10,6 +10,7 @@
 - FengMingInfoCollect          信息获取作品增量（每天 / 按间隔）
 - FengMingChaohuaCollect       微博超话采集（每天 / 按间隔）
 - FengMingDouyinIndexCollect   抖音指数快照（每天 / 按间隔）
+- FengMingNeteaseFansCollect   网易云乐迷团统计（每天 / 按间隔）
 计划文本取自各页保存的配置，安装状态 / 下次运行取自 schtasks；计划设置统一由
 「定时任务」页读写，功能页不再单独提供定时配置。
 """
@@ -43,6 +44,8 @@ _CFG_KEYS = {
     "chaohua": ("chaohua_schedule_mode", "chaohua_collect_time", "chaohua_interval_minutes"),
     "douyin_index": ("douyin_index_schedule_mode", "douyin_index_collect_time",
                      "douyin_index_interval_minutes"),
+    "netease_fans": ("netease_fans_schedule_mode", "netease_fans_collect_time",
+                     "netease_fans_interval_minutes"),
 }
 TASK_IDS = frozenset(_CFG_KEYS)
 
@@ -52,6 +55,7 @@ _PAGE_KEYS = {
     "quark": "netdisk", "webwiki": "localwiki", "fangroups": "fan_groups",
     "info": "info_accounts",
     "chaohua": "weibo_chaohua", "douyin_index": "douyin_index",
+    "netease_fans": "netease_fans",
 }
 # 站点访问统计的两个补采时间点（空 = 不启用）
 _WEBWIKI_EXTRA_TIME_KEYS = ("webwiki_analytics_time2", "webwiki_analytics_time3")
@@ -65,6 +69,7 @@ _LABELS = {
     "info": ("作品增量", "信息获取账号的最新作品定时入库（只入库不下媒体）"),
     "chaohua": ("微博超话采集", "已订阅超话的最新帖子与互动指标定时入库"),
     "douyin_index": ("抖音指数快照", "已订阅达人的趋势与粉丝画像定时保存快照"),
+    "netease_fans": ("网易云乐迷团统计", "已订阅歌手的乐迷团今日听歌与成员统计定时保存快照"),
 }
 
 

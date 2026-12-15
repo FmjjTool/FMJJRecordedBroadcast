@@ -7,7 +7,7 @@ readers: content_collect / task_center。按 kind + 规范 ID 去重，不迁移
 本模块原子更新配置，同目录进程/线程锁保护更新与每类任务防重入。
 logs/tasks/content_collect_*.log 为派生运行日志，每卷最多 1 MiB，满后写入新卷。
 既有日志及旧轮转副本保留，不改写历史。
-超话库与指数快照仅读元数据，历史仍由各自原有存储负责。
+超话库、指数快照与乐迷团统计快照仅读元数据，历史仍由各自原有存储负责。
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from toolbox.durable_io import atomic_write_json, exclusive_file_lock
 from toolbox.output_privacy import json_bytes
 from toolbox.task_file_log import append_line, clean_message
 
-KINDS = ("chaohua", "douyin_index")
+KINDS = ("chaohua", "douyin_index", "netease_fans")
 SCHEMA_VERSION = 1
 MAX_FILE_BYTES = 1024 * 1024
 
@@ -72,8 +72,8 @@ def _load(path: Path) -> dict:
 @contextmanager
 def exclusive_lock(name: str, *, wait: float = 0):
     """系统文件锁随进程退出释放，不用 PID/超时删除锁文件判断运行状态。"""
-    if name not in ("settings", "log-chaohua", "log-douyin_index",
-                    "run-chaohua", "run-douyin_index"):
+    if name not in ("settings", "log-chaohua", "log-douyin_index", "log-netease_fans",
+                    "run-chaohua", "run-douyin_index", "run-netease_fans"):
         raise ValueError("未知的采集操作")
     with ExitStack() as stack:
         try:
@@ -177,3 +177,12 @@ def index_choices() -> list[dict]:
         except (OSError, ValueError, TypeError, AttributeError):
             continue
     return rows
+
+
+def fans_choices() -> list[dict]:
+    """只读已有乐迷团 latest.json 的歌手 ID/名称，不创建导出目录。"""
+    from toolbox import netease_fans_store
+    try:
+        return netease_fans_store.choices()
+    except Exception:  # noqa: BLE001 - 读取失败按无候选展示
+        return []

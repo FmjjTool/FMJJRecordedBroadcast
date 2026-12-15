@@ -34,6 +34,7 @@ from toolbox.webui.services.rename_batch import RenameBatchService
 from toolbox.webui.services.file_time import FileTimeService
 from toolbox.webui.services.tickets import TicketsService
 from toolbox.webui.services.netdisk import NetdiskService
+from toolbox.webui.services.netease_fans import NeteaseFansService
 from toolbox.webui.services.publish import PublishService
 from toolbox.webui.services.shopping import ShoppingService
 from toolbox.webui.services.modules import ModuleService
@@ -66,6 +67,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     trackers = TrackerService(jobs)
     fangroups = FanGroupService(jobs)
     douyin_index = DouyinIndexService(jobs)
+    netease_fans = NeteaseFansService(jobs)
     chaohua = WeiboChaohuaService(jobs)
     info_accounts = InfoAccountsService(jobs)
     artifacts = ArtifactService(jobs)
@@ -435,6 +437,12 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
         """复用已确认的抓取/资产回写任务；确认参数由服务统一校验。"""
         return douyin_index.start_fetch(dict(req.json or {}))
     server.post("/api/douyin-index/fetch", start_douyin_index_fetch)
+
+    server.get("/api/netease-fans", lambda req: netease_fans.overview())
+
+    def start_netease_fans_fetch(req):
+        return netease_fans.start_fetch(dict(req.json or {}))
+    server.post("/api/netease-fans/fetch", start_netease_fans_fetch)
 
     server.get("/api/weibo-chaohua", lambda req: chaohua.overview())
     server.get("/api/weibo-chaohua/analysis", lambda req: chaohua.analysis(

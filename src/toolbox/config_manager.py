@@ -423,6 +423,9 @@ DEFAULT_CONVERT_CONFIG_DICT = {
     "douyin_index_schedule_mode": "daily",
     "douyin_index_collect_time": "09:45",
     "douyin_index_interval_minutes": 720,
+    "netease_fans_schedule_mode": "daily",
+    "netease_fans_collect_time": "09:50",
+    "netease_fans_interval_minutes": 720,
     # 首页看板「追踪账号」下钻抽屉：用户勾选要观察的账号 key；None = 未配置（默认全部观察）
     "home_watch_accounts": None,
     # 直播总结（大模型方案）：接口地址 / 模型名 / 每块字数 / 输出目录；
@@ -912,6 +915,7 @@ LEGACY_EXPORT_CATEGORIES = {
     "tcdoc": "腾讯文档数据",
     "webwiki_monitor": "站点监控数据",
     "weibo_chaohua": "微博超话",
+    "netease_fans": "网易云乐迷团",
     "livestream_summary": "直播总结",
     "images": "导出的图片", "image_crop": "图片裁切",
     "cover_source": "封面底图", "cover_output": "套版封面",
@@ -931,7 +935,7 @@ EXPORT_CATEGORIES = {
     "music": "音乐/歌曲文件", "music_info": "音乐/音乐信息",
     "tracker": "账号追踪/网媒账号", "music_tracker": "账号追踪/音乐账号",
     "douyin_index": "账号追踪/抖音指数", "fan_groups": "账号追踪/粉丝群",
-    "weibo_chaohua": "账号追踪/微博超话",
+    "weibo_chaohua": "账号追踪/微博超话", "netease_fans": "账号追踪/网易云乐迷团",
     "danmaku": "直播/弹幕/抖音", "danmaku_bili": "直播/弹幕/B站",
     "live_record": "直播/录制", "livestream_summary": "直播/总结",
     "douyin_emoji": "图片/表情包/抖音", "bili_resource": "图片/B站资源",

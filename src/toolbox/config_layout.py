@@ -18,7 +18,9 @@ _GROUPS = {
                      "certificate_prefixes.lock"),
     "tasks": ("content_collect.json", "content_collect_settings.lock",
               "content_collect_log-chaohua.lock", "content_collect_log-douyin_index.lock",
-              "content_collect_run-chaohua.lock", "content_collect_run-douyin_index.lock"),
+              "content_collect_log-netease_fans.lock",
+              "content_collect_run-chaohua.lock", "content_collect_run-douyin_index.lock",
+              "content_collect_run-netease_fans.lock"),
 }
 
 

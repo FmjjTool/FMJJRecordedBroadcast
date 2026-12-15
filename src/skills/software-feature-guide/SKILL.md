@@ -35,7 +35,7 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 | --- | --- | --- |
 | [采集任务](references/collection-tasks.md) | `src/gui_qt/pages/info_accounts.py` | 批量账号追踪、作品抓取、增量入库 |
 | [采集结果](references/collection-results.md) | `src/gui_qt/pages/info_results.py` | 分平台分页、跨页勾选、完整导出与下载 |
-| 采集工具 | `src/gui_qt/pages/containers.py`（`InfoToolsPage`） | 依次为 [视频评论](references/video-comments.md)、[B站资源](references/bili-resources.md)、[公众号文章](references/wechat-articles.md)、[抖音表情](references/douyin-emoji.md) 四个页签 |
+| 采集工具 | `src/gui_qt/pages/containers.py`（`InfoToolsPage`） | 依次为 [视频评论](references/video-comments.md)、[B站资源](references/bili-resources.md)、[公众号文章](references/wechat-articles.md)、[抖音表情](references/douyin-emoji.md)、[乐迷团统计](references/netease-fans.md) 五个页签 |
 | [腾讯文档](references/tcdoc.md) / [桌面校对](references/tcdoc-proofreading.md) | `src/gui_qt/pages/tcdoc.py` | 功能来源与字段校对、最终值预览、原中间层同步、表格/指标历史与云端编辑 |
 | [账号名单](references/accounts.md) | `src/gui_qt/pages/account_registry.py` | 已并入「账号与登录 → 账号配置」，仅保留兼容路由 |
 | [资料站](references/localwiki.md) | `src/gui_qt/pages/localwiki.py` | 微信小程序主程序与 Wiki 网站的仓库更新和运行范围选择 |
@@ -53,6 +53,7 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 | [公众号文章](references/wechat-articles.md) | `src/gui_qt/pages/wechat_article.py` | 公众号资料、文章归档、历史同步与正文图片导出 |
 | [直播总结](references/livestream-summary.md) | `src/gui_qt/pages/livestream_summary.py` | 转录总结、模型接口 / 本地 CPU·GPU / 规则模式与模型参数 |
 | [抖音表情](references/douyin-emoji.md) | `src/gui_qt/pages/douyin_emoji_page.py` | 会员表情栏、直播收集与弹幕包补收（采集工具第 4 个页签） |
+| [乐迷团统计](references/netease-fans.md) | `src/gui_qt/pages/netease_fans.py` | 网易云歌手乐迷团今日听歌与成员统计快照（采集工具第 5 个页签） |
 | [歌曲下载](references/music-download.md) | `src/gui_qt/pages/containers.py` 的 `MusicSearchDownloadPage`，继承 `src/gui_qt/pages/netease.py` 的 `NeteasePage` | 单页：五平台对比 / 单平台解析 / 下载 / 导出（原「音乐信息获取」已并入） |
 | [歌曲榜单](references/music-ranking.md) | `src/gui_qt/pages/music_ranking.py` | 独立搜索歌曲版本，查询跨平台累计上榜与具体榜单最高名次 |
 | [音乐标签](references/music-tags.md) | `src/gui_qt/pages/music_tag.py` | 音频标签/封面/歌词编辑，四平台网络匹配 |

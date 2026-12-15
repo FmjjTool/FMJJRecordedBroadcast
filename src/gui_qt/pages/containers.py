@@ -170,7 +170,7 @@ class TabbedPage(BasePage):
 class InfoToolsPage(TabbedPage):
     """信息工具：原侧栏独立信息页合并为一个页签容器。
 
-    页签：视频评论 / B站资源 / 公众号文章 / 抖音表情。
+    页签：视频评论 / B站资源 / 公众号文章 / 抖音表情 / 乐迷团统计。
     """
 
     TAB_KEYS = [
@@ -178,12 +178,14 @@ class InfoToolsPage(TabbedPage):
         "bili_resource",
         "wechat_article",
         "douyin_emoji",
+        "netease_fans",
     ]
 
     def __init__(self, app):
         from gui_qt.page_index import page_meta
         from gui_qt.pages.bili_resource import BiliResourcePage
         from gui_qt.pages.douyin_emoji_page import DouyinEmojiPage
+        from gui_qt.pages.netease_fans import NeteaseFansPage
         from gui_qt.pages.video_comments import VideoCommentsPage
         from gui_qt.pages.wechat_article import WechatArticlePage
         super().__init__(app, [
@@ -191,6 +193,7 @@ class InfoToolsPage(TabbedPage):
             (page_meta("bili_resource").title, BiliResourcePage),
             (page_meta("wechat_article").title, WechatArticlePage),
             (page_meta("douyin_emoji").title, DouyinEmojiPage),
+            (page_meta("netease_fans").title, NeteaseFansPage),
         ], lazy=True)
         self._tab_index = {key: i for i, key in enumerate(self.TAB_KEYS)}
 

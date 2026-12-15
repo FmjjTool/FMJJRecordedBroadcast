@@ -678,7 +678,7 @@
   function renderInfoTools(root) {
     root.replaceChildren();
     var TABS = [['comments', '视频评论'], ['bili', 'B站资源'],
-      ['wechat', '公众号文章'], ['emoji', '抖音表情']];
+      ['wechat', '公众号文章'], ['emoji', '抖音表情'], ['fans', '乐迷团统计']];
     var tabs = h('div', { class: 'tabs' });
     var host = h('div');
     TABS.forEach(function (item) {
@@ -697,7 +697,8 @@
     root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
       h('div', { class: 'muted small' },
         '视频评论与公众号文章可直接抓取并导出到本地产物目录；'
-        + '抖音会员表情支持累积拉取、勾选后下载 ZIP。'
+        + '抖音会员表情支持累积拉取、勾选后下载 ZIP；'
+        + '乐迷团统计可抓取网易云歌手的乐迷团今日听歌与成员统计。'
         + '下方列表读取桌面端与 Web 端导出的本地产物。')));
     root.appendChild(tabs);
     root.appendChild(host);
@@ -927,8 +928,102 @@
       });
     }
 
+    function fansCard() {
+      var card = h('div', { class: 'card', style: 'margin-bottom:12px' });
+      var input = h('input', {
+        class: 'input grow', placeholder: '歌手 ID 或主页链接，例如 12172529'
+      });
+      var btn = h('button', { class: 'btn primary', type: 'button' }, '抓取统计');
+      var jobHost = h('div');
+      var listHost = h('div', { style: 'margin-top:8px' });
+      function loadList() {
+        setLoading(listHost, '正在读取本地乐迷团快照…');
+        api('/api/netease-fans').then(function (data) {
+          if (state.route !== 'info_tools' || state.artifacts.tab !== 'fans') return;
+          var rows = (data && data.snapshots) || [];
+          listHost.replaceChildren();
+          if (!rows.length) {
+            listHost.appendChild(h('div', { class: 'muted small' },
+              '暂无乐迷团统计快照。'));
+            return;
+          }
+          var head = h('tr', null,
+            h('th', null, '歌手'), h('th', null, '乐迷团'),
+            h('th', null, '今日听歌'), h('th', null, '今日笔记'),
+            h('th', null, '成员数'), h('th', null, '活跃成员'),
+            h('th', null, '本周新增'), h('th', null, '抓取时间'));
+          var body = h('tbody');
+          rows.forEach(function (row) {
+            body.appendChild(h('tr', null,
+              h('td', null, row.artist),
+              h('td', { class: 'ellipsis', title: row.group }, row.group),
+              h('td', null, fmtNumber(row.played_song_uv)),
+              h('td', null, fmtNumber(row.fans_note_uv)),
+              h('td', null, fmtNumber(row.total_members)),
+              h('td', null, fmtNumber(row.active_members)),
+              h('td', null, fmtNumber(row.new_members_week)),
+              h('td', { class: 'muted small' }, row.fetched_at || '-')));
+          });
+          listHost.appendChild(h('div', { class: 'table-wrap' },
+            h('table', { class: 'db-table' }, h('thead', null, head), body)));
+          if (data.note) {
+            listHost.appendChild(h('div', {
+              class: 'muted small', style: 'margin-top:6px'
+            }, data.note));
+          }
+        }).catch(function (error) {
+          setError(listHost, error, loadList);
+        });
+      }
+      function submit() {
+        var artist = input.value.trim();
+        if (!artist) {
+          toast('请输入歌手 ID 或主页链接', 'warning');
+          return;
+        }
+        if (!window.confirm('抓取该歌手的乐迷团统计并保存本地快照？')) return;
+        btn.disabled = true;
+        post('/api/netease-fans/fetch', {
+          artist: artist, confirmed: true
+        }).then(function (result) {
+          watchJob(jobHost, result.job, function (job) {
+            var outcome = job.result || {};
+            toast(outcome.summary || '乐迷团统计已保存', 'success');
+            loadList();
+          }, {
+            cancelable: true,
+            onSettled: function (job) {
+              btn.disabled = false;
+              if (job.status === 'error') {
+                toast('抓取失败：' + (job.error || '未知错误'), 'error');
+              }
+            }
+          });
+        }).catch(function (error) {
+          btn.disabled = false;
+          toast('抓取失败：' + error.message, 'error');
+        });
+      }
+      btn.addEventListener('click', submit);
+      input.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter') submit();
+      });
+      card.appendChild(h('div', { class: 'toolbar' }, input, btn));
+      card.appendChild(h('div', { class: 'muted small', style: 'margin-top:8px' },
+        '输入网易云歌手 ID 或主页链接，读取乐迷团今日听歌人数、今日发布笔记人数与成员统计；'
+        + '今日两项需登录网易云，未登录时可能为 0。定时快照在「任务」页设置。'));
+      card.appendChild(jobHost);
+      card.appendChild(listHost);
+      loadList();
+      return card;
+    }
+
     function load() {
       host.replaceChildren();
+      if (state.artifacts.tab === 'fans') {
+        host.appendChild(fansCard());
+        return;
+      }
       if (state.artifacts.tab === 'comments') host.appendChild(commentsCard(load));
       else if (state.artifacts.tab === 'wechat') host.appendChild(wechatCard(load));
       else if (state.artifacts.tab === 'bili') host.appendChild(biliCard(load));

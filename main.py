@@ -41,6 +41,7 @@ _EARLY_ENTRY_SELECTORS = (
     "--info-collect",
     "--chaohua-collect",
     "--douyin-index-collect",
+    "--netease-fans-collect",
     "--music-playlist",
 )
 
@@ -128,7 +129,7 @@ if any(flag in sys.argv for flag in (
         "--tcdoc-collect", "--tracker-collect", "--music-collect",
         "--quark-backup", "--webwiki-analytics", "--fan-groups-snapshot",
         "--info-collect", "--chaohua-collect", "--douyin-index-collect",
-        "--music-playlist")):
+        "--netease-fans-collect", "--music-playlist")):
     from toolbox.output_privacy import (
         PrivacyStream as _CliPrivacyStream, clean_text as _cli_clean_text,
         final_log_text as _cli_final_log_text,
@@ -272,8 +273,9 @@ if "--info-collect" in sys.argv:
 
     sys.exit(_info_collect_job())
 
-# 内容采集定时入口：超话 / 抖音指数；单次执行，不创建窗口或加载 Qt。
-if "--chaohua-collect" in sys.argv or "--douyin-index-collect" in sys.argv:
+# 内容采集定时入口：超话 / 抖音指数 / 网易云乐迷团；单次执行，不创建窗口或加载 Qt。
+if ("--chaohua-collect" in sys.argv or "--douyin-index-collect" in sys.argv
+        or "--netease-fans-collect" in sys.argv):
     if sys.stdout is None:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
     if sys.stderr is None:
@@ -281,7 +283,8 @@ if "--chaohua-collect" in sys.argv or "--douyin-index-collect" in sys.argv:
     from toolbox.content_collect import main as _content_collect_job
 
     sys.exit(_content_collect_job(
-        "chaohua" if "--chaohua-collect" in sys.argv else "douyin_index"))
+        "chaohua" if "--chaohua-collect" in sys.argv else
+        "douyin_index" if "--douyin-index-collect" in sys.argv else "netease_fans"))
 
 # 歌曲合集创建命令行入口：--music-playlist（无窗口，不加载 Qt）。
 if "--music-playlist" in sys.argv:
