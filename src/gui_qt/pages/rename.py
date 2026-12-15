@@ -19,12 +19,12 @@ from pathlib import Path
 import threading
 import time
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QButtonGroup, QCheckBox, QFrame, QHBoxLayout, QInputDialog, QLabel,
+    QButtonGroup, QCheckBox, QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
-    QRadioButton, QScrollArea, QSizePolicy, QSplitter, QStyle, QStyleOptionButton,
+    QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStyle, QStyleOptionButton,
     QStylePainter, QTabWidget, QTextEdit,
     QVBoxLayout, QWidget,
 )
@@ -43,7 +43,8 @@ from toolbox.utils import (
 )
 
 from toolbox.rename_preview import (
-    default_live_type, inspect_rename_video, load_rename_frames, preview_defaults,
+    RenamePreviewDefaults, default_live_type, inspect_rename_video, load_rename_frames,
+    preview_defaults, preview_live_types, save_rename_parameters,
 )
 from gui_qt.common import FlowLayout, post_to_main, run_bg
 from gui_qt import theme
@@ -195,7 +196,6 @@ class RenamePage(BasePage):
         self._preview_path = None
         self._inspected = None
         self._types_edited = False
-        self._defaults_dialog = None
         self._busy = False
         self._loaded_root = None
         self._params_loaded = False
@@ -565,8 +565,8 @@ class RenamePage(BasePage):
     # ==================== 按键处理 ====================
 
     def keyPressEvent(self, event):
-        # 数字键 1-9 快捷选择类型（仅本页可见时生效）
-        if self.isVisible():
+        # 参数设置里的数字键留给原生控件。
+        if self.isVisible() and self.sub_tabs.currentIndex() == 0:
             ch = event.text()
             if ch.isdigit() and "1" <= ch <= "9":
                 self._key_toggle_type(int(ch) - 1)
@@ -574,7 +574,9 @@ class RenamePage(BasePage):
         super().keyPressEvent(event)
 
     def on_return_press(self):
-        """主窗口回车统一入口：已标准命名 → 跳过；否则 → 确认重命名。"""
+        """命名页回车确认或跳过，参数页由当前控件处理。"""
+        if self.sub_tabs.currentIndex() != 0:
+            return False
         if not self.current_videos:
             return
         if not (0 <= self.current_video_idx < len(self.current_videos)):
@@ -587,7 +589,8 @@ class RenamePage(BasePage):
             self._do_rename()
 
     def on_escape_press(self):
-        self._skip_video()
+        if self.sub_tabs.currentIndex() == 0:
+            self._skip_video()
 
     # ==================== 文件夹 / 视频加载 ====================
 
@@ -879,6 +882,7 @@ class RenamePage(BasePage):
     def _on_extra_toggle(self, checked):
         """版权开关切换"""
         self.rename_config.append_extra_info = checked
+        self.append_extra_check.setChecked(checked)
         save_rename_config(self.rename_config)
         self._update_extra_preview()
 
@@ -1181,6 +1185,7 @@ class RenamePage(BasePage):
         fv = QVBoxLayout(footer)
         fv.setContentsMargins(12, 8, 12, 10)
         fv.setSpacing(8)
+        fv.addWidget(self._build_preview_settings())
 
         first = QHBoxLayout()
         first.setSpacing(8)
@@ -1203,13 +1208,13 @@ class RenamePage(BasePage):
             "会同时写一份到「备注」，属性 → 详细信息 → 备注 可看到")
         first.addWidget(self.append_extra_check)
         first.addStretch(1)
-        defaults_btn = QPushButton("默认参数")
-        defaults_btn.setProperty("handlesPageReturn", True)
-        defaults_btn.setAutoDefault(True)
-        defaults_btn.setToolTip("设置竖屏和横屏的默认直播类型、预览抽帧范围")
-        defaults_btn.clicked.connect(self._open_defaults)
-        first.addWidget(defaults_btn)
+        restore_btn = QPushButton("恢复默认")
+        restore_btn.setToolTip("仅恢复横竖屏默认类型和抽帧范围，点击保存设置后生效")
+        restore_btn.setAutoDefault(True)
+        restore_btn.clicked.connect(lambda: self._set_preview_settings(RenamePreviewDefaults()))
+        first.addWidget(restore_btn)
         save_btn = QPushButton("保存设置")
+        save_btn.setAutoDefault(True)
         save_btn.setProperty("variant", "primary")
         save_btn.clicked.connect(self._save_params)
         first.addWidget(save_btn)
@@ -1226,24 +1231,62 @@ class RenamePage(BasePage):
         outer.addWidget(footer)
         return w
 
-    def _open_defaults(self):
-        from gui_qt.rename_defaults_dialog import RenameDefaultsDialog
-        if self._defaults_dialog is None:
-            dialog = RenameDefaultsDialog(self)
-            dialog.saved.connect(self._defaults_saved)
-            dialog.finished.connect(lambda: setattr(self, "_defaults_dialog", None))
-            self._defaults_dialog = dialog
-        self._defaults_dialog.showNormal()
-        self._defaults_dialog.raise_()
-        self._defaults_dialog.activateWindow()
+    def _build_preview_settings(self):
+        # 窄窗口按组换行，让首尾范围始终成对显示。
+        panel = QWidget()
+        row = FlowLayout(panel, spacing=16, center_items=True)
+        types = QWidget()
+        choices = QHBoxLayout(types)
+        choices.setContentsMargins(0, 0, 0, 0)
+        choices.setSpacing(8)
+        self.portrait_type, self.landscape_type = QComboBox(), QComboBox()
+        for label, combo in (("竖屏默认", self.portrait_type), ("横屏默认", self.landscape_type)):
+            combo.setAccessibleName(label + "直播类型")
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(6)
+            choices.addWidget(QLabel(label))
+            choices.addWidget(combo)
+        row.addWidget(types)
 
-    def _defaults_saved(self, config, resample):
-        self.rename_config = config
-        if self._inspected and not self._busy:
-            self._apply_default_type()
-            if resample:
-                self._load_frames()
-        self.app.toast("默认参数已保存", "success")
+        offsets = QWidget()
+        bounds = QHBoxLayout(offsets)
+        bounds.setContentsMargins(0, 0, 0, 0)
+        bounds.setSpacing(8)
+        self.edge_min, self.edge_max, self.center_range = QSpinBox(), QSpinBox(), QSpinBox()
+        for name, spin in (("首尾最小偏移", self.edge_min), ("首尾最大偏移", self.edge_max),
+                           ("中点前后范围", self.center_range)):
+            spin.setAccessibleName(name)
+            spin.setRange(0, RenamePreviewDefaults.MAX_SECONDS)
+            spin.setSuffix(" 秒")
+        self.center_range.setPrefix("± ")
+        offsets.setToolTip("开头向后、结尾向前分别随机抽帧，中间在中点前后随机抽帧。短视频自动缩小范围。")
+        bounds.addWidget(QLabel("首尾偏移"))
+        bounds.addWidget(self.edge_min)
+        bounds.addWidget(QLabel("至"))
+        bounds.addWidget(self.edge_max)
+        bounds.addSpacing(10)
+        bounds.addWidget(QLabel("中点偏移"))
+        bounds.addWidget(self.center_range)
+        row.addWidget(offsets)
+        return panel
+
+    def _refresh_preview_types(self):
+        types = preview_live_types()
+        for combo in (self.portrait_type, self.landscape_type):
+            selected = combo.currentData()
+            with QSignalBlocker(combo):
+                combo.clear()
+                combo.addItem("不预选", "")
+                for name in types:
+                    combo.addItem(name, name)
+                combo.setCurrentIndex(max(0, combo.findData(selected)))
+
+    def _set_preview_settings(self, defaults):
+        self.portrait_type.setCurrentIndex(max(0, self.portrait_type.findData(defaults.portrait)))
+        self.landscape_type.setCurrentIndex(max(0, self.landscape_type.findData(defaults.landscape)))
+        self.edge_min.setValue(defaults.edge_min)
+        self.edge_max.setValue(defaults.edge_max)
+        self.center_range.setValue(defaults.center_range)
 
     def _build_card_column(self, title, card_type):
         w = QWidget()
@@ -1402,6 +1445,7 @@ class RenamePage(BasePage):
         if card_type == "account":
             self._rebuild_account_radios()
         elif card_type == "type":
+            self._refresh_preview_types()
             self._rebuild_type_checkboxes()
         else:
             self._rebuild_platform_radios()
@@ -1437,28 +1481,61 @@ class RenamePage(BasePage):
         self.threshold_entry.setText(str(self.rename_config.subtitle_match_threshold))
         self.extra_info_entry.setText(self.rename_config.extra_info)
         self.append_extra_check.setChecked(self.rename_config.append_extra_info)
-        self.rename_extra_check.setChecked(self.rename_config.append_extra_info)
+        self._refresh_preview_types()
+        self._set_preview_settings(preview_defaults())
+        self._sync_extra_preview()
+
+    def _sync_extra_preview(self):
+        # 同步到命名页时不触发版权开关自己的保存逻辑。
+        with QSignalBlocker(self.rename_extra_check):
+            self.rename_extra_check.setChecked(self.rename_config.append_extra_info)
         self._update_extra_preview()
 
     def _save_params(self):
-        cfg = get_rename_config()
-        s = self.suffix_entry.text().strip()
-        if s:
-            cfg.video_suffix = s if s.startswith(".") else f".{s}"
-        try:
-            cfg.subtitle_match_threshold = float(self.threshold_entry.text().strip())
-        except ValueError:
-            self.app.toast("阈值必须为数字", "warning")
+        if self.edge_min.value() > self.edge_max.value():
+            self.app.toast("首尾偏移的起始值不能大于结束值", "warning")
+            self.edge_min.setFocus()
             return
-        cfg.extra_info = self.extra_info_entry.text().strip()
-        cfg.append_extra_info = self.append_extra_check.isChecked()
-        save_rename_config(cfg)
-        self.rename_config = cfg
-        self.rename_extra_check.setChecked(cfg.append_extra_info)
-        self._update_extra_preview()
-        self._rebuild_account_radios()
-        self._rebuild_type_checkboxes()
-        self._rebuild_platform_radios()
+        suffix = self.suffix_entry.text().strip() or get_rename_config().video_suffix
+        if not suffix.startswith("."):
+            suffix = "." + suffix
+        if not re.fullmatch(r"\.[a-zA-Z0-9]{1,12}", suffix):
+            self.app.toast("请输入有效的视频后缀，例如 .mp4", "warning")
+            self.suffix_entry.setFocus()
+            return
+        try:
+            threshold = float(self.threshold_entry.text().strip())
+            if not 0 <= threshold <= 1:
+                raise ValueError
+        except ValueError:
+            self.app.toast("匹配阈值须为 0 到 1 之间的数字", "warning")
+            self.threshold_entry.setFocus()
+            return
+        previous = preview_defaults()
+        try:
+            defaults = RenamePreviewDefaults(
+                portrait=self.portrait_type.currentData(), landscape=self.landscape_type.currentData(),
+                edge_min=self.edge_min.value(), edge_max=self.edge_max.value(),
+                center_range=self.center_range.value(),
+            )
+            self.rename_config = save_rename_parameters(
+                defaults, video_suffix=suffix, subtitle_match_threshold=threshold,
+                extra_info=self.extra_info_entry.text().strip(),
+                append_extra_info=self.append_extra_check.isChecked(),
+            )
+        except ValueError:
+            self.app.toast("请检查直播类型和附加信息后重试", "warning")
+            return
+        except (OSError, RuntimeError):
+            self.app.toast("参数未保存，请检查配置文件是否可写后重试", "error")
+            return
+        self.suffix_entry.setText(self.rename_config.video_suffix)
+        self._sync_extra_preview()
+        if self._inspected and not self._busy:
+            self._apply_default_type()
+            if (previous.edge_min, previous.edge_max, previous.center_range) != (
+                    defaults.edge_min, defaults.edge_max, defaults.center_range):
+                self._load_frames()
         self.app.toast("参数已保存", "success")
 
     # ==================== 日志 ====================
@@ -1485,7 +1562,5 @@ class RenamePage(BasePage):
     def shutdown(self):
         self._post_cancel.set()
         self._load_token = object()
-        if self._defaults_dialog is not None:
-            self._defaults_dialog.close()
         for frame in self.preview_frames:
             frame.reset()

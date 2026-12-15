@@ -1279,7 +1279,7 @@ class MainWindow(QMainWindow):
             from PySide6.QtWidgets import (
                 QAbstractSpinBox, QComboBox, QLineEdit, QPlainTextEdit, QTextEdit,
             )
-            # 默认参数窗口内确认下拉选项或保存时，不能同时执行页面的重命名。
+            # 窗口或控件自行处理的回车不能再触发主页面操作。
             active = QApplication.activeWindow()
             focus = QApplication.focusWidget()
             if (isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QAbstractSpinBox))
@@ -1289,8 +1289,9 @@ class MainWindow(QMainWindow):
             page = self.pages.get(self.current_page)
             if page is not None and hasattr(page, "on_return_press"):
                 try:
-                    page.on_return_press()
-                    return True
+                    # 仅显式返回 False 时交还原生控件（如命名参数页的下拉列表）。
+                    if page.on_return_press() is not False:
+                        return True
                 except Exception:
                     pass
         return super().eventFilter(obj, event)

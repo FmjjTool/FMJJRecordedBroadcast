@@ -30,8 +30,14 @@ def preview_defaults():
         return RenamePreviewDefaults(portrait="", landscape="")
 
 
-def save_preview_defaults(defaults: RenamePreviewDefaults):
-    save_rename_config_settings({"preview_defaults": asdict(defaults)})
+def save_rename_parameters(defaults: RenamePreviewDefaults, *, video_suffix, subtitle_match_threshold,
+                           extra_info, append_extra_info):
+    """一次校验并保存参数页的全部输入，失败时保留原配置。"""
+    save_rename_config_settings({
+        "preview_defaults": asdict(defaults), "video_suffix": video_suffix,
+        "subtitle_match_threshold": subtitle_match_threshold,
+        "extra_info": extra_info, "append_extra_info": append_extra_info,
+    })
     return get_rename_config()
 
 
