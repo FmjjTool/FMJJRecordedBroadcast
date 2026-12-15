@@ -21,7 +21,7 @@ import time
 from datetime import datetime
 
 from PySide6.QtCore import (QAbstractTableModel, QDateTime, QEvent, QModelIndex, QObject,
-                            QSize, Qt, QTimer, Signal)
+                            QRect, QSize, Qt, QTimer, Signal)
 from PySide6.QtGui import QAction, QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateTimeEdit, QDialog,
@@ -98,17 +98,70 @@ def _open_dir(path):
 
 
 class _AnchorItemDelegate(QStyledItemDelegate):
-    """沿用原生 delegate 绘制内容，只去掉单元格焦点态。
+    """原生 delegate 绘制，只把勾选列的原生勾选框居中并去掉单元格焦点态。
 
     带勾选指示器的焦点项交给基础样式绘制时，会在勾选框右侧文本区单独画
-    一块渐变焦点框；清除焦点状态后只保留勾选框、文字与选中态的原生绘制。
+    一块渐变焦点框；勾选框也固定贴在单元格左侧。清除焦点状态并用同一
+    原生勾选绘制居中到单元格，勾选命中与绘制共用同一居中矩形。
     """
+
+    _CHECK_SIDE = 16
+
+    @classmethod
+    def _check_rect(cls, cell_rect):
+        out = QRect(0, 0, cls._CHECK_SIDE, cls._CHECK_SIDE)
+        out.moveCenter(cell_rect.center())
+        return out
+
+    @staticmethod
+    def _is_checked(index):
+        value = index.data(Qt.ItemDataRole.CheckStateRole)
+        if value is None:
+            return None
+        return value in (Qt.CheckState.Checked, Qt.CheckState.Checked.value)
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        if index.column() == COL_INDEX["selected"]:
+            # 先不让默认布局在左侧画勾选框，稍后按居中矩形画同一原生指示器。
+            option.features &= ~QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
 
     def paint(self, painter, option, index):
         if option.state & QStyle.StateFlag.State_HasFocus:
             option = QStyleOptionViewItem(option)
             option.state &= ~QStyle.StateFlag.State_HasFocus
         super().paint(painter, option, index)
+        if index.column() != COL_INDEX["selected"]:
+            return
+        checked = self._is_checked(index)
+        if checked is None:
+            return
+        check_opt = QStyleOptionViewItem(option)
+        check_opt.rect = self._check_rect(option.rect)
+        check_opt.features |= QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        if checked:
+            check_opt.state |= QStyle.StateFlag.State_On
+        else:
+            check_opt.state &= ~QStyle.StateFlag.State_On
+        check_opt.state &= ~QStyle.StateFlag.State_NoChange
+        widget = option.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        style.drawPrimitive(QStyle.PrimitiveElement.PE_IndicatorItemViewItemCheck,
+                            check_opt, painter, widget)
+
+    def editorEvent(self, event, model, option, index):
+        if (index.column() == COL_INDEX["selected"]
+                and event.type() == QEvent.Type.MouseButtonRelease
+                and event.button() == Qt.MouseButton.LeftButton):
+            if not self._check_rect(option.rect).contains(event.position().toPoint()):
+                return False
+            checked = self._is_checked(index)
+            if checked is None:
+                return False
+            new_state = (Qt.CheckState.Unchecked.value if checked
+                         else Qt.CheckState.Checked.value)
+            return model.setData(index, new_state, Qt.ItemDataRole.CheckStateRole)
+        return super().editorEvent(event, model, option, index)
 
 
 class AnchorModel(QAbstractTableModel):
