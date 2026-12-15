@@ -2,6 +2,8 @@
 
 task_center 仍是计划设置的业务入口；旧 *_task 模块仅兼容转发。
 本模块不读取配置、凭据或业务数据，不生成每任务 CMD / BAT 文件。
+每个任务按固定白名单拆分为时间点槽位（主任务 + _2 ... _N）与循环槽位（_Interval），
+由调用方按当前计划形状选择创建 / 清理哪些槽位；所有命令仍经白名单与写后校验。
 """
 
 from __future__ import annotations
@@ -42,7 +44,12 @@ CLI_FLAGS = {
     "douyin_index": "--douyin-index-collect", "netease_fans": "--netease-fans-collect",
 }
 WEBWIKI_TASK_NAMES = tuple(TASK_NAMES["webwiki"] + suffix for suffix in ("", "_2", "_3"))
-_ACTIONS = {"quark": "备份", "fangroups": "保存粉丝群快照", "info": "增量采集作品"}
+# 每天时间点按槽位拆成独立原生任务：主任务 + _2 ... _N；按间隔循环使用独立槽位。
+# 两类槽位可同时存在，互不覆盖；上限保持固定白名单，动态配置只控制实际使用数量。
+MAX_DAILY_TIMES = 6
+_REPEAT_SUFFIX = "_Interval"
+_ACTIONS = {"quark": "备份", "fangroups": "保存粉丝群快照", "info": "增量采集作品",
+            "webwiki": "采集站点统计"}
 _TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 _PREPARE_LOCK = threading.Lock()
 _MAX_COMMAND_OUTPUT = 1024 * 1024
@@ -155,6 +162,47 @@ def _task_name(task_id: str) -> str:
     if task_id not in TASK_NAMES:
         raise ValueError("未知的定时任务")
     return TASK_NAMES[task_id]
+
+
+def time_slot_names(task_id: str) -> tuple[str, ...]:
+    """All whitelisted daily time-point slots for a task (fixed upper bound)."""
+    name = _task_name(task_id)
+    return (name,) + tuple(f"{name}_{index}" for index in range(2, MAX_DAILY_TIMES + 1))
+
+
+def repeat_slot_name(task_id: str) -> str:
+    return _task_name(task_id) + _REPEAT_SUFFIX
+
+
+def native_targets(task_id: str) -> tuple[str, ...]:
+    """Every whitelisted native task name that may belong to the task."""
+    return time_slot_names(task_id) + (repeat_slot_name(task_id),)
+
+
+def schedule_targets(task_id: str, times_count: int, interval_enabled: bool) -> tuple[str, ...]:
+    """Expected native targets for a validated schedule shape (no config access)."""
+    _task_name(task_id)
+    if type(times_count) is not int or not 0 <= times_count <= MAX_DAILY_TIMES:
+        raise ValueError("每天时间点数量无效")
+    if type(interval_enabled) is not bool:
+        raise ValueError("循环间隔参数无效")
+    names = []
+    if times_count:
+        names.extend(time_slot_names(task_id)[:times_count])
+    if interval_enabled:
+        names.append(repeat_slot_name(task_id))
+    if not names:
+        raise ValueError("至少需要一个每天时间点或循环间隔")
+    return tuple(names)
+
+
+def configured_targets(task_id: str, times_count: int, interval_enabled: bool) -> tuple[str, ...]:
+    """Configured targets plus the legacy base name for older interval installs."""
+    names = schedule_targets(task_id, times_count, interval_enabled)
+    name = _task_name(task_id)
+    if name not in names:
+        return (name,) + names
+    return names
 
 
 def _split_windows_command_line(command_line: str) -> tuple[str, ...]:
@@ -490,8 +538,7 @@ def _checked_command(args: list[str]) -> list[str]:
                    or any(ord(char) < 32 for char in value) for value in args)
             or args[0] != "schtasks"):
         raise ValueError("invalid task command")
-    owned = {name: key for key, name in TASK_NAMES.items()}
-    owned.update({name: "webwiki" for name in WEBWIKI_TASK_NAMES})
+    owned = {name: key for key in TASK_NAMES for name in native_targets(key)}
     if len(args) < 4 or args[2] != "/TN" or args[3] not in owned:
         raise ValueError("invalid task target")
     action = args[1]
@@ -506,7 +553,7 @@ def _checked_command(args: list[str]) -> list[str]:
             if len(args) != 11 or args[8] != "/ST" or not _TIME.fullmatch(args[9]) or args[10] != "/F":
                 raise ValueError("invalid daily task command")
         elif args[5:9] == [_runner_command(task_id), "/SC", "MINUTE", "/MO"]:
-            if (task_id == "webwiki" or len(args) != 13
+            if (len(args) != 13
                     or not re.fullmatch(r"[0-9]{1,4}", args[9])
                     or not 1 <= int(args[9]) <= 1439
                     or args[10:] != ["/ST", "00:00", "/F"]):
@@ -578,8 +625,8 @@ def _runner_command(task_id: str) -> str:
 
 def _normalize_times(time_str: str, extra_times=()) -> tuple[list[str], str]:
     if (type(time_str) is not str or type(extra_times) not in (list, tuple, type(None))
-            or len(extra_times or ()) > 2):
-        return [], "每天执行时间最多三个，格式应为 HH:MM"
+            or len(extra_times or ()) > MAX_DAILY_TIMES - 1):
+        return [], f"每天执行时间最多 {MAX_DAILY_TIMES} 个，格式应为 HH:MM"
     times = []
     for value in [time_str, *list(extra_times or [])]:
         if type(value) is not str or any(ord(char) < 32 for char in value):
@@ -591,7 +638,7 @@ def _normalize_times(time_str: str, extra_times=()) -> tuple[list[str], str]:
             return [], "时间格式应为 24 小时制 HH:MM"
         if value not in times:
             times.append(value)
-    return (times, "") if times else ([], "至少需要一个每天执行时间")
+    return (sorted(times), "") if times else ([], "至少需要一个每天执行时间")
 
 
 def _error(result: subprocess.CompletedProcess) -> str:
@@ -791,55 +838,82 @@ def _apply_owned_schedule(create_specs, delete_names=(), *, require_existing=Fal
     return False, f"计划任务操作未完整完成（{state}）；{receipt}。请重新查询后再操作。"
 
 
-def _install_daily(task_id: str, time_str: str, extra_times=()) -> tuple[bool, str]:
-    name = _task_name(task_id)
-    if task_id == "webwiki":
-        times, error = _normalize_times(time_str, extra_times)
-    elif not isinstance(time_str, str) or not _TIME.fullmatch(time_str):
-        return False, "时间格式应为 HH:MM"
-    else:
-        times, error = [time_str], ""
-    if error:
-        return False, error
+def _interval_desc(minutes: int) -> str:
+    return f"每 {minutes // 60} 小时" if minutes % 60 == 0 else f"每 {minutes} 分钟"
+
+
+def _validate_interval(minutes):
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, str)):
+        return None, "间隔分钟数无效"
+    try:
+        minutes = int(minutes)
+    except (TypeError, ValueError):
+        return None, "间隔分钟数无效"
+    if not 1 <= minutes <= 1439:
+        return None, "间隔需在 1–1439 分钟之间（24 小时请用每天模式）"
+    return minutes, ""
+
+
+def _install_schedule(task_id: str, times=(), interval_minutes=None) -> tuple[bool, str]:
+    """Install daily time-point slots and/or the interval slot; remove unused slots."""
+    _task_name(task_id)
+    if type(times) not in (list, tuple):
+        return False, "每天时间格式无效"
+    clean = []
+    for value in times:
+        if type(value) is not str or not _TIME.fullmatch(value):
+            return False, "时间格式应为 HH:MM"
+        if value not in clean:
+            clean.append(value)
+    if len(clean) > MAX_DAILY_TIMES:
+        return False, f"每天执行时间最多 {MAX_DAILY_TIMES} 个"
+    clean = sorted(clean)
+    interval = None
+    if interval_minutes is not None:
+        interval, error = _validate_interval(interval_minutes)
+        if error:
+            return False, error
+    if not clean and interval is None:
+        return False, "至少需要一个每天时间点或循环间隔"
     try:
         command = _runner_command(task_id)
     except ValueError as exc:
         return False, str(exc)
-    names = WEBWIKI_TASK_NAMES if task_id == "webwiki" else (name,)
-    creates = [(task_name, ["schtasks", "/Create", "/TN", task_name, "/TR", command,
-                            "/SC", "DAILY", "/ST", value, "/F"])
-               for task_name, value in zip(names, times)]
-    unused = names[len(times):] if task_id == "webwiki" else ()
+    creates = []
+    for slot, value in zip(time_slot_names(task_id), clean):
+        creates.append((slot, ["schtasks", "/Create", "/TN", slot, "/TR", command,
+                               "/SC", "DAILY", "/ST", value, "/F"]))
+    if interval is not None:
+        slot = repeat_slot_name(task_id)
+        creates.append((slot, ["schtasks", "/Create", "/TN", slot, "/TR", command,
+                               "/SC", "MINUTE", "/MO", str(interval), "/ST", "00:00", "/F"]))
+    keep = {slot for slot, _ in creates}
+    unused = tuple(slot for slot in native_targets(task_id) if slot not in keep)
     ok, error = _apply_owned_schedule(creates, unused)
     if not ok:
         return False, error
-    action = "采集站点统计" if task_id == "webwiki" else _ACTIONS.get(task_id, "采集")
-    return True, "每天 " + " / ".join(sorted(times)) + " 自动" + action
+    action = _ACTIONS.get(task_id, "采集")
+    if clean and interval is not None:
+        return True, f"每天 {' / '.join(clean)} 与 {_interval_desc(interval)} 自动{action}"
+    if clean:
+        return True, f"每天 {' / '.join(clean)} 自动{action}"
+    return True, f"{_interval_desc(interval)}自动{action}"
+
+
+def _install_daily(task_id: str, time_str: str, extra_times=()) -> tuple[bool, str]:
+    _task_name(task_id)
+    times, error = _normalize_times(time_str, extra_times)
+    if error:
+        return False, error
+    return _install_schedule(task_id, times)
 
 
 def _install_interval(task_id: str, minutes: int) -> tuple[bool, str]:
-    name = _task_name(task_id)
-    if task_id == "webwiki":
-        return False, "站点访问统计只支持每天执行"
-    if isinstance(minutes, bool) or not isinstance(minutes, (int, str)):
-        return False, "间隔分钟数无效"
-    try:
-        minutes = int(minutes)
-    except ValueError:
-        return False, "间隔分钟数无效"
-    if not 1 <= minutes <= 1439:
-        return False, "间隔需在 1–1439 分钟之间（24 小时请用每天模式）"
-    try:
-        command = _runner_command(task_id)
-    except ValueError as exc:
-        return False, str(exc)
-    args = ["schtasks", "/Create", "/TN", name, "/TR", command,
-            "/SC", "MINUTE", "/MO", str(minutes), "/ST", "00:00", "/F"]
-    ok, error = _apply_owned_schedule([(name, args)])
-    if not ok:
+    _task_name(task_id)
+    interval, error = _validate_interval(minutes)
+    if error:
         return False, error
-    desc = f"每 {minutes // 60} 小时" if minutes % 60 == 0 else f"每 {minutes} 分钟"
-    return True, desc + "自动" + _ACTIONS.get(task_id, "采集")
+    return _install_schedule(task_id, (), interval)
 
 
 def _uninstall_task(task_id: str) -> tuple[bool, str]:
@@ -872,11 +946,6 @@ def _query_task(name: str, *, deadline=None, is_cancelled=None) -> dict:
     if identity not in (name, "\\" + name):
         raise ValueError("系统计划任务查询结果不可解析，请重新查询")
     return data
-
-
-def native_targets(task_id: str) -> tuple[str, ...]:
-    name = _task_name(task_id)
-    return WEBWIKI_TASK_NAMES if task_id == "webwiki" else (name,)
 
 
 def native_snapshot(name: str, *, deadline=None, is_cancelled=None) -> dict:
@@ -937,9 +1006,7 @@ def _next_run_dt(text: str):
 
 def _task_info(task_id: str) -> dict:
     name = _task_name(task_id)
-    if task_id != "webwiki":
-        return _query_task(name)
-    installed = [(value, _query_task(value)) for value in WEBWIKI_TASK_NAMES]
+    installed = [(value, _query_task(value)) for value in native_targets(task_id)]
     installed = [(value, data) for value, data in installed if data]
     if not installed:
         return {}

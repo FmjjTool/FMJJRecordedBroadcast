@@ -28,9 +28,6 @@ def main() -> int:
 
     try:
         log("定时采集开始")
-        if analytics.has_today_ro():
-            log("今天已有采集记录，跳过")
-            return 0
         row = analytics.collect(log=log)
         log(f"采集完成：{row['date']} 访客 {row['visitors']}"
             f" · 打开 {row['sessions']} · 浏览量 {row['pageviews']}")

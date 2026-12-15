@@ -144,8 +144,8 @@ def install_task(task_id: str, mode: str, time_text: str, interval,
     if task_id not in _task_ids():
         raise ValueError("未知的定时任务")
     mode = str(mode or "daily")
-    if mode not in ("daily", "interval"):
-        raise ValueError("计划模式只支持每天或按间隔")
+    if mode not in ("daily", "interval", "both"):
+        raise ValueError("计划模式只支持每天、按间隔或两者同时")
     time_text = "09:00" if time_text in (None, "") else time_text
     if (type(time_text) is not str
             or any(ord(char) < 32 for char in time_text)
@@ -163,13 +163,10 @@ def install_task(task_id: str, mode: str, time_text: str, interval,
         raise ValueError("间隔必须是分钟数") from exc
     if not 1 <= interval <= 1439:
         raise ValueError("间隔需在 1–1439 分钟之间")
-    if task_id == "webwiki":
-        if extra_times is not None and type(extra_times) not in (list, tuple):
-            raise ValueError("补采时间格式不正确")
-        extra = (list(extra_times) if extra_times is not None else
-                 task_center.get_schedule(task_id).get("extra_times") or [])
-    else:
-        extra = None
+    if extra_times is not None and type(extra_times) not in (list, tuple):
+        raise ValueError("每天时间点格式不正确")
+    extra = (list(extra_times) if extra_times is not None else
+             task_center.get_schedule(task_id).get("extra_times") or [])
     if collection is not None and not isinstance(collection, dict):
         raise ValueError("采集设置格式不正确，请重新打开设置后重试")
     options = {"collection": collection} if collection is not None else {}

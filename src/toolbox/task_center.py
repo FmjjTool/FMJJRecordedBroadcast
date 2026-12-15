@@ -1,18 +1,19 @@
 """本软件注册的 Windows 计划任务总览（供「定时任务」管理页使用）。
 
 十类任务各自独立，互不影响：
-- FengMingTCDocMonitor         腾讯文档监控（每天 / 按间隔）
-- FengMingTrackerMonitor       网媒账号追踪（每天 / 按间隔）
-- FengMingMusicTrackerMonitor  音乐账号追踪（每天 / 按间隔）
-- FengMingQuarkBackup          夸克网盘备份（每天 / 按间隔）
-- FengMingWebwikiAnalytics     本地资料站访问统计（每天）
-- FengMingFanGroupsMonitor     粉丝群 / QQ群人数快照（每天 / 按间隔）
-- FengMingInfoCollect          信息获取作品增量（每天 / 按间隔）
-- FengMingChaohuaCollect       微博超话采集（每天 / 按间隔）
-- FengMingDouyinIndexCollect   抖音指数快照（每天 / 按间隔）
-- FengMingNeteaseFansCollect   网易云乐迷团统计（每天 / 按间隔）
-计划文本取自各页保存的配置，安装状态 / 下次运行取自 schtasks；计划设置统一由
-「定时任务」页读写，功能页不再单独提供定时配置。
+- FengMingTCDocMonitor         腾讯文档监控（每天 / 按间隔 / 同时）
+- FengMingTrackerMonitor       网媒账号追踪（每天 / 按间隔 / 同时）
+- FengMingMusicTrackerMonitor  音乐账号追踪（每天 / 按间隔 / 同时）
+- FengMingQuarkBackup          夸克网盘备份（每天 / 按间隔 / 同时）
+- FengMingWebwikiAnalytics     本地资料站访问统计（每天 / 按间隔 / 同时）
+- FengMingFanGroupsMonitor     粉丝群 / QQ群人数快照（每天 / 按间隔 / 同时）
+- FengMingInfoCollect          信息获取作品增量（每天 / 按间隔 / 同时）
+- FengMingChaohuaCollect       微博超话采集（每天 / 按间隔 / 同时）
+- FengMingDouyinIndexCollect   抖音指数快照（每天 / 按间隔 / 同时）
+- FengMingNeteaseFansCollect   网易云乐迷团统计（每天 / 按间隔 / 同时）
+每个任务可配置多个每天时间点（可增删），也可同时启用按间隔循环；计划文本取自
+各页保存的配置，安装状态 / 下次运行取自 schtasks；计划设置统一由「定时任务」页
+读写，功能页不再单独提供定时配置。
 """
 
 from __future__ import annotations
@@ -21,23 +22,18 @@ import re
 import time
 from functools import wraps
 
-from toolbox import account_tracker_task as _acc
 from toolbox import content_collect_task as _content
-from toolbox import fan_groups_task as _fan
-from toolbox import info_collect_task as _info
-from toolbox import quark_backup_task as _quark
-from toolbox.config_manager import (load_convert_config, load_convert_config_readonly,
-                                    save_convert_config)
-from toolbox.tcdoc import task as _tcdoc
-from toolbox.webwiki import analytics_task as _webwiki
+from toolbox import task_scheduler as _scheduler
+from toolbox.config_manager import load_convert_config, load_convert_config_readonly, save_convert_config
 
-# 任务 id → (模式键, 时间键, 间隔键)；模式键为 None 表示只支持每天
+# 任务 id → (模式键, 首个时间键, 间隔键)
 _CFG_KEYS = {
     "tcdoc": ("tcdoc_schedule_mode", "tcdoc_collect_time", "tcdoc_interval_minutes"),
     "tracker": ("tracker_schedule_mode", "tracker_collect_time", "tracker_interval_minutes"),
     "music": ("music_schedule_mode", "music_collect_time", "music_interval_minutes"),
     "quark": ("quark_schedule_mode", "quark_backup_time", "quark_interval_minutes"),
-    "webwiki": (None, "webwiki_analytics_time", None),
+    "webwiki": ("webwiki_schedule_mode", "webwiki_analytics_time",
+                "webwiki_interval_minutes"),
     "fangroups": ("fangroups_schedule_mode", "fangroups_snapshot_time",
                   "fangroups_interval_minutes"),
     "info": ("info_schedule_mode", "info_collect_time", "info_interval_minutes"),
@@ -49,6 +45,20 @@ _CFG_KEYS = {
 }
 TASK_IDS = frozenset(_CFG_KEYS)
 
+# 任务 id → 其余每天时间点列表键（首个时间点仍保存在原 *_time 键）
+_EXTRA_TIME_KEYS = {
+    "tcdoc": "tcdoc_extra_times",
+    "tracker": "tracker_extra_times",
+    "music": "music_extra_times",
+    "quark": "quark_extra_times",
+    "webwiki": "webwiki_extra_times",
+    "fangroups": "fangroups_extra_times",
+    "info": "info_extra_times",
+    "chaohua": "chaohua_extra_times",
+    "douyin_index": "douyin_index_extra_times",
+    "netease_fans": "netease_fans_extra_times",
+}
+
 # 任务 id → 页面 key（仅用于展示来源，不再作为设置入口）
 _PAGE_KEYS = {
     "tcdoc": "tcdoc", "tracker": "tracker", "music": "music_tracker",
@@ -57,8 +67,9 @@ _PAGE_KEYS = {
     "chaohua": "weibo_chaohua", "douyin_index": "douyin_index",
     "netease_fans": "netease_fans",
 }
-# 站点访问统计的两个补采时间点（空 = 不启用）
+# 旧版站点访问统计的补采时间配置键（只读迁移到多时间列表，保存时清空）
 _WEBWIKI_EXTRA_TIME_KEYS = ("webwiki_analytics_time2", "webwiki_analytics_time3")
+_TIME_RE = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 _LABELS = {
     "tcdoc": ("腾讯文档监控", "指标 / 表格 / 修订记录 / 成员名单按选项采集"),
     "tracker": ("网媒账号追踪", "粉丝 / 关注 / 获赞等指标定时采集"),
@@ -73,10 +84,46 @@ _LABELS = {
 }
 
 
-def _webwiki_times(cfg: dict) -> list[str]:
-    times = [str(cfg.get("webwiki_analytics_time") or "").strip()]
-    times.extend(str(cfg.get(key) or "").strip() for key in _WEBWIKI_EXTRA_TIME_KEYS)
-    return [value for value in dict.fromkeys(times) if value]
+def _parse_times(values, fallback="09:00") -> list[str]:
+    times = []
+    for value in values:
+        if type(value) is not str:
+            continue
+        value = value.strip()
+        if not value or not _TIME_RE.fullmatch(value):
+            continue
+        if value not in times:
+            times.append(value)
+    if not times:
+        fallback = str(fallback or "09:00").strip()
+        times = [fallback if _TIME_RE.fullmatch(fallback) else "09:00"]
+    return sorted(times)[:_scheduler.MAX_DAILY_TIMES]
+
+
+def _task_times(cfg: dict, task_id: str) -> list[str]:
+    _mode_key, time_key, _interval_key = _CFG_KEYS[task_id]
+    raw = [cfg.get(time_key)]
+    extra = cfg.get(_EXTRA_TIME_KEYS[task_id])
+    if isinstance(extra, (list, tuple)):
+        raw.extend(extra)
+    if task_id == "webwiki":
+        raw.extend(cfg.get(key) for key in _WEBWIKI_EXTRA_TIME_KEYS)
+    return _parse_times(raw, cfg.get(time_key) or "09:00")
+
+
+def _task_mode(cfg: dict, task_id: str) -> str:
+    mode_key = _CFG_KEYS[task_id][0]
+    mode = str(cfg.get(mode_key) or "daily") if mode_key else "daily"
+    return mode if mode in ("daily", "interval", "both") else "daily"
+
+
+def _task_interval(cfg: dict, task_id: str) -> int:
+    interval_key = _CFG_KEYS[task_id][2]
+    try:
+        value = max(1, min(1439, int(cfg.get(interval_key) or 30)))
+    except (TypeError, ValueError):
+        value = 30
+    return value
 
 
 def _interval_text(value) -> str:
@@ -87,10 +134,26 @@ def _interval_text(value) -> str:
     return f"每 {minutes // 60} 小时" if minutes % 60 == 0 else f"每 {minutes} 分钟"
 
 
-def _schedule_text(cfg: dict, mode_key: str, time_key: str, interval_key: str) -> str:
-    if mode_key and str(cfg.get(mode_key) or "daily") == "interval":
-        return _interval_text(cfg.get(interval_key))
-    return f"每天 {cfg.get(time_key) or '09:00'}"
+def _schedule_text(cfg: dict, task_id: str) -> str:
+    mode = _task_mode(cfg, task_id)
+    parts = []
+    if mode in ("daily", "both"):
+        parts.append("每天 " + " / ".join(_task_times(cfg, task_id)))
+    if mode in ("interval", "both"):
+        parts.append(_interval_text(_task_interval(cfg, task_id)))
+    return " · ".join(parts) if parts else "每天 " + " / ".join(_task_times(cfg, task_id))
+
+
+def configured_targets(task_id: str, cfg: dict) -> tuple[str, ...]:
+    """该任务当前计划对应的原生任务名（含旧版间隔安装在主任务名的兼容项）。"""
+    if type(task_id) is not str or task_id not in TASK_IDS:
+        raise ValueError("未知的定时任务")
+    mode = _task_mode(cfg, task_id)
+    times = _task_times(cfg, task_id)
+    return _scheduler.configured_targets(
+        task_id,
+        len(times) if mode in ("daily", "both") else 0,
+        mode in ("interval", "both"))
 
 
 def _next_run(data: dict) -> str:
@@ -110,11 +173,18 @@ def task_state() -> dict:
         cfg = load_convert_config_readonly()
     except Exception:
         config_ok = False
+    target_map = {}
+    for task_id in _CFG_KEYS:
+        try:
+            target_map[task_id] = (configured_targets(task_id, cfg) if config_ok
+                                   else scheduler.native_targets(task_id))
+        except Exception:
+            target_map[task_id] = scheduler.native_targets(task_id)
     deadline = time.monotonic() + 60
     try:
         with scheduler.operation_scope(deadline=deadline):
             for task_id in _CFG_KEYS:
-                for name in scheduler.native_targets(task_id):
+                for name in target_map[task_id]:
                     try:
                         item = scheduler.native_snapshot(name, deadline=deadline)
                         native.append({"id": task_id, "name": name, "state": item["state"],
@@ -126,16 +196,16 @@ def task_state() -> dict:
         known = {item["name"] for item in native}
         native.extend({"id": task_id, "name": name, "state": "unknown", "next_run": "-",
                        "error": "系统计划任务状态无法核实"}
-                      for task_id in _CFG_KEYS for name in scheduler.native_targets(task_id) if name not in known)
+                      for task_id in _CFG_KEYS for name in target_map[task_id] if name not in known)
     out = []
     for tid, (label, usage) in _LABELS.items():
-        mode_key, time_key, interval_key = _CFG_KEYS[tid]
         if not config_ok:
             schedule = "设置不可读"
-        elif tid == "webwiki":
-            schedule = "每天 " + " / ".join(sorted(_webwiki_times(cfg)))
         else:
-            schedule = _schedule_text(cfg, mode_key, time_key, interval_key)
+            try:
+                schedule = _schedule_text(cfg, tid)
+            except Exception:
+                schedule = "设置不可读"
         items = [item for item in native if item["id"] == tid]
         unknown = any(item["state"] == "unknown" for item in items)
         present = [item for item in items if item["state"] == "present"]
@@ -183,23 +253,19 @@ def _scheduler_operation(function):
 
 
 def get_schedule(task_id: str) -> dict:
-    """读取某任务的计划设置：{mode: daily/interval, time: HH:MM, interval: 分钟}。"""
+    """读取某任务的计划设置：mode（daily/interval/both）、times 列表与间隔分钟。"""
     mode_key, time_key, interval_key = _CFG_KEYS[task_id]
     cfg = load_convert_config()
-    mode = str(cfg.get(mode_key) or "daily") if mode_key else "daily"
-    if mode not in ("daily", "interval"):
-        mode = "daily"
-    try:
-        interval = max(1, min(1439, int(cfg.get(interval_key) or 30)))
-    except (TypeError, ValueError):
-        interval = 30
+    times = _task_times(cfg, task_id)
     result = {
-        "mode": mode if interval_key else "daily",
-        "time": str(cfg.get(time_key) or "09:00"),
-        "interval": interval,
+        "mode": _task_mode(cfg, task_id),
+        "time": times[0],
+        "times": times,
+        "interval": _task_interval(cfg, task_id),
         "interval_supported": bool(interval_key),
-        "extra_times": ([str(cfg.get(key) or "") for key in _WEBWIKI_EXTRA_TIME_KEYS]
-                        if task_id == "webwiki" else []),
+        "max_times": _scheduler.MAX_DAILY_TIMES,
+        # 兼容旧界面：首个时间之外的时间点
+        "extra_times": times[1:],
     }
     if task_id in _content.TASK_NAMES:
         from toolbox.content_collect import get_settings
@@ -210,53 +276,27 @@ def get_schedule(task_id: str) -> dict:
     return result
 
 
-def _content_schedule(mode, time_text, interval) -> tuple[str, str, int]:
-    """新内容任务统一校验，非法输入不保存订阅或计划。"""
-    if mode not in ("daily", "interval"):
-        raise ValueError("计划模式只支持每天或按间隔")
-    if not isinstance(time_text, str) or not re.fullmatch(
-            r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", time_text.strip()):
-        raise ValueError("时间格式应为 HH:MM")
-    if isinstance(interval, bool) or not isinstance(interval, (int, str)):
-        raise ValueError("间隔分钟数无效")
-    try:
-        interval = int(interval)
-    except ValueError as exc:
-        raise ValueError("间隔分钟数无效") from exc
-    if not 1 <= interval <= 1439:
-        raise ValueError("间隔需在 1–1439 分钟之间")
-    return mode, time_text.strip(), interval
-
-
 def _validate_schedule(task_id, mode, time_text, interval, extra_times):
     """Validate the whole plan before any configuration or task side effect."""
     if type(task_id) is not str or task_id not in TASK_IDS:
         raise ValueError("未知的定时任务")
-    if (type(time_text) is not str
-            or any(ord(char) < 32 for char in time_text)):
-        raise ValueError("时间格式应为 HH:MM")
-    if type(mode) is not str:
-        raise ValueError("计划模式只支持每天或按间隔")
-    if (type(interval) not in (int, str)
-            or isinstance(interval, str) and not re.fullmatch(r"[0-9]{1,4}", interval)):
-        raise ValueError("间隔分钟数无效")
-    mode, time_text, interval = _content_schedule(mode, time_text, interval)
-    if mode == "interval" and _CFG_KEYS[task_id][2] is None:
-        raise ValueError("该任务只支持每天执行")
-    if task_id == "webwiki":
-        _, error = _webwiki._normalize_times(time_text, extra_times)
-        if error:
-            raise ValueError(error)
-        extra_times = [value.strip() for value in (extra_times or ())]
-    elif extra_times not in (None, [], ()):
-        raise ValueError("该任务不支持补采时间")
-    return mode, time_text, interval, extra_times
+    if type(mode) is not str or mode not in ("daily", "interval", "both"):
+        raise ValueError("计划模式只支持每天、按间隔或两者同时")
+    if type(extra_times) not in (list, tuple, type(None)):
+        raise ValueError("每天时间点格式不正确")
+    times, error = _scheduler._normalize_times(time_text, extra_times or ())
+    if error:
+        raise ValueError(error)
+    interval_value, error = _scheduler._validate_interval(interval)
+    if error:
+        raise ValueError(error)
+    return mode, times, interval_value
 
 
 def save_schedule(task_id: str, mode: str, time_text: str, interval: int,
                   extra_times=None, collection=None) -> None:
     """保存计划设置到全局配置（是否安装由 install() 负责）。"""
-    mode, time_text, interval, extra_times = _validate_schedule(
+    mode, times, interval = _validate_schedule(
         task_id, mode, time_text, interval, extra_times)
     mode_key, time_key, interval_key = _CFG_KEYS[task_id]
     validated_collection = None
@@ -273,21 +313,24 @@ def save_schedule(task_id: str, mode: str, time_text: str, interval: int,
         values = get_settings(cfg)["values"] if collection is None else collection
         cfg[CONFIG_KEY] = validate_settings(values)["actions"]
     if mode_key:
-        cfg[mode_key] = "interval" if mode == "interval" and interval_key else "daily"
-    cfg[time_key] = str(time_text or "09:00").strip()
+        cfg[mode_key] = mode
+    cfg[time_key] = times[0]
+    cfg[_EXTRA_TIME_KEYS[task_id]] = list(times[1:])
+    if task_id == "webwiki":
+        for key in _WEBWIKI_EXTRA_TIME_KEYS:
+            cfg[key] = ""
     if interval_key:
         cfg[interval_key] = interval
-    if task_id == "webwiki":
-        values = list(extra_times or [])
-        for index, key in enumerate(_WEBWIKI_EXTRA_TIME_KEYS):
-            cfg[key] = str(values[index] or "").strip() if index < len(values) else ""
     save_convert_config(cfg)
     # config_manager._write_json historically swallows filesystem errors.
     # Read back only the effective scheduling keys so install cannot claim that
     # persistence succeeded when the native task has already changed.
     persisted = load_convert_config()
-    keys = ([time_key] + ([mode_key] if mode_key else [])
-            + ([interval_key] if interval_key else []))
+    keys = [time_key, _EXTRA_TIME_KEYS[task_id]]
+    if mode_key:
+        keys.append(mode_key)
+    if interval_key:
+        keys.append(interval_key)
     if task_id == "webwiki":
         keys.extend(_WEBWIKI_EXTRA_TIME_KEYS)
     if any(persisted.get(key) != cfg.get(key) for key in keys):
@@ -329,32 +372,14 @@ def _native_install_receipt(task_id: str) -> str:
 def install(task_id: str, mode: str, time_text: str, interval: int,
             extra_times=None, collection=None) -> tuple[bool, str]:
     """Register first, then persist settings so native failure preserves config."""
-    mode, time_text, interval, extra_times = _validate_schedule(
+    mode, times, interval = _validate_schedule(
         task_id, mode, time_text, interval, extra_times)
-    if task_id == "webwiki":
-        registration = _webwiki.install_daily(time_text, extra_times or [])
+    if mode == "interval":
+        registration = _scheduler._install_schedule(task_id, (), interval)
+    elif mode == "both":
+        registration = _scheduler._install_schedule(task_id, times, interval)
     else:
-        use_interval = mode == "interval" and _CFG_KEYS[task_id][2] is not None
-        if task_id in _content.TASK_NAMES:
-            registration = (_content.install_interval(task_id, interval) if use_interval
-                            else _content.install_daily(task_id, time_text))
-        elif task_id == "tcdoc":
-            registration = (_tcdoc.install_interval(interval) if use_interval
-                            else _tcdoc.install_daily(time_text))
-        elif task_id == "quark":
-            registration = (_quark.install_interval(interval) if use_interval
-                            else _quark.install_daily(time_text))
-        elif task_id == "fangroups":
-            registration = (_fan.install_interval(interval) if use_interval
-                            else _fan.install_daily(time_text))
-        elif task_id == "info":
-            registration = (_info.install_interval(interval) if use_interval
-                            else _info.install_daily(time_text))
-        elif task_id in _acc.TASK_NAMES:
-            registration = (_acc.install_interval(task_id, interval) if use_interval
-                            else _acc.install_daily(task_id, time_text))
-        else:
-            return False, "未知的定时任务"
+        registration = _scheduler._install_schedule(task_id, times, None)
 
     if (type(registration) not in (tuple, list) or len(registration) != 2
             or type(registration[0]) is not bool or type(registration[1]) is not str):

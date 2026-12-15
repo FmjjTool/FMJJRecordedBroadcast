@@ -10347,30 +10347,89 @@
         api('/api/tasks/schedule?id=' + encodeURIComponent(item.id))
           .then(function (schedule) {
             if (!overlay.isConnected) return;
-            var modeSel = h('select', {
-              class: 'select', style: 'width:100%', 'aria-label': '执行方式'
-            },
-              h('option', { value: 'daily', selected: schedule.mode === 'daily' }, '每天'),
-              h('option', {
-                value: 'interval',
-                selected: schedule.mode === 'interval',
-                disabled: !schedule.interval_supported
-              }, '按间隔'));
-            var timeInput = h('input', {
-              class: 'input', style: 'width:100%', value: schedule.time || '09:00',
-              'aria-label': '每天时间'
+            var maxTimes = Math.max(1, Number(schedule.max_times) || 6);
+            var timePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
+            var initialTimes = Array.isArray(schedule.times) && schedule.times.length
+              ? schedule.times.slice()
+              : [schedule.time || '09:00'].concat(
+                Array.isArray(schedule.extra_times) ? schedule.extra_times : []);
+            initialTimes = initialTimes.filter(function (value) {
+              return timePattern.test(String(value || '').trim());
+            }).slice(0, maxTimes);
+            if (!initialTimes.length) initialTimes = ['09:00'];
+            var dailyCheck = h('input', {
+              type: 'checkbox', checked: schedule.mode !== 'interval',
+              'aria-label': '每天定时'
+            });
+            var intervalCheck = h('input', {
+              type: 'checkbox',
+              checked: schedule.mode === 'interval' || schedule.mode === 'both',
+              'aria-label': '按间隔循环',
+              disabled: !schedule.interval_supported
             });
             var intervalInput = h('input', {
               class: 'input', style: 'width:100%', type: 'number',
               min: '1', max: '1439', value: String(schedule.interval || 30),
-              'aria-label': '间隔（分钟）'
+              'aria-label': '循环间隔（分钟）'
             });
-            var timeRow = h('div', null,
-              h('div', { class: 'muted small', style: 'margin-top:10px' }, '每天时间（HH:MM）'),
-              timeInput);
-            var intervalRow = h('div', null,
-              h('div', { class: 'muted small', style: 'margin-top:10px' }, '间隔（分钟，1–1439）'),
+            var timeList = h('div', { style: 'display:grid;gap:6px;margin-top:6px;min-width:0' });
+            var timeRows = [];
+            var addTimeBtn = h('button', { class: 'btn', type: 'button' }, '添加时间');
+            var dailyRow = h('div', {
+              style: 'display:flex;align-items:center;gap:8px;margin-top:10px'
+            }, h('label', { style: 'display:flex;align-items:center;gap:6px' },
+              dailyCheck, '每天定时'));
+            var timeSection = h('div', { style: 'min-width:0' },
+              h('div', { class: 'muted small', style: 'margin-top:10px' },
+                '每天时间点（HH:MM，可添加或删除）'),
+              timeList,
+              h('div', { style: 'margin-top:8px' }, addTimeBtn));
+            var intervalRow = h('div', {
+              style: 'display:flex;align-items:center;gap:8px;margin-top:12px'
+            }, h('label', { style: 'display:flex;align-items:center;gap:6px' },
+              intervalCheck, '按间隔循环'));
+            var intervalSection = h('div', { style: 'min-width:0' },
+              h('div', { class: 'muted small', style: 'margin-top:10px' },
+                '循环间隔（分钟，1–1439）'),
               intervalInput);
+            function addTimeRow(value) {
+              var input = h('input', {
+                class: 'input', type: 'time', value: value || '09:00',
+                'aria-label': '每天时间点', style: 'flex:1;min-width:0'
+              });
+              var remove = h('button', { class: 'btn', type: 'button' }, '删除');
+              remove.setAttribute('aria-label', '删除时间点');
+              var row = h('div', {
+                style: 'display:flex;align-items:center;gap:8px;min-width:0'
+              }, input, remove);
+              var entry = { row: row, input: input, remove: remove };
+              remove.addEventListener('click', function () {
+                if (timeRows.length <= 1) return;
+                var index = timeRows.indexOf(entry);
+                if (index >= 0) timeRows.splice(index, 1);
+                row.remove();
+                edited();
+              });
+              timeRows.push(entry);
+              timeList.appendChild(row);
+              return entry;
+            }
+            initialTimes.forEach(addTimeRow);
+            addTimeBtn.addEventListener('click', function () {
+              if (timeRows.length >= maxTimes) return;
+              var used = new Set(timeRows.map(function (entry) { return entry.input.value; }));
+              var last = timeRows.length ? timeRows[timeRows.length - 1].input.value : '09:00';
+              var parts = timePattern.test(last) ? last.split(':').map(Number) : [9, 0];
+              var candidate = null;
+              for (var step = 1; step <= 23; step += 1) {
+                var hour = (parts[0] + step) % 24;
+                var text = (hour < 10 ? '0' : '') + hour + ':' +
+                  (parts[1] < 10 ? '0' : '') + parts[1];
+                if (!used.has(text)) { candidate = text; break; }
+              }
+              addTimeRow(candidate || last);
+              edited();
+            });
             var collection = schedule.collection;
             var collectionRows = h('div', { style: 'min-width:0' });
             var collectionInputs = [];
@@ -10482,26 +10541,69 @@
                   return text + selected.size + ' 个';
                 }).join('；');
             }
-            var extraInputs = [];
-            var extraRows = h('div');
-            (schedule.extra_times || []).forEach(function (value, index) {
-              var enabled = h('input', { type: 'checkbox', checked: !!value });
-              var input = h('input', {
-                class: 'input', type: 'time', value: value || '', disabled: !value,
-                'aria-label': '补采 ' + (index + 1) + ' 时间',
-                style: 'flex:1;min-width:0'
+            function readSchedule() {
+              var daily = dailyCheck.checked;
+              var interval = intervalCheck.checked;
+              if (!daily && !interval) {
+                return { error: '请至少启用每天定时或按间隔循环' };
+              }
+              var times = [];
+              var invalid = false;
+              var duplicate = false;
+              timeRows.forEach(function (entry) {
+                var value = String(entry.input.value || '').trim();
+                if (!timePattern.test(value)) invalid = true;
+                else if (times.indexOf(value) >= 0) duplicate = true;
+                else times.push(value);
               });
-              enabled.addEventListener('change', function () { input.disabled = !enabled.checked; });
-              extraRows.appendChild(h('div', {
-                style: 'display:flex;align-items:center;gap:8px;margin-top:8px;min-width:0'
-              }, h('label', null, enabled, '补采 ' + (index + 1)), input));
-              extraInputs.push({ enabled: enabled, input: input });
-            });
-            function syncMode() {
-              timeRow.style.display = modeSel.value === 'daily' ? '' : 'none';
-              intervalRow.style.display = modeSel.value === 'interval' ? '' : 'none';
+              if (daily && invalid) {
+                return { error: '请填写有效的每天时间点，例如 09:30' };
+              }
+              if (daily && duplicate) {
+                return { error: '每天时间点存在重复，请调整后再保存' };
+              }
+              if (daily && !times.length) return { error: '至少需要一个每天时间点' };
+              times.sort();
+              var rawInterval = Number(intervalInput.value);
+              var intervalValid = Number.isInteger(rawInterval) &&
+                rawInterval >= 1 && rawInterval <= 1439;
+              if (interval && !intervalValid) {
+                return { error: '间隔需在 1–1439 分钟之间' };
+              }
+              return {
+                mode: daily && interval ? 'both' : daily ? 'daily' : 'interval',
+                times: times.length ? times : ['09:00'],
+                time: times[0] || '09:00',
+                interval: intervalValid ? rawInterval : 30,
+                error: ''
+              };
             }
-            modeSel.addEventListener('change', syncMode);
+            function scheduleSummary(reading) {
+              var parts = [];
+              if (reading.mode === 'daily' || reading.mode === 'both') {
+                parts.push('每天 ' + reading.times.join(' / '));
+              }
+              if (reading.mode === 'interval' || reading.mode === 'both') {
+                parts.push('每 ' + reading.interval + ' 分钟');
+              }
+              return parts.join(' · ');
+            }
+            function syncMode() {
+              var daily = dailyCheck.checked;
+              var interval = intervalCheck.checked;
+              timeSection.style.display = daily ? '' : 'none';
+              intervalSection.style.display = interval ? '' : 'none';
+              addTimeBtn.disabled = busy || !daily || timeRows.length >= maxTimes;
+              addTimeBtn.title = timeRows.length >= maxTimes
+                ? ('最多 ' + maxTimes + ' 个时间点') : '';
+              timeRows.forEach(function (entry) {
+                entry.input.disabled = busy || !daily;
+                entry.remove.disabled = busy || !daily || timeRows.length <= 1;
+              });
+              intervalInput.disabled = busy || !interval;
+            }
+            dailyCheck.addEventListener('change', function () { edited(); });
+            intervalCheck.addEventListener('change', function () { edited(); });
             var installBtn = h('button', {
               class: 'btn primary', type: 'button'
             }, item.installed ? '更新计划' : '安装计划');
@@ -10515,26 +10617,24 @@
             });
             function syncControls() {
               var reading = readCollection();
+              var scheduleReading = readSchedule();
               if (collection) {
                 collectionStatus.textContent = reading.error ||
                   (collectionSummary(reading) + ' · * 为必填');
               }
-              installBtn.disabled = busy || !!reading.error;
-              installBtn.title = reading.error || '';
+              var error = reading.error || scheduleReading.error || '';
+              installBtn.disabled = busy || !!error;
+              installBtn.title = error;
               if (deleteBtn) deleteBtn.disabled = busy;
               cancelBtn.disabled = busy;
               closeBtn.disabled = busy;
-              modeSel.disabled = busy || !schedule.interval_supported;
-              timeInput.disabled = busy || modeSel.value !== 'daily';
-              intervalInput.disabled = busy || modeSel.value !== 'interval';
+              dailyCheck.disabled = busy;
+              intervalCheck.disabled = busy || !schedule.interval_supported;
+              syncMode();
               collectionInputs.forEach(function (entry) {
                 (entry.inputs || (entry.control ? [entry.control] : [])).forEach(function (input) {
                   input.disabled = busy;
                 });
-              });
-              extraInputs.forEach(function (entry) {
-                entry.enabled.disabled = busy;
-                entry.input.disabled = busy || !entry.enabled.checked;
               });
             }
             function setBusy(value) {
@@ -10558,31 +10658,17 @@
                 syncControls();
                 return;
               }
-              var mode = modeSel.value;
-              var timeText = String(timeInput.value || '').trim();
-              if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(timeText)) {
-                status.textContent = '时间格式应为 HH:MM，例如 09:30';
+              var scheduleReading = readSchedule();
+              if (scheduleReading.error) {
+                status.textContent = scheduleReading.error;
+                syncControls();
                 return;
               }
-              var interval = Number(intervalInput.value);
-              if (mode === 'interval' &&
-                  (!Number.isInteger(interval) || interval < 1 || interval > 1439)) {
-                status.textContent = '间隔需在 1–1439 分钟之间';
-                return;
-              }
-              var extraTimes = extraInputs.map(function (entry) {
-                return entry.enabled.checked ? String(entry.input.value || '').trim() : '';
-              });
-              if (extraTimes.some(function (value, index) {
-                return extraInputs[index].enabled.checked &&
-                  !/^([01]\d|2[0-3]):[0-5]\d$/.test(value);
-              })) {
-                status.textContent = '请填写已启用补采的时间，例如 13:00';
-                return;
-              }
-              var planText = mode === 'daily'
-                ? ('每天 ' + timeText)
-                : ('每 ' + interval + ' 分钟');
+              var mode = scheduleReading.mode;
+              var times = scheduleReading.times;
+              var timeText = scheduleReading.time;
+              var interval = scheduleReading.interval;
+              var planText = scheduleSummary(scheduleReading);
               if (!window.confirm(
                 '将在运行 WebUI 的电脑上' + (item.installed ? '更新' : '安装') +
                 '计划任务「' + (item.label || '') + '」：' + planText + '。\n'
@@ -10592,10 +10678,10 @@
               }
               var payload = {
                 id: item.id, mode: mode, time: timeText,
-                interval: interval, confirmed: true
+                interval: interval, confirmed: true,
+                extra_times: times.slice(1)
               };
               if (collection) payload.collection = reading.values;
-              if (extraInputs.length) payload.extra_times = extraTimes;
               setBusy(true);
               post('/api/tasks/install', payload).then(function (result) {
                 toast((result && result.message) || '计划已保存', 'success');
@@ -10614,14 +10700,13 @@
 
             installBtn.addEventListener('click', submitInstall);
             if (deleteBtn) deleteBtn.addEventListener('click', submitUninstall);
-            syncMode();
             form.replaceChildren(
               h('div', { class: 'muted small' }, item.usage || ''),
-              h('div', { class: 'muted small', style: 'margin-top:8px' }, '执行方式'),
-              modeSel,
-              timeRow,
+              h('div', { class: 'muted small', style: 'margin-top:8px' }, '执行方式（可同时启用）'),
+              dailyRow,
+              timeSection,
               intervalRow,
-              extraRows,
+              intervalSection,
               collectionRows,
               h('div', { class: 'muted small', style: 'margin-top:10px' },
                 '操作在运行 WebUI 的电脑上执行；安装 / 更新会同时保存计划设置。'),
@@ -10629,7 +10714,7 @@
             footer.replaceChildren.apply(footer,
               [deleteBtn, h('span', { style: 'flex:1' }), cancelBtn, installBtn].filter(Boolean));
             syncControls();
-            modeSel.focus();
+            dailyCheck.focus();
           })
           .catch(function (error) {
             if (!overlay.isConnected) return;

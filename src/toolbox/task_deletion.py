@@ -62,8 +62,9 @@ class DeletionPlans:
             with scheduler.operation_scope(deadline=deadline):
                 with convert_config_readonly_session() as config:
                     digest = _config_digest(config)
+                    from . import task_center
                     for task_id in ids:
-                        for name in scheduler.native_targets(task_id):
+                        for name in task_center.configured_targets(task_id, config):
                             snapshot = scheduler.native_snapshot(name, deadline=deadline)
                             snapshots.append({"id": task_id, **snapshot})
         except Exception:

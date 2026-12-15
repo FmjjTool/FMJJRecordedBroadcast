@@ -361,6 +361,7 @@ DEFAULT_CONVERT_CONFIG_DICT = {
     # 用户删空清单会写成 []，不会再复活预置项）+ 定时采集 + 旧版数据迁移标记
     "tcdocs": None,
     "tcdoc_collect_time": "23:50",
+    "tcdoc_extra_times": [],
     "tcdoc_schedule_mode": "daily",
     "tcdoc_interval_minutes": 30,
     "tcdoc_scheduled_actions": ["history", "tables"],  # 旧计划保留原采集范围
@@ -392,39 +393,50 @@ DEFAULT_CONVERT_CONFIG_DICT = {
     # 本地资料站 · 站点后台访问统计（mandisa.wiki 内部 analytics API）
     "webwiki_analytics_api": "",        # 空 = 用内置地址
     "webwiki_analytics_scope": "human",  # human / qualified / all
-    "webwiki_analytics_time": "09:10",   # 每日定时采集时间 HH:MM
-    "webwiki_analytics_time2": "",       # 补采时间 1（空 = 不启用）
-    "webwiki_analytics_time3": "",       # 补采时间 2（空 = 不启用）
+    "webwiki_analytics_time": "09:10",   # 每日定时采集时间 HH:MM（多时间点列表首项）
+    "webwiki_extra_times": [],            # 每天更多采集时间点（HH:MM 列表）
+    "webwiki_schedule_mode": "daily",     # daily / interval / both
+    "webwiki_interval_minutes": 60,
+    "webwiki_analytics_time2": "",        # 旧版补采时间 1（仅兼容读取）
+    "webwiki_analytics_time3": "",        # 旧版补采时间 2（仅兼容读取）
     # 网媒/音乐账号追踪：定时采集（注册 Windows 计划任务，关闭软件也按计划采集）
     "tracker_schedule_mode": "daily",
     "tracker_collect_time": "09:00",
+    "tracker_extra_times": [],
     "tracker_interval_minutes": 60,
     "music_schedule_mode": "daily",
     "music_collect_time": "09:00",
+    "music_extra_times": [],
     "music_interval_minutes": 60,
     # 夸克网盘备份：多组「本地目录 → 云端文件夹」映射 + 定时（注册 Windows 计划任务）
     "quark_backup_mappings": [],
     "quark_schedule_mode": "daily",
     "quark_backup_time": "02:30",
+    "quark_extra_times": [],
     "quark_interval_minutes": 120,
     # 粉丝群快照：订阅名单在页面查询后自动写入 config/fan_groups_targets.json
     # （账号与登录里勾选「粉丝群快照」也会写同一份名单）
     "fangroups_schedule_mode": "daily",
     "fangroups_snapshot_time": "09:00",
+    "fangroups_extra_times": [],
     "fangroups_interval_minutes": 360,
     # 信息获取作品增量：账号取 accounts.txt，只入库不下载媒体
     "info_schedule_mode": "daily",
     "info_collect_time": "08:30",
+    "info_extra_times": [],
     "info_interval_minutes": 360,
     # 内容定时采集：订阅对象与业务参数由 content_collect_store 独立保存。
     "chaohua_schedule_mode": "daily",
     "chaohua_collect_time": "09:30",
+    "chaohua_extra_times": [],
     "chaohua_interval_minutes": 720,
     "douyin_index_schedule_mode": "daily",
     "douyin_index_collect_time": "09:45",
+    "douyin_index_extra_times": [],
     "douyin_index_interval_minutes": 720,
     "netease_fans_schedule_mode": "daily",
     "netease_fans_collect_time": "09:50",
+    "netease_fans_extra_times": [],
     "netease_fans_interval_minutes": 720,
     # 首页看板「追踪账号」下钻抽屉：用户勾选要观察的账号 key；None = 未配置（默认全部观察）
     "home_watch_accounts": None,

@@ -5,30 +5,29 @@
 - 每行：计划（本页统一维护）、安装状态、下次运行（schtasks）、设置 / 删除
 - 顶部：刷新 / 全部删除
 计划的模式、时间与间隔统一在本页「设置」对话框修改并安装，功能页不再单独提供定时设置；
-时间用 24 小时制数字滚轮选择（时 / 分各一列，首尾无限循环）。
+每天可配置多个时间点（可增删），并可与按间隔循环同时启用；时间使用 24 小时制原生时间输入。
 """
 
 from copy import deepcopy
 import time
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QTime, Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
     QFrame, QHBoxLayout, QHeaderView, QLabel, QListWidget, QListWidgetItem,
     QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget)
+    QTableWidgetItem, QTimeEdit, QVBoxLayout, QWidget)
 
 from gui_qt import table_sort, theme
 from gui_qt.common import run_bg
 from gui_qt.pages.base import BasePage
-from gui_qt.time_wheel import TimeWheel
 
 _COLS = ["任务", "用途", "计划", "状态", "下次运行", "操作"]
 
 
 class _ScheduleDialog(QDialog):
-    """统一修改某个任务的计划模式、时间与间隔。"""
+    """统一修改某个任务的功能：每天定时（多时间点）与按间隔循环可同时启用。"""
 
     def __init__(self, parent, task, schedule=None):
         super().__init__(parent)
@@ -36,11 +35,20 @@ class _ScheduleDialog(QDialog):
         self._task_id = task["id"]
         self._schedule = (schedule if schedule is not None
                           else task_center.get_schedule(task["id"]))
+        self._max_times = max(1, int(self._schedule.get("max_times") or 6))
         self.setWindowTitle(f"计划设置 · {task['label']}")
         self.setProperty("windowSurface", True)
-        self.setMinimumSize(420, 300)
+        self.setMinimumSize(420, 320)
         self.setStyleSheet(
-            "QLabel#scheduleCollectionError { color: palette(bright-text); font-size: 11px; }"
+            "QLabel#scheduleCollectionError, QLabel#scheduleError "
+            "{ color: palette(bright-text); font-size: 11px; }"
+            "QTimeEdit#scheduleTimeEdit { background: palette(base); color: palette(text); "
+            "border: 1px solid palette(mid); border-radius: 6px; padding: 3px 6px; }"
+            "QTimeEdit#scheduleTimeEdit:hover { border-color: palette(dark); }"
+            "QTimeEdit#scheduleTimeEdit:focus { border: 1px solid palette(highlight); "
+            "background: palette(base); }"
+            "QTimeEdit#scheduleTimeEdit:disabled { background: palette(alternate-base); "
+            "color: palette(placeholder-text); border-color: palette(shadow); }"
             "QListWidget#scheduleTargets[invalid=\"true\"] { border: 1px solid palette(bright-text); }")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -58,51 +66,62 @@ class _ScheduleDialog(QDialog):
         self.scroll.setWidget(content)
         layout.addWidget(self.scroll, 1)
 
-        self.mode = QComboBox(self)
-        self.mode.setMinimumWidth(140)
-        self.mode.setFocusPolicy(Qt.StrongFocus)
-        self.mode.addItem("每天一次", "daily")
-        self.mode.addItem("按间隔", "interval")
-        if not self._schedule["interval_supported"]:
-            self.mode.setEnabled(False)
-            self.mode.setToolTip("该任务只支持每天执行")
+        mode = str(self._schedule.get("mode") or "daily")
+        times = [str(value or "").strip() for value in (self._schedule.get("times") or [])]
+        if not times:
+            times = [str(self._schedule.get("time") or "09:00").strip()]
+            times.extend(str(value or "").strip()
+                         for value in (self._schedule.get("extra_times") or []))
+        times = [value for value in times if value][:self._max_times] or ["09:00"]
 
-        self.time_wheel = TimeWheel(self._schedule["time"], self)
-        self.time_wheel.setToolTip("上下滚动鼠标滚轮 / 拖动数字选择时间，24 小时制，23 点后回到 0 点")
+        self.daily_check = QCheckBox("每天定时", self)
+        self.daily_check.setChecked(mode in ("daily", "both"))
+        self.daily_check.setToolTip("按下方时间点每天定时执行；可与按间隔循环同时启用")
 
+        self.time_rows: list[dict] = []
+        self.times_holder = QWidget(self)
+        self.times_layout = QVBoxLayout(self.times_holder)
+        self.times_layout.setContentsMargins(0, 0, 0, 0)
+        self.times_layout.setSpacing(6)
+        self.add_time_btn = QPushButton("添加时间", self)
+        self.add_time_btn.setToolTip(f"添加一个每天采集时间点（最多 {self._max_times} 个）")
+        self.add_time_btn.clicked.connect(self._add_time_point)
+        for value in times:
+            self._add_time_row(value)
+        times_holder = QWidget(self)
+        times_column = QVBoxLayout(times_holder)
+        times_column.setContentsMargins(0, 0, 0, 0)
+        times_column.setSpacing(6)
+        times_column.addWidget(self.times_holder)
+        add_row = QHBoxLayout()
+        add_row.setSpacing(6)
+        add_row.addWidget(self.add_time_btn)
+        add_row.addStretch(1)
+        times_column.addLayout(add_row)
+
+        self.interval_check = QCheckBox("按间隔循环", self)
+        self.interval_check.setChecked(mode in ("interval", "both"))
+        self.interval_check.setToolTip("按固定间隔循环执行；可与每天定时同时启用")
         self.interval_spin = QSpinBox(self)
         self.interval_spin.setFocusPolicy(Qt.StrongFocus)
         self.interval_spin.setRange(1, 1439)
         self.interval_spin.setSuffix(" 分钟")
-        self.interval_spin.setValue(int(self._schedule["interval"]))
-        self.interval_spin.setToolTip("1 ~ 1439 分钟；24 小时请用每天模式")
+        self.interval_spin.setValue(int(self._schedule.get("interval") or 30))
+        self.interval_spin.setToolTip("1 ~ 1439 分钟；24 小时循环请改用每天定时")
 
-        form.addRow("执行方式", self.mode)
-        form.addRow("每天时间", self.time_wheel)
-        self.extra_wheels: list[tuple[QCheckBox, TimeWheel]] = []
-        if self._task_id == "webwiki":
-            row = QHBoxLayout()
-            row.setSpacing(10)
-            for index, value in enumerate(self._schedule.get("extra_times") or ["", ""]):
-                text = str(value or "").strip()
-                column = QVBoxLayout()
-                column.setSpacing(2)
-                enable = QCheckBox(f"补采 {index + 1}", self)
-                enable.setChecked(bool(text))
-                enable.setToolTip(
-                    "勾选后启用补采时间：到点若今天还没有采集记录才采集，已有记录则跳过")
-                wheel = TimeWheel(text or "13:00", self)
-                wheel.setEnabled(bool(text))
-                enable.toggled.connect(wheel.setEnabled)
-                column.addWidget(enable)
-                column.addWidget(wheel)
-                row.addLayout(column)
-                self.extra_wheels.append((enable, wheel))
-            row.addStretch(1)
-            holder = QWidget(self)
-            holder.setLayout(row)
-            form.addRow("补采时间", holder)
-        form.addRow("间隔", self.interval_spin)
+        form.addRow("", self.daily_check)
+        form.addRow("每天时间点", times_holder)
+        form.addRow("", self.interval_check)
+        form.addRow("循环间隔", self.interval_spin)
+        self.schedule_error = QLabel(self)
+        self.schedule_error.setObjectName("scheduleError")
+        self.schedule_error.setWordWrap(True)
+        self.schedule_error.hide()
+        form.addRow("", self.schedule_error)
+        time_hint = QLabel("每天可在多个时间点执行，时间点可随时添加或删除。", self)
+        time_hint.setProperty("role", "caption")
+        time_hint.setWordWrap(True)
+        form.addRow("", time_hint)
 
         self._collection_fields = {}
         self._collection_required = set()
@@ -141,12 +160,12 @@ class _ScheduleDialog(QDialog):
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons, 0, Qt.AlignRight | Qt.AlignAbsolute)
 
-        self.mode.setCurrentIndex(max(0, self.mode.findData(self._schedule["mode"])))
-        self.mode.currentIndexChanged.connect(self._sync_mode)
+        self.daily_check.toggled.connect(self._on_schedule_toggled)
+        self.interval_check.toggled.connect(self._on_schedule_toggled)
         self._sync_mode()
         available = self.screen().availableGeometry()
         self.resize(min(720, available.width() - 32),
-                    min(640 if self._collection_fields else 520,
+                    min(680 if self._collection_fields else 560,
                         available.height() - 32))
         self._initial_state = (self.values(), self.collection_values())
 
@@ -246,18 +265,104 @@ class _ScheduleDialog(QDialog):
                 values[name] = control.currentData()
         return values
 
+    def _parse_time(self, value) -> QTime:
+        parsed = QTime.fromString(str(value or "").strip(), "HH:mm")
+        return parsed if parsed.isValid() else QTime(9, 0)
+
+    def _add_time_row(self, value):
+        row_widget = QWidget(self.times_holder)
+        row = QHBoxLayout(row_widget)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        edit = QTimeEdit(row_widget)
+        edit.setObjectName("scheduleTimeEdit")
+        edit.setDisplayFormat("HH:mm")
+        edit.setFixedWidth(96)
+        edit.setTime(self._parse_time(value))
+        edit.timeChanged.connect(self._clear_schedule_error)
+        remove = QPushButton("删除", row_widget)
+        remove.setToolTip("删除这个每天时间点")
+        remove.clicked.connect(lambda _=False, target=edit: self._remove_time_row(target))
+        row.addWidget(edit)
+        row.addWidget(remove)
+        row.addStretch(1)
+        self.times_layout.addWidget(row_widget)
+        self.time_rows.append({"edit": edit, "remove": remove, "widget": row_widget})
+        return edit
+
+    def _remove_time_row(self, edit):
+        if len(self.time_rows) <= 1:
+            return
+        entry = next((item for item in self.time_rows if item["edit"] is edit), None)
+        if entry is None:
+            return
+        self.time_rows.remove(entry)
+        self.times_layout.removeWidget(entry["widget"])
+        entry["widget"].deleteLater()
+        self._clear_schedule_error()
+        self._sync_mode()
+
+    def _add_time_point(self):
+        if len(self.time_rows) >= self._max_times:
+            return
+        used = {entry["edit"].time().toString("HH:mm") for entry in self.time_rows}
+        last = self.time_rows[-1]["edit"].time() if self.time_rows else QTime(9, 0)
+        candidate = last
+        for offset in range(1, 24):
+            trial = last.addSecs(3600 * offset)
+            if trial.toString("HH:mm") not in used:
+                candidate = trial
+                break
+        edit = self._add_time_row(candidate.toString("HH:mm"))
+        self._clear_schedule_error()
+        self._sync_mode()
+        edit.setFocus()
+
+    def _clear_schedule_error(self, *_args):
+        if hasattr(self, "schedule_error"):
+            self.schedule_error.clear()
+            self.schedule_error.hide()
+
+    def _on_schedule_toggled(self, *_args):
+        self._clear_schedule_error()
+        self._sync_mode()
+
     def _sync_mode(self):
-        interval = self.mode.currentData() == "interval"
+        daily = self.daily_check.isChecked()
+        interval = self.interval_check.isChecked()
+        self.add_time_btn.setEnabled(daily and len(self.time_rows) < self._max_times)
+        for entry in self.time_rows:
+            entry["edit"].setEnabled(daily)
+            entry["remove"].setEnabled(daily and len(self.time_rows) > 1)
         self.interval_spin.setEnabled(interval)
-        self.time_wheel.setEnabled(not interval)
+
+    def _schedule_times(self) -> list[str]:
+        return [entry["edit"].time().toString("HH:mm") for entry in self.time_rows]
 
     def values(self) -> tuple[str, str, int, list[str]]:
-        return (self.mode.currentData() or "daily",
-                self.time_wheel.time(), int(self.interval_spin.value()),
-                [wheel.time() if enable.isChecked() else ""
-                 for enable, wheel in self.extra_wheels])
+        daily = self.daily_check.isChecked()
+        interval = self.interval_check.isChecked()
+        if daily and interval:
+            mode = "both"
+        elif interval:
+            mode = "interval"
+        else:
+            mode = "daily"
+        times = sorted(dict.fromkeys(self._schedule_times())) or ["09:00"]
+        return (mode, times[0], int(self.interval_spin.value()), times[1:])
 
     def accept(self):
+        if not self.daily_check.isChecked() and not self.interval_check.isChecked():
+            self.schedule_error.setText("请至少启用每天定时或按间隔循环。")
+            self.schedule_error.show()
+            self.scroll.ensureWidgetVisible(self.schedule_error)
+            return
+        raw_times = self._schedule_times()
+        if len(set(raw_times)) != len(raw_times):
+            self.schedule_error.setText("每天时间点存在重复，请调整后再保存。")
+            self.schedule_error.show()
+            self.scroll.ensureWidgetVisible(self.schedule_error)
+            return
         values = self.collection_values() or {}
         for name in self._collection_required:
             if not values.get(name):
@@ -271,7 +376,7 @@ class _ScheduleDialog(QDialog):
                 control.setFocus()
                 self.scroll.ensureWidgetVisible(control)
                 return
-        # 滚轮选择的值天然合法（00-23 / 00-59），只保存不再校验格式
+        # 时间由原生 24 小时时间输入产生，格式天然合法
         super().accept()
 
     def reject(self):
@@ -391,14 +496,12 @@ class TasksPage(BasePage):
         w = QWidget()
         h = QHBoxLayout(w)
         h.setContentsMargins(2, 1, 2, 1)
-        h.setSpacing(4)
+        h.setSpacing(6)
         set_btn = QPushButton("设置")
-        set_btn.setFixedHeight(24)
-        set_btn.setToolTip("修改该任务的计划模式、时间与间隔，并注册 / 更新计划任务")
+        set_btn.setToolTip("修改该任务的每天时间点、循环间隔与采集选项，并注册 / 更新计划任务")
         set_btn.clicked.connect(lambda _=False, task=t: self._open_schedule(task))
         h.addWidget(set_btn)
         del_btn = QPushButton("删除")
-        del_btn.setFixedHeight(24)
         del_btn.setProperty("variant", "danger")
         installed = t.get("installed")
         del_btn.setEnabled(installed is True)
