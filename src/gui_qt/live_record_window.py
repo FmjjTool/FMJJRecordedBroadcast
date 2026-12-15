@@ -22,7 +22,7 @@ from datetime import datetime
 
 from PySide6.QtCore import (QAbstractTableModel, QDateTime, QEvent, QModelIndex, QObject,
                             QSize, Qt, QTimer, Signal)
-from PySide6.QtGui import QAction, QBrush, QColor, QFont, QPalette, QPen
+from PySide6.QtGui import QAction, QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateTimeEdit, QDialog,
     QDialogButtonBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
@@ -98,25 +98,17 @@ def _open_dir(path):
 
 
 class _AnchorItemDelegate(QStyledItemDelegate):
-    """沿用原生 delegate 绘制内容，只把焦点格换成整格 1px 高亮边框。
+    """沿用原生 delegate 绘制内容，只去掉单元格焦点态。
 
     带勾选指示器的焦点项交给基础样式绘制时，会在勾选框右侧文本区单独画
-    一块渐变焦点框；去掉焦点状态再统一描边，勾选、文字与选中态仍由原生绘制。
+    一块渐变焦点框；清除焦点状态后只保留勾选框、文字与选中态的原生绘制。
     """
 
     def paint(self, painter, option, index):
-        focused = bool(option.state & QStyle.StateFlag.State_HasFocus)
-        if focused:
+        if option.state & QStyle.StateFlag.State_HasFocus:
             option = QStyleOptionViewItem(option)
             option.state &= ~QStyle.StateFlag.State_HasFocus
         super().paint(painter, option, index)
-        if not focused:
-            return
-        painter.save()
-        painter.setPen(QPen(option.palette.color(QPalette.ColorRole.Highlight), 1))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(option.rect.adjusted(0, 0, -1, -1))
-        painter.restore()
 
 
 class AnchorModel(QAbstractTableModel):
