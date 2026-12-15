@@ -7,7 +7,8 @@ from its protected no-clobber writer. Receipts survive cancellation and errors.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 import json
 import math
 import os
@@ -24,28 +25,14 @@ _TICKETS = frozenset(("damai", "showstart", "bilibili_show"))
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")
 _BEIJING = timezone(timedelta(hours=8))
 
-# 分享图是手机阅读用的「重点卡」，不是详情页抄本：详情页的长文（演出介绍、
-# 退票政策、须知、嘉宾简介）只保留开头或有限条数，避免同一场演出被拆成
-# 多张图。分页机制仍在，只有确实超出单页容量时才继续分页。
-_BRIEF_DESCRIPTION = 180
-_BRIEF_REFUND = 120
-_BRIEF_FIELD = 80
-_BRIEF_NOTICE = 120
-_NOTICE_MAX = 3
-_FAQ_MAX = 2
-_BRIEF_FAQ = 100
+# 仅限制分享摘要，不修改源数据。详情中的场次 ID、按钮和售卖元数据不作为展示字段。
 _GUEST_MAX = 10
-_BRIEF_GUEST_TAG = 40
 _SESSION_MAX = 5
 _TIER_MAX = 8
-
-
-def _brief(value, limit):
-    """按字符截断长文本，保留完整短文本；截断处明确标注来源。"""
-    text = (value or "").strip()
-    if len(text) <= limit:
-        return text
-    return text[:limit].rstrip() + "…（详见演出页面）"
+_TITLE_YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+_DATE = re.compile(r"(?<!\d)((?:19|20)\d{2})\s*[./年-]\s*(\d{1,2})\s*[./月-]\s*(\d{1,2})(?!\d)日?")
+_SALE_STATES = {"已结束", "已下架", "已售罄", "售罄", "售票中", "预售中", "未开售", "即将开售",
+                "在售", "可售", "可购", "不可购", "暂停销售", "缺货", "已取消", "延期"}
 
 
 class ShareCancelled(ShareError):
@@ -122,6 +109,10 @@ class _Fields:
         if self.bytes > 512 * 1024:
             raise ShareError("单品分享文字超过限制，请减少内容")
         return cleaned
+
+    def short(self, value, limit=80):
+        text = " ".join(self.text(value).split())
+        return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
     def sequence(self, value, limit=300):
         self.check()
@@ -210,6 +201,177 @@ def prepare_share_requests(requests, *, check=None):
     return tuple(selected.values())
 
 
+def _ticket_price(text):
+    # 仅规范明确的人民币金额；保留「起」、套票等平台原文。
+    match = re.fullmatch(r"[¥￥]?\s*(\d+(?:\.\d+)?)\s*元?(?:\s*[-~至–—]\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*元?)?", text)
+    if not match:
+        return text
+    low, high = match.groups()
+    return f"¥{low} – ¥{high}" if high and high != low else f"¥{low}"
+
+
+def _ticket_date(text):
+    def iso(match):
+        try:
+            return date(*map(int, match.groups())).isoformat()
+        except ValueError:
+            return match.group()
+
+    # 只统一已有日期的写法。结束日没有年份时，不擅自补上年份。
+    text = _DATE.sub(iso, text)
+    text = re.sub(r"(?<=\d)\s*[-~—～]\s*(?=\d{4}-\d\d-\d\d)", " 至 ", text)
+    return re.sub(r"(?<=\d{4}-\d\d-\d\d)\s*[-~—～]\s*(\d{1,2})[./月-](\d{1,2})(?!\d)日?",
+                  lambda m: f" 至 {m[1]:0>2}-{m[2]:0>2}", text)
+
+
+def _ticket_sessions(f, sessions, show, inconsistent, hide_sale):
+    # 大麦限购列表将 showTime 复制到每场。跳过纯编号与重复日期，保留有意义的场名和票档。
+    groups, prices = [], []
+    partial = False
+    for session in f.sequence(sessions):
+        name = f.short(_get(session, "name", _get(session, "场次")))
+        start = f.short(_get(session, "start_time", _get(session, "开始时间")))
+        if (re.fullmatch(r"场次\s*\d*|\d{5,}|售票票种", name) or inconsistent(name)
+                or _ticket_date(name) == show):
+            name = ""
+        if inconsistent(start) or _ticket_date(start) in (show, _ticket_date(name)):
+            start = ""
+        caption = "  ".join(filter(None, (_ticket_date(name), _ticket_date(start))))
+        tiers = []
+        entries = f.sequence(_get(session, "tickets", _get(session, "票档", ())))
+        if len(entries) > _TIER_MAX:
+            partial = True
+        for t in entries[:_TIER_MAX]:
+            label, price, state = (f.short(_get(t, attr, _get(t, key)), 50)
+                                   for attr, key in (("name", "名称"), ("price", "价格"), ("status", "状态")))
+            amount = _ticket_price(price)
+            if _ticket_price(label) == amount or inconsistent(label):
+                label = ""
+            if label or amount:
+                prices.append(amount)
+                sale = state if state in _SALE_STATES and not hide_sale else ""
+                row = "  ".join(filter(None, (label, amount, sale)))
+                if row not in tiers:
+                    tiers.append(row)
+        group = "\n".join(filter(None, (caption, "    ·    ".join(tiers))))
+        if group and group not in groups:
+            if len(groups) == _SESSION_MAX:
+                partial = True
+                break
+            groups.append(group)
+    if partial and groups:
+        groups.append("仅列部分场次与票档，详见演出页面")
+    return groups, prices, partial
+
+
+def _ticket_lineup(f, artists, guests):
+    artists = f.short(artists, 1000)
+    if artists.startswith(("[{", "{", "['", '["')):
+        artists = ""  # 部分来源把结构化 performers 转成了字符串。
+    names = re.split(r"[、,，;；]|\s+/\s+", artists)
+    for guest in f.sequence(guests):
+        if type(guest) is not dict:
+            raise ShareError("嘉宾资料格式无效")
+        names.append(f.short(guest.get("名字", "")))
+    lineup = {}
+    for name in names:
+        name = name.strip()
+        if name:
+            key = re.sub(r"\s+", "", name).replace("（", "(").replace("）", ")").casefold()
+            lineup.setdefault(key, name)
+    if lineup:
+        people = "、".join(list(lineup.values())[:_GUEST_MAX])
+        f.add("演出阵容", (people + (" 等" if len(lineup) > _GUEST_MAX else ""),))
+
+
+def _ticket_notes(f, value, notices, inconsistent, state, hide_sale):
+    notes = []
+    if state in _SALE_STATES:
+        notes.append("售票状态  " + state)
+    sale = f.short(value("sale_start"))
+    if sale and not hide_sale and not sale.isdigit():
+        notes.append("开售时间  " + _ticket_date(sale))
+    duration = f.short(value("show_duration"))
+    if duration and "以现场为准" not in duration and not duration.isdigit():
+        notes.append("演出时长  " + duration)
+    policy = f.short(value("refund_policy"), 100)
+    if inconsistent(policy):
+        policy = ""
+    # serviceTerm 可能混合实名、电子票和退票标签，不能整体称为退票政策。
+    tags = " / " in policy or any(k in policy for k in ("实名", "电子票", "发票"))
+    if tags:
+        notes.append("  ·  ".join(dict.fromkeys(p.strip() for p in policy.split(" / ") if p.strip())))
+    for label, content in notices:
+        if not content or inconsistent(content) or inconsistent(label):
+            continue
+        if not any(key in label for key in ("限购", "入场", "儿童", "证件", "退票", "退款", "换票")):
+            continue
+        if ("退" in label or "换" in label) and policy:
+            if not tags or ("退" in policy and "为准" in content and not re.search(r"\d", content)):
+                continue
+        if content not in policy and not any(content in row for row in notes):
+            notes.append(label + "  " + content)
+        if len(notes) >= 5:
+            break
+    if policy and not tags:
+        notes.append("退换说明  " + policy)
+    f.add("购票须知", notes)
+
+
+def _ticket_sections(f, value):
+    """Project a public event snapshot into three lead fields and grouped detail rows."""
+    title = f.short(value("title"), 32768) or "未命名演出"
+    show = _ticket_date(f.short(value("show_time")))
+    notices = [(f.short(n.get("标题", ""), 24), f.short(n.get("内容", ""), 96))
+               for n in f.sequence(value("notice_items")) if type(n) is dict]
+    for label, content in notices:
+        if label == "演出时间" and _DATE.search(content):
+            precise = _ticket_date(content)
+            if not show or (re.fullmatch(r"\d{4}-\d\d-\d\d", show) and precise.startswith(show + " ")):
+                show = precise
+            break
+    years = set(_TITLE_YEAR.findall(title))
+    show_years = {m[1] for m in _DATE.finditer(show)}
+    conflict = len(years) == 1 and bool(show_years) and years.isdisjoint(show_years)
+    expected = show_years if show_years and not conflict else years
+
+    def inconsistent(line):
+        return bool(expected) and any(m[1] not in expected for m in _DATE.finditer(line))
+
+    raw_state = value("status")
+    state = f.short(raw_state.get("display_name", "") if type(raw_state) is dict else raw_state)
+    if conflict:
+        state = ""
+    hide_sale = conflict or state in ("已结束", "已下架", "已取消", "延期", "已售罄", "售罄", "暂停销售")
+    groups, prices, partial = _ticket_sessions(f, value("sessions"), show, inconsistent, hide_sale)
+    city = f.short(value("city"))
+    venue, address = f.short(value("venue")), f.short(value("address"))
+    if city and city.removesuffix("市") not in title + venue + address:
+        venue = " · ".join(filter(None, (city, venue)))
+    if not venue:
+        venue, address = address or city, ""
+    price = _ticket_price(f.short(value("price_range")))
+    # 秀动详情的 price_range 仅是首档。只在所列票档均有明确金额时计算范围。
+    if prices and (not price or value("platform") == "showstart"):
+        if not partial and all(re.fullmatch(r"¥\d+(?:\.\d+)?", p) for p in prices):
+            amounts = sorted(set(prices), key=lambda p: (Decimal(p[1:]), p))
+            price = amounts[0] if len(amounts) == 1 else f"{amounts[0]} – {amounts[-1]}"
+        else:
+            price = "见下方票档"
+    if conflict:
+        f.add("演出时间", ("待确认", "标题年份与演出日期不符"))
+    else:
+        if not show and any(_DATE.search(g) for g in groups):
+            show = "见下方场次"
+        f.add("演出时间", (show or "待确认",))
+    f.add("演出地点", (venue or "待确认", address if address != venue else ""))
+    f.add("参考票价", (price or "暂无数据",))
+    _ticket_lineup(f, value("artists"), value("guests_detail"))
+    f.add("场次与票档", groups)
+    _ticket_notes(f, value, notices, inconsistent, state, hide_sale)
+    return title
+
+
 def make_document(request, *, check=None):
     """Explicit whitelist mapping; never calls to_dict(), extra or network."""
     p, key = _request_identity(request)
@@ -221,50 +383,7 @@ def make_document(request, *, check=None):
             val = getattr(detail, attr) if detail is not None else None
             return val if val not in (None, "", [], ()) else getattr(item, attr)
 
-        title = f.text(value("title")) or "未命名演出"
-        f.add("演出信息", (f"{label}：{_brief(f.text(value(attr)), _BRIEF_FIELD)}"
-                           for attr, label in (
-            ("subtitle", "副标题"), ("artists", "艺人"), ("city", "城市"),
-            ("venue", "场馆"), ("address", "地址"), ("show_time", "时间"),
-            ("show_duration", "演出时长"), ("sale_start", "开售时间"),
-            ("price_range", "票价"), ("status", "状态"), ("merchant", "主办方"),
-            ("category", "分类")) if value(attr) not in (None, "")))
-        f.add("演出介绍", (_brief(f.text(value("description_text")), _BRIEF_DESCRIPTION),))
-        f.add("退票政策", (_brief(f.text(value("refund_policy")), _BRIEF_REFUND),))
-        notices = []
-        for notice in f.sequence(value("notice_items"))[:_NOTICE_MAX]:
-            if type(notice) is dict:
-                notices.append(_brief(
-                    f.text(notice.get("标题", "")) + "：" + f.text(notice.get("内容", "")),
-                    _BRIEF_NOTICE))
-            else:
-                notices.append(_brief(f.text(notice), _BRIEF_NOTICE))
-        f.add("购票须知", notices)
-        f.add("常见问题", tuple(_brief(f.text(row), _BRIEF_FAQ)
-                              for row in f.sequence(value("faqs"))[:_FAQ_MAX]))
-        f.add("标签", f.sequence(value("tags")))
-        guests = []
-        for guest in f.sequence(value("guests_detail"))[:_GUEST_MAX]:
-            if type(guest) is not dict:
-                raise ShareError("嘉宾资料格式无效")
-            name = f.text(guest.get("名字", ""))
-            tag = _brief(f.text(guest.get("标签", "")), _BRIEF_GUEST_TAG)
-            guests.append((name + ("｜" + tag if tag else "")) if (name or tag) else "")
-        f.add("嘉宾", guests)
-        price_hint = _brief(f.text(value("price_range")), _BRIEF_FIELD)
-        sessions = f.sequence(value("sessions"))[:_SESSION_MAX]
-        for s in sessions:
-            name, start = _get(s, "name", _get(s, "场次")), _get(s, "start_time", _get(s, "开始时间"))
-            rows = [f.text(name) + " " + f.text(start)]
-            tiered = False
-            for t in f.sequence(_get(s, "tickets", _get(s, "票档", ())))[:_TIER_MAX]:
-                tiered = True
-                rows.append(" | ".join(f.text(_get(t, attr, _get(t, label)))
-                                       for attr, label in (("name", "名称"), ("price", "价格"),
-                                                           ("status", "状态"), ("desc", "说明"))))
-            if not tiered and price_hint:
-                rows.append(f"票价：{price_hint}（未取得分档明细，以购票页为准）")
-            f.add("场次与票档", rows)
+        title = _ticket_sections(f, value)
         hints = detail if detail is not None and detail.image_dir else item
         directory, files = _local_hints(hints, "image_dir", ("local_cover", "local_poster"))
         link = _first_public_link(detail.url if detail is not None else "", item.url)
@@ -542,10 +661,7 @@ def _notify(callback, value):
 
 
 _FIT_DROP = {
-    # 演出：保留演出信息、场次与票档、公开链接
-    "damai": ("常见问题", "标签", "嘉宾", "演出介绍", "购票须知", "退票政策"),
-    "showstart": ("常见问题", "标签", "嘉宾", "演出介绍", "购票须知", "退票政策"),
-    "bilibili_show": ("常见问题", "标签", "嘉宾", "演出介绍", "购票须知", "退票政策"),
+    **{platform: ("购票须知",) for platform in _TICKETS},
     # 商品：保留价格与公开链接
     "taobao": ("店铺评分", "物流", "商品描述", "商品参数", "规格参数", "选购规格",
                "原价", "销量", "店铺", "优惠券"),
@@ -553,21 +669,22 @@ _FIT_DROP = {
     "bili": ("来源", "状态", "副标题"),
     "xianyu": ("地区", "卖家", "销量", "状态", "商品描述"),
 }
-_FIT_CORE = ("演出信息", "场次与票档", "价格", "公开链接")
+_FIT_CORE = ("演出时间", "演出地点", "参考票价", "场次与票档", "价格", "公开链接")
 _FIT_LEVELS = ((70, 6), (50, 4), (40, 3), (32, 2), (24, 1))
 
 
-def _fit_single_page(doc, render, check):
+def _fit_single_page(doc, render, check, *, has_cover=True):
     """分享图硬性单页：一件商品 / 一场演出只出一张，先丢次要区块再压行。
 
     票务保留演出信息、场次与票档、公开链接，商品保留价格与公开链接；
     其余按 `_FIT_DROP` 顺序省略。任何输入都只返回单页文档，绝不分页。
     """
     sections = list(doc.sections)
+    ticket = doc.platform in _TICKETS
 
     def page_count(rows):
         try:
-            return len(render.plan_share_card(doc.title, rows, check=check))
+            return len(render.plan_share_card(doc.title, rows, check=check, ticket=ticket, has_cover=has_cover))
         except render.ShareRenderError:
             # 超过 16 页等极端输入同样按「放不下」处理，继续压缩而不是报错。
             return 99
@@ -581,6 +698,13 @@ def _fit_single_page(doc, render, check):
         sections = trimmed
         if page_count(sections) <= 1:
             return replace(doc, sections=tuple(sections))
+    if ticket:
+        # 超长票档先以完整场次为单位精简，避免截断价格或把票种挂在其他场次下。
+        for count in range(_SESSION_MAX - 1, -1, -1):
+            compact = [(h, rows[:count] + ("更多票档详见演出页面",) if h == "场次与票档" else rows)
+                       for h, rows in sections]
+            if page_count(compact) == 1:
+                return replace(doc, sections=tuple(compact))
     for limit, cap in _FIT_LEVELS:
         compact = [(h, tuple(r[:limit] + ("…" if len(r) > limit else "")
                              for r in rows[:cap])) for h, rows in sections]
@@ -635,17 +759,21 @@ def export_share_cards(requests, output_dir, *, export_root=None, theme="light",
                 _notify(on_progress, {"completed": index, "total": len(documents),
                     "message": f"生成分享图 {index + 1}/{len(documents)}", "pages": len(receipt.paths)})
                 # 分享图一件一张是硬约束：演出与商品都先压成单页再出图。
-                doc = _fit_single_page(doc, render, batch.check)
-                pages = render.plan_share_card(doc.title, doc.sections, check=batch.check)
-                pixels = sum(render.WIDTH * (render.HEADER_H + render.FOOTER_H + render.SHARE_CODES_H
-                    + 2 * render.MARGIN + (480 if i == 0 else 0) + sum(b[2] + 16 for b in blocks))
-                    for i, blocks in enumerate(pages))
+                ticket = doc.platform in _TICKETS
+                cover = _cover(doc, export_root, batch) if ticket else None
+                doc = _fit_single_page(doc, render, batch.check, has_cover=cover is not None)
+                pages = render.plan_share_card(doc.title, doc.sections, check=batch.check,
+                                               ticket=ticket, has_cover=cover is not None)
+                pixels = sum(render.WIDTH * render.share_page_height(blocks, i, ticket=ticket)
+                             for i, blocks in enumerate(pages))
                 batch.canvas_pixels += pixels
                 if batch.canvas_pixels > 128_000_000:
                     raise ShareError("本批分享画布超过像素限制，请减少数量")
-                cover = _cover(doc, export_root, batch)
+                if not ticket:
+                    cover = _cover(doc, export_root, batch)
                 if cover is None:
-                    receipt.warnings.append(f"第 {index + 1} 件无可用本地主图，使用占位")
+                    fallback = "使用文字版" if ticket else "使用占位"
+                    receipt.warnings.append(f"第 {index + 1} 件无可用本地主图，{fallback}")
                 stem = f"分享_{render.safe_filename_part(doc.title, 44)}_{stamp}_{index + 1:02d}"
                 paths = None
                 for version in range(1, 101):
@@ -659,7 +787,8 @@ def export_share_cards(requests, output_dir, *, export_root=None, theme="light",
                     raise ShareError("同名分享图过多，请选择其他目录")
                 publishing = True
                 try:
-                    render.render_share_card(doc.title, doc.source + " · 已取得的资料", doc.sections, paths,
+                    subtitle = doc.source + ("  ·  演出分享" if ticket else " · 已取得的资料")
+                    render.render_share_card(doc.title, subtitle, doc.sections, paths, ticket=ticket,
                         source=doc.source, theme=theme, cover=cover, write_budget=batch.budget,
                         on_page=receipt.paths.append)
                     publishing = False

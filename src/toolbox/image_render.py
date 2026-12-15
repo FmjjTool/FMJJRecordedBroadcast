@@ -473,7 +473,7 @@ def load_share_codes():
         raise ShareRenderError("分享二维码资源缺失或校验失败，请修复安装后重试") from None
 
 
-def draw_share_codes(image, y, theme="light", *, codes=None):
+def draw_share_codes(image, y, theme="light", *, codes=None, mobile=False):
     """A separately measured bottom block, below generation metadata."""
     if codes is None:
         codes = load_share_codes()
@@ -487,14 +487,137 @@ def draw_share_codes(image, y, theme="light", *, codes=None):
         center = WIDTH // 4 + index * WIDTH // 2
         with Image.frombytes("RGB", (SHARE_CODE_SIDE, SHARE_CODE_SIDE), raw) as tile:
             image.paste(tile, (center - SHARE_CODE_SIDE // 2, y + 28))
-        face = font(18, bold=True)
+        face = font(24 if mobile else 18, bold=True)
         text_w = rich_text_width(label, face)
-        draw_rich_text(draw, center - text_w / 2, y + 366 + _ascent(face),
+        draw_rich_text(draw, center - text_w / 2, y + (360 if mobile else 366) + _ascent(face),
                        label, face, palette["text"])
     return y + SHARE_CODES_H
 
 
-def plan_share_card(title, sections, *, check=None):
+_POSTER_W = 354
+_TICKET_INNER = WIDTH - 2 * (MARGIN + CARD_PADDING)
+
+
+def _ticket_lines(part, heading, face, emoji, width, check):
+    """Break between people, complete dates and ticket options before splitting a long word."""
+    if heading == "演出时间" and " 至 " in part and rich_text_width(part, face, emoji) > width:
+        start, end = part.split(" 至 ", 1)
+        part = start + "\n至 " + end
+    sep = "、" if heading == "演出阵容" else "    ·    "
+    current = ""
+    for token in part.split(sep):
+        if current and rich_text_width(current + sep + token, face, emoji) > width:
+            yield from wrap_rich_text(current, face, emoji, width, check=check)
+            current = ""
+        current = current + sep + token if current else token
+    yield from wrap_rich_text(current, face, emoji, width, check=check)
+
+
+def _ticket_blocks(sections, has_cover, check):
+    """Measure one poster + three lead facts, then one block per section.
+
+    Store the final line positions so drawing never uses a second wrapping rule.
+    The no-art version uses the full card width, without reserving a poster box.
+    """
+    if len(sections) < 3 or any(not rows for _, rows in sections[:3]):
+        raise ShareRenderError("演出分享缺少摘要字段")
+    blocks = []
+    for index, (heading, rows) in enumerate(sections):
+        lead = index < 3
+        link = heading == "公开链接"
+        inline = (lead and not has_cover) or link
+        indent = 158 if inline else _POSTER_W + 36 if lead else 0
+        width = _TICKET_INNER - indent
+        lines = []
+        y = 0
+
+        def line(x, content, size, bold=False, tone="text"):
+            nonlocal y
+            lines.append((x, y, content, size, bold, tone))
+            y += round(size * 1.46)
+
+        if inline:
+            label = "演出链接" if link else heading
+            lines.append((0, 6 if lead else 0, label, 26, False, "muted"))
+        elif lead:
+            line(indent, heading, 25, tone="muted")
+        else:
+            line(20, heading, 32, bold=True)
+            y += 8
+        for n, row in enumerate(rows):
+            if check:
+                check()
+            primary = lead and n == 0
+            size = 24 if link else 26 if lead else 32
+            tone = "muted" if (lead and n) or link else "text"
+            if primary:
+                size = 44 if index == 2 else 36
+                if row == "待确认" and len(rows) > 1:
+                    tone = "warning"
+                elif index == 2 and row.startswith(("¥", "￥")):
+                    tone = "accent"
+            if n and not lead:
+                y += 12
+            parts = row.splitlines()
+            for i, part in enumerate(parts):
+                bold = primary or (heading == "场次与票档" and i == 0 and len(parts) > 1)
+                face, emoji = font(size, bold), font(size, emoji=True)
+                for piece in _ticket_lines(part, heading, face, emoji, width, check):
+                    line(indent, piece, size, bold, tone)
+        blocks.append((heading, lines, y))
+    lead_height = sum(b[2] for b in blocks[:3]) + 2 * SECTION_GAP
+    if has_cover:
+        lead_height = max(472, lead_height)
+    hero = ("", blocks[:3], lead_height + 2 * CARD_PADDING)
+    details = [(heading, lines, size + 2 * CARD_PADDING) for heading, lines, size in blocks[3:]]
+    return [hero, *details]
+
+
+def _draw_ticket_blocks(image, draw, blocks, raster, theme, check):
+    palette = tokens(theme)
+    left, right = MARGIN + CARD_PADDING, WIDTH - MARGIN - CARD_PADDING
+    y = HEADER_H
+
+    def paint(rows, top):
+        for dx, dy, text, size, bold, tone in rows:
+            check()
+            face = font(size, bold)
+            color = palette["text" if theme == "dark" and tone == "accent" else tone]
+            draw_rich_text(draw, left + dx, top + dy + _ascent(face), text, face, color, font(size, emoji=True))
+
+    _, facts, height = blocks[0]
+    draw_card(draw, (MARGIN, y, WIDTH - MARGIN, y + height), theme)
+    inner = height - 2 * CARD_PADDING
+    if raster is not None:
+        scale = min(_POSTER_W / raster.width, min(inner, 520) / raster.height)
+        w, h = max(1, round(raster.width * scale)), max(1, round(raster.height * scale))
+        with raster.resize((w, h), Image.Resampling.LANCZOS) as fitted:
+            image.paste(fitted, (left + (_POSTER_W - w) // 2, y + (height - h) // 2), fitted)
+    gap = (inner - sum(f[2] for f in facts)) // 2
+    top = y + CARD_PADDING
+    for i, (_, rows, size) in enumerate(facts):
+        if i:
+            x = left + (_POSTER_W + 36 if raster is not None else 0)
+            draw.line((x, top - gap // 2, right, top - gap // 2), fill=palette["border"], width=2)
+        paint(rows, top)
+        top += size + gap
+    y += height + 16
+    for heading, rows, height in blocks[1:]:
+        draw_card(draw, (MARGIN, y, WIDTH - MARGIN, y + height), theme)
+        top = y + CARD_PADDING
+        if heading != "公开链接":
+            draw.rounded_rectangle((left, top + 8, left + 6, top + 39), 3, fill=palette["accent"])
+        paint(rows, top)
+        y += height + 16
+
+
+def share_page_height(blocks, index, *, ticket=False):
+    media_h = 0 if ticket or index else 480
+    return (HEADER_H + media_h + sum(b[2] + 16 for b in blocks)
+            + FOOTER_H + SHARE_CODES_H + (0 if ticket else 2 * MARGIN))
+
+
+def plan_share_card(title, sections, *, check=None, ticket=False, has_cover=True):
     """Bounded text-only layout, shared by ticket and shopping exports.
 
     Return complete, measured card fragments; ordinary rows never split across
@@ -513,7 +636,7 @@ def plan_share_card(title, sections, *, check=None):
     title = text(title)
     if type(sections) not in (tuple, list) or len(sections) > 1000:
         raise ShareRenderError("分享资料区块过多或格式无效")
-    normalized = [("完整标题", (title or "未命名",))]
+    normalized = [] if ticket else [("完整标题", (title or "未命名",))]
     size = len(title.encode("utf-8"))
     row_count = 1
     for section in sections:
@@ -531,6 +654,11 @@ def plan_share_card(title, sections, *, check=None):
         if size > 512 * 1024:
             raise ShareRenderError("分享资料超过文字限制，请减少内容")
         normalized.append((heading, rows))
+    if ticket:
+        blocks = _ticket_blocks(normalized, has_cover, check)
+        if share_page_height(blocks, 0, ticket=True) > 6000:
+            raise ShareRenderError("演出分享超过单页限制")
+        return [blocks]
     face, emoji = font(22), font(22, emoji=True)
     width = WIDTH - 2 * MARGIN - 48
     pages, page, used = [], [], 0
@@ -561,7 +689,7 @@ def plan_share_card(title, sections, *, check=None):
 
 
 def render_share_card(title, subtitle, sections, output_paths, *, source,
-                      theme="light", cover=None, write_budget=None, on_page=None):
+                      theme="light", cover=None, write_budget=None, on_page=None, ticket=False):
     """Render a public DTO with the shared header/cards/footer/fixed codes.
 
     ``cover`` is worker-produced, bounded raw RGBA, never compressed input.
@@ -576,7 +704,7 @@ def render_share_card(title, subtitle, sections, output_paths, *, source,
     if any(type(value) is not str or len(value) > 32768 for value in (title, subtitle, source)):
         raise ShareRenderError("分享资料格式无效")
     title, subtitle, source = (clean_share_text(value) for value in (title, subtitle, source))
-    pages = plan_share_card(title, sections, check=budget.check)
+    pages = plan_share_card(title, sections, check=budget.check, ticket=ticket, has_cover=cover is not None)
     if type(output_paths) not in (tuple, list) or len(output_paths) != len(pages):
         raise ShareRenderError("分享图页数与输出目标不一致")
     budget.check()
@@ -601,41 +729,43 @@ def render_share_card(title, subtitle, sections, output_paths, *, source,
         for index, blocks in enumerate(pages):
             budget.check()
             media_h = 480 if index == 0 else 0
-            content_h = sum(block[2] + 16 for block in blocks)
-            height = HEADER_H + media_h + content_h + FOOTER_H + SHARE_CODES_H + 2 * MARGIN
+            height = share_page_height(blocks, index, ticket=ticket)
             total_pixels += WIDTH * height
             if height > 6000 or total_pixels > 128_000_000:
                 raise ShareRenderError("分享图超过画布总量限制")
             with Image.new("RGB", (WIDTH, height), palette["bg"]) as image:
                 draw = ImageDraw.Draw(image)
-                draw_header(draw, title, subtitle, theme)
-                y = HEADER_H
-                if media_h:
-                    draw_card(draw, (MARGIN, y, WIDTH - MARGIN, y + media_h - 16), theme)
-                    if raster is not None:
-                        scale = min((WIDTH - 2 * MARGIN - 48) / raster.width,
-                                    (media_h - 48) / raster.height)
-                        size = (max(1, int(raster.width * scale)), max(1, int(raster.height * scale)))
-                        with raster.resize(size, Image.Resampling.LANCZOS) as fitted:
-                            image.paste(fitted, ((WIDTH - size[0]) // 2, y + 16), fitted)
-                    else:
-                        draw.text((MARGIN + 24, y + 200), "暂无可用本地主图", font=face,
-                                  fill=palette["muted"])
-                    y += media_h
-                for heading, lines, block_h in blocks:
-                    budget.check()
-                    draw_card(draw, (MARGIN, y, WIDTH - MARGIN, y + block_h), theme)
-                    label = ellipsize_rich(heading, label_face, emoji, WIDTH - 2 * MARGIN - 48)
-                    draw_rich_text(draw, MARGIN + 24, y + 18 + _ascent(label_face),
-                                   label, label_face, palette["text"], emoji)
-                    for row, line in enumerate(lines):
+                draw_header(draw, title, subtitle, theme, mobile=ticket)
+                if ticket:
+                    _draw_ticket_blocks(image, draw, blocks, raster, theme, budget.check)
+                else:
+                    y = HEADER_H
+                    if media_h:
+                        draw_card(draw, (MARGIN, y, WIDTH - MARGIN, y + media_h - 16), theme)
+                        if raster is not None:
+                            scale = min((WIDTH - 2 * MARGIN - 48) / raster.width,
+                                        (media_h - 48) / raster.height)
+                            size = (max(1, int(raster.width * scale)), max(1, int(raster.height * scale)))
+                            with raster.resize(size, Image.Resampling.LANCZOS) as fitted:
+                                image.paste(fitted, ((WIDTH - size[0]) // 2, y + 16), fitted)
+                        else:
+                            draw.text((MARGIN + 24, y + 200), "暂无可用本地主图", font=face,
+                                      fill=palette["muted"])
+                        y += media_h
+                    for heading, lines, block_h in blocks:
                         budget.check()
-                        draw_rich_text(draw, MARGIN + 24, y + 56 + row * 34 + _ascent(face),
-                                       line, face, palette["text"], emoji)
-                    y += block_h + 16
+                        draw_card(draw, (MARGIN, y, WIDTH - MARGIN, y + block_h), theme)
+                        label = ellipsize_rich(heading, label_face, emoji, WIDTH - 2 * MARGIN - 48)
+                        draw_rich_text(draw, MARGIN + 24, y + 18 + _ascent(label_face),
+                                       label, label_face, palette["text"], emoji)
+                        for row, line in enumerate(lines):
+                            budget.check()
+                            draw_rich_text(draw, MARGIN + 24, y + 56 + row * 34 + _ascent(face),
+                                           line, face, palette["text"], emoji)
+                        y += block_h + 16
                 draw_footer(draw, height - SHARE_CODES_H - FOOTER_H, source, theme,
-                            page=index + 1, total=len(pages))
-                draw_share_codes(image, height - SHARE_CODES_H, theme, codes=codes)
+                            page=None if ticket else index + 1, total=len(pages), mobile=ticket)
+                draw_share_codes(image, height - SHARE_CODES_H, theme, codes=codes, mobile=ticket)
                 path = save_share_png(image, output_paths[index], write_budget=budget)
                 paths.append(path)
                 if on_page is not None:
@@ -659,9 +789,27 @@ def footer_text(source: str, page: int | None = None,
 
 
 def draw_header(draw: ImageDraw.ImageDraw, title: str, subtitle: str = "",
-                theme: str = "light", brand: str = APP_NAME) -> int:
+                theme: str = "light", brand: str = APP_NAME, *, mobile: bool = False) -> int:
     """固定高度页头；返回内容起始 y（HEADER_H）。"""
     palette = tokens(theme)
+    if mobile:
+        # Put source and brand on one line to make room for a two-line name.
+        width = WIDTH - 2 * MARGIN
+        face, emoji = font(22), font(22, emoji=True)
+        draw_rich_text(draw, MARGIN, 44, brand, face, palette["muted"], emoji)
+        sub = ellipsize_rich(subtitle, face, emoji, width // 2)
+        draw_rich_text(draw, WIDTH - MARGIN - rich_text_width(sub, face, emoji), 44,
+                       sub, face, palette["muted"], emoji)
+        name = " ".join(title[:160].split()) or "未命名"
+        size = 46 if rich_text_width(name, font(46, True), font(46, emoji=True)) <= width else 36
+        face, emoji = font(size, True), font(size, emoji=True)
+        lines = wrap_rich_text(name, face, emoji, width)
+        if len(lines) > 2:
+            lines[1] = ellipsize_rich("".join(lines[1:]), face, emoji, width)
+        for i, row in enumerate(lines[:2]):
+            draw_rich_text(draw, MARGIN, (118 if size == 46 else 95 + i * 50),
+                           row, face, palette["text"], emoji)
+        return HEADER_H
     brand_font = font(13)
     draw.text((MARGIN, 24), brand, font=brand_font, fill=palette["muted"])
     title_font = font(32, bold=True)
@@ -685,13 +833,13 @@ def draw_header(draw: ImageDraw.ImageDraw, title: str, subtitle: str = "",
 def draw_footer(draw: ImageDraw.ImageDraw, y: int, source: str,
                 theme: str = "light", page: int | None = None,
                 total: int | None = None,
-                when: datetime | None = None) -> int:
+                when: datetime | None = None, *, mobile: bool = False) -> int:
     palette = tokens(theme)
     draw.line([(MARGIN, y), (WIDTH - MARGIN, y)], fill=palette["border"], width=1)
     text = footer_text(source, page=page, total=total, when=when)
-    footer_font = font(13)
+    footer_font = font(20 if mobile else 13)
     width = _font_length(footer_font, text)
-    draw.text(((WIDTH - width) / 2, y + 20), text, font=footer_font, fill=palette["muted"])
+    draw.text(((WIDTH - width) / 2, y + (14 if mobile else 20)), text, font=footer_font, fill=palette["muted"])
     return y + FOOTER_H
 
 
