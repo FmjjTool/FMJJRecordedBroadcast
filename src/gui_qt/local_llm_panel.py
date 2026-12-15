@@ -11,7 +11,7 @@ import threading
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
-    QComboBox, QCompleter, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
+    QComboBox, QCompleter, QDoubleSpinBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel,
     QMenu, QMessageBox, QProgressBar, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
@@ -63,12 +63,16 @@ class LocalLlmOptionsWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.controls = {}
-        form = QFormLayout(self)
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setHorizontalSpacing(8)
-        form.setVerticalSpacing(8)
-        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        # 两个选择框单独一行，其余参数每行三项。控件始终复用，不随窗口重建。
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        self.selector_row = QHBoxLayout()
+        self.selector_row.setSpacing(8)
+        layout.addLayout(self.selector_row)
+        numbers = QGridLayout()
+        numbers.setSpacing(6)
+        layout.addLayout(numbers)
         for spec in FIELD_SPECS:
             kind, key = spec["type"], spec["key"]
             if kind in ("select", "model"):
@@ -91,7 +95,19 @@ class LocalLlmOptionsWidget(QWidget):
                 control.valueChanged.connect(self._changed)
             control.setObjectName("localLlmOption_" + key)
             self.controls[key] = control
-            form.addRow(spec["label"], control)
+            label = QLabel(spec["label"])
+            label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            label.setBuddy(control)
+            if kind in ("select", "model"):
+                self.selector_row.addWidget(label)
+                self.selector_row.addWidget(control, 2 if kind == "model" else 1)
+            else:
+                row, column = divmod(numbers.count() // 2, 3)
+                numbers.addWidget(label, row, column * 2)
+                numbers.addWidget(control, row, column * 2 + 1)
+                numbers.setColumnStretch(column * 2 + 1, 1)
+        self.controls["threads"].setToolTip("设为自动时由引擎选择线程数")
+        self.controls["gpu_layers"].setToolTip("仅在 GPU 模块生效")
         self.controls["backend"].currentIndexChanged.connect(self._sync_backend)
         self.set_values(defaults())
 

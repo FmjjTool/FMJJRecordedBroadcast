@@ -18,9 +18,9 @@ from pathlib import Path
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
-    QLabel, QLayout, QLineEdit, QInputDialog, QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QTabWidget,
+    QApplication, QBoxLayout, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+    QLabel, QLineEdit, QInputDialog, QMessageBox, QPlainTextEdit,
+    QProgressBar, QPushButton, QSizePolicy, QTabWidget,
     QVBoxLayout, QWidget,
 )
 
@@ -30,54 +30,12 @@ from gui_qt.navigation import line_icon
 from gui_qt.local_llm_panel import LocalLlmOptionsWidget
 from gui_qt.summary_conversation_panel import SummaryConversationPanel
 from gui_qt.pages.base import BasePage
-from gui_qt.toolbox_common import ToolSectionCard
+from gui_qt.toolbox_common import ElidedLabel, ToolSectionCard
 from toolbox.config_manager import get_export_subdir
 from toolbox.livestream_summary import config as ls_config
 from toolbox.livestream_summary import conversations, pipeline, sources as transcript_sources
 from toolbox.livestream_summary.client import CancelledError, is_local_base_url
 from toolbox.livestream_summary.session import PreflightGate, client_session, fetch_models, summarize
-
-
-class _ModelSettingsForm(QWidget):
-    """Keep endpoint/model fields readable without rebuilding their editors."""
-
-    def __init__(self, fields, parent=None):
-        super().__init__(parent)
-        self._fields = [(QLabel(label), editor) for label, editor in fields]
-        self._wide = None
-        self._grid = QGridLayout(self)
-        self._grid.setContentsMargins(0, 0, 0, 0)
-        self._grid.setHorizontalSpacing(8)
-        self._grid.setVerticalSpacing(8)
-        self._grid.setSizeConstraint(QLayout.SetMinimumSize)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
-        for label, editor in self._fields:
-            label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            label.setBuddy(editor.focusProxy() or editor)
-        self._reflow(0)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._reflow(event.size().width())
-
-    def _reflow(self, width):
-        wide = width >= 760
-        if wide == self._wide:
-            return
-        self._wide = wide
-        for label, editor in self._fields:
-            self._grid.removeWidget(label)
-            self._grid.removeWidget(editor)
-        for column in range(4):
-            self._grid.setColumnStretch(column, 0)
-        for index, (label, editor) in enumerate(self._fields):
-            row, column = (index // 2, (index % 2) * 2) if wide else (index, 0)
-            self._grid.addWidget(label, row, column)
-            self._grid.addWidget(editor, row, column + 1)
-        self._grid.setColumnStretch(1, 1)
-        if wide:
-            self._grid.setColumnStretch(3, 2)
-        self.updateGeometry()
 
 
 class LivestreamSummaryPage(BasePage):
@@ -119,6 +77,8 @@ class LivestreamSummaryPage(BasePage):
         root.setSpacing(12)
 
         self.tabs = QTabWidget()
+        # 允许窗口缩小到紧凑布局，不由宽松排版的最小高度反向撑大主窗口。
+        self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         self.tabs.setObjectName("livestreamSummarySections")
         self.tabs.setStyleSheet(
             "QTabWidget#livestreamSummarySections::pane { border: 0; }"
@@ -127,19 +87,16 @@ class LivestreamSummaryPage(BasePage):
             "QTabWidget#livestreamSummarySections > QTabBar::tab:selected {"
             "color: palette(link); border-bottom-color: palette(highlight); }")
         generation = QWidget()
-        generation_layout = QVBoxLayout(generation)
+        self._compact = False
+        self._sections: list[ToolSectionCard] = []
+        generation_layout = self._generation_layout = QVBoxLayout(generation)
         generation_layout.setContentsMargins(0, 12, 0, 0)
         generation_layout.setSpacing(12)
-        # Scroll a short window instead of squeezing the form below its text height.
-        generation_layout.setSizeConstraint(QLayout.SetMinimumSize)
-        generation_layout.addWidget(self._build_toolbar())
-        generation_layout.addLayout(self._build_body(), 1)
-        self.generation_scroll = QScrollArea()
-        self.generation_scroll.setWidgetResizable(True)
-        self.generation_scroll.setFrameShape(QFrame.NoFrame)
-        self.generation_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.generation_scroll.setWidget(generation)
-        self.tabs.addTab(self.generation_scroll, "生成总结")
+        self._toolbar = self._build_toolbar()
+        generation_layout.addWidget(self._toolbar)
+        generation_layout.addWidget(self._build_model_card())
+        generation_layout.addLayout(self._build_workspace(), 1)
+        self.tabs.addTab(generation, "生成总结")
         self.history_panel = SummaryConversationPanel(
             self, self._history_settings,
             ready_provider=lambda: self.mode_combo.currentData() != "rule")
@@ -229,17 +186,42 @@ class LivestreamSummaryPage(BasePage):
 
     # ==================== 界面搭建 ====================
 
+    def _section(self, title: str, icon: str) -> ToolSectionCard:
+        card = ToolSectionCard(title, icon=icon)
+        self._register_icon(card, icon, "title")
+        self._sections.append(card)
+        card.heading_layout.setSpacing(8)
+        card.heading_layout.setStretch(card.heading_layout.count() - 1, 0)
+        card.layout().setContentsMargins(12, 10, 12, 12)
+        card.layout().setSpacing(6)
+        card.content_layout.setSpacing(6)
+        return card
+
+    @staticmethod
+    def _text_view() -> QPlainTextEdit:
+        # 由布局分配正文高度，忽略多行编辑器默认的整块首选尺寸。
+        view = QPlainTextEdit()
+        view.setReadOnly(True)
+        view.setMinimumHeight(40)
+        view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        return view
+
     def _build_toolbar(self) -> QFrame:
         bar = QFrame()
         bar.setProperty("variant", "toolbar")
-        layout = QVBoxLayout(bar)
+        layout = QGridLayout(bar)
         layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(8)
+        layout.setHorizontalSpacing(12)
+        layout.setVerticalSpacing(6)
+        layout.setColumnStretch(0, 1)
+        layout.setColumnStretch(2, 1)
 
         file_row = QHBoxLayout()
         file_row.setSpacing(6)
         self.file_combo = QComboBox()
-        self.file_combo.setMinimumContentsLength(12)
+        self.file_combo.setMinimumContentsLength(8)
+        self.file_combo.setMinimumWidth(154)
+        self.file_combo.setFocusPolicy(Qt.StrongFocus)
         self.file_combo.setSizeAdjustPolicy(
             QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.file_combo.currentIndexChanged.connect(self._on_file_selected)
@@ -250,17 +232,14 @@ class LivestreamSummaryPage(BasePage):
         scan_btn.clicked.connect(self._refresh_files)
         self._register_icon(scan_btn, "refresh")
         file_row.addWidget(scan_btn)
-        self.date_label = QLabel("直播日期：未选择文件")
+        layout.addLayout(file_row, 0, 0)
+        self.date_label = ElidedLabel("直播日期：未选择文件")
         self.date_label.setProperty("role", "caption")
-        self.date_label.setMinimumWidth(190)
-        file_row.addWidget(self.date_label)
-        layout.addLayout(file_row)
-        self.sources_view = QPlainTextEdit()
-        self.sources_view.setReadOnly(True)
-        self.sources_view.setFixedHeight(80)
+        layout.addWidget(self.date_label, 1, 0)
+        self.sources_view = self._text_view()
         self.sources_view.setPlaceholderText("选择日期后显示按顺序参与总结的转录来源")
         self.sources_view.setVisible(False)
-        layout.addWidget(self.sources_view)
+        layout.addWidget(self.sources_view, 0, 1, 2, 1)
 
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
@@ -269,7 +248,6 @@ class LivestreamSummaryPage(BasePage):
         self.start_btn.setToolTip("按当前模型设置读取完整转录，提取信息并生成终稿")
         self.start_btn.clicked.connect(self._start)
         self._register_icon(self.start_btn, "play", "primary")
-        action_row.addWidget(self.start_btn)
 
         self.stop_btn = QPushButton("停止")
         self.stop_btn.setProperty("variant", "secondary")
@@ -277,92 +255,102 @@ class LivestreamSummaryPage(BasePage):
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self._stop)
         self._register_icon(self.stop_btn, "stop")
+        action_row.addStretch(1)
         action_row.addWidget(self.stop_btn)
+        action_row.addWidget(self.start_btn)
+        layout.addLayout(action_row, 1, 2)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.setTextVisible(True)
         self.progress.setFixedHeight(16)
-        action_row.addWidget(self.progress, 1)
-
-        self.status_label = QLabel("空闲")
+        progress_row = QVBoxLayout()
+        progress_row.setSpacing(2)
+        self.status_label = ElidedLabel("空闲")
         self.status_label.setProperty("role", "caption")
-        self.status_label.setMinimumWidth(240)
-        action_row.addWidget(self.status_label)
-        layout.addLayout(action_row)
+        progress_row.addWidget(self.status_label)
+        progress_row.addWidget(self.progress)
+        layout.addLayout(progress_row, 0, 2)
         return bar
 
-    def _build_body(self) -> QVBoxLayout:
-        body = QVBoxLayout()
-        body.setSpacing(12)
-        body.setContentsMargins(0, 0, 0, 0)
-
-        settings_row = QVBoxLayout()
-        settings_row.setSpacing(12)
-        settings_row.addWidget(self._build_model_card())
-        self.local_card = self._build_local_card()
-        settings_row.addWidget(self.local_card)
-        body.addLayout(settings_row)
-
+    def _build_workspace(self) -> QHBoxLayout:
         workspace = QHBoxLayout()
         workspace.setSpacing(12)
-        workspace.addWidget(self._build_result_card(), 2)
-        diagnostics = QVBoxLayout()
-        diagnostics.setSpacing(12)
-        diagnostics.addWidget(self._build_preflight_card(), 2)
-        diagnostics.addWidget(self._build_log_card(), 1)
-        workspace.addLayout(diagnostics, 1)
-        body.addLayout(workspace, 1)
-        return body
+        workspace.addWidget(self._build_result_card(), 3)
+        self.diagnostics = QVBoxLayout()
+        self.diagnostics.setSpacing(12)
+        self.diagnostics.addWidget(self._build_preflight_card(), 1)
+        self.diagnostics.addWidget(self._build_log_card(), 1)
+        workspace.addLayout(self.diagnostics, 2)
+        return workspace
 
-    def _build_local_card(self) -> ToolSectionCard:
-        card = ToolSectionCard(
-            "本地模型配置", "CPU / GPU 模块与模型请在全局设置的「运行环境与组件」中准备。", icon="chip")
-        self._register_icon(card, "chip", "title")
-        self.local_status = QLabel("未检测本地总结组件")
-        self.local_status.setWordWrap(True)
-        card.content_layout.addWidget(self.local_status)
-        status_row = QHBoxLayout()
-        status_row.setSpacing(8)
-        status_row.addStretch(1)
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        height = event.size().height()
+        # 常规窗口给来源区约四行，缩矮时优先保留结果和日志的阅读空间。
+        self.sources_view.setMinimumHeight(max(40, min(100, height - 600)))
+        compact = height < 550
+        if compact != self._compact:
+            self._compact = compact
+            self._generation_layout.setContentsMargins(0, 6 if compact else 12, 0, 0)
+            self._generation_layout.setSpacing(4 if compact else 12)
+            pad = 6 if compact else 10
+            self._toolbar.layout().setContentsMargins(12, pad, 12, pad)
+            for card in self._sections:
+                card.layout().setContentsMargins(12, pad, 12, 6 if compact else 12)
+        self._arrange_diagnostics()
+
+    def _arrange_diagnostics(self):
+        # 有合成样例时还要给样例留一行标题和独立正文。
+        sample = not self.preflight_sample.isHidden()
+        stacked = self.height() >= (680 if sample else 610)
+        self.diagnostics.setDirection(QBoxLayout.TopToBottom if stacked else QBoxLayout.LeftToRight)
+        self.diagnostics.setStretch(0, 2 if sample and stacked else 1)
+        # 窄列标题右侧放不下测试状态时，换到下一行，保留完整提示。
+        narrow = not stacked and self.width() < 1000
+        card = self._preflight_card
+        if narrow != (card.layout().indexOf(self.preflight_status) >= 0):
+            if narrow:
+                card.layout().insertWidget(1, self.preflight_status)
+            else:
+                card.heading_layout.addWidget(self.preflight_status, 1)
+            card.layout().setSpacing(4 if narrow else 6)
+            card.content_layout.setSpacing(4 if narrow else 6)
+
+    def _build_local_card(self) -> LocalLlmOptionsWidget:
+        self.local_options = LocalLlmOptionsWidget()
+        self.local_status = ElidedLabel("未检测本地总结组件")
+        self.local_status.setProperty("role", "caption")
         self.local_detect_btn = QPushButton("刷新模型")
         self.local_detect_btn.setProperty("variant", "secondary")
+        self.local_detect_btn.setToolTip("CPU / GPU 模块与模型请在全局设置的「运行环境与组件」中准备。")
         self.local_detect_btn.clicked.connect(self._refresh_native_status)
         self._register_icon(self.local_detect_btn, "refresh")
-        status_row.addWidget(self.local_detect_btn)
-        card.content_layout.addLayout(status_row)
-        self.local_options = LocalLlmOptionsWidget()
-        card.content_layout.addWidget(self.local_options)
-        note = QLabel("线程数设为自动时由引擎选择；GPU 卸载层数只在 GPU 模块生效。模型准备完成后，在此选择并保存。")
-        note.setWordWrap(True)
-        note.setProperty("role", "caption")
-        card.content_layout.addWidget(note)
-        return card
+        self.local_options.selector_row.addWidget(self.local_status, 2)
+        self.local_options.selector_row.addWidget(self.local_detect_btn)
+        return self.local_options
 
     def _build_model_card(self) -> ToolSectionCard:
-        card = ToolSectionCard(
-            "总结方式", "选择模型接口、本地模型或本地规则保底；推理组件完全可选。", icon="compass")
-        self._register_icon(card, "compass", "title")
+        card = self._section("总结方式", "compass")
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("大模型总结（兼容接口）", "ai")
         self.mode_combo.addItem("本地规则保底（不联网、不用 Key）", "rule")
         self.mode_combo.addItem("本地模型（CPU / GPU）", "local")
         self.mode_combo.setMinimumContentsLength(8)
         self.mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.mode_combo.setMinimumWidth(280)
+        self.mode_combo.setMinimumWidth(160)
+        self.mode_combo.currentTextChanged.connect(self.mode_combo.setToolTip)
+        self.mode_combo.setToolTip(self.mode_combo.currentText())
         self.mode_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.mode_combo.setFocusPolicy(Qt.StrongFocus)
         self.mode_combo.currentIndexChanged.connect(self._sync_mode)
         self._refresh_mode_icons()
         self.model_box = QWidget()
-        box = QVBoxLayout(self.model_box)
-        box.setContentsMargins(0, 0, 0, 0)
-        box.setSpacing(8)
-        self.model_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
 
         self.base_url_edit = QLineEdit()
         self.base_url_edit.setPlaceholderText(ls_config.DEFAULT_BASE_URL)
+        self.base_url_edit.setToolTip("可连接 OpenAI 兼容接口或本地 Ollama / LM Studio，本机地址可以不填 Key。")
         self.base_url_edit.textEdited.connect(self._clear_model_choices)
 
         self.api_format_combo = QComboBox()
@@ -417,30 +405,28 @@ class LivestreamSummaryPage(BasePage):
         self.fetch_models_btn.clicked.connect(self._fetch_model_list)
         model_row.addWidget(self.fetch_models_btn)
         model_field.setFocusProxy(self.model_combo)
-        self.model_form = _ModelSettingsForm([
-            ("接口格式", self.api_format_combo),
-            ("接口地址", self.base_url_edit),
-            ("API Key", key_field),
-            ("模型名称", model_field),
-        ])
-        box.addWidget(self.model_form)
-        self.model_list_status = QLabel("点击“获取模型”查看可用模型，也可手动输入。")
-        self.model_list_status.setProperty("role", "caption")
-        self.model_list_status.setWordWrap(True)
-        box.addWidget(self.model_list_status)
-
-        local_hint = QLabel("也可连接 OpenAI 兼容接口或本地 Ollama / LM Studio；本机地址可以不填 Key。")
-        local_hint.setProperty("role", "caption")
-        local_hint.setWordWrap(True)
-        self.key_status = QLabel("")
-        self.key_status.setProperty("role", "caption")
-        self.key_status.setWordWrap(True)
-        notes = QHBoxLayout()
-        notes.setSpacing(12)
-        notes.addWidget(local_hint, 1)
-        notes.addWidget(self.key_status, 1)
-        box.addLayout(notes)
+        form = QGridLayout(self.model_box)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(6)
+        form.setColumnStretch(1, 2)
+        form.setColumnStretch(3, 3)
+        for index, (text, editor) in enumerate((
+                ("接口格式", self.api_format_combo), ("接口地址", self.base_url_edit),
+                ("API Key", key_field), ("模型名称", model_field))):
+            row, col = divmod(index, 2)
+            label = QLabel(text)
+            label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            label.setBuddy(editor.focusProxy() or editor)
+            form.addWidget(label, row, col * 2)
+            form.addWidget(editor, row, col * 2 + 1)
+        self.key_status = ElidedLabel()
+        self.model_list_status = ElidedLabel("点击“获取模型”查看可用模型，也可手动输入。")
+        for col, status in ((0, self.key_status), (2, self.model_list_status)):
+            status.setProperty("role", "caption")
+            form.addWidget(status, 2, col, 1, 2)
         card.content_layout.addWidget(self.model_box)
+        card.content_layout.addWidget(self._build_local_card())
 
         options_row = QHBoxLayout()
         options_row.setSpacing(8)
@@ -462,22 +448,23 @@ class LivestreamSummaryPage(BasePage):
         self.save_btn.clicked.connect(self._save_settings)
         self._register_icon(self.save_btn, "save", "primary")
         options_row.addWidget(self.save_btn)
-        card.content_layout.addLayout(options_row)
+        card.heading_layout.addLayout(options_row, 1)
         return card
 
     def _build_result_card(self) -> ToolSectionCard:
-        card = ToolSectionCard(
-            "总结结果", "纯文本；校验未通过时会在日志里列出具体问题。", icon="edit")
-        self._register_icon(card, "edit", "title")
-        self.result_view = QPlainTextEdit()
-        self.result_view.setMinimumHeight(108)
-        self.result_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
-        self.result_view.setReadOnly(True)
+        card = self._section("总结结果", "edit")
+        self.result_stats = ElidedLabel()
+        self.result_stats.setProperty("role", "caption")
+        self.result_stats.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        card.heading_layout.addWidget(self.result_stats, 1)
+        self.result_view = self._text_view()
         self.result_view.setPlaceholderText("生成的总结会显示在这里")
+        card.title_label.setToolTip("纯文本，校验未通过时会在日志里列出具体问题。")
         card.content_layout.addWidget(self.result_view, 1)
 
         row = QHBoxLayout()
-        row.setSpacing(6)
+        row.setSpacing(8)
+        row.addStretch(1)
         self.copy_btn = QPushButton("复制结果")
         self.copy_btn.setProperty("variant", "secondary")
         self.copy_btn.setToolTip("把完整总结复制到剪贴板")
@@ -498,47 +485,40 @@ class LivestreamSummaryPage(BasePage):
         self.transfer_btn.clicked.connect(self._transfer_result)
         self._register_icon(self.transfer_btn, "upload")
         row.addWidget(self.transfer_btn)
-        row.addStretch(1)
-        self.result_stats = QLabel("")
-        self.result_stats.setProperty("role", "caption")
-        row.addWidget(self.result_stats)
         card.content_layout.addLayout(row)
         return card
 
     def _build_preflight_card(self) -> ToolSectionCard:
-        card = ToolSectionCard("测试消息", "", icon="pulse")
-        self._register_icon(card, "pulse", "title")
-        self.preflight_status = QLabel("未开始（可选测试）：不影响正式总结或追问。")
-        self.preflight_status.setWordWrap(True)
-        card.content_layout.addWidget(self.preflight_status)
-        self.preflight_view = QPlainTextEdit()
+        card = self._preflight_card = self._section("测试消息", "pulse")
+        self.preflight_status = ElidedLabel("未开始（可选测试）")
+        self.preflight_status.setProperty("role", "caption")
+        self.preflight_status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        card.heading_layout.addWidget(self.preflight_status, 1)
+        self.preflight_view = self._text_view()
         self.preflight_view.setObjectName("summaryPreflightMessages")
-        self.preflight_view.setReadOnly(True)
-        self.preflight_view.setMinimumHeight(144)
-        # Keep native size hints so wrapped status labels cannot underallocate the card.
-        self.preflight_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.preflight_view.setPlaceholderText("点击“逐层预检”后显示各阶段测试消息；无需选择转录。")
         self.preflight_view.setMaximumBlockCount(80)
         card.content_layout.addWidget(self.preflight_view, 1)
-        sample_label = QLabel("测试样例（合成内容，不保存）")
+        self.preflight_sample = self._text_view()
+        sample_label = ElidedLabel("测试样例（合成内容，不保存）")
         sample_label.setProperty("role", "caption")
         card.content_layout.addWidget(sample_label)
-        self.preflight_sample = QPlainTextEdit()
-        self.preflight_sample.setReadOnly(True)
-        self.preflight_sample.setMinimumHeight(108)
-        self.preflight_sample.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.preflight_sample.setPlaceholderText("全部测试通过后，仅在这里显示一个样例，不混入正式总结。")
         card.content_layout.addWidget(self.preflight_sample, 1)
+
+        def show_sample():
+            visible = not self.preflight_sample.document().isEmpty()
+            sample_label.setVisible(visible)
+            self.preflight_sample.setVisible(visible)
+            self._arrange_diagnostics()
+
+        self.preflight_sample.textChanged.connect(show_sample)
+        self.preflight_sample.hide()
+        sample_label.hide()
         return card
 
     def _build_log_card(self) -> ToolSectionCard:
-        card = ToolSectionCard(
-            "运行日志", "记录全文提取、资料核对、校验与保存结果。", icon="clipboard")
-        self._register_icon(card, "clipboard", "title")
-        self.log_view = QPlainTextEdit()
-        self.log_view.setMinimumHeight(108)
-        self.log_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
-        self.log_view.setReadOnly(True)
+        card = self._section("运行日志", "clipboard")
+        self.log_view = self._text_view()
         self.log_view.setMaximumBlockCount(2000)
         self.log_view.setPlaceholderText("开始总结后，这里会显示全文提取与校验过程")
         self.log_view.setStyleSheet(
@@ -726,9 +706,8 @@ class LivestreamSummaryPage(BasePage):
         self.fetch_models_btn.setEnabled(ai and not busy and not canceling_models)
         if ai and refresh_key:
             self._refresh_key_status()
-        if hasattr(self, "local_card"):
-            self.local_card.setVisible(mode == "local")
-            self.local_options.setEnabled(mode == "local" and not busy)
+        self.local_options.setVisible(mode == "local")
+        self.local_options.setEnabled(mode == "local" and not busy)
         self.mode_combo.setEnabled(not busy and not self._fetching_models)
         self.save_btn.setEnabled(not busy and not self._fetching_models)
         self.test_btn.setEnabled(
@@ -1061,8 +1040,9 @@ class LivestreamSummaryPage(BasePage):
             self._result_problems = []
             self.transfer_btn.setEnabled(False)
             self.result_view.clear()
-            self.result_stats.clear()
+            self.result_stats.setText("")
         self._sync_mode(refresh_key=False)
+        self._toolbar.layout().setColumnStretch(1, 2 if group else 0)
         self.sources_view.setVisible(group is not None)
         if group is None:
             self.file_combo.setToolTip(self.file_combo.currentText())
@@ -1071,16 +1051,13 @@ class LivestreamSummaryPage(BasePage):
             return
         scope = "本批交接" if self._source_scope == "handoff" else "工作文件夹扫描"
         self.file_combo.setToolTip(f"{scope} · {group.label}")
-        self.sources_view.setPlainText(
-            f"{scope} · 合并 {len(group.rels)} 份完整转录（按下列顺序）\n"
-            + "\n".join(group.rels)
-            + ("\n已排除重复或空格式：\n" + "\n".join(
-                f"{item['rel']} · {item['reason']}" for item in group.excluded)
-               if group.excluded else ""))
+        lines = [f"{index}. {rel}" for index, rel in enumerate(group.rels, 1)]
+        lines.extend(f"排除 · {item['rel']} · {item['reason']}" for item in group.excluded)
+        self.sources_view.setPlainText("\n".join(lines))
         self.date_label.setText("直播日期：读取中…")
-        self._inspect_source(group)
+        self._inspect_source(group, scope)
 
-    def _inspect_source(self, group):
+    def _inspect_source(self, group, scope):
         def work():
             return transcript_sources.read_group(group)
 
@@ -1092,8 +1069,9 @@ class LivestreamSummaryPage(BasePage):
                 self._append_log(f"读取转录失败：{err}")
                 return
             if group.date:
-                self.date_label.setText(
-                    f"直播日期：{group.date} · {len(group.rels)} 份转录")
+                count = len(group.rels)
+                detail = f"按顺序合并 {count} 份转录" if count > 1 else "已读取 1 份转录"
+                self.date_label.setText(f"{scope} · {detail}")
             else:
                 self.date_label.setText("直播日期：未识别（按「暂未公开」）")
             self._append_log(
