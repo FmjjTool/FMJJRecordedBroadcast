@@ -1,5 +1,4 @@
 """练习生命周期。保留开始时的题目版本，交卷时以同一事务写入最终进度和判分。"""
-import json
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -46,10 +45,11 @@ class ProgressService:
     def list_records(self, bank_path=None):
         result = []
         for row in store.records(int(bank_path) if bank_path else None):
-            stats = json.loads(row['summary'] or 'null') or {}
+            stats = row['summary'] or {}
             status = STATUS_COMPLETED if row['finished'] else ('active' if row['id'] == self.sid else 'paused')
             result.append(PracticeRecord(row['id'], row['revision'], str(row['bank']), row['name'],
-                                         row['mode'], status, row['total'], stats.get('answered', row['answered'] or 0),
+                                         row['mode'], status, row['total'] or 0,
+                                         stats.get('answered', row['answered'] or 0),
                                          stats.get('correct', 0), _iso(row['started']), _iso(row['updated'])))
         return result
 
@@ -95,7 +95,9 @@ class ProgressService:
         if row['finished'] or row['revision'] != record.revision:
             raise QuizError('记录已更改，请刷新后再试')
         try:
-            data = json.loads(row['data'])
+            data = row['data']
+            if not isinstance(data, dict):
+                raise ValueError
             bank = load_bank(row['bank'], snapshot=row['questions'])
             bank.edition = row['edition']
             mode = StudyMode(row['mode'])
@@ -109,6 +111,8 @@ class ProgressService:
             session.question_scores = allocate_scores(session.questions, cap)
             for i, q in enumerate(session.questions):
                 answer = data['answers'].get(str(q.id))
+                if answer is None:
+                    answer = data['answers'].get(q.id)
                 if answer:
                     session.current_index = i
                     session.submit_answer(text(answer, MAX_ANSWER))

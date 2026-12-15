@@ -1,7 +1,8 @@
 """默认版刷题工具的本机题库、分组、子集和快捷键用例。
 
-沿用 quiz.db v1。题库标识是稳定的数字字符串，编辑生成新版本。原版带有
-选项字母的模型只在界面和判分中使用，入库时转换回 v1 的无前缀格式。
+沿用 quiz.db schema 2（题目、选项、子集、进度均按关系表保存）。题库标识是
+稳定的数字字符串，编辑生成新版本。原版带有选项字母的模型只在界面和判分中
+使用，入库时转换回无前缀格式。
 """
 from __future__ import annotations
 
@@ -58,7 +59,10 @@ def rows(bank):
 def load_bank(key, *, snapshot=None):
     row, stats = store.read_bank(int(key))
     try:
-        data = json.loads(row['data'] if snapshot is None else snapshot)
+        raw = row['data'] if snapshot is None else snapshot
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        if not isinstance(data, dict):
+            raise ValueError
         bank = QuestionBank(row['name'])
         bank.key, bank.edition = str(row['id']), row['edition']
         bank.next_id = number(data['next_id'], 1, 2**63-1)
