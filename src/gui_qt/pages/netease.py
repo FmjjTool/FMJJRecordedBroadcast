@@ -23,14 +23,14 @@ from datetime import datetime, timezone
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QStackedWidget,
     QVBoxLayout, QWidget,
 )
 from shiboken6 import isValid
 
 from gui_qt import theme
-from gui_qt.common import run_bg
+from gui_qt.common import icon_button, run_bg
 from gui_qt.cover_loader import load_cover
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
@@ -510,6 +510,21 @@ class _AlbumDescBox(QPlainTextEdit):
         super().wheelEvent(event)
 
 
+class _DownloadStatusLabel(QLabel):
+    """提示独占底栏上方的宽度，空闲时不留空行。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setProperty("role", "muted")
+        self.setWordWrap(True)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.hide()
+
+    def setText(self, text):
+        super().setText(text)
+        self.setVisible(bool(text))
+
+
 class NeteasePage(BasePage):
     SESSION_FIELDS = ("platform", "mode", "_result_snapshot")
 
@@ -619,7 +634,10 @@ class NeteasePage(BasePage):
         self.music_player = MusicPlayerBar(self)
         v.addWidget(self.music_player)
 
-        # 底部：操作栏
+        self.status_label = _DownloadStatusLabel()
+        v.addWidget(self.status_label)
+
+        # 底部：下载设置在左，操作按钮在右。
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
         self.more_btn = QPushButton("更多")
@@ -650,10 +668,13 @@ class NeteasePage(BasePage):
         bottom.addWidget(self.cover_check)
         bottom.addWidget(QLabel("音质:"))
         self.quality_menu = QComboBox()
+        self.quality_menu.setMinimumWidth(120)
+        self.quality_menu.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         bottom.addWidget(self.quality_menu)
         # 导出位置双选项：默认位置（统一导出目录/歌曲文件） / 固定位置（自选文件夹）
         bottom.addWidget(QLabel("导出:"))
         self.export_loc_combo = QComboBox()
+        self.export_loc_combo.setMinimumWidth(120)
         self.export_loc_combo.addItem("默认位置")
         self.export_loc_combo.addItem("固定位置")
         try:
@@ -663,13 +684,10 @@ class NeteasePage(BasePage):
             pass
         self.export_loc_combo.currentIndexChanged.connect(self._on_export_loc_changed)
         bottom.addWidget(self.export_loc_combo)
-        pick_dir_btn = QPushButton("")
-        pick_dir_btn.setIcon(line_icon("folder", theme.color("text"), 16))
-        pick_dir_btn.setFixedSize(30, 26)
-        pick_dir_btn.setToolTip("选择固定导出位置（文件夹）")
-        pick_dir_btn.clicked.connect(self._pick_music_dir)
-        bottom.addWidget(pick_dir_btn)
-        bottom.addStretch(1)
+        self.pick_dir_btn = icon_button("", "选择固定导出位置（文件夹）", on_click=self._pick_music_dir)
+        self.pick_dir_btn.setIcon(line_icon("folder", theme.color("text"), 16))
+        bottom.addWidget(self.pick_dir_btn)
+
         self.download_btn = QPushButton("下载选中")
         self.download_btn.setProperty("variant", "primary")
         self.download_btn.clicked.connect(self._download_selected)
@@ -677,18 +695,23 @@ class NeteasePage(BasePage):
         self.export_btn = QPushButton("导出选中")
         self.export_btn.setToolTip("把勾选结果导出为 Excel/JSON/Markdown（原「音乐信息获取」能力）")
         self.export_btn.clicked.connect(self._export_selected)
-        v.addLayout(bottom)
-        self.status_label = QLabel("")
-        self.status_label.setStyleSheet("color: palette(placeholder-text);")
-        self.status_label.setWordWrap(True)
-        self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         action_row = QHBoxLayout()
+        # 将组间留白计入最小宽度，避免刚好放不下时挤压按钮。
+        action_row.setContentsMargins(12, 0, 0, 0)
         action_row.setSpacing(8)
-        action_row.addWidget(self.status_label, 1)
+        action_row.addStretch(1)
         action_row.addWidget(self.more_btn)
         action_row.addWidget(self.export_btn)
         action_row.addWidget(self.download_btn)
-        v.addLayout(action_row)
+
+        # 由 Qt 按两组控件的实际宽度换行，窄窗下整组操作仍靠右。
+        footer = QFormLayout()
+        footer.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        footer.setHorizontalSpacing(0)
+        footer.setVerticalSpacing(8)
+        footer.setLayout(0, QFormLayout.LabelRole, bottom)
+        footer.setLayout(0, QFormLayout.FieldRole, action_row)
+        v.addLayout(footer)
 
         # 默认平台/模式：沿用原行为（网易云 + 歌曲搜索）
         self.platform_menu.blockSignals(True)
@@ -699,6 +722,7 @@ class NeteasePage(BasePage):
 
     def on_theme_changed(self):
         self.music_player._sync()
+        self.pick_dir_btn.setIcon(line_icon("folder", theme.color("text"), 16))
         for action in self.selection_action_buttons:
             name = action.property("neteaseSelectionIcon")
             if name:
@@ -892,6 +916,8 @@ class NeteasePage(BasePage):
         self.single_song_id = None
         self.single_song = None
         self._show_empty()
+        if self.download_btn.isEnabled() and self.export_btn.isEnabled():
+            self.status_label.setText("")
 
     def _clear_detail(self):
         # 旧结果的封面任务全部作废，避免清空后还在后台拉几百张图
