@@ -14,7 +14,7 @@ pydantic>=2.14.4
 pydantic-core>=2.50.5,<2.51  # pydantic 2.14.x 锁 pydantic-core==2.50.x
 requests>=2.34.2
 cryptography>=51.0.1
-pycryptodome>=3.23.0
+pycryptodome>=4.8.0
 qrcode>=8.3.1
 mutagen>=1.48.1
 beautifulsoup4>=4.15.0  # 公众号文章抓取 / 导出（exporters/wechat_writer.py 顶层硬 import）

@@ -347,7 +347,7 @@ PySide6>=6.11.2
 httpx>=0.29.0      rich>=15.0.0      openpyxl>=3.1.5
 pydantic>=2.14.4    pydantic-core>=2.50.5,<2.51
 requests>=2.34.2   cryptography>=51.0.1
-pycryptodome>=3.23.0  qrcode>=8.3.1    mutagen>=1.48.1
+pycryptodome>=4.8.0  qrcode>=8.3.1    mutagen>=1.48.1
 playwright>=1.66.0          # 可选，缺失时相关功能自动降级
 ```
 
