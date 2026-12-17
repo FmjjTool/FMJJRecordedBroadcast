@@ -20,7 +20,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QBoxLayout, QCalendarWidget, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout,
     QLabel, QLayout, QLineEdit, QListView, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QProgressBar,
-    QSizePolicy, QTextEdit, QVBoxLayout, QWidget,
+    QSizePolicy, QStyle, QStyleOptionViewItem, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from toolbox import download_ops
@@ -99,6 +99,25 @@ class _AccountCheckList(QListWidget):
         super().changeEvent(event)
         if event.type() in (QEvent.FontChange, QEvent.StyleChange):
             self._update_grid()
+
+    def mouseReleaseEvent(self, event):
+        """整行点击切换勾选；点击原生复选框时交给基类处理，避免重复切换。"""
+        point = event.position().toPoint()
+        index = self.indexAt(point)
+        if index.isValid():
+            item = self.item(index.row())
+            if item is not None and item.flags() & Qt.ItemIsUserCheckable:
+                option = QStyleOptionViewItem()
+                option.rect = self.visualRect(index)
+                option.features = QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+                check_rect = self.style().subElementRect(
+                    QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, self)
+                if not check_rect.contains(point):
+                    item.setCheckState(
+                        Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked)
+                    event.accept()
+                    return
+        super().mouseReleaseEvent(event)
 
     def _update_grid(self):
         # 始终预留滚动条与样式框内边距，避免滚动条出现/消失时反复换列。
