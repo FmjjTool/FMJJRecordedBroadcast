@@ -33,7 +33,7 @@ from .subprocess_guard import ProcessError, _resume_windows
 from .windows_input_pin import WindowsInputPin
 from .windows_application_environment import application_process_environment
 
-_VERSION = '1.62.0'
+_VERSION = '1.66.0'
 _MAX_FRAME = 8 * 1024 * 1024
 _MAX_PROTOCOL = 128 * 1024 * 1024
 _MAX_STDERR = 256 * 1024
