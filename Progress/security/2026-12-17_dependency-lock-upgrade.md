@@ -54,7 +54,7 @@ pydantic 2.14.4 要求 `pydantic-core==2.50.5`、`typing-extensions>=4.16.0`、`
 | pyside6-pdf | 新增 | 6.12.1.140 | pyside6_pdf-6.12.1.140-cp310-abi3-win_amd64.whl | 2988697 | e52e2bdac52639e09ad5067ef7b1e91f3a1dc992107658e1f500ff2b35bd4f75 |
 | pyside6-webengine | 新增 | 6.12.1.140 | pyside6_webengine-6.12.1.140-cp310-abi3-win_amd64.whl | 131976157 | 53e48784eb270d75e2f6551bcb7285a9774f2a645c75d9be1f001d45caea65b6 |
 
-同步文件：`requirements.txt` 对应顶层包下限（pydantic-core 上界调整为 `<2.51`，PySide6 下限提升到 6.12.1）；README 依赖示例；`THIRD_PARTY_NOTICES.md` 版本说明；`src/toolbox/dependency_lock.py` 共 21 条记录，固定集合 59 包。
+同步文件：`requirements.txt` 对应顶层包下限（pydantic-core 上界调整为 `<2.51`，PySide6 下限提升到 6.12.1）；README 依赖示例；`THIRD_PARTY_NOTICES.md` 版本说明；`src/toolbox/dependency_lock.py` 共 21 条记录，固定集合 59 包；`build.py` 隐私扫描白名单同步更新 6 个已知公开文件哈希。
 
 ## 来源与完整性
 
@@ -71,4 +71,5 @@ pydantic 2.14.4 要求 `pydantic-core==2.50.5`、`typing-extensions>=4.16.0`、`
 - `requirements.txt` 26 项逐项用 `SpecifierSet` 校验，全部包含新锁版本。
 - 隔离 venv（`--system-site-packages`，仅复用宿主中本次未升级的包；21 个新 wheel 安装在该 venv 自身 site-packages）中：五批版本读取正确；qrcode 生成二维码 330×330、YAML 解析、lxml XML 解析、pillow-heif 1.9.0 导入、numpy 数组计算、PyMuPDF 写入并读回 PDF 文本、onnxruntime 导入及 CPU provider、httpx URL、cryptography Fernet 加解密、playwright sync/async API 导入、pydantic `SongInfo` 构造与 `model_dump`、pycryptodome AES/Padding 加解密、PySide6 6.12.1 QApplication 离屏构造、QtWebEngineWidgets/QtPdf 导入均通过。
 - 同一 venv 中实际业务模块 `toolbox.certificate_engine`、`toolbox.tcdoc.proofreading.reader_documents`、`toolbox.image_sorter_media` 导入通过；`verify_runtime_lock()` 返回 True。
+- `build.py` 隐私扫描白名单已更新 playwright 1.66.0 与 PySide6 6.12.1 的 6 个文件哈希/字节数，并用 `_privacy_file` 实际扫描这 6 个文件通过（105,922,091 字节）。
 - 未覆盖：未重跑全部 59 包离线安装；新版本完整许可材料、WebEngine/Pdf 原生闭包与最终分发验收未重做；未构建、未打包、未发布。
