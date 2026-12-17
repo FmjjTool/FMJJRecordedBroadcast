@@ -344,11 +344,11 @@ Python 依赖见 `requirements.txt`（版本下限已对齐 CPython 3.12 Windows
 
 ```
 PySide6>=6.11.2
-httpx>=0.28.1      rich>=15.0.0      openpyxl>=3.1.5
+httpx>=0.29.0      rich>=15.0.0      openpyxl>=3.1.5
 pydantic>=2.13.5    pydantic-core>=2.46.5,<2.47
-requests>=2.34.2   cryptography>=50.0.1
+requests>=2.34.2   cryptography>=51.0.1
 pycryptodome>=3.23.0  qrcode>=8.3.1    mutagen>=1.48.1
-playwright>=1.62.0          # 可选，缺失时相关功能自动降级
+playwright>=1.66.0          # 可选，缺失时相关功能自动降级
 ```
 
 > `pydantic-core` 锁 `<2.47`：pydantic 2.13.x 要求 `pydantic-core==2.46.x`，装高了会 `SystemError`。

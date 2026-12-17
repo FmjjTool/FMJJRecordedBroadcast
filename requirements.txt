@@ -7,13 +7,13 @@
 PySide6>=6.11.2
 
 # 引擎层依赖（复用原版 src/，与原版 requirements.txt 保持一致）
-httpx>=0.28.1
+httpx>=0.29.0
 rich>=15.0.0
 openpyxl>=3.1.5
 pydantic>=2.13.5
 pydantic-core>=2.46.5,<2.47  # pydantic 2.13.x 锁 pydantic-core==2.46.x
 requests>=2.34.2
-cryptography>=50.0.1
+cryptography>=51.0.1
 pycryptodome>=3.23.0
 qrcode>=8.3.1
 mutagen>=1.48.1
@@ -30,7 +30,7 @@ python-docx>=1.2.0  # 证书生成器读 docx 协议（缺失时只支持 txt/md
 PyMuPDF>=2.2  # 证书生成器读 pdf 协议（缺失时提示改用 txt/docx）
 
 # 可选依赖（缺失时引擎自动降级；psutil 缺失时性能监控回退 ctypes）
-playwright>=1.62.0
+playwright>=1.66.0
 onnxruntime>=1.32.0  # 资产页「图识别（以图搜图）」本地 CLIP 特征推理；模型需用户自行下载
 
 # 证书证据包加密（缺少时禁用加密导出，不降级为明文）
