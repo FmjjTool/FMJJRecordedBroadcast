@@ -30,7 +30,7 @@ agent_created: true
 
 1. **用户本次上传/挂载的「封茗囧菌数据汇总库」离线文件**（xlsx/xls/csv 等）——最高优先级；与内置快照冲突时，以同步时间更新者为准。
 2. **内置「封茗囧菌数据汇总库」快照**：`references/database/`（纯 Markdown，`README.md` 为索引）——未上传文件时的默认数据库。
-3. **腾讯文档在线库**：@share-html:https://docs.qq.com/sheet/DRnd3bkhkQUR1aEJr
+3. **腾讯文档在线库**：https://docs.qq.com/sheet/DRnd3bkhkQUR1aEJr
 4. **联网搜索校验**（辅助）：QQ 音乐 / 网易云音乐官方主页、百度百科 / 搜狗百科词条、封茗囧菌工作室公告、封茗囧菌咨讯站官方发布内容。
 5. 以上均无对应信息 → 标注「暂未公开」或「未提及」，禁止主观推测、编造补充信息。若环境不支持联网，无权威数据支撑的内容一律统一标注，禁止编造。
 
