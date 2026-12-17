@@ -1,13 +1,16 @@
-"""Pinned fan-group derived files; snapshots stay at the existing export root.
+"""Fan-group SQLite snapshot owner; avatars and exports stay at the existing root.
 
-This owner has no credential-store access. Configuration location is selected
-by config_manager; all file reads/publications then use native no-follow handles.
+Structured snapshots are written to fan_groups.db. Legacy JSON snapshots remain
+readable only as a fallback until the explicit import has populated the DB.
+This owner has no credential-store access; configuration location is selected
+by config_manager and file reads/publications use native no-follow handles.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 
@@ -19,6 +22,120 @@ from .sidecar_merge import _decode_bounded
 
 LABELS = {'douyin':'抖音','weibo':'微博','bilibili':'B站','qqgroup':'QQ群'}
 MAX_JSON = 8 * 1024**2
+MAX_HISTORY_BYTES = 32 * 1024**2
+MAX_HISTORY_ROWS = 5000
+_HISTORY_NAME = re.compile(r'快照_([0-9]{8}_[0-9]{6})(?:_[0-9a-fA-F]{8})?\.json')
+
+
+class HistoryReadError(ValueError):
+    """A fixed, path-free historical-file rejection suitable for the UI."""
+
+
+def validate_history_target(platform, owner_id, limit):
+    patterns = {'douyin': r'[A-Za-z0-9_-]{2,256}',
+                'weibo': r'[0-9]{1,20}', 'bilibili': r'[0-9]{1,20}',
+                'qqgroup': r'[0-9]{5,12}'}
+    if (type(platform) is not str or platform not in patterns
+            or type(owner_id) is not str
+            or re.fullmatch(patterns[platform], owner_id) is None
+            or not valid_name(owner_id) or type(limit) is not int
+            or not 1 <= limit <= 200):
+        raise HistoryReadError('粉丝群历史查询参数无效')
+
+
+def history_time(value):
+    from datetime import datetime
+    if type(value) is not str or re.fullmatch(
+            r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}', value) is None:
+        raise HistoryReadError('粉丝群历史采集时间无效')
+    try:
+        datetime.strptime(value, '%Y-%m-%d %H:%M:%S')
+    except ValueError:
+        raise HistoryReadError('粉丝群历史采集时间无效') from None
+    return value
+
+
+def history_group(row, platform):
+    """Project only typed public metadata; legacy private fields stay private."""
+    if (type(row) is not dict or row.get('platform', platform) != platform
+            or type(row.get('group_id')) is not str
+            or re.fullmatch(r'[A-Za-z0-9_-]{1,128}', row['group_id']) is None):
+        raise HistoryReadError('粉丝群历史群资料无效')
+    result = {'group_id': row['group_id']}
+    for key in ('name', 'entry_limit'):
+        value = row.get(key, '')
+        if (type(value) is not str or len(value) > 8192
+                or any(ord(ch) < 32 and ch not in '\n\t' for ch in value)):
+            raise HistoryReadError('粉丝群历史群资料无效')
+        result[key] = value
+    for key in ('member_count', 'member_limit'):
+        value = row.get(key)
+        if value is not None and (type(value) is not int or not 0 <= value <= 2**53 - 1):
+            raise HistoryReadError('粉丝群历史人数无效')
+        result[key] = value
+    return result
+
+
+def read_history_snapshots(platform, owner_id, *, limit=200):
+    """Read the SQLite snapshot history, with legacy JSON as read-only fallback."""
+    validate_history_target(platform, owner_id, limit)
+    if platform == 'qqgroup':
+        raise HistoryReadError('QQ群历史请使用既有历史库接口')
+    database = _db().read_history(platform, owner_id, limit=limit)
+    if database['snapshots']:
+        return database
+    opened = False
+    try:
+        with session(platform, owner_id) as (owner, _):
+            opened = True
+            names = owner.names(4096)
+            candidates = [name for name in names
+                          if name.startswith('快照_') and name.endswith('.json')]
+            from datetime import datetime
+            for name in candidates:
+                match = _HISTORY_NAME.fullmatch(name)
+                if match is None:
+                    raise HistoryReadError('粉丝群历史快照文件名无效')
+                try:
+                    datetime.strptime(match.group(1), '%Y%m%d_%H%M%S')
+                except ValueError:
+                    raise HistoryReadError('粉丝群历史快照文件名无效') from None
+            candidates.sort(reverse=True)
+            truncated = len(candidates) > limit
+            selected = candidates[:limit]
+            if not selected and '最新.json' in names:
+                selected = ['最新.json']
+            snapshots, total_bytes, row_count = [], 0, 0
+            for name in selected:
+                snap = owner.snapshot(name)
+                if snap['size'] > MAX_JSON or total_bytes + snap['size'] > MAX_HISTORY_BYTES:
+                    raise HistoryReadError('粉丝群历史超过读取大小上限，请缩小范围')
+                data = owner.read(name, min(MAX_JSON, MAX_HISTORY_BYTES-total_bytes), expected=snap)
+                total_bytes += len(data)
+                payload = decode(data)
+                if (type(payload) is not dict or payload.get('platform') != platform
+                        or payload.get('owner_id') != owner_id
+                        or type(payload.get('groups')) is not list
+                        or len(payload['groups']) > 1000):
+                    raise HistoryReadError('粉丝群历史快照格式或归属无效')
+                fetched_at = history_time(payload.get('fetched_at'))
+                groups = [history_group(row, platform) for row in payload['groups']]
+                if len({row['group_id'] for row in groups}) != len(groups):
+                    raise HistoryReadError('粉丝群历史含重复群编号')
+                row_count += len(groups)
+                if row_count > MAX_HISTORY_ROWS:
+                    raise HistoryReadError('粉丝群历史超过5000条记录，请缩小范围')
+                snapshots.append({'fetched_at': fetched_at, 'groups': groups})
+            snapshots.sort(key=lambda row: row['fetched_at'], reverse=True)
+            return {'snapshots': snapshots, 'truncated': truncated}
+    except FileNotFoundError:
+        if not opened:
+            return {'snapshots': [], 'truncated': False}
+        raise HistoryReadError('粉丝群历史文件已变化，请重新查看') from None
+    except HistoryReadError:
+        raise
+    except Exception:
+        raise HistoryReadError('无法安全读取粉丝群历史，请稍后重试') from None
 
 
 def decode(data):
@@ -108,7 +225,16 @@ def group_rows(value):
     return value
 
 
+def _db():
+    from . import fan_groups_db
+    return fan_groups_db
+
+
 def read_latest(platform, owner_id):
+    result = _db().read_latest(platform, owner_id)
+    if result is not None:
+        return result
+    # Legacy JSON remains readable until an explicit import has populated the DB.
     try:
         with session(platform, owner_id) as (owner,_):
             if owner.snapshot('最新.json', missing_ok=True) is None:
@@ -124,22 +250,7 @@ def read_latest(platform, owner_id):
 
 
 def save_snapshot(platform, owner_id, payload, *, new_snapshot=True):
-    from datetime import datetime
-    import secrets
-    data=encoded(payload)
-    with session(platform,owner_id,write=True) as (owner,_):
-        previous=owner.snapshot('最新.json',missing_ok=True)
-        if previous is not None:
-            old=decode(owner.read('最新.json',MAX_JSON))
-            if type(old) is not dict or old.get('platform')!=platform or old.get('owner_id')!=owner_id:
-                raise ValueError('粉丝群旧快照结构无效，已保留')
-        if new_snapshot:
-            name=f'快照_{datetime.now():%Y%m%d_%H%M%S}_{secrets.token_hex(4)}.json'
-            owner.backup_replace(name,data,None)
-        else:
-            name='最新.json'
-        owner.backup_replace('最新.json',data,previous)
-        return owner.path/name
+    return _db().save_snapshot(platform, owner_id, payload, new_snapshot=new_snapshot)
 
 
 def save_avatar(platform, owner_id, name, data, *, force=False):
@@ -153,6 +264,37 @@ def save_avatar(platform, owner_id, name, data, *, force=False):
                 if previous is None or force:
                     owner.backup_replace(name,data,previous)
                 return owner.path/name
+
+
+def save_avatar_change(platform, owner_id, group_id, name, data):
+    """Save one avatar; if its content changed, rename the old file to <stem>bak<ext>."""
+    if type(data) is not bytes or len(data)>2*1024**2 or not valid_name(name):
+        raise ValueError('头像格式或大小无效')
+    if type(group_id) is not str or not valid_name(group_id):
+        raise ValueError('头像群编号无效')
+    suffix = '_' + group_id
+    with session(platform,owner_id,write=True) as (parent,_):
+        with locked_directory(parent.path/'头像',create=True) as guard:
+            with recording_directory(guard.path,write=True) as owner:
+                names = owner.names(4096)
+                existing = [item for item in names
+                            if os.path.splitext(item)[0].endswith(suffix)]
+                for item in existing:
+                    snapshot = owner.snapshot(item)
+                    if owner.read(item, 2*1024**2) == data:
+                        return owner.path / item
+                for item in existing:
+                    snapshot = owner.snapshot(item)
+                    stem, ext = os.path.splitext(item)
+                    backup = stem + 'bak' + ext
+                    number = 2
+                    while owner.snapshot(backup, missing_ok=True) is not None:
+                        backup = f'{stem}bak{number}{ext}'
+                        number += 1
+                    owner.rename(item, backup, snapshot)
+                previous = owner.snapshot(name, missing_ok=True)
+                owner.backup_replace(name, data, previous)
+                return owner.path / name
 
 
 def read_avatar(platform,owner_id,*,metadata_only=False):

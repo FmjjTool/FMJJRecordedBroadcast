@@ -32,6 +32,7 @@ from .recording_cover_storage import (
 from .recording_sidecar_output import ReadOnlyRecordingDirectory as WindowsDirectoryGuard
 
 _GIB = 1024 ** 3
+_PROGRESS_FLUSH_SECONDS = 1.0
 _RETAINED = []
 _BLOCKED = threading.Event()
 
@@ -164,23 +165,46 @@ def ensure_recording_directory(path):
             raise RecordingOutputError("录制输出目录未能完整收尾")
 
 
+class _SidecarDirectory:
+    """Pin NTFS ancestry without denying concurrent timeline publication in this directory."""
+    def __init__(self, path):
+        from .native_media_directory import locked_directory
+        self.path = path
+        self._context = locked_directory(path)
+        self.handle = None
+
+    def open(self):
+        self.handle = self._context.__enter__().handle
+        return True
+
+    def close(self):
+        if self.handle is not None:
+            self._context.__exit__(None, None, None)
+        return True
+
+
 class _State:
-    def __init__(self, path, max_file_bytes, max_total_bytes, max_segments, timeout):
+    def __init__(self, path, max_file_bytes, max_total_bytes, max_segments, timeout, sidecars,
+                 publish_progress):
         if (_BLOCKED.is_set() or not _integer(max_file_bytes, 32 * _GIB)
                 or not _integer(max_total_bytes, 64 * _GIB)
                 or not _integer(max_segments, 4096)
                 or isinstance(timeout, bool) or not isinstance(timeout, (int, float))
-                or not math.isfinite(timeout) or not 0 < timeout <= 86400):
+                or not math.isfinite(timeout) or not 0 < timeout <= 86400
+                or type(publish_progress) is not bool):
             raise RecordingOutputError("录制输出预算无效或先前输出未能收尾")
         self.path, parent, self.leaf = _path(path)
         self.base_path = self.path
-        self.directory = WindowsDirectoryGuard(parent)
+        self.directory = _SidecarDirectory(parent) if sidecars else WindowsDirectoryGuard(parent)
         self.api = None
         self.handle = self.identity = None
         self.lock = threading.RLock()
         self.closed = False
         self.cleanup_ok = True
         self.size = self.total = self.segments = 0
+        self._progress_flushed = False
+        self._progress_flush_at = 0.0
+        self._publish_progress = publish_progress
         self.max_file, self.max_total, self.max_segments = max_file_bytes, max_total_bytes, max_segments
         self.deadline = time.monotonic() + timeout
         try:
@@ -207,14 +231,19 @@ class _State:
                 or self.segments >= self.max_segments
                 or time.monotonic() >= self.deadline):
             raise RecordingOutputError("录制分段路径或数量预算无效")
-        self.directory._check_directory(self.directory._handles[-1])
-        handle = self.api.create(self.directory._handles[-1], leaf)
+        if isinstance(self.directory, _SidecarDirectory):
+            parent_handle = self.directory.handle
+        else:
+            parent_handle = self.directory._handles[-1]
+            self.directory._check_directory(parent_handle)
+        handle = self.api.create(parent_handle, leaf)
         self.handle = handle
         try:
             identity, size = self.api.info(handle)
             if size != 0:
                 raise RecordingOutputError()
             self.identity, self.size = identity, 0
+            self._progress_flushed = False
             self.path, self.leaf = path, leaf
             self.segments += 1
         except BaseException:
@@ -244,6 +273,14 @@ class _State:
                 self.size += written
                 self.total += written
                 view = view[written:]
+            # NTFS directory enumeration can retain the creation-time size
+            # while this writer stays open. Publish progress through the same
+            # held handle, first on initial data and then at most once/second.
+            # Never reopen the path or release exclusive writer ownership.
+            now = time.monotonic()
+            if (self._publish_progress and length and (not self._progress_flushed
+                    or now - self._progress_flush_at >= _PROGRESS_FLUSH_SECONDS)):
+                self.flush()
             return length
 
     def flush(self):
@@ -251,6 +288,8 @@ class _State:
             self.check()
             self.api.flush(self.handle)
             self.check()
+            self._progress_flush_at = time.monotonic()
+            self._progress_flushed = True
 
     def rotate(self, path=None):
         with self.lock:
@@ -301,9 +340,11 @@ class _State:
 
 class RecordingOutput:
     def __init__(self, path, *, max_file_bytes=32 * _GIB, max_total_bytes=64 * _GIB,
-                 max_segments=4096, timeout=86400, resume=None):
+                 max_segments=4096, timeout=86400, resume=None, sidecars=False,
+                 publish_progress=False):
         self.requested_path = _path(path)[0]
-        self.limits = (max_file_bytes, max_total_bytes, max_segments, timeout)
+        self.limits = (max_file_bytes, max_total_bytes, max_segments, timeout, sidecars,
+                       publish_progress)
         self._resume = resume
         self._state = None
         self._used = False
@@ -455,9 +496,10 @@ class SegmentPipeOutput:
     """Two retained, PID-authenticated local pipe endpoints for segment muxer."""
     wrap = 2
 
-    def __init__(self, path, *, on_media_start=None, on_error=None, **limits):
+    def __init__(self, path, *, on_media_start=None, on_error=None, on_chunk=None, **limits):
         self.base_path = _path(path)[0]
         self.on_media_start, self.on_error = on_media_start, on_error
+        self.on_chunk = on_chunk
         root, ext = ntpath.splitext(self.base_path)
         self._first_path = root + "_000" + ext
         self._sink = RecordingOutput(self._first_path, **limits)
@@ -608,7 +650,10 @@ class SegmentPipeOutput:
                         raise RecordingOutputError()
                     if not count.value:
                         raise RecordingOutputError()
-                    self._sink.write(buffer.raw[:count.value])
+                    chunk = buffer.raw[:count.value]
+                    self._sink.write(chunk)
+                    if self.on_chunk is not None:
+                        self.on_chunk(chunk)
                     if not started:
                         started = True
                         if self.on_media_start is not None:

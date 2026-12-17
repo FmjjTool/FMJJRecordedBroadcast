@@ -1,6 +1,6 @@
 """L4 shared listener for explicitly enabled reading and video observers.
 
-One CONNECT listener dispatches the two exact hosts. Disabled hosts and other
+One CONNECT listener dispatches the three exact hosts. Disabled hosts and other
 public HTTPS destinations remain opaque; native network state belongs to the
 shared worker, not this object. No request, response or credential is persisted.
 """
@@ -15,7 +15,7 @@ from toolbox.wechat_capture_proxy import (
 )
 from toolbox.wechat_video_proxy import VideoCaptureProxy, _VideoHandler
 from toolbox.wechat_video_protocol import DIAGNOSTIC_STAGES as _VIDEO_STAGES
-from toolbox.wechat_unified_native import READING_HOST, VIDEO_HOST
+from toolbox.wechat_unified_native import READING_HOST, VIDEO_HOST, LITEAPP_HOST
 
 DIAGNOSTIC_STAGES = frozenset(_READING_STAGES | _VIDEO_STAGES)
 
@@ -47,7 +47,7 @@ class _UnifiedHandler(_CaptureHandler):
             intercept = owner._mode_enabled(host)
             if host == READING_HOST:
                 owner._record_stage('wechat_connects')
-            elif host == VIDEO_HOST:
+            elif host in (VIDEO_HOST, LITEAPP_HOST):
                 owner._record_stage('video_connects')
             for address in owner._resolve_public(host)[:4]:
                 if owner._stopping.is_set():
@@ -79,7 +79,7 @@ class _UnifiedHandler(_CaptureHandler):
             if not owner._register_intercept(host, client, upstream):
                 return
             intercepted_host = host
-            if host == VIDEO_HOST:
+            if host in (VIDEO_HOST, LITEAPP_HOST):
                 return self._video_request(owner, client, upstream)
             observer = _RequestObserver(
                 owner._capture_reading,
@@ -107,7 +107,7 @@ class UnifiedCaptureProxy(VideoCaptureProxy):
                  reading_enabled=False, video_enabled=False, **kwargs):
         self._mode_lock = threading.RLock()
         self._reading_enabled = self._video_enabled = False
-        self._intercepts = {READING_HOST: set(), VIDEO_HOST: set()}
+        self._intercepts = {READING_HOST: set(), VIDEO_HOST: set(), LITEAPP_HOST: set()}
         self._video_callback, self._reading_callback = on_capture, on_reading
         super().__init__(server_context=server_context, on_capture=self._capture_video, **kwargs)
         self.set_modes(reading_enabled=reading_enabled, video_enabled=video_enabled)
@@ -119,7 +119,8 @@ class UnifiedCaptureProxy(VideoCaptureProxy):
         with self._mode_lock:
             for host, was_enabled, enabled in (
                     (READING_HOST, self._reading_enabled, reading_enabled),
-                    (VIDEO_HOST, self._video_enabled, video_enabled)):
+                    (VIDEO_HOST, self._video_enabled, video_enabled),
+                    (LITEAPP_HOST, self._video_enabled, video_enabled)):
                 if was_enabled and not enabled:
                     closing.extend(self._intercepts[host])
                     self._intercepts[host].clear()
@@ -139,7 +140,7 @@ class UnifiedCaptureProxy(VideoCaptureProxy):
     def _mode_enabled(self, host):
         with self._mode_lock:
             return ((host == READING_HOST and self._reading_enabled)
-                    or (host == VIDEO_HOST and self._video_enabled))
+                    or (host in (VIDEO_HOST, LITEAPP_HOST) and self._video_enabled))
 
     def _register_intercept(self, host, *connections):
         with self._mode_lock:

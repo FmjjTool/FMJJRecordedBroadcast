@@ -324,6 +324,8 @@ DEFAULT_CONVERT_CONFIG_DICT = {
     "migrate_target_dir": "",
     "max_log_files": 0,  # 保留旧键兼容；正常入口不再按文件数删除日志
     "memory_limit_mb": 2048,  # 桌面工作集软回收线；0 关闭自动回收
+    "page_unload_minutes": 15,  # 离开页面后卸载空闲页；0 关闭
+    "unload_pages_on_memory_pressure": True,  # 超出软上限时卸载空闲页
     "theme": "light",
     # 全软件桌面页面使用的可选图片背景（只保存用户图片路径，不复制图片）
     "background_image_path": "",
@@ -390,7 +392,7 @@ DEFAULT_CONVERT_CONFIG_DICT = {
     "webwiki_backend_port": 8000,
     "webwiki_site_port": 8090,
     "webwiki_open_browser": True,
-    # 本地资料站 · 站点后台访问统计（mandisa.wiki 内部 analytics API）
+    # 本地资料站 · 站点后台访问统计（mandisa.cn 内部 analytics API）
     "webwiki_analytics_api": "",        # 空 = 用内置地址
     "webwiki_analytics_scope": "human",  # human / qualified / all
     "webwiki_analytics_time": "09:10",   # 每日定时采集时间 HH:MM（多时间点列表首项）
@@ -916,6 +918,7 @@ LEGACY_EXPORT_CATEGORIES = {
     "video_data": "已获取数据",
     "danmaku": "弹幕文件",
     "danmaku_bili": "弹幕文件B站",
+    "video_danmaku": "作品弹幕",
     "douyin_emoji": "抖音表情包",
     "douyin_comments": "评论区",
     "video_comments": "评论区",
@@ -949,6 +952,7 @@ EXPORT_CATEGORIES = {
     "douyin_index": "账号追踪/抖音指数", "fan_groups": "账号追踪/粉丝群",
     "weibo_chaohua": "账号追踪/微博超话", "netease_fans": "账号追踪/网易云乐迷团",
     "danmaku": "直播/弹幕/抖音", "danmaku_bili": "直播/弹幕/B站",
+    "video_danmaku": "采集资料/作品弹幕",
     "live_record": "直播/录制", "livestream_summary": "直播/总结",
     "douyin_emoji": "图片/表情包/抖音", "bili_resource": "图片/B站资源",
     "images": "图片/导出的图片", "image_crop": "图片/裁切",
@@ -959,6 +963,7 @@ EXPORT_CATEGORIES = {
     "douyin_shop": "购物/抖音商品", "bili_shop": "购物/B站小店",
     "taobao_shop": "购物/淘宝商品", "xianyu_shop": "购物/闲鱼商品",
     "tickets": "购物/票务演出", "netdisk": "网盘/下载",
+    "performance": "性能诊断",
 }
 
 
@@ -972,9 +977,12 @@ def export_category_path(category, export_root):
     if type(category) is not str or category not in EXPORT_CATEGORIES:
         raise ValueError("unknown_export_category")
     root = _check_directory_chain(export_root)
-    legacy = _check_directory_chain(root / LEGACY_EXPORT_CATEGORIES[category])
-    path = legacy if legacy.is_dir() else root / EXPORT_CATEGORIES[category]
-    return _check_directory_chain(path)
+    legacy_name = LEGACY_EXPORT_CATEGORIES.get(category)
+    if legacy_name is not None:
+        legacy = _check_directory_chain(root / legacy_name)
+        if legacy.is_dir():
+            return _check_directory_chain(legacy)
+    return _check_directory_chain(root / EXPORT_CATEGORIES[category])
 
 
 def export_category_names(export_root):
@@ -1211,6 +1219,26 @@ def get_memory_limit_mb():
 def save_memory_limit_settings(limit_mb):
     from .convert_cache_store import save_memory_limit_settings as save
     return save(*_recording_config_locations(), limit_mb)
+
+
+def get_page_lifecycle_settings():
+    """Read-only idle-page unload policy; invalid config rejects."""
+    document = _config_document_readonly()
+    convert = document.get("convert", {})
+    if type(convert) is not dict:
+        raise ValueError("invalid_page_lifecycle")
+    minutes = convert.get("page_unload_minutes", 15)
+    unload = convert.get("unload_pages_on_memory_pressure", True)
+    if type(minutes) is not int or not 0 <= minutes <= 1440:
+        raise ValueError("invalid_page_unload_minutes")
+    if type(unload) is not bool:
+        raise ValueError("invalid_unload_on_pressure")
+    return minutes, unload
+
+
+def save_page_lifecycle_settings(limit_mb, unload_minutes, unload_on_pressure):
+    from .convert_cache_store import save_page_lifecycle_settings as save
+    return save(*_recording_config_locations(), limit_mb, unload_minutes, unload_on_pressure)
 
 
 def save_collection_config_settings(patch):

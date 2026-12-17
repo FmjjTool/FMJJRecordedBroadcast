@@ -25,6 +25,22 @@ class WechatService:
     def index_csv(self, payload):
         return self._call(webui_wechat.index_csv, payload)
 
+    def rss(self, payload):
+        """返回 (字节内容, 格式)；只读资料库公开元数据，不发起网络请求。"""
+        from toolbox import wechat_rss
+        query = dict(payload or {})
+        try:
+            data = wechat_rss.build_feed(
+                limit=query.get('limit', 50),
+                format=query.get('format', 'rss'),
+                biz=str(query.get('biz', '')))
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(self._error(exc)) from None
+        fmt = 'json' if str(query.get('format', 'rss')).lower() == 'json' else 'rss'
+        return data, fmt
+
     @staticmethod
     def _call(fn, payload):
         try:

@@ -560,8 +560,9 @@ def _raw_text_data(be, comments):
     This text preflight is not an image, network or historical-disk budget.
     """
     try:
-        if type(comments) is not list:
+        if not isinstance(comments, (list, tuple)):
             raise PrivacyError("评论文本导出格式或资源限制校验失败")
+        comments = list(comments)
         safe = public_payload(comments)
         encoded = bytearray()
         for fragment in json.JSONEncoder(ensure_ascii=False, allow_nan=False,
@@ -611,7 +612,7 @@ def _raw_text_summary(lines, comments, images, downloaded):
 
 def _png_preflight(be, comments, meta):
     """Freeze a bounded render DTO before the first image request."""
-    if (type(comments) not in (list, tuple)
+    if (not isinstance(comments, (list, tuple))
             or len(comments) > _MAX_COMMENT_ITEMS or type(meta) is not dict):
         _reject()
     comments, meta = tuple(comments), dict(meta)
@@ -696,20 +697,27 @@ def _png_preflight(be, comments, meta):
 
 
 def save_raw(be, comments: list, out_dir: Path, progress=None,
-             task_event=None, threads: int = 4, *, output=None) -> dict:
-    """保存原始数据：comments.json / comments.txt / images/。返回统计。
+             task_event=None, threads: int = 4, *, output=None,
+             basename: str = "comments") -> dict:
+    """保存原始数据：basename.json / basename.txt / basename_images/。返回统计。
 
     评论图片并发下载（threads 控制并发数）；task_event 可选 → 下载浮窗
     进度（plan/start/done 协议，与 DownloadPanel 一致，任意线程可调）。
     """
+    if (not isinstance(basename, str) or not basename or len(basename) > 200
+            or basename in (".", "..") or any(
+                char in '\\/:*?"<>|\x00\r\n' or ord(char) < 32
+                or ord(char) == 127 for char in basename)):
+        _reject()
     cap = (_LegacyCapability(Path(out_dir).absolute().parent)
            if output is None else output)
     cap.checkpoint()
     raw_json, lines, planned = _raw_text_data(be, comments)
     out_dir = Path(out_dir).absolute()
     cap.mkdir(out_dir)
-    planned_targets = [out_dir / "comments.json", out_dir / "comments.txt"]
-    planned_targets.extend(out_dir / "images" / name for _, name in planned)
+    planned_targets = [out_dir / f"{basename}.json", out_dir / f"{basename}.txt"]
+    planned_targets.extend(out_dir / f"{basename}_images" / name
+                           for _, name in planned)
     if any(os.path.lexists(path) for path in planned_targets):
         _reject()
     stage = cap.mkdir_exclusive(out_dir / (".comments-" + secrets.token_hex(8)))
@@ -776,10 +784,10 @@ def save_raw(be, comments: list, out_dir: Path, progress=None,
         summary = _raw_text_summary(lines, len(comments), n_img, n_dl)
         with cap.open(stage / "comments.txt", max_bytes=MAX_TEXT_BYTES) as sink:
             sink.write(summary.encode("utf-8"))
-        cap.mkdir(out_dir / "images")
-        targets = [(stage / "comments.json", out_dir / "comments.json"),
-                   (stage / "comments.txt", out_dir / "comments.txt")]
-        targets.extend((path, out_dir / "images" / path.name)
+        cap.mkdir(out_dir / f"{basename}_images")
+        targets = [(stage / "comments.json", out_dir / f"{basename}.json"),
+                   (stage / "comments.txt", out_dir / f"{basename}.txt")]
+        targets.extend((path, out_dir / f"{basename}_images" / path.name)
                        for path, payload in results if payload is not None)
         if any(os.path.lexists(target) for _, target in targets):
             _reject()

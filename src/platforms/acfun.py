@@ -107,8 +107,18 @@ def _post_leaf(parent, key, limit, *, numeric=False, identity=False):
 def _validate_post(item):
     if type(item) is not dict:
         raise ValueError("Invalid post")
-    for key, limit in (("caption", 8192), ("detail", 65536), ("coverUrl", 8192)):
+    for key, limit in (("caption", 8192), ("coverUrl", 8192)):
         _post_leaf(item, key, limit)
+    detail = item.get("detail")
+    if type(detail) is dict:
+        # 2026-12 起动态接口把正文/时长移入 detail 对象
+        for key, limit in (("description", 65536), ("title", 8192)):
+            _post_leaf(detail, key, limit)
+        for key in ("durationMillis", "createTimeMillis", "viewCount", "likeCount",
+                    "commentCount", "shareCount", "stowCount", "bananaCount"):
+            _post_leaf(detail, key, 64, numeric=True)
+    else:
+        _post_leaf(item, "detail", 65536)
     for key in ("videoId", "resourceId", "authorId"):
         _post_leaf(item, key, 64, numeric=True, identity=True)
     for key in ("viewCount", "likeCount", "commentCount", "shareCount", "stowCount",
@@ -160,30 +170,57 @@ def _cover(item: dict) -> str:
 
 
 def _item_to_info(item: dict, uid: str) -> Optional[VideoInfo]:
+    detail = item.get("detail")
+    detail_data = detail if type(detail) is dict else {}
     vid = str(item.get("videoId") or "").strip()
-    title = str(item.get("caption") or "").strip()
+    title = str(item.get("caption") or detail_data.get("title") or "").strip()
     if not vid or not title:
         return None
     user = item.get("user") or {}
-    ac_id = str(item.get("resourceId") or item.get("videoId") or "").strip()
+    if type(user) is not dict:
+        user = {}
+    detail_user = detail_data.get("user") if isinstance(detail_data.get("user"), dict) else {}
+    ac_id = str(item.get("resourceId") or detail_data.get("dougaId") or item.get("videoId") or "").strip()
+
+    def _metric(key):
+        value = item.get(key)
+        if value is None:
+            value = detail_data.get(key)
+        return _to_int(value)
+
+    duration_ms = _to_int(detail_data.get("durationMillis"))
+    if not duration_ms:
+        raw_duration = item.get("playDuration")
+        if type(raw_duration) is str and ":" in raw_duration:
+            pieces = raw_duration.split(":")
+            if len(pieces) == 2 and pieces[0].isdigit() and pieces[1].isdigit():
+                duration_ms = (int(pieces[0]) * 60 + int(pieces[1])) * 1000
+        else:
+            duration_ms = _to_int(raw_duration)
+    cover = _cover(item) or str(detail_data.get("coverUrl") or "")
     info = VideoInfo(
         platform="acfun",
         kind="video",
         video_id=vid,
         title=title,
-        description=str(item.get("detail") or ""),
-        author=str(user.get("userName") or user.get("name") or ""),
-        author_id=str(item.get("authorId") or user.get("userId") or uid),
-        author_face=str(user.get("userImg") or ""),
-        play_count=_to_int(item.get("viewCount")),
-        like_count=_to_int(item.get("likeCount")),
-        comment_count=_to_int(item.get("commentCount")),
-        share_count=_to_int(item.get("shareCount")),
-        favorite_count=_to_int(item.get("stowCount")),
-        duration=_to_int(item.get("playDuration")) // 1000,
-        cover_url=_cover(item),
+        description=str(detail_data.get("description")
+                        or (detail if type(detail) is str else "") or ""),
+        author=str(user.get("userName") or user.get("name")
+                   or detail_user.get("name") or ""),
+        author_id=str(item.get("authorId") or user.get("userId")
+                      or detail_user.get("id") or uid),
+        author_face=str(user.get("userImg") or user.get("userHead")
+                        or detail_user.get("avatarImage") or ""),
+        play_count=_metric("viewCount"),
+        like_count=_metric("likeCount"),
+        comment_count=_metric("commentCount"),
+        share_count=_metric("shareCount"),
+        favorite_count=_metric("stowCount"),
+        duration=duration_ms // 1000,
+        cover_url=cover,
         video_url=f"https://www.acfun.cn/v/ac{ac_id}",
-        publish_time=_ms_to_str(item.get("createTime") or item.get("time")),
+        publish_time=_ms_to_str(item.get("createTime") or item.get("time")
+                                or detail_data.get("createTimeMillis")),
         fetched_at=now_str(),
         raw_data=item,
     )

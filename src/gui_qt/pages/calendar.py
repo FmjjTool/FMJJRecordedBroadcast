@@ -11,7 +11,9 @@ from PySide6.QtWidgets import (
 )
 
 from toolbox.date_folders import scan_date_folders
+from toolbox.config_manager import get_rename_config
 
+from gui_qt.common import run_bg
 from gui_qt.pages.base import BasePage
 
 
@@ -68,6 +70,9 @@ class CalendarPage(BasePage):
         self.current_level = "year"
         self.current_year = None
         self.current_month = None
+        self._scan_serial = 0
+        self._scan_running = False
+        self._scan_request = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
@@ -113,15 +118,64 @@ class CalendarPage(BasePage):
             self.grid.setColumnStretch(c, 1)
 
     def _scan(self):
-        """扫描日期文件夹"""
+        """读取日期目录时让界面保持可操作，重复刷新合并为最新目录。"""
+        if self._disposed:
+            return
+        root = self.app.work_dir
+        if self._scan_running and self._scan_request[1] == root:
+            return
+        self._scan_serial += 1
+        self._scan_request = (self._scan_serial, root)
+        if not self._scan_running:
+            self._start_scan()
+
+    def preload_is_pending(self):
+        return not self._disposed and self._scan_running
+
+    def _start_scan(self):
+        serial, root = self._scan_request
+        try:
+            skip_subfolders = tuple(get_rename_config().skip_subfolders)
+        except Exception:
+            skip_subfolders = ()
+        self._scan_running = True
+
+        def work():
+            exists = os.path.isdir(root)
+            return exists, scan_date_folders(root, skip_subfolders=skip_subfolders) if exists else []
+
+        def done(result, err):
+            if self._disposed:
+                return
+            self._scan_running = False
+            if serial != self._scan_request[0]:
+                self._start_scan()
+                return
+            if root != self.app.work_dir:
+                self._scan()
+                return
+            self._apply_scan(root, result, err)
+
+        try:
+            run_bg(work, done, owner=self)
+        except Exception:
+            done(None, "无法开始读取日期文件夹")
+
+    def _apply_scan(self, root, result, err):
         self.date_map = {}
-        if not os.path.isdir(self.app.work_dir):
+        if err:
+            self._clear_grid()
+            self.grid.addWidget(QLabel("读取日期文件夹失败，请点击「刷新」重试"), 0, 0)
+            self.breadcrumb.setText("读取失败")
+            return
+        exists, folders = result
+        if not exists:
             self._clear_grid()
             lbl = QLabel("（工作目录不存在，请先设置）")
             lbl.setStyleSheet("color: theme(warning);")
             self.grid.addWidget(lbl, 0, 0)
             return
-        for name, _ in scan_date_folders(self.app.work_dir):
+        for name, _ in folders:
             try:
                 dt = date(int(name[:4]), int(name[4:6]), int(name[6:8]))
                 self.date_map[dt] = name
@@ -129,7 +183,7 @@ class CalendarPage(BasePage):
                 continue
         if not self.date_map:
             self._clear_grid()
-            lbl = QLabel(f"（未找到日期文件夹）\n当前目录: {self.app.work_dir}")
+            lbl = QLabel(f"（未找到日期文件夹）\n当前目录: {root}")
             lbl.setStyleSheet("color: theme(warning);")
             self.grid.addWidget(lbl, 0, 0)
             self.breadcrumb.setText("无数据")

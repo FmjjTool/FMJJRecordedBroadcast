@@ -68,6 +68,7 @@
     calendar: { title: '日历浏览', load: renderCalendar },
     migrate: { title: '文件迁移', load: renderMigrate },
     launcher: { title: '快捷跳转', load: renderLauncher },
+
     record: { title: '直播录制', load: renderRecord },
     music_tracker: { title: '音乐账号', load: renderMusicTracker },
     media_tracker: { title: '网媒账号', load: renderMediaTracker },
@@ -941,6 +942,15 @@
       var btn = h('button', { class: 'btn primary', type: 'button' }, '抓取统计');
       var jobHost = h('div');
       var listHost = h('div', { style: 'margin-top:8px' });
+      function fansMetric(row, key) {
+        var text = fmtNumber(row[key]);
+        var change = row.changes && row.changes[key];
+        if (!change) return text;
+        var node = h('span', { class: change > 0 ? 'delta-up' : 'delta-down' },
+          text + ' ' + (change > 0 ? '↑' : '↓') + fmtNumber(Math.abs(change)));
+        if (row.previous_at) node.setAttribute('title', '与前次抓取 ' + row.previous_at + ' 比较');
+        return node;
+      }
       function loadList() {
         setLoading(listHost, '正在读取本地乐迷团快照…');
         api('/api/netease-fans').then(function (data) {
@@ -962,11 +972,11 @@
             body.appendChild(h('tr', null,
               h('td', null, row.artist),
               h('td', { class: 'ellipsis', title: row.group }, row.group),
-              h('td', null, fmtNumber(row.played_song_uv)),
-              h('td', null, fmtNumber(row.fans_note_uv)),
-              h('td', null, fmtNumber(row.total_members)),
-              h('td', null, fmtNumber(row.active_members)),
-              h('td', null, fmtNumber(row.new_members_week)),
+              h('td', null, fansMetric(row, 'played_song_uv')),
+              h('td', null, fansMetric(row, 'fans_note_uv')),
+              h('td', null, fansMetric(row, 'total_members')),
+              h('td', null, fansMetric(row, 'active_members')),
+              h('td', null, fansMetric(row, 'new_members_week')),
               h('td', { class: 'muted small' }, row.fetched_at || '-')));
           });
           listHost.appendChild(h('div', { class: 'table-wrap' },
@@ -11414,7 +11424,7 @@
         }).join('\t');
       }
       // Table state belongs to this page; shared sorting keeps three-state semantics.
-      function groupTable(key, rows, columns, className) {
+      function groupTable(key, rows, columns, className, pageSize) {
         var sort = state.fangroups.tables[key] || { order: '', asc: true };
         state.fangroups.tables[key] = sort;
         var holder = h('div');
@@ -11423,6 +11433,10 @@
         var controls = h('div', { class: 'toolbar fg-table-controls' });
         var resetWidths = columns.map(function (column) { return column.width || 100; });
         var currentWidths = resetWidths.slice();
+        var page = 0, pageCount = Math.max(1, Math.ceil(rows.length / (pageSize || Math.max(1, rows.length))));
+        var pageStatus = h('span', { class: 'muted small', role: 'status' });
+        var previousPage = h('button', { class: 'btn mini', type: 'button' }, '上一页');
+        var nextPage = h('button', { class: 'btn mini', type: 'button' }, '下一页');
         var headers = [];
         function sizeColumns(values) {
           var total = values.reduce(function (sum, value) { return sum + value; }, 0);
@@ -11450,7 +11464,7 @@
           var head = h('tr');
           headers = [];
           columns.forEach(function (column) {
-            var active = sort.order === column.key;
+            var active = !!column.key && sort.order === column.key;
             var header = h('th', {
               class: (column.extra ? 'fg-extra ' : '')
                 + (column.numeric ? 'num ' : '') + (column.key ? 'sortable' : ''),
@@ -11460,7 +11474,7 @@
             }, column.label + (active ? (sort.asc ? ' ↑' : ' ↓') : ''));
             if (column.key) {
               header.tabIndex = 0;
-              function changeSort() { cycleSort(sort, column.key); drawTable(); }
+              function changeSort() { cycleSort(sort, column.key); page = 0; drawTable(); }
               header.addEventListener('click', changeSort);
               header.addEventListener('keydown', function (event) {
                 if (event.key === 'Enter' || event.key === ' ') {
@@ -11480,7 +11494,9 @@
             var value = row[sort.order];
             return value === '' || value === null || value === undefined;
           });
-          sortRows(sortableRows, columns, sort).concat(emptyRows).forEach(function (row) {
+          var ordered = sortRows(sortableRows, columns, sort).concat(emptyRows);
+          if (pageSize) ordered = ordered.slice(page * pageSize, (page + 1) * pageSize);
+          ordered.forEach(function (row) {
             var tr = h('tr');
             var copyValues = [];
             columns.forEach(function (column) {
@@ -11500,6 +11516,13 @@
           });
           table.replaceChildren(h('thead', null, head), body);
           sizeColumns(currentWidths);
+          pageStatus.textContent = '第 ' + (page + 1) + ' / ' + pageCount + ' 页 · 共 ' + rows.length + ' 条';
+          previousPage.disabled = page === 0; nextPage.disabled = page + 1 >= pageCount;
+        }
+        if (pageSize) {
+          previousPage.addEventListener('click', function () { if (page > 0) { page -= 1; drawTable(); } });
+          nextPage.addEventListener('click', function () { if (page + 1 < pageCount) { page += 1; drawTable(); } });
+          controls.appendChild(previousPage); controls.appendChild(pageStatus); controls.appendChild(nextPage);
         }
         controls.appendChild(h('span', { class: 'grow' }));
         controls.appendChild(h('button', { class: 'btn mini', type: 'button', onclick: fitColumns }, '自适应'));
@@ -11565,9 +11588,167 @@
       var queryHost = h('div', { style: 'margin-top:8px' });
       var queryJobHost = h('div');
       var publicExport = h('button', { class: 'btn', type: 'button' }, '导出本次粉丝群 Excel');
+      var publicHistoryButton = h('button', { class: 'btn', type: 'button' }, '查看历史');
+      var historyRange = h('select', { class: 'select', 'aria-label': '历史时间范围', style: 'max-width:100%;min-width:0' },
+        h('option', { value: 'all' }, '全部已保存'), h('option', { value: '7' }, '最近7天'),
+        h('option', { value: '30' }, '最近30天'), h('option', { value: '90' }, '最近90天'));
+      var historyLimit = h('select', { class: 'select', 'aria-label': '历史读取数量', style: 'max-width:100%;min-width:0' },
+        [20, 50, 100, 200].map(function (count) { return h('option', { value: String(count) }, '最近' + count + '次'); }));
+      historyLimit.value = '200';
+      var publicHistoryHost = h('div', { style: 'margin-top:12px;min-width:0', 'aria-live': 'polite' });
+      var historyStyles = h('style', null, '@media(max-width:760px){.fg-public-history-detail .fg-extra{display:none}.fg-history-overview th,.fg-history-overview td,.fg-public-history-detail th,.fg-public-history-detail td{padding:6px 4px}}');
+      var historySelector = h('select', { class: 'select', 'aria-label': '历史群筛选', style: 'max-width:100%;min-width:0;flex:1 1 160px' });
+      var historyRefresh = h('button', { class: 'btn', type: 'button' }, '刷新历史');
+      var historyReadHint = h('span', { class: 'muted small' });
+      var historyMore = h('details', { style: 'max-width:100%' }, h('summary', { style: 'cursor:pointer' }, '更多'),
+        h('div', { class: 'toolbar', style: 'margin:8px 0 0' },
+          h('label', { class: 'small' }, '读取数量 ', historyLimit), historyReadHint));
+      var historyToolbar = h('div', { class: 'toolbar' }, historySelector, historyRefresh, historyMore);
+      var historyHeading = h('div', { class: 'row-title', style: 'margin-bottom:8px' });
+      var historySummary = h('div', { class: 'muted small', style: 'margin-bottom:12px;overflow-wrap:anywhere' });
+      var historyContent = h('div', { style: 'min-width:0' });
+      var publicHistorySequence = 0, publicHistoryBusy = false, publicHistoryData = null;
+      var historyOwner = '', historyPlatform = '', historyLoadedLimit = 200;
+      function clearPublicHistory() {
+        publicHistorySequence += 1; publicHistoryBusy = false; publicHistoryData = null;
+        historyOwner = ''; publicHistoryHost.replaceChildren(); actions.sync();
+      }
+      function historyTime(value) {
+        var parts = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(value || '');
+        if (!parts) return NaN;
+        // Saved timestamps have no zone. Preserve their displayed wall-clock order across DST changes.
+        var time = new Date(0);
+        time.setUTCFullYear(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]));
+        time.setUTCHours(Number(parts[4]), Number(parts[5]), Number(parts[6]), 0);
+        return time.getUTCFullYear() === Number(parts[1]) && time.getUTCMonth() === Number(parts[2]) - 1
+          && time.getUTCDate() === Number(parts[3]) && time.getUTCHours() === Number(parts[4])
+          && time.getUTCMinutes() === Number(parts[5]) && time.getUTCSeconds() === Number(parts[6]) ? time.getTime() : NaN;
+      }
+      function historyCountCell(row) {
+        if (row.ambiguous) return h('span', { title: '同秒有多份快照，无法确认最新一份' }, '不确定');
+        if (row.member_count == null) return '-';
+        var text = fmtNumber(row.member_count);
+        if (row.change > 0) return h('span', { class: 'delta-up' }, text + ' ↑' + fmtNumber(row.change));
+        if (row.change < 0) return h('span', { class: 'delta-down' }, text + ' ↓' + fmtNumber(-row.change));
+        return text;
+      }
+      function historyObservationKey(row) { return row.group_id + '\u0000' + row.fetched_at; }
+
+      function drawPublicHistory(focusDetail) {
+        if (!publicHistoryData) return;
+        var result = publicHistoryData, records = result.records || [], now = Date.now();
+        var days = Number(historyRange.value), startDate = new Date(now), endDate = new Date(now);
+        startDate.setHours(0, 0, 0, 0); startDate.setDate(startDate.getDate() - (days || 1) + 1);
+        endDate.setHours(0, 0, 0, 0); endDate.setDate(endDate.getDate() + 1);
+        var cutoff = Date.UTC(startDate.getFullYear(), startDate.getMonth(), startDate.getDate());
+        var upperTime = Date.UTC(endDate.getFullYear(), endDate.getMonth(), endDate.getDate());
+        var filtered = records.filter(function (row) {
+          if (historyRange.value === 'all') return true;
+          var time = historyTime(row.fetched_at); return time >= cutoff && time < upperTime;
+        });
+        var seenTimes = new Map(), ambiguousTimes = new Set();
+        records.forEach(function (row) {
+          var groupsAtTime = seenTimes.get(row.fetched_at);
+          if (!groupsAtTime) { groupsAtTime = new Set(); seenTimes.set(row.fetched_at, groupsAtTime); }
+          if (groupsAtTime.has(row.group_id)) ambiguousTimes.add(historyObservationKey(row));
+          groupsAtTime.add(row.group_id);
+        });
+        var dates = records.map(function (row) { return row.fetched_at; }).sort();
+        historySummary.textContent = QUERY_PLATFORMS[historyPlatform][0] + ' · 已加载 ' + (result.snapshot_count || 0) + ' 份快照'
+          + (dates.length ? ' · ' + dates[0] + ' 至 ' + dates[dates.length - 1] : '')
+          + '。时间按本机日期筛选，仅作用于本次载入的最近 ' + historyLoadedLimit + ' 份；'
+          + (result.truncated ? '更早快照未载入。' : '不会补读更早记录。');
+        historySummary.title = '当前账号：' + historyOwner;
+        historyHeading.textContent = QUERY_PLATFORMS[historyPlatform][0] + ' · 粉丝群历史';
+        historyHeading.title = '当前账号：' + historyOwner;
+        historyReadHint.textContent = Number(historyLimit.value) === historyLoadedLimit ? '修改后点“刷新历史”读取' : '读取数量已修改，点“刷新历史”生效';
+        var byGroup = new Map();
+        filtered.forEach(function (row) { if (!byGroup.has(row.group_id)) byGroup.set(row.group_id, []); byGroup.get(row.group_id).push(row); });
+        var overview = Array.from(byGroup.entries()).map(function (entry) {
+          var rows = entry[1].slice().sort(function (left, right) { return String(right.fetched_at).localeCompare(String(left.fetched_at)); });
+          var latest = rows[0], ambiguous = ambiguousTimes.has(historyObservationKey(latest));
+          var group = (result.groups || []).find(function (item) { return item.group_id === entry[0]; });
+          return { group_id: entry[0], name: group && group.name || latest.name || entry[0], fetched_at: latest.fetched_at,
+            member_count: ambiguous ? null : latest.member_count, change: ambiguous ? null : latest.change, ambiguous: ambiguous, rows: rows };
+        });
+        historySummary.textContent = overview.length + ' 个群 · ' + overview.filter(function (row) { return row.change > 0; }).length
+          + ' 个增长 · ' + overview.filter(function (row) { return row.change < 0; }).length + ' 个减少。' + historySummary.textContent;
+        var selected = historySelector.value;
+        if (selected) filtered = filtered.filter(function (row) { return row.group_id === selected; });
+        if (!filtered.length) {
+          historyContent.replaceChildren(empty(records.length ? '当前时间范围没有历史记录，可切换为“全部已保存”。'
+            : result.snapshot_count > 0 ? '已保存记录中没有粉丝群资料；可重新查询粉丝群后查看。' : '暂无本地历史快照；查看历史不会联网查询或保存。'));
+          return;
+        }
+        if (!selected) {
+          historyContent.replaceChildren(groupTable('public-history-overview', overview, [
+            { key: 'name', label: '群名', width: 160, render: function (row) {
+              return h('button', { class: 'btn mini', type: 'button', title: '查看「' + row.name + '」明细',
+                style: 'max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left',
+                onclick: function () { historySelector.value = row.group_id; drawPublicHistory(true); } }, row.name);
+            } },
+            { key: 'member_count', label: '最新人数', numeric: true, width: 110, render: historyCountCell },
+            { key: 'fetched_at', label: '最近采集', width: 130, render: function (row) { return h('div', null, row.fetched_at.slice(0, 10), h('div', { class: 'muted small' }, row.fetched_at.slice(11))); } }
+          ], 'fg-history-overview', 200));
+          return;
+        }
+        var group = (result.groups || []).find(function (item) { return item.group_id === selected; });
+        var back = h('button', { class: 'btn mini', type: 'button', onclick: function () { historySelector.value = ''; drawPublicHistory(); historySelector.focus(); } }, '返回全部群');
+        var title = h('div', { class: 'row-title', tabindex: '-1', style: 'overflow-wrap:anywhere;min-width:0', title: '群ID：' + selected }, group && group.name || selected);
+        var columns = [
+          { key: 'fetched_at', label: '采集时间', width: 150, render: function (row) { return h('div', null, row.fetched_at.slice(0, 10), h('div', { class: 'muted small' }, row.fetched_at.slice(11))); } },
+          { key: 'member_count', label: '人数', numeric: true, width: 100, render: historyCountCell }
+        ];
+        if (filtered.some(function (row) { return row.member_limit != null; })) columns.push({ key: 'member_limit', label: '上限', numeric: true, extra: true, width: 70 });
+        columns.push({ key: 'name', label: '当次群名', extra: true, width: 150 }, { key: 'entry_limit', label: '进群条件', extra: true, width: 150 });
+        historyContent.replaceChildren(h('div', { class: 'toolbar' }, back, title),
+
+          groupTable('public-history-detail', filtered, columns, 'fg-public-history-detail', 200));
+        if (focusDetail) title.focus();
+      }
+      function readPublicHistory(groupId, ownerText) {
+        if (publicHistoryBusy || actions.busy() || !currentFanGroups()) return;
+        var limit = Number(historyLimit.value), text = ownerText || queryInput.value.trim();
+        if (!text) { toast('请粘贴主页链接或输入 UID', 'warning'); return; }
+        if ([20, 50, 100, 200].indexOf(limit) < 0) { toast('请选择可用的历史读取数量', 'warning'); return; }
+        var sequence = ++publicHistorySequence, platform = platformSel.value;
+        publicHistoryBusy = true; actions.sync();
+        publicHistoryHost.replaceChildren(historyStyles, historyHeading, historyToolbar, historySummary, historyContent);
+        historyHeading.textContent = QUERY_PLATFORMS[platform][0] + ' · 粉丝群历史';
+        historySummary.textContent = ''; historyReadHint.textContent = '读取中…';
+        setLoading(historyContent, '正在读取本地历史…');
+        api('/api/fangroups/public-history?platform=' + encodeURIComponent(platform)
+          + '&text=' + encodeURIComponent(text) + '&limit=' + limit).then(function (result) {
+          if (!currentFanGroups() || sequence !== publicHistorySequence) return;
+          publicHistoryData = result; historyOwner = text; historyPlatform = platform; historyLoadedLimit = limit;
+          historySelector.replaceChildren(h('option', { value: '' }, '全部群'));
+          (result.groups || []).forEach(function (row) { historySelector.appendChild(h('option', { value: row.group_id }, row.name || row.group_id)); });
+          if (groupId && (result.groups || []).some(function (row) { return row.group_id === groupId; })) historySelector.value = groupId;
+          drawPublicHistory(!!groupId);
+        }).catch(function (error) {
+          if (currentFanGroups() && sequence === publicHistorySequence) {
+            publicHistoryData = null; historyOwner = text; historyReadHint.textContent = '可减少读取数量后刷新';
+            setError(historyContent, error, function () { readPublicHistory(groupId, text); });
+            historyContent.appendChild(h('div', { class: 'muted small', style: 'margin-top:8px' },
+              '可在“更多”减少读取数量后刷新；快照校验失败时会拒绝读取并保留原文件。'));
+          }
+        }).finally(function () {
+          if (currentFanGroups() && sequence === publicHistorySequence) { publicHistoryBusy = false; actions.sync(); }
+        });
+      }
+      actions.register(publicHistoryButton, function () { return publicHistoryBusy; });
+      actions.register(historyLimit, function () { return publicHistoryBusy; });
+      actions.register(historyRange, function () { return publicHistoryBusy; });
+      actions.register(historySelector, function () { return publicHistoryBusy; });
+      actions.register(historyRefresh, function () { return publicHistoryBusy; });
+      historySelector.addEventListener('change', function () { drawPublicHistory(!!historySelector.value); });
+      historyRange.addEventListener('change', function () { drawPublicHistory(); });
+      historyLimit.addEventListener('change', function () { historyReadHint.textContent = '读取数量已修改，点“刷新历史”生效'; });
+      historyRefresh.addEventListener('click', function () { readPublicHistory(historySelector.value, historyOwner); });
+      publicHistoryButton.addEventListener('click', function () { readPublicHistory(); });
       platformSel.value = state.fangroups.publicPlatform || 'douyin'; queryInput.value = state.fangroups.publicText || '';
       queryInput.placeholder = QUERY_PLATFORMS[platformSel.value][1];
-      queryInput.addEventListener('input', function () { state.fangroups.publicText = queryInput.value; });
+      queryInput.addEventListener('input', function () { state.fangroups.publicText = queryInput.value; clearPublicHistory(); });
       actions.register(platformSel); actions.register(queryInput); actions.register(platformQueryBtn);
       actions.register(publicExport, function () { var result = state.fangroups.publicResult;
         return !result || !/^[a-f0-9]{32}$/.test(result.result_id || '') || Date.now() >= Number(result.expires || 0); });
@@ -11576,6 +11757,7 @@
         actions.download('/api/fangroups/export', { result_id: result.result_id }, '粉丝群结果.xlsx'); });
       platformSel.addEventListener('change', function () {
         queryInput.placeholder = QUERY_PLATFORMS[platformSel.value][1];
+        clearPublicHistory();
         state.fangroups.publicPlatform = platformSel.value; state.fangroups.publicResult = null; queryHost.replaceChildren(); actions.sync();
       });
       function displayPublic(job) {
@@ -11598,7 +11780,10 @@
             { key: 'members', label: '人数', numeric: true, width: 70, render: function (row) { return row.member_text || (row.members == null ? '-' : row.members); } },
             { key: 'delta', label: '变化', numeric: true, width: 65, render: function (row) { return row.change_text; } },
             { key: 'tags', label: '标签', extra: true },
-            { key: 'url', label: '链接', width: 70, render: function (row) { return row.url ? h('a', { href: row.url, target: '_blank', rel: 'noopener noreferrer' }, '打开') : '-'; } }
+            { key: 'url', label: '链接', width: 70, render: function (row) { return row.url ? h('a', { href: row.url, target: '_blank', rel: 'noopener noreferrer' }, '打开') : '-'; } },
+            { key: '', label: '操作', width: 75, render: function (row) {
+              return h('button', { class: 'btn mini', type: 'button', onclick: function () { readPublicHistory(row.group_id, outcome.owner_id); } }, '历史');
+            } }
           ], 'fg-query-table'));
         actions.sync();
       }
@@ -11611,13 +11796,14 @@
       });
       root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
         h('div', { class: 'row-title' }, '查询粉丝群'),
-        h('div', { class: 'toolbar', style: 'margin-top:8px' },
+        h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' },
           h('span', { class: 'muted small' }, '平台'), platformSel,
-          queryInput, platformQueryBtn, publicExport),
+          queryInput, platformQueryBtn, publicExport, publicHistoryButton,
+          h('span', { class: 'muted small' }, '时间范围'), historyRange),
         h('div', { class: 'muted small', style: 'margin-top:6px' },
           '支持抖音 / 微博 / B站；B站网页端只能列出当前账号'
           + '已加入的应援团。查询会保存快照并加入定时快照名单。'),
-        queryHost, queryJobHost));
+        queryHost, queryJobHost, publicHistoryHost));
       var groups = data.groups || [];
       var tableHost = h('div');
       var historyHost = h('div', { style: 'margin-top:12px' });

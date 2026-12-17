@@ -25,8 +25,8 @@ import statistics
 import threading
 import time
 from collections import Counter, defaultdict
-from datetime import datetime
-from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
+from email.utils import format_datetime, parsedate_to_datetime
 from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -82,6 +82,12 @@ def _invalid_response():
     return ChaohuaError("超话接口响应格式无效或超出安全范围")
 
 
+# Cursor fields observed in moreInfo.params; only these may be echoed back.
+_CURSOR_KEYS = ("since_id", "page", "count", "max_id", "page_common_ext")
+_CURSOR_ALLOWED = {"flowId", *_CURSOR_KEYS}
+
+
+
 def _json_object(pairs):
     result = {}
     for key, value in pairs:
@@ -119,6 +125,73 @@ def _strict_json(raw):
         return value
     except Exception:
         raise _invalid_response() from None
+
+
+def _visitor_json(text, callback, *, allow_json=False):
+    """Decode the expected visitor callback without evaluating JavaScript."""
+    name = re.escape(callback)
+    match = re.fullmatch(
+        rf"(?:window\.{name}\s*&&\s*)?{name}\s*\((.*)\)\s*;?",
+        text.strip(), re.S,
+    )
+    if match is not None:
+        return _strict_json(match.group(1))
+    if allow_json:
+        return _strict_json(text)
+    raise _invalid_response()
+
+
+def _parse_guest_cookie(value):
+    """Parse one bounded visitor Set-Cookie header, normalizing valid Expires dates."""
+    if type(value) is not str or not value or len(value) > 65536:
+        raise _invalid_response()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise _invalid_response()
+
+    parts = value.split(";")
+    pair = parts[0].strip()
+    name, separator, cookie_value = pair.partition("=")
+    name = name.strip()
+    if (not separator or not re.fullmatch(r"[!#$%&'*+.^_\x60|~0-9A-Za-z-]{1,256}", name)
+            or "," in cookie_value):
+        raise _invalid_response()
+
+    allowed = {"domain", "expires", "max-age", "path", "secure", "httponly", "samesite"}
+    seen = set()
+    normalized = [pair]
+    for part in parts[1:]:
+        attribute = part.strip()
+        if not attribute:
+            raise _invalid_response()
+        key, has_value, content = attribute.partition("=")
+        key = key.strip().lower()
+        content = content.strip()
+        if (not re.fullmatch(r"[!#$%&'*+.^_\x60|~0-9A-Za-z-]{1,64}", key)
+                or key not in allowed or key in seen):
+            raise _invalid_response()
+        seen.add(key)
+        if key in {"secure", "httponly"}:
+            if has_value:
+                raise _invalid_response()
+            normalized.append(key)
+            continue
+        if not has_value or (not content and key != "path"):
+            raise _invalid_response()
+        if key == "expires":
+            try:
+                expires = parsedate_to_datetime(content)
+                if expires.tzinfo is None:
+                    raise ValueError
+                content = format_datetime(expires.astimezone(timezone.utc), usegmt=True)
+            except Exception:
+                raise _invalid_response() from None
+        normalized.append(f"{key}={content}")
+
+    cookies = SimpleCookie()
+    cookies.load("; ".join(normalized))
+    if len(cookies) != 1 or name not in cookies:
+        raise _invalid_response()
+    return cookies
 
 
 # ==================== 基础工具 ====================
@@ -283,10 +356,7 @@ class ChaohuaClient:
                 data={"cb": "gen_callback", "fp": json.dumps(fingerprint)},
                 media_types={"application/json", "text/javascript", "application/javascript", "text/plain"},
             )
-            start, end = text.find("("), text.rfind(")")
-            if start < 0 or text[:start].strip() != "gen_callback" or text[end + 1:].strip() not in ("", ";"):
-                raise _invalid_response()
-            value = _strict_json(text[start + 1:end])
+            value = _visitor_json(text, "gen_callback")
             payload = value.get("data", value) if type(value) is dict else None
             if (type(payload) is not dict or type(value.get("retcode", 20000000)) is not int
                     or value.get("retcode", 20000000) != 20000000
@@ -306,13 +376,7 @@ class ChaohuaClient:
                 },
                 media_types={"application/json", "text/javascript", "application/javascript", "text/plain"},
             )
-            visitor_text = visitor_reply.strip()
-            if visitor_text.startswith("cross_domain("):
-                end = visitor_text.rfind(")")
-                if visitor_text[end + 1:].strip() not in ("", ";"):
-                    raise _invalid_response()
-                visitor_text = visitor_text[len("cross_domain("):end]
-            reply = _strict_json(visitor_text)
+            reply = _visitor_json(visitor_reply, "cross_domain", allow_json=True)
             if (type(reply) is not dict or type(reply.get("retcode")) is not int
                     or reply["retcode"] != 20000000
                     or "data" in reply and type(reply["data"]) is not dict):
@@ -354,6 +418,23 @@ class ChaohuaClient:
                 or value != self.topic_id and not value[len(self.topic_id):].startswith("_")):
             raise ChaohuaError("超话频道超出选中目标范围")
         return value
+
+    def _validate_cursor(self, key, value):
+        """Validate one bounded cursor field before it can be sent back."""
+        if key in ("since_id", "page_common_ext"):
+            valid = (type(value) is str and 1 <= len(value) <= 4096
+                     and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value))
+        elif key == "page":
+            valid = type(value) is int and 0 <= value <= 100000
+        elif key == "count":
+            valid = type(value) is int and 0 <= value <= 1000
+        elif key == "max_id":
+            valid = type(value) is int and 0 <= value < 2 ** 63
+        else:
+            valid = False
+        if not valid:
+            self._reject()
+            raise _invalid_response()
 
     def _exchange(self, method, url, *, params=None, data=None, headers=None, media_types):
         """Exact official routes, pinned public TLS, no proxy or redirects."""
@@ -428,10 +509,7 @@ class ChaohuaClient:
             for key, value in raw.getheaders():
                 if key.lower() != "set-cookie":
                     continue
-                cookies = SimpleCookie()
-                cookies.load(value)
-                if not cookies:
-                    raise _invalid_response()
+                cookies = _parse_guest_cookie(value)
                 for name, item in cookies.items():
                     domain = (item["domain"] or host).lstrip(".").lower()
                     request_path = route[2]
@@ -514,13 +592,12 @@ class ChaohuaClient:
         """Use the bounded transport once; refusal is terminal for this client."""
         try:
             self._check()
-            if type(params) is not dict or not params or set(params) - {"flowId", "since_id"}:
+            if type(params) is not dict or not params or set(params) - _CURSOR_ALLOWED:
                 raise _invalid_response()
             self._flow(params.get("flowId"), overview=True)
-            if "since_id" in params:
-                cursor = params["since_id"]
-                if type(cursor) is not str or not 1 <= len(cursor) <= 4096 or any(ord(ch) < 32 or ord(ch) == 127 for ch in cursor):
-                    raise _invalid_response()
+            for key in _CURSOR_KEYS:
+                if key in params:
+                    self._validate_cursor(key, params[key])
             if self.session is None:
                 self._say("正在换取访客身份 ...")
                 self.build_session()
@@ -655,9 +732,13 @@ class ChaohuaClient:
             raise ChaohuaError("超话频道或页数超出安全范围")
         params = {"flowId": flow_id}
         posts: list[dict] = []
-        seen_cursors = set()
+        seen_requests = set()
         pages = 0
         while pages < max_pages and not self.stop_event.is_set():
+            signature = tuple(sorted((key, str(value)) for key, value in params.items()))
+            if signature in seen_requests:
+                break
+            seen_requests.add(signature)
             try:
                 data = self._request(params)
             except ChaohuaStopped:
@@ -677,19 +758,21 @@ class ChaohuaClient:
                 self._reject()
                 raise _invalid_response()
             next_params = more.get("params", {})
-            if (type(next_params) is not dict or set(next_params) - {"since_id", "flowId"}
-                    or "flowId" in next_params and next_params["flowId"] != flow_id):
+            if type(next_params) is not dict or set(next_params) - _CURSOR_ALLOWED:
+                self._reject()
+                raise _invalid_response()
+            if "flowId" in next_params and next_params["flowId"] != flow_id:
                 self._reject()
                 raise _invalid_response()
             if "since_id" not in next_params or next_params["since_id"] == "":
                 break
-            cursor = next_params["since_id"]
-            if (type(cursor) is not str or not 1 <= len(cursor) <= 4096
-                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in cursor) or cursor in seen_cursors):
-                self._reject()
-                raise _invalid_response()
-            seen_cursors.add(cursor)
-            params = {"flowId": flow_id, "since_id": cursor}
+            for key in _CURSOR_KEYS:
+                if key in next_params:
+                    self._validate_cursor(key, next_params[key])
+            params = {"flowId": flow_id}
+            for key in _CURSOR_KEYS:
+                if key in next_params:
+                    params[key] = next_params[key]
             self._sleep(PAGE_INTERVAL)
         return posts, pages
 
@@ -765,6 +848,8 @@ def build_summary(data: dict[str, list[dict]]) -> dict:
     sources = Counter()
     regions = Counter()
     months: dict[str, dict] = defaultdict(lambda: {"count": 0, "likes": 0, "max": 0})
+    daily: dict[str, dict] = defaultdict(lambda: {
+        "count": 0, "likes": 0, "comments": 0, "reposts": 0})
     hours = [0] * 24
     weekdays = [0] * 7
 
@@ -780,6 +865,11 @@ def build_summary(data: dict[str, list[dict]]) -> dict:
             months[month]["count"] += 1
             months[month]["likes"] += post["likes"]
             months[month]["max"] = max(months[month]["max"], post["likes"])
+            day = dt.strftime("%Y-%m-%d")
+            daily[day]["count"] += 1
+            daily[day]["likes"] += post["likes"]
+            daily[day]["comments"] += post["comments"]
+            daily[day]["reposts"] += post["reposts"]
             hours[dt.hour] += 1
             weekdays[dt.weekday()] += 1
 
@@ -791,6 +881,7 @@ def build_summary(data: dict[str, list[dict]]) -> dict:
         "likes_top": [(name, likes, author_max_likes[name])
                       for name, likes in author_likes.most_common(10)],
         "months": [(month, months[month]) for month in sorted(months)],
+        "daily": [(day, daily[day]) for day in sorted(daily)],
         "sources_top": sources.most_common(10),
         "regions_top": regions.most_common(10),
         "hours": hours,
@@ -890,7 +981,7 @@ class _ChaohuaNativeWorkbook:
 
 
 def export_xlsx(info: dict, data: dict[str, list[dict]], path: str | Path | None = None,
-                *, with_receipt=False):
+                *, with_receipt=False, snapshots=None):
     import secrets
 
     from openpyxl import Workbook
@@ -943,7 +1034,11 @@ def export_xlsx(info: dict, data: dict[str, list[dict]], path: str | Path | None
         return value
 
     if (type(info) is not dict or len(info) > 64 or type(data) is not dict
-            or not data or len(data) > 32):
+            or len(data) > 32):
+        raise ValueError(failure)
+    if snapshots is None:
+        snapshots = []
+    if type(snapshots) is not list or len(snapshots) > 5000:
         raise ValueError(failure)
     safe_info = {key: text(info.get(key)) for key in (
         "nick", "topic_id", "url", "desc", "post_count_str",
@@ -999,7 +1094,8 @@ def export_xlsx(info: dict, data: dict[str, list[dict]], path: str | Path | None
         nick = re.sub(r'[\\/:*?"<>|]', "_", info.get("nick") or info.get("topic_id") or "微博超话")[:80]
         if not nick.endswith("超话"):
             nick += "超话"
-        path = base / f"{nick}_数据采集_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
+        suffix = "数据采集" if data else "运营数据"
+        path = base / f"{nick}_{suffix}_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
     if type(path) not in (str, type(Path())):
         raise ValueError(failure)
     if len(str(path)) > 4096:
@@ -1094,71 +1190,127 @@ def export_xlsx(info: dict, data: dict[str, list[dict]], path: str | Path | None
     for row in ws.iter_rows(min_row=2, max_col=2):
         row[1].alignment = Alignment(vertical="top", wrap_text=True)
 
-    # 各频道明细
-    detail_widths = [19, 13, 20, 15, 12, 9, 19, 70, 22, 16, 7, 7, 7, 8, 8, 46]
-    for channel, posts in data.items():
-        rows = [[post.get(key, "") for key, _label in POST_COLUMNS] for post in posts]
-        write_sheet(channel, [label for _key, label in POST_COLUMNS],
-                    rows, detail_widths)
+    # 运营趋势：数据库快照优先，没有历史时保留本次解析值
+    def delta_text(value):
+        if type(value) not in (int, float):
+            return ""
+        if value == 0:
+            return "0"
+        return f"{'↑' if value > 0 else '↓'}{abs(int(value))}"
 
-    # 月度趋势
-    write_sheet(
-        "月度趋势", ["月份", "帖数", "点赞合计", "均赞", "最高赞"],
-        [[month, item["count"], item["likes"],
-          round(item["likes"] / item["count"], 1) if item["count"] else 0,
-          item["max"]] for month, item in summary["months"]],
-        [12, 10, 12, 10, 10],
-    )
+    snapshot_rows = []
+    for row in snapshots:
+        checkpoint()
+        if type(row) is not dict or len(row) > 64:
+            raise ValueError(failure)
+        captured = row.get("captured_at")
+        if type(captured) not in (int, float):
+            raise ValueError(failure)
+        try:
+            captured_text = datetime.fromtimestamp(float(captured)).strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            raise ValueError(failure) from None
+        snapshot_rows.append([
+            captured_text,
+            text(row.get("category_text") or ""),
+            delta_text(row.get("rank_delta")),
+            text(row.get("checkin_text") or ""),
+            delta_text(row.get("checkin_delta")),
+            text(row.get("post_count_str") or ""),
+            delta_text(row.get("post_delta")),
+            (text(row.get("fans_label") or "粉丝") + " "
+             + text(row.get("fans_str") or "")).strip(),
+            delta_text(row.get("fans_delta")),
+        ])
+    if not snapshot_rows:
+        snapshot_rows.append([
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            next((item for item in safe_info["labels"] if "签到" not in item), ""),
+            "",
+            next((item for item in safe_info["labels"] if "签到" in item), ""),
+            "",
+            safe_info["post_count_str"],
+            "",
+            (safe_info["fans_label"] or "粉丝") + " " + safe_info["fans_str"],
+            "",
+        ])
+    write_sheet("运营趋势",
+                ["采集时间", "分类排名", "排名变化", "今日签到", "签到变化",
+                 "帖子数", "帖子变化", "粉丝数", "粉丝变化"],
+                snapshot_rows, [20, 30, 10, 22, 10, 14, 10, 18, 10])
 
-    # 作者榜（全局去重后统计）
-    merged = merge_posts(data)
-    author_likes: Counter = Counter()
-    for post in merged:
-        author_likes[post["author"] or "（未知）"] += post["likes"]
-    write_sheet("作者榜-发帖", ["排名", "作者", "帖数", "累计获赞"],
-                [[rank, author, count, author_likes[author]]
-                 for rank, (author, count) in enumerate(summary["authors_top"], 1)],
-                [8, 30, 10, 12])
-    write_sheet("作者榜-获赞", ["排名", "作者", "累计获赞", "最高单帖赞"],
-                [[rank, author, likes, max_likes]
-                 for rank, (author, likes, max_likes) in enumerate(summary["likes_top"], 1)],
-                [8, 30, 12, 12])
+    if data:
+        # 各频道明细
+        detail_widths = [19, 13, 20, 15, 12, 9, 19, 70, 22, 16, 7, 7, 7, 8, 8, 46]
+        for channel, posts in data.items():
+            rows = [[post.get(key, "") for key, _label in POST_COLUMNS] for post in posts]
+            write_sheet(channel, [label for _key, label in POST_COLUMNS],
+                        rows, detail_widths)
 
-    # 设备 / 地区 / 时段
-    total = max(1, summary["unique"])
-    write_sheet("设备分布", ["设备", "帖数", "占比"],
-                [[name, count, f"{100 * count / total:.1f}%"]
-                 for name, count in Counter(
-                     post["source"] or "（未知）" for post in merged).most_common()],
-                [30, 10, 10])
-    write_sheet("地区分布", ["地区", "帖数", "占比"],
-                [[name, count, f"{100 * count / total:.1f}%"]
-                 for name, count in Counter(
-                     post["region"] or "（未知）" for post in merged).most_common()],
-                [20, 10, 10])
-    write_sheet("发帖时段", ["时段", "帖数"],
-                [[f"{hour:02d}时", count]
-                 for hour, count in enumerate(summary["hours"])],
-                [10, 10])
-    write_sheet("星期分布", ["星期", "帖数"],
-                [[WEEKDAY_NAMES[index], count]
-                 for index, count in enumerate(summary["weekdays"])],
-                [10, 10])
+        # 每日互动
+        write_sheet("每日互动", ["日期", "帖数", "赞", "评论", "转发"],
+                    [[day, item["count"], item["likes"], item["comments"], item["reposts"]]
+                     for day, item in summary["daily"]],
+                    [12, 10, 12, 10, 10])
 
-    # 全局 TOP50
-    top_posts = sorted(merged, key=lambda post: post["likes"], reverse=True)[:50]
-    write_sheet(
-        "全局TOP50",
-        ["排名", "频道", "日期", "作者", "赞", "评论", "转发", "图片",
-         "地区", "设备", "正文", "链接"],
-        [[rank, post.get("channel", ""),
-          post["dt"].strftime("%Y-%m-%d") if post.get("dt") else "",
-          post["author"], post["likes"], post["comments"], post["reposts"],
-          post["pics"], post["region"], post["source"],
-          post["text"][:120], post["url"]]
-         for rank, post in enumerate(top_posts, 1)],
-        [6, 10, 12, 20, 8, 8, 8, 8, 14, 24, 70, 44],
-    )
+        # 月度趋势
+        write_sheet(
+            "月度趋势", ["月份", "帖数", "点赞合计", "均赞", "最高赞"],
+            [[month, item["count"], item["likes"],
+              round(item["likes"] / item["count"], 1) if item["count"] else 0,
+              item["max"]] for month, item in summary["months"]],
+            [12, 10, 12, 10, 10],
+        )
+
+        # 作者榜（全局去重后统计）
+        merged = merge_posts(data)
+        author_likes: Counter = Counter()
+        for post in merged:
+            author_likes[post["author"] or "（未知）"] += post["likes"]
+        write_sheet("作者榜-发帖", ["排名", "作者", "帖数", "累计获赞"],
+                    [[rank, author, count, author_likes[author]]
+                     for rank, (author, count) in enumerate(summary["authors_top"], 1)],
+                    [8, 30, 10, 12])
+        write_sheet("作者榜-获赞", ["排名", "作者", "累计获赞", "最高单帖赞"],
+                    [[rank, author, likes, max_likes]
+                     for rank, (author, likes, max_likes) in enumerate(summary["likes_top"], 1)],
+                    [8, 30, 12, 12])
+
+        # 设备 / 地区 / 时段
+        total = max(1, summary["unique"])
+        write_sheet("设备分布", ["设备", "帖数", "占比"],
+                    [[name, count, f"{100 * count / total:.1f}%"]
+                     for name, count in Counter(
+                         post["source"] or "（未知）" for post in merged).most_common()],
+                    [30, 10, 10])
+        write_sheet("地区分布", ["地区", "帖数", "占比"],
+                    [[name, count, f"{100 * count / total:.1f}%"]
+                     for name, count in Counter(
+                         post["region"] or "（未知）" for post in merged).most_common()],
+                    [20, 10, 10])
+        write_sheet("发帖时段", ["时段", "帖数"],
+                    [[f"{hour:02d}时", count]
+                     for hour, count in enumerate(summary["hours"])],
+                    [10, 10])
+        write_sheet("星期分布", ["星期", "帖数"],
+                    [[WEEKDAY_NAMES[index], count]
+                     for index, count in enumerate(summary["weekdays"])],
+                    [10, 10])
+
+        # 全局 TOP50
+        top_posts = sorted(merged, key=lambda post: post["likes"], reverse=True)[:50]
+        write_sheet(
+            "全局TOP50",
+            ["排名", "频道", "日期", "作者", "赞", "评论", "转发", "图片",
+             "地区", "设备", "正文", "链接"],
+            [[rank, post.get("channel", ""),
+              post["dt"].strftime("%Y-%m-%d") if post.get("dt") else "",
+              post["author"], post["likes"], post["comments"], post["reposts"],
+              post["pics"], post["region"], post["source"],
+              post["text"][:120], post["url"]]
+             for rank, post in enumerate(top_posts, 1)],
+            [6, 10, 12, 20, 8, 8, 8, 8, 14, 24, 70, 44],
+        )
 
     if with_receipt:
         from toolbox.recording_download import RecordingReceipt

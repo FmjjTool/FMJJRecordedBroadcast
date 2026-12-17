@@ -1,4 +1,4 @@
-"""音乐账号追踪页：单账号单平台，每个账号独立卡片，采集结果存 xlsx 并读取长期缓存。
+"""音乐账号追踪页：单账号单平台，每个账号独立卡片，采集结果写入账号历史数据库。
 
 与「账号追踪」页同构（照搬 UI 换数据源）：
 - 功能页：平台筛选 + 获取全部（回车快捷）+  按组导出 + 刷新（定时任务统一在「任务」页）
@@ -90,6 +90,12 @@ class MusicTrackerPage(BasePage):
         refresh_btn = QPushButton("刷新")
         refresh_btn.clicked.connect(self.reload_accounts)
         head.addWidget(refresh_btn)
+        storage_btn = QPushButton("历史存储")
+        storage_btn.setStyleSheet(
+            "background: transparent; border: 1px solid palette(mid); color: palette(text);")
+        storage_btn.setToolTip("查看历史存储状态，或将旧版 XLSX 历史迁移到数据库")
+        storage_btn.clicked.connect(self._open_history_storage)
+        head.addWidget(storage_btn)
         export_group_btn = QPushButton("按组导出")
         export_group_btn.setStyleSheet(
             "background: transparent; border: 1px solid palette(mid); color: palette(text);")
@@ -146,7 +152,7 @@ class MusicTrackerPage(BasePage):
             self.cards_layout.addStretch(1)
             return
         # 骨架屏：先渲染灰色占位卡（点进页面秒开），
-        # 后台批量读各账号 xlsx 历史缓存（openpyxl 逐个读是卡顿根源），
+        # 后台批量读各账号历史数据库（逐个同步读会阻塞界面），
         # 完成后回主线程一次性替换为真实卡片
         skeletons = [self._make_skeleton() for _ in accounts]
 
@@ -291,7 +297,7 @@ class MusicTrackerPage(BasePage):
         grid.setContentsMargins(6, 4, 6, 4)
         grid.setSpacing(4)
 
-        # 预览只显示「当前」+「前一次」（骨架加载路径已预读 history，避免重复读 xlsx）
+        # 预览只显示「当前」+「前一次」（骨架加载路径已预读 history，避免重复读取）
         if history is None:
             history = load_history(acc.get("name", ""))
         preview = history[:2]
@@ -348,6 +354,12 @@ class MusicTrackerPage(BasePage):
                 " font-size: 11px;")
             frame.addWidget(lbl)
         frame.addStretch(1)
+
+    def _open_history_storage(self):
+        from gui_qt.pages.tracker_history_storage import open_history_storage_dialog
+        from music_account.accounts import history_storage_status, migrate_history_storage
+        open_history_storage_dialog(self, history_storage_status, migrate_history_storage,
+                                    self.reload_accounts)
 
     def _export_png(self, acc):
         """导出该账号最近两次采集的变化对比 PNG（涨绿跌红）。"""

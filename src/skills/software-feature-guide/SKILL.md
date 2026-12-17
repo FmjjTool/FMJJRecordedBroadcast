@@ -66,6 +66,7 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 | [日历浏览](references/recording-workflow.md#日历浏览) | `src/gui_qt/pages/calendar.py` | 按年月日查找和打开工作目录中的日期文件夹 |
 | [文件迁移](references/recording-workflow.md#文件迁移) | `src/gui_qt/pages/migrate.py` | 按日期移动或复制文件夹，处理重复文件 |
 | [快捷跳转](references/recording-workflow.md#快捷跳转) | `src/gui_qt/pages/launcher.py` | 分页启动外部软件或链接，按项设置进程跟随 |
+
 | [歌词转换](references/lyrics-conversion.md) | `src/gui_qt/pages/lyrics_tool.py` | 「字幕转换」内的「歌词转换」页签，支持歌词格式转换、KRC 加解密 |
 | [图片裁切](references/image-crop.md) | `src/gui_qt/pages/image_crop.py` | 四边参考线裁图与批量导出 |
 | [媒体筛选](references/media-sorter.md) | `src/gui_qt/pages/image_sorter.py` | 图片 / 视频分类、重复检测、复检与双图比较 |

@@ -282,16 +282,21 @@ def load_catalog(root, config, export, convert):
             _metric("comment_sets", "评论归档", lambda: comment_stats()[0], "组"),
             _metric("saved_comments", "已保存评论", lambda: comment_stats()[1]),
         ]),
-        _section("music", "音乐数据", "历史快照与已归档文件；不扫描自定义歌曲目录", [
-            _metric("media_histories", "网媒历史报表", lambda: manifest_count("tracker", lambda p: p.suffix.lower() == ".xlsx" and not p.name.startswith("~$"), 0), "份"),
-            _metric("music_histories", "音乐历史报表", lambda: manifest_count("music_tracker", lambda p: p.suffix.lower() == ".xlsx" and not p.name.startswith("~$"), 0), "份"),
+        _section("music", "音乐数据", "历史记录与已归档文件；不扫描自定义歌曲目录", [
+            db_metric("media_histories", "网媒历史记录",
+                      sub("tracker") / "账号历史.db", "SELECT COUNT(*) FROM records", "条"),
+            db_metric("music_histories", "音乐历史记录",
+                      sub("music_tracker") / "账号历史.db", "SELECT COUNT(*) FROM records", "条"),
             _metric("music_files", "歌曲归档文件", lambda: manifest_count("music", lambda p: p.suffix.lower() in {".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".ape"}, 2), "个", "统一导出目录内至多两级子目录，不含自定义位置"),
             db_metric("music_tag_history", "标签历史记录", config / "music_tag_history.db", "SELECT COUNT(*) FROM tag_history"),
         ]),
         _section("community", "群与直播", "直播仅展示已保存设置，不代表实时开播或录制状态", [
             db_metric("qq_groups", "已记录QQ群", qq_db, "SELECT COUNT(DISTINCT group_no) FROM group_snapshot", "个"),
             db_metric("qq_group_snapshots", "QQ群人数快照", qq_db, "SELECT COUNT(*) FROM group_snapshot"),
-            _metric("fan_groups", "平台粉丝群", fan_count, "个", "最近群快照，不含QQ群"),
+            db_metric("fan_groups", "平台粉丝群", sub("fan_groups") / "fan_groups.db",
+                      "SELECT COUNT(DISTINCT s.platform || '|' || s.owner_id || '|' || g.group_id) "
+                      "FROM \"groups\" g JOIN snapshots s ON s.id = g.snapshot_id",
+                      "个", "按平台/归属/群编号去重，不含QQ群"),
             _metric("live_anchors", "已保存主播", lambda: live_counts()[0], "个"),
             _metric("live_monitoring", "已设监控主播", lambda: live_counts()[1], "个"),
             _metric("live_record_intent", "已设录制主播", lambda: live_counts()[2], "个"),
@@ -311,6 +316,9 @@ def load_catalog(root, config, export, convert):
                     for p in files(category, depth) if predicate(p)})
 
     sections.append(_section("commerce", "商品与演出", "最近解析清单与单项归档分别统计，不合并为总量", [
+        db_metric("shopping_archive_items", "购物归档商品",
+                  config / "shopping_archive.db", "SELECT COUNT(*) FROM items", "件",
+                  "SQLite 归档索引；JSON 仍为原始资料"),
         _metric("taobao_products", "最近淘宝商品", lambda: listing_count("taobao_shop", "products"), "件"),
         _metric("douyin_products", "抖音商品归档", lambda: shopping_manifest_count("douyin_shop", lambda p: p.name.startswith("商品信息_") and p.suffix == ".json"), "件"),
         _metric("bili_shops", "B站小店归档", lambda: shopping_manifest_count("bili_shop", lambda p: p.name == "小店信息.json", 3), "家"),

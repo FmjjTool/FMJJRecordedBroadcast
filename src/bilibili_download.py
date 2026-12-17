@@ -305,6 +305,12 @@ def download_bilibili_video(
             raise RuntimeError(f"视频合并失败：{error}") from None
         except OSError:
             raise RuntimeError("视频合并或保存失败，请检查依赖、文件占用与磁盘空间") from None
+        try:
+            from toolbox import bili_danmaku
+            bili_danmaku.save_for_video(bvid, cid, os.path.splitext(out_path)[0],
+                                        cookie, cancel_check=cancel_check)
+        except Exception:
+            pass
         return out_path
     finally:
         import shutil

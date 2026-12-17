@@ -935,6 +935,7 @@ class QuizPage(BasePage):
     def finish_practice(self):
         if not self.practice_session:
             return
+        self.practice_panel.save_current_fill_answer()
         session = self.practice_session
         study_mode = session.study_mode
         if study_mode in (StudyMode.ANSWER, StudyMode.EXAM):

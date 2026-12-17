@@ -20,6 +20,7 @@ from toolbox.wechat_capture_windows import (
 
 
 VIDEO_HOST = "channels.weixin.qq.com"
+LITEAPP_HOST = "liteapp.weixin.qq.com"
 
 
 class VideoCertificate(CaptureCertificate):

@@ -13,9 +13,10 @@ from PySide6.QtWidgets import (
 from toolbox.subtitle_engine import SubtitleConverter
 from toolbox.date_folders import scan_date_folders, today_str
 from toolbox.utils import format_size
-from toolbox.config_manager import load_convert_config, save_convert_config
+from toolbox.config_manager import get_rename_config, load_convert_config, save_convert_config
 
 from gui_qt.pages.base import BasePage
+from gui_qt.common import run_bg
 from gui_qt import theme
 from gui_qt.navigation import line_icon
 from gui_qt.row_widgets import RowCheckList
@@ -37,6 +38,10 @@ class SubtitlePage(BasePage):
         self.converter = SubtitleConverter()
         self.input_files = []
         self._enter_stage = 0  # 回车快捷：0=待扫描，1=待转换
+        self._lyrics_ready = False
+        self._date_scan_serial = 0
+        self._date_scan_running = False
+        self._date_scan_request = None
 
         # 持久化的格式选择 / 日期文件夹开关 / 原地址输出开关
         fmt_settings = load_convert_config().get("subtitle_formats", ["text", "timed_text", "lrc"])
@@ -136,16 +141,37 @@ class SubtitlePage(BasePage):
         root.setContentsMargins(0, 0, 0, 0)
         self.tabs = QTabWidget()
         self.tabs.addTab(container, "字幕转换")
-        from gui_qt.pages.lyrics_tool import LyricsToolPage
-        self.lyrics_page = LyricsToolPage(app)
-        self.tabs.addTab(self.lyrics_page, "歌词转换")
+        # 歌词工具控件较重：先占位，预载任务或首次打开时再构建。
+        self._lyrics_placeholder = QWidget()
+        self.tabs.addTab(self._lyrics_placeholder, "歌词转换")
+        self.lyrics_page = None
         root.addWidget(self.tabs)
         self.on_theme_changed()
+
+    def _preload_lyrics_page(self):
+        if self._lyrics_ready or self._disposed:
+            return
+        from gui_qt.pages.lyrics_tool import LyricsToolPage
+        page = LyricsToolPage(self.app)
+        index = self.tabs.indexOf(self._lyrics_placeholder)
+        self.tabs.removeTab(index)
+        self._lyrics_placeholder.deleteLater()
+        self._lyrics_placeholder = None
+        self.tabs.insertTab(1, page, "歌词转换")
+        self.lyrics_page = page
+        self._lyrics_ready = True
+
+    def ensure_ready(self):
+        self._preload_lyrics_page()
+
+    def preload_tasks(self):
+        return (self._preload_lyrics_page,)
 
     def on_theme_changed(self):
         self.clear_selection_btn.setIcon(line_icon(
             "close", theme.current_palette().color(QPalette.ButtonText).name(), 16))
-        self.lyrics_page.on_theme_changed()
+        if self.lyrics_page is not None:
+            self.lyrics_page.on_theme_changed()
 
     def _section(self, title, icon):
         card = ToolSectionCard(title, icon=icon)
@@ -278,10 +304,48 @@ class SubtitlePage(BasePage):
 
     def _refresh_date_combo(self):
         """把工作目录下已有的日期文件夹填进下拉框（新的在前），默认选中今天。"""
+        if self._disposed:
+            return
+        root = self.app.work_dir
+        if self._date_scan_running and self._date_scan_request[1] == root:
+            return
+        self._date_scan_serial += 1
+        self._date_scan_request = (self._date_scan_serial, root)
+        if not self._date_scan_running:
+            self._start_date_scan()
+
+    def preload_is_pending(self):
+        return not self._disposed and (self._date_scan_running or not self._lyrics_ready)
+
+    def _start_date_scan(self):
+        serial, root = self._date_scan_request
         try:
-            folders = [n for n, _ in scan_date_folders(self.app.work_dir)]
+            skip_subfolders = tuple(get_rename_config().skip_subfolders)
         except Exception:
-            folders = []
+            skip_subfolders = ()
+        self._date_scan_running = True
+
+        def work():
+            return [name for name, _ in scan_date_folders(root, skip_subfolders=skip_subfolders)]
+
+        def done(folders, err):
+            if self._disposed:
+                return
+            self._date_scan_running = False
+            if serial != self._date_scan_request[0]:
+                self._start_date_scan()
+                return
+            if root != self.app.work_dir:
+                self._refresh_date_combo()
+                return
+            self._apply_date_combo([] if err else folders)
+
+        try:
+            run_bg(work, done, owner=self)
+        except Exception:
+            done(None, "无法开始读取日期文件夹")
+
+    def _apply_date_combo(self, folders):
         today = today_str()
         cur = self.date_combo.currentData()
         self.date_combo.blockSignals(True)

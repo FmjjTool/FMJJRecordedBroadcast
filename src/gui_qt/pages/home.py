@@ -431,9 +431,9 @@ class HomePage(BasePage):
             ("doc_members", "文档成员数", "本地未绑定账户历史：各文档最新成员数合计"),
             ("doc_readers", "已查看人数", "本地未绑定账户历史：各文档最新已查看人数合计"),
             ("tracked_accounts", "追踪账号", "网媒账号 + 音乐账号追踪的账号数量"),
-            ("site_visitors", "站点访客", "mandisa.wiki 最近一次采集的访客"),
-            ("site_sessions", "站点会话", "mandisa.wiki 最近一次采集的会话"),
-            ("site_pageviews", "站点浏览量", "mandisa.wiki 最近一次采集的浏览量"),
+            ("site_visitors", "站点访客", "mandisa.cn 最近一次采集的访客"),
+            ("site_sessions", "站点会话", "mandisa.cn 最近一次采集的会话"),
+            ("site_pageviews", "站点浏览量", "mandisa.cn 最近一次采集的浏览量"),
             ("site_online", "站点在线", "最近一次采集时的在线人数"),
         ]
         for index, (key, caption, tip) in enumerate(cards):
@@ -665,7 +665,7 @@ class HomePage(BasePage):
         self.site_collect_btn.clicked.connect(self._collect_site_analytics)
         row2.addWidget(self.site_collect_btn)
         admin_btn = QPushButton("打开后台")
-        admin_btn.setToolTip("在浏览器打开 mandisa.wiki/admin")
+        admin_btn.setToolTip("在浏览器打开 mandisa.cn/admin")
         admin_btn.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl(analytics.ADMIN_URL)))
         row2.addWidget(admin_btn)
@@ -751,7 +751,7 @@ class HomePage(BasePage):
 
         text = self.site_password_edit.text().strip()
         if not text:
-            self.site_status.setText("请输入 mandisa.wiki 后台密码")
+            self.site_status.setText("请输入 mandisa.cn 后台密码")
             return
         try:
             analytics.save_password(text)
@@ -785,7 +785,7 @@ class HomePage(BasePage):
             self.site_password_edit.clear()
             self.site_password_edit.setPlaceholderText("已保存（输入新密码可替换）")
         if not analytics.has_password():
-            self.site_status.setText("还缺后台密码：先填写 mandisa.wiki 后台密码并保存")
+            self.site_status.setText("还缺后台密码：先填写 mandisa.cn 后台密码并保存")
             return False
         return True
 
@@ -972,7 +972,7 @@ class HomePage(BasePage):
             self.drawer_stack.setCurrentWidget(self.tcdoc_drawer_page)
             self._refreshtcdoc_docs()
         else:
-            self.drawer_title.setText("站点访问 · mandisa.wiki")
+            self.drawer_title.setText("站点访问 · mandisa.cn")
             self.drawer_sub.setText(
                 "后台密码、采集今日与本地历史（再次点卡片收起）")
             self.drawer_stack.setCurrentWidget(self.site_drawer_page)
@@ -1592,7 +1592,7 @@ class HomePage(BasePage):
         if int(stats.get("site_collected") or 0):
             fetched = str(stats.get("site_fetched_at") or "")
             stat_date = str(stats.get("site_date") or "")
-            head = f"mandisa.wiki 站点访问 · {scope}"
+            head = f"mandisa.cn 站点访问 · {scope}"
             if stat_date:
                 head += f"\n统计日期：{stat_date}"
             if fetched:

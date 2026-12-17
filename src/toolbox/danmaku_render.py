@@ -34,7 +34,7 @@ from typing import Callable, Optional
 
 from PIL import Image, ImageDraw
 
-from . import avatar_cache, image_render
+from . import avatar_cache, image_render, danmaku_inline
 from .danmaku_recorder import short_count_text
 from . import timeline as TL
 from . import timecode as TC
@@ -294,14 +294,16 @@ def load_events(path, *, checkpoint=None) -> list[dict]:
             continue
         count = _gift_number(gift.get("count"), 1, 1)
         price = _gift_number(gift.get("price"), 0, 0)
+        pieces = danmaku_inline.checked_pieces(m.get("rtfContent")) if kind == "chat" else []
         if kind == "gift":
             body = "送出了 %s ×%s" % (str(gift.get("name") or "礼物")[:80],
                                       count)
         else:
             body = str(m.get("content") or "")[:600]
-            if not body:
+            if not body and not pieces:
                 continue
         events.append({"ts": ts, "kind": kind, "nick": nick, "body": body,
+                       "pieces": pieces,
                        "gift_name": str(gift.get("name") or "")[:80],
                        "gift_count": count, "gift_price": price,
                        "repeat_end": type(gift.get("repeatEnd")) is int and gift["repeatEnd"] == 1,
@@ -423,8 +425,8 @@ class _Layout:
         self.top = int(200 * self.scale)
         self.footer_h = int(85 * self.scale)
         self.chat_h = self.h - self.top - self.footer_h
-        self.font = opt.font_size * self.scale
-        self.line_h = max(1, int(self.font * 1.34))
+        self.font = max(10, int(opt.font_size * self.scale))
+        self.line_h, self.content_h, _, _ = danmaku_inline.metrics(self.font)
         # 弹幕区按画布高度铺满（抖音官方同款：底部对齐、能放多少放多少），
         # opt.rows 只作为下限；顶部留一行空隙，不贴住榜单区。
         fit_rows = max(1, int((self.chat_h - self.line_h) // (self.line_h + 14 * self.scale)))
@@ -454,54 +456,22 @@ def _wrap(draw, text, fnt, first_w, rest_w, max_lines=None):
 class _ChatBlock:
     """一条弹幕的预渲染小图（昵称彩色 + 正文，首行给昵称让位）。"""
 
-    def __init__(self, nick, body, gift, lay: _Layout, *, reserve=None):
+    def __init__(self, nick, body, gift, lay: _Layout, *, reserve=None, pieces=None):
         self.nick = nick = str(nick)[:80]
-        body = str(body)[:600]
         self.head = nick + "："
-        size = lay.font
-        head_font = _font(size, True)
-        body_font = _font(size)
-        pad = 12 * lay.scale
-        inner = lay.sidebar_w - pad * 2
-        self.line_h = max(1, int(size * 1.34))
-        max_width = max(1, min(lay.sidebar_w, int(inner) + 2))
-        height_limit = min(int(lay.chat_h), _MAX_CHAT_BLOCK_PIXELS // max_width)
-        if height_limit <= 0:
-            raise DanmakuRenderError("弹幕位图超过安全大小限制")
-        max_lines = max(1, (height_limit - 2) // self.line_h)
-        # 先用临时画布量宽度，再定小图尺寸；首行要算上昵称宽度，
-        # 否则小图比文字窄，右侧会把半个字裁掉（历史 bug）。
-        with Image.new("RGB", (8, 8)) as probe_image:
-            probe = ImageDraw.Draw(probe_image)
-            head_w = probe.textlength(self.head, font=head_font)
-            lines, truncated = _wrap(probe, body, body_font,
-                                     max(40, inner - head_w), inner, max_lines)
-            if truncated:
-                lines[-1] = lines[-1] + "…"
-            widths = [probe.textlength(t, font=body_font) for t in lines]
-            widths[0] += head_w
-            width = max(widths)
-        width = max(1, min(max_width, int(min(inner, max(width, 10))) + 2))
-        height = max(1, min(height_limit, self.line_h * len(lines) + 2))
-        if width * height > _MAX_CHAT_BLOCK_PIXELS:
-            raise DanmakuRenderError("弹幕位图超过安全大小限制")
-        self.byte_size = width * height * 4
-        if reserve is not None:
-            reserve(self.byte_size)
-        img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(img)
         color = CHAT_COLORS[sum(map(ord, nick)) % len(CHAT_COLORS)]
-        draw.text((0, 0), self.head, font=head_font, fill=color)
-        x, y = head_w, 0
         body_color = "#facc15" if gift else "#ffffff"
-        for line in lines:
-            draw.text((x, y), line, font=body_font, fill=body_color)
-            x, y = 0, y + self.line_h
-        self.image = img
-        self.height = height
+        try:
+            self.image, self.line_h = danmaku_inline.compose(
+                nick, body, pieces, lay, color, body_color, reserve=reserve,
+                max_pixels=_MAX_CHAT_BLOCK_PIXELS)
+        except ValueError:
+            raise DanmakuRenderError("弹幕位图或字号超过可用区域") from None
+        self.height = self.image.height
+        self.byte_size = self.image.width * self.image.height * 4
 
 
-def _cache_block(cache, key, nick, body, gift, lay):
+def _cache_block(cache, key, nick, body, gift, lay, pieces=None):
     """Evict old bitmaps before allocating the next RGBA block."""
     if key in cache:
         cache.pop(key).image.close()
@@ -517,7 +487,7 @@ def _cache_block(cache, key, nick, body, gift, lay):
         if used + needed > _MAX_CHAT_CACHE_BYTES:
             raise DanmakuRenderError("弹幕缓存超过安全大小限制")
 
-    cache[key] = _ChatBlock(nick, body, gift, lay, reserve=reserve)
+    cache[key] = _ChatBlock(nick, body, gift, lay, reserve=reserve, pieces=pieces)
     return cache[key]
 
 
@@ -852,7 +822,7 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
         if (opening_cache and start_ms == 0 and capture_start <= e["ts"]
                 and e["ts"] < mapping["base_wall"]):
             _cache_block(block_cache, i - len(before), e["nick"], e["body"],
-                         e["kind"] == "gift", lay)
+                         e["kind"] == "gift", lay, pieces=e.get("pieces"))
     avatars = _rank_avatars(events, lay, check)
 
     fps = max(1, int(opt.fps))
@@ -942,7 +912,8 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
                 if e["kind"] == "gift":
                     _gift_ledger_add(sessions, rank, e, e["ts"] / 1000)
                 key = cursor - 1
-                _cache_block(block_cache, key, e["nick"], e["body"], e["kind"] == "gift", lay)
+                _cache_block(block_cache, key, e["nick"], e["body"], e["kind"] == "gift", lay,
+                             pieces=e.get("pieces"))
             blocks = [block_cache[k] for k in sorted(block_cache)[-lay.rows * 3:]]
             wall_ms = _video_to_wall_ms(mapping, now_ms, video)
             # 北京时间仍跟视频走，只有弹幕、礼物和在线人数使用提前后的时间。
@@ -1126,8 +1097,8 @@ def _job_digest(video: Path, danmaku: Path, opt: RenderOptions, total_ms: int,
                 segment_ms: int) -> str:
     """任务签名：视频、弹幕、渲染参数或分片方案任一变化都会换新缓存目录，不混用旧分片。"""
     signature = {
-        # 旧分片可能缺失预接入聊天、在线人数和榜单头像，不能与新渲染混用。
-        "version": 3, "video": _file_stamp(video), "danmaku": _file_stamp(danmaku),
+        # 图片表情与统一行高改变了排版，不复用缺少这些内容的旧分片。
+        "version": 4, "video": _file_stamp(video), "danmaku": _file_stamp(danmaku),
         **_options_dict(opt),
         "total_ms": total_ms, "segment_seconds": segment_ms,
     }
@@ -1653,12 +1624,12 @@ def render_full(video, danmaku, out, *, cache_root,
         raise DanmakuRenderError("全片渲染失败，请检查文件与工具后重试") from None
 
 
-# ==================== 榜单头像预取（渲染前，只写本地缓存） ====================
+# ==================== 头像与图片表情预取（渲染前，只写本地缓存） ====================
 
 def prefetch_avatars(danmaku, *, cancel=None, limit=8, budget_seconds=20.0) -> dict:
-    """渲染前把榜单前几名头像抓到本地缓存；渲染阶段只读缓存、不联网。
+    """渲染前预取榜单头像与至多 64 张行内表情，合用时间预算。
 
-    失败、越界或超预算都只是少一张头像（回退首字圆形），不阻断渲染。
+    失败、越界或超预算时，头像回退首字圆形、表情回退文字，不阻断渲染。
     """
     def check():
         if _is_cancelled(cancel):
@@ -1668,11 +1639,24 @@ def prefetch_avatars(danmaku, *, cancel=None, limit=8, budget_seconds=20.0) -> d
         check()
         events = load_events(danmaku, checkpoint=check)
         ordered = list(dict.fromkeys(_rank_avatar_urls(events).values()))
-        if not ordered:
-            return {}
         check()
-        return avatar_cache.prepare(ordered, cancel=cancel, limit=max(0, int(limit)),
-                                    deadline=time.monotonic() + min(20.0, max(0.0, budget_seconds)))
+        deadline = time.monotonic() + min(20.0, max(0.0, budget_seconds))
+        prepared = avatar_cache.prepare(ordered, cancel=cancel, limit=max(0, int(limit)),
+                                        deadline=deadline)
+        seen = set()
+        for event in events:
+            for part in event.get("pieces", []):
+                url = part.get("url")
+                if not url or url in seen:
+                    continue
+                if len(seen) >= 64 or _is_cancelled(cancel) or time.monotonic() >= deadline:
+                    return prepared
+                seen.add(url)
+                path = avatar_cache.fetch(url, cancel=lambda: _is_cancelled(cancel)
+                                           or time.monotonic() >= deadline)
+                if path is not None:
+                    prepared[url] = path
+        return prepared
     except Exception:
         return {}
 

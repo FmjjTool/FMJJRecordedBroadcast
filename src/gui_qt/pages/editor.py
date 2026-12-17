@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import os
+from collections import deque
 import threading
 import time
 from datetime import datetime
@@ -340,7 +341,8 @@ class EditorPage(BasePage):
 
     def release_view_resources(self):
         self._release_preview()
-        self.video.hide()
+        if self.video is not None:
+            self.video.hide()
 
     def release_media_file(self, path):
         """其它页面要改名/移动视频前调用：预览占用同一文件时立即松开句柄。"""
@@ -358,6 +360,8 @@ class EditorPage(BasePage):
     def _release_preview(self):
         """停播并清空媒体源：QMediaPlayer 暂停时仍持有文件句柄，Windows 上会挡住改名。"""
         self._close_subtitles()
+        if self.player is None:
+            return
         position = self.player.position()
         if position > 0:
             self._resume_ms = position  # 回来时接着看，不因松开句柄丢进度
@@ -366,6 +370,7 @@ class EditorPage(BasePage):
         self.play_btn.setText("播放")
 
     def on_show(self):
+        self.ensure_ready()
         # 日期目录和视频扫描可能触发大量文件系统访问，不能在切页的 UI 线程执行。
         self._sync_folders_async()
         if self.current_path:
@@ -384,6 +389,8 @@ class EditorPage(BasePage):
 
     def on_dir_changed(self, _path):
         """工作目录切换：刷新转换提示，并重新识别日期文件夹（不用手动扫描）。"""
+        if not self._tabs_ready:
+            return  # 尚未展示的预载框架会在准备完成/首次显示时读取最新工作目录。
         self._refresh_convert_hint()
         replace = bool(self._auto_folder) or not self.files
         self._auto_folder = None
@@ -398,8 +405,15 @@ class EditorPage(BasePage):
         # 会让命名投稿无法改名、删除或写元数据。
         self._release_preview()
 
-    def __init__(self, app):
+    @classmethod
+    def create_for_preload(cls, app):
+        return cls(app, _defer_tabs=True)
+
+    def __init__(self, app, *, _defer_tabs=False):
         super().__init__(app)
+        self._tabs_ready = False
+        self._media_ready = False
+        self._tab_builders = deque()
         self.files: List[str] = []
         self._merge_checked: set[str] = set()
         self.current_path: Optional[str] = None
@@ -510,19 +524,14 @@ class EditorPage(BasePage):
         preview_layout.setContentsMargins(0, 0, 0, 0)
         preview_layout.setSpacing(4)
         preview_area.setMinimumHeight(170)
-        self.video = QVideoWidget()
-        self.video.setMinimumHeight(60)
-        self.video.setStyleSheet("background: #000;")
-        preview_layout.addWidget(self.video, 3)
-
-        self.player = QMediaPlayer(self)
-        self.audio = QAudioOutput(self)
-        self.player.setAudioOutput(self.audio)
-        self.player.setVideoOutput(self.video)
-        self.player.positionChanged.connect(self._on_position)
-        self.player.durationChanged.connect(self._on_duration)
-        self.player.errorOccurred.connect(self._on_player_error)
-        self.player.playbackStateChanged.connect(self._sync_play_button)
+        self.video = None
+        self.player = None
+        self.audio = None
+        # 播放器初始化较慢：先占位，预载任务或首次打开时再创建。
+        self._video_placeholder = QWidget()
+        self._video_placeholder.setMinimumHeight(60)
+        self._video_placeholder.setStyleSheet("background: #000;")
+        preview_layout.addWidget(self._video_placeholder, 3)
 
         # 进度条独立一行并锁死高度：竖直空间不足时普通布局会把它压成不可见，
         # 固定高度能保证它永远在（拖不动进度条=这条被挤掉）。
@@ -672,14 +681,15 @@ class EditorPage(BasePage):
         self.operation_splitter.setStretchFactor(1, 2)
         self.operation_splitter.setSizes([300, 250])
         right.addWidget(self.operation_splitter, 1)
-        self._build_convert_tab(cfg)
-        self._build_merge_tab(cfg)
-        self._build_cut_tab(cfg)
-        self._build_compress_tab(cfg)
-        self._build_track_tab()
-        self._build_shot_tab(cfg)
-        self._build_meta_tab()
-        self._refresh_files(select=-1)
+        self._tab_builders.extend((
+            (self._build_convert_tab, (cfg,)),
+            (self._build_merge_tab, (cfg,)),
+            (self._build_cut_tab, (cfg,)),
+            (self._build_compress_tab, (cfg,)),
+            (self._build_track_tab, ()),
+            (self._build_shot_tab, (cfg,)),
+            (self._build_meta_tab, ()),
+        ))
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -702,6 +712,62 @@ class EditorPage(BasePage):
         body.addLayout(right, 1)
         self.setFocusPolicy(Qt.StrongFocus)
         self.on_theme_changed()
+        if _defer_tabs:
+            self.setEnabled(False)
+        else:
+            self.ensure_ready()
+
+    def preload_tasks(self):
+        return (self._preload_media_player,) + (self._preload_next_tab,) * len(self._tab_builders)
+
+    def preload_is_pending(self):
+        return not self._disposed and (not self._tabs_ready or not self._media_ready)
+
+    def _preload_media_player(self):
+        if self._media_ready or self._disposed:
+            return
+        video = QVideoWidget()
+        video.setMinimumHeight(60)
+        video.setStyleSheet("background: #000;")
+        placeholder = self._video_placeholder
+        layout = placeholder.parentWidget().layout()
+        index = layout.indexOf(placeholder)
+        layout.insertWidget(index, video, 3)
+        layout.removeWidget(placeholder)
+        placeholder.deleteLater()
+        self._video_placeholder = None
+        self.video = video
+        self.player = QMediaPlayer(self)
+        self.audio = QAudioOutput(self)
+        self.player.setAudioOutput(self.audio)
+        self.player.setVideoOutput(video)
+        self.player.positionChanged.connect(self._on_position)
+        self.player.durationChanged.connect(self._on_duration)
+        self.player.errorOccurred.connect(self._on_player_error)
+        self.player.playbackStateChanged.connect(self._sync_play_button)
+        self._media_ready = True
+        self._sync_play_button()
+
+    def _preload_next_tab(self):
+        if self._tabs_ready or self._disposed:
+            return
+        if self._tab_builders:
+            build, args = self._tab_builders[0]
+            build(*args)
+            self._tab_builders.popleft()
+        if not self._tab_builders:
+            # 文件队列与按钮刷新依赖全部操作页签，最后一步统一恢复。
+            self._refresh_files(select=-1)
+            from gui_qt.common import bind_checkbox_toasts
+            bind_checkbox_toasts(self)
+            self._tabs_ready = True
+            self.setEnabled(True)
+
+    def ensure_ready(self):
+        """用户先打开时完成剩余控件，已完成的预载步骤不会重复执行。"""
+        self._preload_media_player()
+        while not self._tabs_ready and not self._disposed:
+            self._preload_next_tab()
 
     # ==================== 小工具 ====================
 
@@ -731,6 +797,9 @@ class EditorPage(BasePage):
             widget.setIcon(line_icon(name, theme.color("text"), 16))
 
     def _sync_play_button(self, _state=None):
+        if self.player is None:
+            self.play_btn.setText("播放")
+            return
         playing = self.player.playbackState() == QMediaPlayer.PlayingState
         self.play_btn.setText("暂停" if playing else "播放")
         self.play_btn.setIcon(line_icon("pause" if playing else "play", theme.color("text"), 16))
@@ -900,7 +969,7 @@ class EditorPage(BasePage):
     def _populate_folder_list(self, choices):
         self.folder_list.blockSignals(True)
         self.folder_list.clear()
-        for name, path in choices:
+        for name, path in reversed(choices):
             item = QListWidgetItem(name)
             item.setData(Qt.UserRole, path)
             item.setToolTip(path)
@@ -2087,16 +2156,15 @@ class EditorPage(BasePage):
             edits.append(edit)
         editor_layout.addWidget(_OptionGrid(edits))
         write_row = QHBoxLayout()
-        write_row.addStretch(1)
+        write_row.setSpacing(8)
+        hint = QLabel("写入新文件，不改画质与旋转方向；MP4 / MKV 支持元数据。")
+        hint.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
+        hint.setWordWrap(True)
+        write_row.addWidget(hint, 1)
         self.meta_write_btn = self._btn("写入新文件", self._write_meta, small=True)
         self.meta_write_btn.setProperty("variant", "primary")
         write_row.addWidget(self.meta_write_btn)
         editor_layout.addLayout(write_row)
-
-        hint = QLabel("写入新文件，不改画质与旋转方向；MP4 / MKV 支持元数据。")
-        hint.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
-        hint.setWordWrap(True)
-        editor_layout.addWidget(hint)
         v.addWidget(self.meta_editor)
         self.meta_editor.hide()
         self._sync_meta_controls()

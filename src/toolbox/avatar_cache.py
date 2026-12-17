@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import hashlib
+import ssl
 import time
 from pathlib import Path
 from typing import Optional
@@ -102,34 +103,80 @@ def _referer(url: str) -> str:
 
 
 def _download(url: str, cancel) -> Optional[bytes]:
-    import httpx
+    # 公共图床读取复用已受控的公网解析/TLS 固定地址，不使用账户或 Cookie jar。
+    from .quark import download_http as wire
+    from .recording_cover_http import _header_values
+
+    if not checked_url(url) or not url.isascii():
+        return None
     data = bytearray()
     target = url
+    deadline = time.monotonic() + _TIMEOUT
+    def stopped():
+        return _cancelled(cancel) or time.monotonic() >= deadline
+
     try:
-        with httpx.Client(timeout=httpx.Timeout(_TIMEOUT), follow_redirects=False, trust_env=False) as client:
-            for _hop in range(_MAX_REDIRECTS + 1):
-                if _cancelled(cancel):
+        for _hop in range(_MAX_REDIRECTS + 1):
+            if stopped() or not checked_url(target) or not target.isascii():
+                return None
+            parts = urlsplit(target)
+            host = parts.hostname
+            addresses = wire._addresses(host, stopped, deadline)
+            context = ssl.create_default_context()
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            connection = wire._PinnedHTTPSConnection(
+                host, addresses, min(3.0, max(.01, deadline - time.monotonic())),
+                context, stopped, deadline)
+            response, following, result = None, None, None
+            cleanup_ok = True
+            try:
+                path = parts.path + ('?' + parts.query if parts.query else '')
+                connection.connect()
+                if stopped():
                     return None
-                client.cookies.clear()
-                with client.stream("GET", target,
-                                   headers={"User-Agent": _UA, "Accept-Encoding": "identity",
-                                            "Referer": _referer(target)}) as response:
-                    if response.status_code in (301, 302, 303, 307, 308):
-                        following = checked_url(response.headers.get("location") or "")
-                        if not following:
-                            return None
-                        target = following
-                        continue
-                    mime = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                    if (response.status_code != 200
-                            or not (mime.startswith("image/") or mime == "application/octet-stream")
-                            or response.headers.get("content-encoding", "identity").lower() != "identity"):
+                connection._download_socket = connection.sock
+                connection.sock.settimeout(max(.01, deadline - time.monotonic()))
+                wire._watch_transfer(connection, stopped, deadline)
+                connection.request('GET', path, headers={
+                    'User-Agent': _UA, 'Accept-Encoding': 'identity',
+                    'Referer': _referer(target), 'Connection': 'close'})
+                response = connection.getresponse()
+                headers, declared = _header_values(response)
+                if response.status in (301, 302, 303, 307, 308):
+                    following = checked_url(headers.get('location') or '')
+                    if not following or _hop == _MAX_REDIRECTS:
                         return None
-                    for chunk in response.iter_bytes(64 * 1024):
-                        if _cancelled(cancel) or len(data) + len(chunk) > _MAX_BYTES:
+                else:
+                    mime = headers.get('content-type', '').split(';', 1)[0].strip().lower()
+                    if (response.status != 200 or stopped()
+                            or not (mime.startswith('image/') or mime == 'application/octet-stream')
+                            or (declared is not None and declared > _MAX_BYTES)):
+                        return None
+                    while not stopped():
+                        chunk = response.read1(min(64 * 1024, _MAX_BYTES - len(data) + 1))
+                        if not chunk:
+                            if data and (declared is None or len(data) == declared):
+                                result = bytes(data)
+                            break
+                        if len(data) + len(chunk) > _MAX_BYTES:
                             return None
                         data.extend(chunk)
-                    return bytes(data) if data else None
+            finally:
+                stop = getattr(connection, '_download_watch_stop', None)
+                if stop is not None:
+                    stop.set()
+                for resource in (response, connection):
+                    if resource is not None:
+                        try:
+                            resource.close()
+                        except Exception:
+                            cleanup_ok = False
+            if not cleanup_ok or stopped():
+                return None
+            if following is not None:
+                target = following
+                continue
+            return result
     except Exception:
         return None
     return None

@@ -46,7 +46,14 @@ def _snapshot_row(data: dict) -> dict:
 
 
 def overview() -> dict:
-    rows = [_snapshot_row(item) for item in service.list_snapshots()[:_MAX_ROWS]]
+    snapshots = service.list_snapshots()
+    deltas = service.snapshot_deltas(snapshots)
+    rows = []
+    for item, change in list(zip(snapshots, deltas))[:_MAX_ROWS]:
+        row = _snapshot_row(item)
+        row["changes"] = dict(change["deltas"])
+        row["previous_at"] = change["previous_at"]
+        rows.append(row)
     return _public_output({"snapshots": rows, "total": len(rows), "note": _NOTE})
 
 

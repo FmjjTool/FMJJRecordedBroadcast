@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
     QTabWidget, QVBoxLayout, QWidget,
 )
+from shiboken6 import isValid
 
 import auth
 from gui_qt import theme
@@ -86,10 +87,10 @@ BROWSER_LOGIN_CONFIGS = {
               ("5sing_auth", "5sing_ssid"), "账号密码登录（支持酷狗账号）"),
     "xiaohongshu": ("https://www.xiaohongshu.com/", "小红书登录（软件内）",
                     ("web_session",), "点击「登录」→ 扫码或短信验证"),
-    "kuaishou": ("https://www.kuaishou.com/account/login", "快手登录（软件内）",
+    "kuaishou": ("https://www.kuaishou.com/new-reco", "快手登录（软件内）",
                  # web_st=30天票；webday7_st=7天票（新版常见，只认前者会误报未登录）
                  ("kuaishou.server.web_st", "kuaishou.server.webday7_st"),
-                 "扫码 / 手机号验证码登录（直达登录页，避开首页登录按钮被备案号遮挡）"),
+                 "扫码 / 手机号验证码登录（在推荐页点击登录，回到推荐页即算成功）"),
     "taobao": ("https://www.taobao.com/", "淘宝登录（软件内）",
                ("cookie2", "unb", "sg"),
                "点击顶部「登录」→ 扫码或手机号登录（商品列表采集用）"),
@@ -158,7 +159,7 @@ def _save_nick(plat: str, userid, name: str) -> None:
 
 # Cookie 名判不准、需要额外问站内接口确认登录态的平台
 # （5sing 的会话 Cookie 游客也有，只有 user/checkstatus 说得准）
-REMOTE_VERIFY_PLATFORMS = {"5sing", "acfun", "douyin"}
+REMOTE_VERIFY_PLATFORMS = {"5sing", "acfun", "douyin", "kuaishou"}
 
 
 def _kugou_lite_state() -> tuple[bool, str]:
@@ -301,11 +302,17 @@ class _PageScroll(QScrollArea):
 
 
 class CookieManagerDialog(QDialog):
+    accounts_changed = Signal(str)
+
     def __init__(self, parent, on_changed=None, initial_tab=0):
         super().__init__(parent)
         self.setWindowTitle("账号与登录")
         self._want_size = (820, 640)
         self.on_changed = on_changed
+        self._account_center = None
+        self._login_loaded = False
+        self._display_closed = False
+        self.finished.connect(self._display_finished)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 8)
@@ -358,21 +365,44 @@ class CookieManagerDialog(QDialog):
         self.tabs.addTab(cookie_tab, "登录状态")
 
         # ---- 第二页：账号配置（原三个功能页的「设置」页） ----
-        from gui_qt.account_center import AccountCenterWidget
-        self.account_center = AccountCenterWidget(app=parent, parent=self)
-        self.account_center.changed.connect(self._notify)
         # 本页内容较高，外面套一层滚动区：弹窗的最小尺寸才不会被内容高度顶大。
         # 否则「最小尺寸 > 最大尺寸」时 Qt 会忽略最大尺寸，拖动放大就会失控。
-        center_scroll = _PageScroll()
-        center_scroll.setWidget(self.account_center)
-        self.account_center.changed.connect(center_scroll.sync_content)
-        self.tabs.addTab(center_scroll, "账号配置")
+        self._account_scroll = _PageScroll()
+        self.tabs.addTab(self._account_scroll, "账号配置")
 
         if 0 <= initial_tab < self.tabs.count():
             self.tabs.setCurrentIndex(initial_tab)
-        self._refresh_pw_status()
-        self._reload()
+        self.tabs.currentChanged.connect(self._ensure_tab)
+        self._ensure_tab(self.tabs.currentIndex())
         self._fit_to_screen(*self._want_size)
+
+    @property
+    def account_center(self):
+        """兼容既有访问方，只在首次进入账号配置时读取并构造账号列表。"""
+        if self._account_center is None:
+            from gui_qt.account_center import AccountCenterWidget
+            center = AccountCenterWidget(app=self.parent(), parent=self)
+            self._account_center = center
+            center.changed.connect(self.accounts_changed.emit)
+            self._account_scroll.setWidget(center)
+            center.changed.connect(self._account_scroll.sync_content)
+        return self._account_center
+
+    def _ensure_tab(self, index):
+        if self._display_closed or not isValid(self):
+            return
+        if index == 1:
+            self.account_center
+        elif index == 0 and not self._login_loaded:
+            self._refresh_pw_status()
+            self._reload()
+
+    def _display_finished(self, *_args):
+        self._display_closed = True
+
+    def closeEvent(self, event):
+        self._display_finished()
+        super().closeEvent(event)
 
     def _fit_to_screen(self, want_w: int, want_h: int):
         """按屏幕可用区域定尺寸：既能小于屏幕，也绝不超过屏幕。
@@ -465,12 +495,19 @@ class CookieManagerDialog(QDialog):
         self.pw_status.setStyleSheet(f"color: {color};")
 
     def _reload(self):
+        if self._display_closed or not isValid(self):
+            return
+        self._login_loaded = True
+        from toolbox import account_health
+        states = account_health.states([plat for plat, *_ in COOKIE_PLATFORMS])
+        records = account_health.records()
         while self.container_layout.count():
             item = self.container_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
         cookies = auth.load_cookies()
-        netease_has = bool(auth.get_netease_cookie_stored().strip())
+        netease_has = bool((cookies.get("netease") or "").strip())
+        row_states = {}
         for plat, name, can_qr, can_browser in COOKIE_PLATFORMS:
             lite_name = ""  # 概念版的展示名（会话文件/同账号酷狗昵称）
             if plat == "netease":
@@ -482,16 +519,18 @@ class CookieManagerDialog(QDialog):
             else:
                 has = bool(cookies.get(plat, "") and len(cookies.get(plat, "")) > 10)
                 age = auth.get_cookie_age(plat)
+            info = self._login_info(plat, has, states=states)
+            row_states[plat] = (has, age, lite_name, info)
             row = QHBoxLayout()
             row.setContentsMargins(8, 2, 8, 2)
             row.setSpacing(6)
             row.addWidget(QLabel(name, styleSheet="font-weight: bold;"))
-            sl = QLabel(self._status_text(plat, has, age, lite_name))
+            sl = QLabel(self._status_text(plat, has, age, lite_name, info=info))
             sl.setTextFormat(Qt.PlainText)
-            sl.setStyleSheet(self._status_color(plat, has))
+            sl.setStyleSheet(self._status_color(plat, has, info=info))
             # 状态文字（含长昵称）允许被压缩，否则整行最小宽度会把弹窗撑得过宽
             sl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            sl.setToolTip(self._status_tooltip(plat, has, age, lite_name))
+            sl.setToolTip(self._status_tooltip(plat, has, age, lite_name, info=info))
             row.addWidget(sl, 1)
             if has:
                 row.addWidget(self._btn("验证", lambda p=plat: self._verify(p)))
@@ -518,18 +557,14 @@ class CookieManagerDialog(QDialog):
         # 单个平台刚登录时（保存/扫码后已用 forget_platform_login 作废该平台缓存）。
         # 因此这里只补测「没有记录」的平台，其余直接用已有结果——打开账号配置
         # 不再全量重测、也不再按时间过期重测，避免频繁请求平台接口。
-        from toolbox import account_health
-        records = account_health.records()
-        stored = auth.load_cookies()
         pending = []
         for plat, _n, _q, _b in COOKIE_PLATFORMS:
             if plat == "kugou_lite":
                 continue  # 概念版登录态在会话文件，走 _kugou_lite_verify
-            cookie = (auth.get_netease_cookie_stored() if plat == "netease"
-                      else stored.get(plat, "")) or ""
+            cookie = cookies.get(plat, "") or ""
             if len(cookie) > 10 and plat not in records:
                 pending.append(plat)
-        self._start_probes(pending)
+        self._start_probes(pending, initial_rows=row_states)
 
     def _mark_relogged(self, plat):
         """刚登录成功的平台：作废它的登录态缓存，随后 _reload 只补测这一个平台。"""
@@ -543,14 +578,14 @@ class CookieManagerDialog(QDialog):
         s = s or ""
         return s if len(s) <= limit else s[:limit - 3] + "..."
 
-    def _status_text(self, plat, has, age, name=""):
+    def _status_text(self, plat, has, age, name="", *, info=None):
         """状态文字：登录态由 account_health 中间层给出（酷狗概念版走会话文件）。
 
         name：非 Cookie 平台的展示名（如酷狗概念版来自会话文件）。
         最后成功时间 = 中间层记录的 ok_at，登录态掉掉后仍能看到「上次正常」。
         """
         from toolbox import account_health
-        info = self._login_info(plat, has)
+        info = self._login_info(plat, has) if info is None else info
         state = info["state"]
         shown = self._short(info.get("username") or name)
         ok_at = account_health.stamp(info.get("ok_at")) if info.get("ok_at") else ""
@@ -571,7 +606,7 @@ class CookieManagerDialog(QDialog):
         base = "已保存 · 待验证" if has else "未登录"
         return base + (f" · {shown}" if shown else "") + (f" · {age}" if age else "")
 
-    def _login_info(self, plat, has=False):
+    def _login_info(self, plat, has=False, *, states=None):
         """{state, username, detail, checked_at, ok_at}；酷狗概念版由会话文件判定。"""
         from toolbox import account_health
         if plat == "kugou_lite":
@@ -587,19 +622,19 @@ class CookieManagerDialog(QDialog):
             state = "ok" if ok is True else ("bad" if ok is False else "warn")
             return {"state": state, "username": cached.get("username") or "",
                     "detail": "", "checked_at": 0, "ok_at": 0}
-        info = dict(account_health.status(plat))
+        info = dict(account_health.status(plat) if states is None else states[plat])
         if plat in self._whoami_probing:
             info["state"] = "probing"
         return info
 
-    def _status_color(self, plat, has):
-        state = self._login_info(plat, has)["state"]
+    def _status_color(self, plat, has, *, info=None):
+        state = (self._login_info(plat, has) if info is None else info)["state"]
         return {"ok": "color: #4caf50;", "warn": "color: #eab308;",
                 "bad": "color: #ff5252;"}.get(state, "color: #9e9e9e;")
 
-    def _status_tooltip(self, plat, has, age, name=""):
+    def _status_tooltip(self, plat, has, age, name="", *, info=None):
         from toolbox import account_health
-        info = self._login_info(plat, has)
+        info = self._login_info(plat, has) if info is None else info
         lines = [account_health.STATE_TEXT.get(info["state"], info["state"])]
         if info.get("username") or name:
             lines.append(f"登录账号：{info.get('username') or name}")
@@ -617,16 +652,18 @@ class CookieManagerDialog(QDialog):
             lines.append(f"登录记录保存于 {age}")
         return "\n".join(lines)
 
-    def _start_probes(self, plats):
+    def _start_probes(self, plats, *, initial_rows=None):
         """批量检测：一次交给中间层并发校验，结果落盘供各处复用。"""
         from gui_qt.common import post_to_main
 
+        if self._display_closed or not isValid(self):
+            return
         plats = [p for p in plats if p and p not in self._whoami_probing]
         if not plats:
             return
         self._whoami_probing.update(plats)
         for plat in plats:
-            self._render_status(plat)
+            self._render_status(plat, row_state=(initial_rows or {}).get(plat))
 
         def run():
             from toolbox import account_health
@@ -636,6 +673,8 @@ class CookieManagerDialog(QDialog):
                 pass
 
             def done():
+                if self._display_closed or not isValid(self):
+                    return
                 self._whoami_probing.difference_update(plats)
                 for plat in plats:
                     self._render_status(plat)
@@ -646,8 +685,10 @@ class CookieManagerDialog(QDialog):
     def _start_probe(self, plat):
         self._start_probes([plat])
 
-    def _render_status(self, plat):
+    def _render_status(self, plat, *, row_state=None):
         """只更新对应行的状态文字（避免整表重建闪烁）。"""
+        if self._display_closed or not isValid(self):
+            return
         for i in range(self.container_layout.count()):
             w = self.container_layout.itemAt(i).widget()
             if not w:
@@ -656,19 +697,27 @@ class CookieManagerDialog(QDialog):
             if w.property("platform") != plat:
                 continue
             if labels:
-                lite_name = ""
-                if plat == "netease":
+                if row_state is not None:
+                    has, age, lite_name, info = row_state
+                    info = dict(info)
+                    if plat in self._whoami_probing:
+                        info["state"] = "probing"
+                elif plat == "netease":
+                    lite_name = ""
                     has = bool(auth.get_netease_cookie_stored().strip())
                     age = auth.get_cookie_age(plat) if has else ""
                 elif plat == "kugou_lite":
                     has, lite_name = _kugou_lite_state()
                     age = _kugou_lite_age() if has else ""
                 else:
+                    lite_name = ""
                     has = bool((auth.load_cookies().get(plat, "") or "").strip())
                     age = auth.get_cookie_age(plat) if has else ""
-                labels[1].setText(self._status_text(plat, has, age, lite_name))
-                labels[1].setStyleSheet(self._status_color(plat, has))
-                labels[1].setToolTip(self._status_tooltip(plat, has, age, lite_name))
+                if row_state is None:
+                    info = self._login_info(plat, has)
+                labels[1].setText(self._status_text(plat, has, age, lite_name, info=info))
+                labels[1].setStyleSheet(self._status_color(plat, has, info=info))
+                labels[1].setToolTip(self._status_tooltip(plat, has, age, lite_name, info=info))
                 return
 
     def _verify(self, plat):
@@ -731,6 +780,12 @@ class CookieManagerDialog(QDialog):
             return
         try:
             auth.set_cookie(plat, val.strip())
+            if plat == "kuaishou":
+                try:
+                    from toolbox.login_state_store import clear_state
+                    clear_state(plat)
+                except Exception:
+                    pass
             self._whoami_cache.pop(plat, None)
             from toolbox import account_health
             account_health.forget_platform_login(plat)
@@ -756,6 +811,12 @@ class CookieManagerDialog(QDialog):
                 # （否则清了 Cookie 但快照还在，采集侧仍认为已登录）
                 from toolbox.tcdoc import session as tc_session
                 tc_session.clear()
+            elif plat == "kuaishou":
+                try:
+                    from toolbox.login_state_store import clear_state
+                    clear_state(plat)
+                except Exception:
+                    pass
             self._whoami_cache.pop(plat, None)
             from toolbox import account_health
             account_health.forget_platform_login(plat)  # 登录态清除后账号卡片重新判定
@@ -776,13 +837,7 @@ class CookieManagerDialog(QDialog):
             return
 
         configs = BROWSER_LOGIN_CONFIGS
-        # 快手登录浏览器回种白名单：只保留设备/环境字段。
-        # 登录态票（*_st/passToken/userId）过期后回种会同名覆盖新票；
-        # pt_*/p_*/qrsig 等是 QQ 互联残留，会干扰快手登录流程。
-        _KS_LOGIN_KEEP = {
-            "did", "didv", "clientid", "kpf", "kpn",
-            "_bl_uid", "__aegis_uid", "kwfv1", "ktrace-context",
-        }
+
         if plat not in configs:
             QMessageBox.information(self, "提示", f"{plat} 暂不支持浏览器登录，请使用「输入」")
             return
@@ -1365,14 +1420,24 @@ class CookieManagerDialog(QDialog):
                     browser = pw_launch(p, headless=False, args=[
                         "--no-proxy-server",
                         "--disable-blink-features=AutomationControlled"])
-                    ctx = browser.new_context(
-                        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                                   "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+                    login_state = None
+                    if plat == "kuaishou":
+                        try:
+                            from toolbox.login_state_store import load_state
+                            login_state = load_state(plat)
+                        except Exception:
+                            login_state = None
+                    ctx_options = {
+                        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                      "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
                         # 高度 760：快手新版首页在 660 视口下侧栏「立即登录」按钮会被
                         # 备案号盒子叠住（实测 elementFromPoint 命中备案按钮），加高错开
-                        viewport={"width": 1080, "height": 760},
-                        locale="zh-CN",
-                    )
+                        "viewport": {"width": 1080, "height": 760},
+                        "locale": "zh-CN",
+                    }
+                    if login_state:
+                        ctx_options["storage_state"] = login_state
+                    ctx = browser.new_context(**ctx_options)
                     # --disable-blink-features=AutomationControlled 抹不掉
                     # navigator.webdriver（实测仍为 true），必须 init script 覆写；
                     # 快手等站点检测到自动化标记会发无效票据（表面登录成功、
@@ -1387,14 +1452,9 @@ class CookieManagerDialog(QDialog):
                     stored = ("" if plat == "tcdoc" else browser_seed_cookie(
                         plat, lambda: auth.get_cookie(plat)))
                     if plat == "kuaishou":
-                        # 快手特例：过期的登录态票（web*_st/passToken/userId）与
-                        # QQ 互联残留（pt_*/p_*/qrsig 等）回种后会同名覆盖新登录
-                        # 种下的票，收割拿到假 Cookie（2026-10 实测）。只回种
-                        # 设备/环境字段，登录态全靠本次新种。
-                        keep = _KS_LOGIN_KEEP
-                        stored = "; ".join(
-                            p.strip() for p in stored.split(";")
-                            if p.strip().split("=")[0].strip() in keep)
+                        # 快手登录态优先由 storage_state 恢复；没有快照时保持干净
+                        # 上下文，不把旧扁平票塞进登录窗口，避免干扰重新登录。
+                        stored = ""
                     if stored and plat == "douyin":
                         from toolbox.douyin_cookie_capture import browser_cookie_items
                         try:
@@ -1470,6 +1530,15 @@ class CookieManagerDialog(QDialog):
                                     from toolbox.tcdoc.session import capture_login_state
                                     state["storage_state"] = capture_login_state(
                                         ctx, state.get("storage_state"), cookies=captured_cookies)
+                                except Exception:
+                                    pass
+                            elif plat == "kuaishou" and poll_i % 4 == 0:
+                                try:
+                                    from toolbox.login_state_store import capture_state
+                                    state["storage_state"] = capture_state(
+                                        ctx, state.get("storage_state"),
+                                        cookies=captured_cookies,
+                                        domains=("kuaishou.com",))
                                 except Exception:
                                     pass
                             post_to_main(_refresh_cap)
@@ -1632,6 +1701,14 @@ class CookieManagerDialog(QDialog):
                     # Playwright storage_state（采集侧直接用它开浏览器）
                     from toolbox.tcdoc import session as tc_session
                     tc_session.save_state_snapshot(state.get("storage_state"))
+                elif plat == "kuaishou":
+                    # 快手登录态保存到加密 storage_state，下次打开浏览器直接恢复
+                    # cookies + localStorage；失败不阻断扁平 Cookie 保存。
+                    try:
+                        from toolbox.login_state_store import save_state
+                        save_state(plat, state.get("storage_state"))
+                    except Exception:
+                        pass
                 self._whoami_cache.pop(plat, None)
                 from toolbox import account_health
                 account_health.forget_platform_login(plat)  # 登录态变了，账号卡片重算

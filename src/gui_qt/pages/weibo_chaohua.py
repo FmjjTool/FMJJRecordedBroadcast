@@ -1,10 +1,10 @@
-"""微博超话页：解析超话 → 选择频道 → 访客态翻页采集 → 浏览结果并导出 Excel。
+"""微博超话页：解析超话 → 采集运营数据 → 运营历史；帖子采集放在二级页面。
 
 - 输入：超话链接（https://weibo.com/p/100808...）或 100808 开头的超话 ID
-- 频道：从超话头部动态读取 flowId，每个频道可单独设置最大翻页数
-- 采集：沿用游标翻页（moreInfo.params.since_id），跨频道按帖子 ID 去重
-- 入库：每次采集自动写入 config/weibo_chaohua.db（帖子去重 + 指标快照）
-- 导出：download/微博超话/<超话名>超话_数据采集_时间戳.xlsx
+- 运营数据：分类排名、今日签到、帖子数、粉丝数、简介，按快照保存并可查询历史趋势
+- 帖子：可选「帖子采集（二级）」窗口，按频道游标翻页、按帖子 ID 去重
+- 入库：每次采集自动写入 config/weibo_chaohua.db（运营快照 + 可选帖子快照）
+- 导出：运营数据 CSV/Excel；帖子 Excel 在二级窗口导出
 - 边界：阅读量 / 影响力 / 榜单分数网页端不存在；总数只有「4.8万」这类缩略文案
 """
 
@@ -14,13 +14,14 @@ import time
 from datetime import datetime
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel,
+    QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox,
     QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from gui_qt import table_sort
+from gui_qt import table_sort, theme
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
 from platforms import weibo_chaohua as wch
@@ -34,7 +35,10 @@ class WeiboChaohuaPage(BasePage):
         self._info = None
         self._data = {}
         self._busy = False
+        self._overview_saved = False
         self._stop_event = threading.Event()
+        self._posts_busy = False
+        self._posts_stop_event = threading.Event()
         self._channel_rows = []
         self._history_seq = 0
 
@@ -53,69 +57,34 @@ class WeiboChaohuaPage(BasePage):
         self.input_edit = QLineEdit()
         self.input_edit.setText("https://weibo.com/p/10080857b3593b49a1cef3b2585f65295e0419")
         self.input_edit.setPlaceholderText("也可粘贴其他超话链接或 100808... 开头的超话 ID")
-        self.input_edit.returnPressed.connect(self._do_parse)
+        self.input_edit.returnPressed.connect(self._do_collect_overview)
         row.addWidget(self.input_edit, 1)
-        self.parse_btn = QPushButton("解析超话")
-        self.parse_btn.clicked.connect(self._do_parse)
+        self.parse_btn = QPushButton("采集运营数据")
+        self.parse_btn.clicked.connect(self._do_collect_overview)
         row.addWidget(self.parse_btn)
         tv.addLayout(row)
 
-        self.overview_label = QLabel("输入超话链接或 ID 后点「解析超话」，再选择频道开始采集。")
+        self.overview_label = QLabel("输入超话链接或 ID 后点「采集运营数据」，"
+                                     "一次完成解析、运营指标保存和历史刷新。")
         self.overview_label.setProperty("role", "muted")
         self.overview_label.setWordWrap(True)
         tv.addWidget(self.overview_label)
         layout.addWidget(top)
 
-        # ---- 频道 + 操作 ----
-        ch_card = QFrame()
-        ch_card.setProperty("variant", "card")
-        cv = QVBoxLayout(ch_card)
-        cv.setContentsMargins(12, 10, 12, 10)
-        cv.setSpacing(6)
-
-        ch_head = QHBoxLayout()
-        ch_title = QLabel("采集频道")
-        ch_title.setProperty("role", "sectionTitle")
-        ch_head.addWidget(ch_title)
-        ch_head.addStretch(1)
-        self.select_all_btn = QPushButton("全选")
-        self.select_all_btn.clicked.connect(lambda: self._set_all_checked(True))
-        ch_head.addWidget(self.select_all_btn)
-        self.select_none_btn = QPushButton("全不选")
-        self.select_none_btn.clicked.connect(lambda: self._set_all_checked(False))
-        ch_head.addWidget(self.select_none_btn)
-        cv.addLayout(ch_head)
-
-        self.ch_table = QTableWidget(0, 5)
-        self.ch_table.setHorizontalHeaderLabels(["采集", "频道", "flowId", "最大页数", "本次采集"])
-        self.ch_table.verticalHeader().setVisible(False)
-        self.ch_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.ch_table.setSelectionMode(QTableWidget.NoSelection)
-        self.ch_table.setAlternatingRowColors(True)
-        self.ch_table.setMinimumHeight(118)
-        self.ch_table.setMaximumHeight(220)
-        header = self.ch_table.horizontalHeader()
-        header.resizeSection(0, 56)
-        header.resizeSection(1, 110)
-        header.resizeSection(3, 90)
-        header.resizeSection(4, 210)
-        header.setSectionResizeMode(2, QHeaderView.Stretch)
-        # 表头点击排序：勾选 / 最大页数 / 本次采集三列是控件，不参与
-        self._ch_sorter = table_sort.install(self.ch_table, skip_columns=(0, 3, 4))
-        cv.addWidget(self.ch_table)
-
+        # ---- 运营操作 ----
+        act_card = QFrame()
+        act_card.setProperty("variant", "card")
+        av = QVBoxLayout(act_card)
+        av.setContentsMargins(12, 10, 12, 10)
+        av.setSpacing(6)
         ops = QHBoxLayout()
-        self.start_btn = QPushButton("开始采集")
-        self.start_btn.setStyleSheet(
-            "background: #2e7d32; color: white; padding: 6px 16px; border-radius: 4px;")
-        self.start_btn.clicked.connect(self._do_start)
-        ops.addWidget(self.start_btn)
-        self.stop_btn = QPushButton("停止")
-        self.stop_btn.setEnabled(False)
-        self.stop_btn.clicked.connect(self._do_stop)
-        ops.addWidget(self.stop_btn)
+
+        self.crawl_btn = QPushButton("帖子采集（二级）")
+        self.crawl_btn.setEnabled(False)
+        self.crawl_btn.clicked.connect(self._show_posts_dialog)
+        ops.addWidget(self.crawl_btn)
         ops.addStretch(1)
-        self.export_btn = QPushButton("导出 Excel")
+        self.export_btn = QPushButton("导出运营数据")
         self.export_btn.setEnabled(False)
         self.export_btn.setStyleSheet(
             "background: #1565c0; color: white; padding: 5px 14px; border-radius: 4px;")
@@ -124,28 +93,109 @@ class WeiboChaohuaPage(BasePage):
         self.open_dir_btn = QPushButton("打开导出目录")
         self.open_dir_btn.clicked.connect(self._open_export_dir)
         ops.addWidget(self.open_dir_btn)
-        cv.addLayout(ops)
+        av.addLayout(ops)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.setTextVisible(False)
         self.progress.setFixedHeight(8)
-        cv.addWidget(self.progress)
+        av.addWidget(self.progress)
         self.status_label = QLabel("等待解析超话")
         self.status_label.setProperty("role", "muted")
         self.status_label.setWordWrap(True)
-        cv.addWidget(self.status_label)
-        layout.addWidget(ch_card)
+        av.addWidget(self.status_label)
+        layout.addWidget(act_card)
 
-        # ---- 结果 ----
-        self.result_tabs = QTabWidget()
-        self.result_tabs.addTab(self._build_posts_tab(), "帖子明细")
-        self.result_tabs.addTab(self._build_stats_tab(), "统计概览")
-        self.result_tabs.addTab(self._build_history_tab(), "历史分析")
-        layout.addWidget(self.result_tabs, 1)
+        # ---- 运营历史（主视图，占满剩余空间） ----
+        layout.addWidget(self._build_history_tab(), 1)
+
+        # ---- 帖子采集（二级页面，不占主界面） ----
+        self.posts_dialog = self._build_posts_dialog()
 
     # ==================== UI 构建 ====================
+    def _build_posts_dialog(self):
+        """帖子采集与帖子明细放在独立二级页面，不占主界面。"""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("帖子采集（二级）")
+        dialog.resize(1080, 760)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        head = QHBoxLayout()
+        title = QLabel("帖子采集（可选，独立于运营数据）")
+        title.setProperty("role", "sectionTitle")
+        head.addWidget(title)
+        head.addStretch(1)
+        self.select_all_btn = QPushButton("全选")
+        self.select_all_btn.clicked.connect(lambda: self._set_all_checked(True))
+        head.addWidget(self.select_all_btn)
+        self.select_none_btn = QPushButton("全不选")
+        self.select_none_btn.clicked.connect(lambda: self._set_all_checked(False))
+        head.addWidget(self.select_none_btn)
+        layout.addLayout(head)
+
+        self.ch_table = QTableWidget(0, 5)
+        self.ch_table.setHorizontalHeaderLabels(["采集", "频道", "flowId", "最大页数", "本次采集"])
+        self.ch_table.verticalHeader().setVisible(False)
+        self.ch_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.ch_table.setSelectionMode(QTableWidget.NoSelection)
+        self.ch_table.setAlternatingRowColors(True)
+        self.ch_table.setMinimumHeight(180)
+        header = self.ch_table.horizontalHeader()
+        header.resizeSection(0, 56)
+        header.resizeSection(1, 110)
+        header.resizeSection(3, 90)
+        header.resizeSection(4, 210)
+        header.setSectionResizeMode(2, QHeaderView.Stretch)
+        self._ch_sorter = table_sort.install(self.ch_table, skip_columns=(0, 3, 4))
+        layout.addWidget(self.ch_table)
+
+        ops = QHBoxLayout()
+        self.posts_start_btn = QPushButton("采集帖子")
+        self.posts_start_btn.setStyleSheet(
+            "background: #2e7d32; color: white; padding: 6px 16px; border-radius: 4px;")
+        self.posts_start_btn.clicked.connect(self._do_crawl_posts)
+        ops.addWidget(self.posts_start_btn)
+        self.posts_stop_btn = QPushButton("停止")
+        self.posts_stop_btn.setEnabled(False)
+        self.posts_stop_btn.clicked.connect(self._do_stop_posts)
+        ops.addWidget(self.posts_stop_btn)
+        ops.addStretch(1)
+        self.posts_export_btn = QPushButton("导出帖子 Excel")
+        self.posts_export_btn.setEnabled(False)
+        self.posts_export_btn.setStyleSheet(
+            "background: #1565c0; color: white; padding: 5px 14px; border-radius: 4px;")
+        self.posts_export_btn.clicked.connect(self._do_export_posts)
+        ops.addWidget(self.posts_export_btn)
+        layout.addLayout(ops)
+
+        self.posts_progress = QProgressBar()
+        self.posts_progress.setRange(0, 100)
+        self.posts_progress.setValue(0)
+        self.posts_progress.setTextVisible(False)
+        self.posts_progress.setFixedHeight(8)
+        layout.addWidget(self.posts_progress)
+        self.posts_status = QLabel("选择频道后点「采集帖子」")
+        self.posts_status.setProperty("role", "muted")
+        self.posts_status.setWordWrap(True)
+        layout.addWidget(self.posts_status)
+
+        self.posts_tabs = QTabWidget()
+        self.posts_tabs.addTab(self._build_posts_tab(), "帖子明细")
+        self.posts_tabs.addTab(self._build_stats_tab(), "统计概览")
+        layout.addWidget(self.posts_tabs, 1)
+        return dialog
+
+    def _show_posts_dialog(self):
+        if not self._info:
+            self.status_label.setText("请先解析超话")
+            return
+        self.posts_dialog.show()
+        self.posts_dialog.raise_()
+        self.posts_dialog.activateWindow()
+
     def _build_posts_tab(self):
         page = QWidget()
         v = QVBoxLayout(page)
@@ -200,10 +250,21 @@ class WeiboChaohuaPage(BasePage):
         v.setSpacing(4)
 
         bar = QHBoxLayout()
-        hint = QLabel("数据来自 config/weibo_chaohua.db（每次采集自动入库）")
+        hint = QLabel("运营历史来自 config/weibo_chaohua.db（数据库查询）")
         hint.setProperty("role", "muted")
         bar.addWidget(hint)
         bar.addStretch(1)
+        bar.addWidget(QLabel("范围"))
+        self.history_range = QComboBox()
+        for label, days in (("全部", None), ("最近 7 天", 7), ("最近 30 天", 30),
+                            ("最近 90 天", 90), ("最近 365 天", 365)):
+            self.history_range.addItem(label, days)
+        self.history_range.currentIndexChanged.connect(self._refresh_history)
+        bar.addWidget(self.history_range)
+        self.history_keyword = QLineEdit()
+        self.history_keyword.setPlaceholderText("搜索日期 / 排名 / 签到 / 帖子 / 粉丝")
+        self.history_keyword.textChanged.connect(self._refresh_history)
+        bar.addWidget(self.history_keyword, 1)
         refresh_btn = QPushButton("刷新历史")
         refresh_btn.clicked.connect(self._refresh_history)
         bar.addWidget(refresh_btn)
@@ -212,61 +273,37 @@ class WeiboChaohuaPage(BasePage):
         bar.addWidget(open_db_btn)
         v.addLayout(bar)
 
-        self.history_view = QPlainTextEdit()
-        self.history_view.setReadOnly(True)
-        self.history_view.setPlaceholderText("解析超话后显示数据库累计数据与长期趋势")
-        v.addWidget(self.history_view)
+        self.history_table = QTableWidget(0, 9)
+        self.history_table.setHorizontalHeaderLabels([
+            "采集时间", "分类排名", "排名变化", "今日签到", "签到变化",
+            "帖子数", "帖子变化", "粉丝数", "粉丝变化"])
+        self.history_table.verticalHeader().setVisible(False)
+        self.history_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.history_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.history_table.setAlternatingRowColors(True)
+        head = self.history_table.horizontalHeader()
+        for column, width in enumerate([150, 130, 80, 100, 80, 90, 80, 120, 80]):
+            head.resizeSection(column, width)
+        head.setSectionResizeMode(8, QHeaderView.Stretch)
+        v.addWidget(self.history_table, 1)
+        self.history_hint = QLabel("变化列与上一条快照对比：绿色表示增加，红色表示减少；排名变化绿色表示名次上升。")
+        self.history_hint.setProperty("role", "caption")
+        v.addWidget(self.history_hint)
         return page
 
-    # ==================== 解析 ====================
-    def _do_parse(self):
-        if self._busy:
-            return
-        raw = self.input_edit.text().strip()
-        if not raw:
-            self.status_label.setText("请先输入超话链接或 ID")
-            return
-        try:
-            topic_id = wch.extract_topic_id(raw)
-        except ValueError as exc:
-            self.status_label.setText(f"{exc}")
-            return
-
-        self._set_busy(True, f"正在解析超话 {topic_id} ...")
-
-        def work():
-            return wch.fetch_overview(topic_id)
-
-        def done(info, err):
-            if err:
-                self._set_busy(False)
-                self.status_label.setText(f"解析失败：{err}")
-                self.app.toast(f"超话解析失败：{err}", "warning")
-                return
-            self._topic_id = info.get("topic_id") or topic_id
-            self._info = info
-            self._data = {}
-            self._set_busy(False)
-            labels = " / ".join(info.get("labels") or [])
-            fans = f'{info.get("fans_label") or "粉丝"} {info.get("fans_str") or "-"}'
-            lines = [
-                f'{info.get("nick") or "（未命名超话）"}'
-                + (f"｜ {labels}" if labels else ""),
-                f'超话 ID：{topic_id}',
-                f'帖子 {info.get("post_count_str") or "-"} ｜ {fans}',
-            ]
-            if info.get("desc"):
-                lines.append(f'简介：{info["desc"]}')
-            self.overview_label.setText("\n".join(lines))
-            self._populate_channels(info.get("channels") or [])
-            self._reset_results()
-            self._refresh_history()
-            self.status_label.setText(
-                f'已解析「{info.get("nick") or topic_id}」，'
-                f'共 {len(info.get("channels") or [])} 个频道，选择后点「开始采集」')
-            self.app.toast(f'超话已解析：{info.get("nick") or topic_id}', "success")
-
-        run_bg(work, done)
+    # ==================== 运营采集 ====================
+    def _render_overview(self, info):
+        labels = " / ".join(info.get("labels") or [])
+        fans = f'{info.get("fans_label") or "粉丝"} {info.get("fans_str") or "-"}'
+        lines = [
+            f'{info.get("nick") or "（未命名超话）"}'
+            + (f"｜ {labels}" if labels else ""),
+            f'超话 ID：{info.get("topic_id") or self._topic_id}',
+            f'帖子 {info.get("post_count_str") or "-"} ｜ {fans}',
+        ]
+        if info.get("desc"):
+            lines.append(f'简介：{info["desc"]}')
+        self.overview_label.setText("\n".join(lines))
 
     # ==================== 频道表 ====================
     def _populate_channels(self, channels):
@@ -311,11 +348,65 @@ class WeiboChaohuaPage(BasePage):
             row["check"].setChecked(bool(checked))
 
     # ==================== 采集 ====================
-    def _do_start(self):
+    def _do_collect_overview(self):
         if self._busy:
             return
+        raw = self.input_edit.text().strip()
+        if not raw:
+            self.status_label.setText("请先输入超话链接或 ID")
+            return
+        try:
+            topic_id = wch.extract_topic_id(raw)
+        except ValueError as exc:
+            self.status_label.setText(f"{exc}")
+            return
+        self._stop_event.clear()
+        self._set_busy(True, f"正在采集运营数据 {topic_id} ...")
+
+        def work():
+            info = wch.fetch_overview(topic_id)
+            info.setdefault("topic_id", topic_id)
+            saved = chs.save_overview(info)
+            return {"info": info, "db": saved}
+
+        def done(payload, err):
+            if err:
+                self._set_busy(False)
+                self.status_label.setText(f"运营数据采集失败：{err}")
+                self.app.toast(f"超话运营数据采集失败：{err}", "warning")
+                return
+            payload = payload or {}
+            info = payload.get("info") or {}
+            db = payload.get("db") or {}
+            new_topic = info.get("topic_id") or topic_id
+            changed = new_topic != self._topic_id
+            self._topic_id = new_topic
+            self._info = info
+            self._overview_saved = True
+            self._render_overview(info)
+            self._populate_channels(info.get("channels") or [])
+            if changed:
+                self._data = {}
+                self._reset_results()
+            self._refresh_history()
+            self._set_busy(False)
+            labels = info.get("labels") or []
+            checkin = next((item for item in labels if "签到" in item), "")
+            category = next((item for item in labels if "签到" not in item), "")
+            summary = " ｜ ".join(item for item in (category, checkin) if item)
+            db_note = f'；数据库累计 {db.get("snapshot_count", 0)} 次' if db else ""
+            self.status_label.setText(
+                f'运营数据已保存：{summary or "-"} ｜ 帖子 {info.get("post_count_str") or "-"}'
+                f' ｜ {info.get("fans_label") or "粉丝"} {info.get("fans_str") or "-"}{db_note}')
+            self.app.toast("超话运营数据已保存", "success")
+
+        run_bg(work, done)
+
+    def _do_crawl_posts(self):
+        if self._posts_busy:
+            return
         if not self._info or not self._channel_rows:
-            self.status_label.setText("请先解析超话")
+            self.posts_status.setText("请先解析超话")
             return
         selected = []
         for row in self._channel_rows:
@@ -329,40 +420,41 @@ class WeiboChaohuaPage(BasePage):
                 "max_pages": row["spin"].value(),
             })
         if not selected:
-            self.status_label.setText("请至少勾选一个频道")
+            self.posts_status.setText("请至少勾选一个频道")
             return
 
         topic_id = self._topic_id
         info = self._info
         started_at = time.time()
-        self._stop_event.clear()
-        self._set_busy(True, "正在换取访客身份 ...", stoppable=True)
+        self._posts_stop_event.clear()
+        self._set_posts_busy(True, "正在换取访客身份 ...", stoppable=True)
 
         def work():
             client = wch.ChaohuaClient(
                 topic_id,
                 progress=lambda message: post_to_main(self._on_progress, message),
-                stop_event=self._stop_event,
+                stop_event=self._posts_stop_event,
             )
             data = client.crawl(selected)
             try:
                 db_result = chs.save_crawl(
                     info, data, started_at, time.time(),
-                    status="stopped" if self._stop_event.is_set() else "done")
+                    status="stopped" if self._posts_stop_event.is_set() else "done")
             except Exception as exc:  # 数据库失败不影响本次结果展示
                 db_result = {"error": str(exc)}
             return {"data": data, "db": db_result}
 
         def done(payload, err):
             if err:
-                self._set_busy(False)
-                self.status_label.setText(f"采集失败：{err}")
-                self.app.toast(f"超话采集失败：{err}", "warning")
+                self._set_posts_busy(False)
+                self.posts_status.setText(f"采集失败：{err}")
+                self.app.toast(f"超话帖子采集失败：{err}", "warning")
                 return
             payload = payload or {}
             self._data = payload.get("data") or {}
+            self._overview_saved = True
             db = payload.get("db") or {}
-            self._set_busy(False)
+            self._set_posts_busy(False)
             for row in self._channel_rows:
                 posts = self._data.get(row["name"])
                 if posts is not None:
@@ -377,7 +469,7 @@ class WeiboChaohuaPage(BasePage):
             self._refresh_history()
             unique = len(wch.merge_posts(self._data))
             raw_total = sum(len(posts) for posts in self._data.values())
-            stopped = self._stop_event.is_set()
+            stopped = self._posts_stop_event.is_set()
             prefix = " 已停止" if stopped else " 采集完成"
             if db.get("error"):
                 db_note = f"； 数据库保存失败：{db['error']}"
@@ -387,22 +479,22 @@ class WeiboChaohuaPage(BasePage):
                            f'（本次新增 {db.get("new_posts", 0)}）')
             else:
                 db_note = ""
-            self.status_label.setText(
-                f"{prefix}：{raw_total} 条（跨频道去重后 {unique} 条），可导出 Excel{db_note}")
+            self.posts_status.setText(
+                f"{prefix}：{raw_total} 条（跨频道去重后 {unique} 条），可导出帖子 Excel{db_note}")
             self.app.toast(
-                f"超话采集{'已停止' if stopped else '完成'}：去重后 {unique} 条", "success")
+                f"超话帖子采集{'已停止' if stopped else '完成'}：去重后 {unique} 条", "success")
 
         run_bg(work, done)
 
     def _on_progress(self, message):
-        self.status_label.setText(f"{message}")
+        self.posts_status.setText(f"{message}")
 
-    def _do_stop(self):
-        if not self._busy:
+    def _do_stop_posts(self):
+        if not self._posts_busy:
             return
-        self._stop_event.set()
-        self.stop_btn.setEnabled(False)
-        self.status_label.setText("正在停止（等待当前页结束）...")
+        self._posts_stop_event.set()
+        self.posts_stop_btn.setEnabled(False)
+        self.posts_status.setText("正在停止（等待当前页结束）...")
 
     # ==================== 结果展示 ====================
     def _reset_results(self):
@@ -413,9 +505,9 @@ class WeiboChaohuaPage(BasePage):
         self.posts_table.setRowCount(0)
         self.count_label.setText("0 条")
         self.stats_view.setPlainText("")
-        self.export_btn.setEnabled(False)
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
+        self.posts_export_btn.setEnabled(False)
+        self.posts_progress.setRange(0, 100)
+        self.posts_progress.setValue(0)
 
     def _refresh_channel_filter(self):
         current = self.channel_filter.currentData()
@@ -487,6 +579,13 @@ class WeiboChaohuaPage(BasePage):
                 f'作者 {channel["authors"]:>4}  {channel["start"]} ~ {channel["end"]}'
             )
 
+        daily = summary.get("daily") or []
+        if daily:
+            lines.extend(["", "【每日互动（最近 30 天）】"])
+            for day, item in daily[-30:]:
+                lines.append(f"{day}  {item['count']:>4} 帖  "
+                             f"赞 {item['likes']:>6}  评 {item['comments']:>5}  转 {item['reposts']:>5}")
+
         lines.extend(["", "【发帖 TOP10】"])
         for rank, (author, count) in enumerate(summary["authors_top"], 1):
             lines.append(f"{rank:>2}. {author}  {count} 帖")
@@ -525,25 +624,70 @@ class WeiboChaohuaPage(BasePage):
     # ==================== 历史分析 ====================
     def _refresh_history(self):
         if not self._topic_id:
-            self.history_view.setPlainText("解析超话后显示数据库累计数据与长期趋势")
+            self.history_table.setRowCount(0)
+            self.history_hint.setText("解析超话后显示运营历史")
             return
         topic_id = self._topic_id
+        days = self.history_range.currentData()
+        keyword = self.history_keyword.text().strip()
         self._history_seq += 1
         seq = self._history_seq
-        self.history_view.setPlainText("正在读取数据库...")
+        self.history_table.setRowCount(0)
+        self.history_hint.setText("正在读取运营历史...")
 
         def work():
-            return chs.load_analysis(topic_id)
+            return chs.load_overview_history(topic_id, days=days, keyword=keyword)
 
-        def done(result, err):
+        def done(rows, err):
             if seq != self._history_seq or topic_id != self._topic_id:
                 return
             if err:
-                self.history_view.setPlainText(f"读取历史数据失败：{err}")
+                self.history_table.setRowCount(0)
+                self.history_hint.setText(f"读取运营历史失败：{err}")
                 return
-            self.history_view.setPlainText(chs.format_history(result))
+            self._render_history(rows or [])
 
         run_bg(work, done)
+
+    @staticmethod
+    def _delta_text(delta):
+        if delta is None:
+            return "-"
+        if delta == 0:
+            return "0"
+        return f"{'↑' if delta > 0 else '↓'}{abs(delta)}"
+
+    def _render_history(self, rows):
+        table = self.history_table
+        table.setUpdatesEnabled(False)
+        table.setRowCount(len(rows))
+        for index, row in enumerate(reversed(rows)):
+            values = [
+                datetime.fromtimestamp(row["captured_at"]).strftime("%Y-%m-%d %H:%M:%S"),
+                row.get("category_text") or "-",
+                self._delta_text(row.get("rank_delta")),
+                row.get("checkin_text") or "-",
+                self._delta_text(row.get("checkin_delta")),
+                row.get("post_count_str") or "-",
+                self._delta_text(row.get("post_delta")),
+                f'{row.get("fans_label") or "粉丝"} {row.get("fans_str") or "-"}',
+                self._delta_text(row.get("fans_delta")),
+            ]
+            deltas = [row.get("rank_delta"), row.get("checkin_delta"),
+                      row.get("post_delta"), row.get("fans_delta")]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                if column in (2, 4, 6, 8):
+                    item.setTextAlignment(Qt.AlignCenter)
+                    delta = deltas[(column - 2) // 2]
+                    if delta is not None and delta != 0:
+                        item.setForeground(QColor(theme.color(
+                            "success" if delta > 0 else "danger")))
+                elif column in (0, 1, 3, 5, 7):
+                    item.setTextAlignment(Qt.AlignCenter if column != 7 else Qt.AlignLeft)
+                table.setItem(index, column, item)
+        table.setUpdatesEnabled(True)
+        self.history_hint.setText(f"共 {len(rows)} 次运营快照；变化列与上一条快照对比。")
 
     def _open_db_dir(self):
         try:
@@ -557,14 +701,15 @@ class WeiboChaohuaPage(BasePage):
     def _do_export(self):
         if self._busy:
             return
-        if not self._info or not self._data:
-            self.status_label.setText("请先完成一次采集")
+        if not self._info:
+            self.status_label.setText("请先解析超话")
             return
-        info, data = self._info, self._data
-        self._set_busy(True, "正在生成 Excel ...")
+        info, topic_id = self._info, self._topic_id
+        self._set_busy(True, "正在生成运营数据 Excel ...")
 
         def work():
-            return wch.export_xlsx(info, data)
+            snapshots = chs.load_overview_history(topic_id) if topic_id else []
+            return wch.export_xlsx(info, {}, snapshots=snapshots)
 
         def done(path, err):
             self._set_busy(False)
@@ -572,9 +717,32 @@ class WeiboChaohuaPage(BasePage):
                 self.status_label.setText(f"导出失败：{err}")
                 self.app.toast(f"Excel 导出失败：{err}", "warning")
                 return
-            self.status_label.setText(f"Excel 已导出：{path}")
+            self.status_label.setText(f"运营数据已导出：{path}")
             self.status_label.setToolTip(str(path))
-            self.app.toast(f"超话数据已导出：{path.name}", "success")
+            self.app.toast(f"超话运营数据已导出：{path.name}", "success")
+
+        run_bg(work, done)
+
+    def _do_export_posts(self):
+        if self._posts_busy or not self._data:
+            self.posts_status.setText("请先采集帖子")
+            return
+        info, data, topic_id = self._info, self._data, self._topic_id
+        self._set_posts_busy(True, "正在生成帖子 Excel ...")
+        self.posts_export_btn.setEnabled(False)
+
+        def work():
+            snapshots = chs.load_overview_history(topic_id) if topic_id else []
+            return wch.export_xlsx(info, data, snapshots=snapshots)
+
+        def done(path, err):
+            self._set_posts_busy(False)
+            if err:
+                self.posts_status.setText(f"导出失败：{err}")
+                self.app.toast(f"帖子 Excel 导出失败：{err}", "warning")
+                return
+            self.posts_status.setText(f"帖子数据已导出：{path}")
+            self.app.toast(f"超话帖子数据已导出：{path.name}", "success")
 
         run_bg(work, done)
 
@@ -591,22 +759,37 @@ class WeiboChaohuaPage(BasePage):
         self._busy = busy
         self.input_edit.setEnabled(not busy)
         self.parse_btn.setEnabled(not busy)
-        self.start_btn.setEnabled(not busy)
-        self.select_all_btn.setEnabled(not busy)
-        self.select_none_btn.setEnabled(not busy)
-        self.ch_table.setEnabled(not busy)
-        self.stop_btn.setEnabled(busy and stoppable)
-        self.export_btn.setEnabled(not busy and bool(self._data))
+
+        self.crawl_btn.setEnabled(not busy and bool(self._info))
+        self.export_btn.setEnabled(not busy and bool(self._info))
         if busy:
             self.progress.setRange(0, 0)
         else:
             self.progress.setRange(0, 100)
-            self.progress.setValue(100 if self._data else 0)
+            self.progress.setValue(100 if self._overview_saved else 0)
         if text:
             self.status_label.setText(text)
 
+    def _set_posts_busy(self, busy, text="", stoppable=False):
+        self._posts_busy = busy
+        self.posts_start_btn.setEnabled(not busy)
+        self.select_all_btn.setEnabled(not busy)
+        self.select_none_btn.setEnabled(not busy)
+        self.ch_table.setEnabled(not busy)
+        self.posts_stop_btn.setEnabled(busy and stoppable)
+        self.posts_export_btn.setEnabled(not busy and bool(self._data))
+        if busy:
+            self.posts_progress.setRange(0, 0)
+        else:
+            self.posts_progress.setRange(0, 100)
+            self.posts_progress.setValue(100 if self._data else 0)
+        if text:
+            self.posts_status.setText(text)
+
     def on_hide(self):
         self._stop_event.set()
+        self._posts_stop_event.set()
 
     def shutdown(self):
         self._stop_event.set()
+        self._posts_stop_event.set()

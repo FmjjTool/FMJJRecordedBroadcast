@@ -30,9 +30,14 @@ import subprocess
 import threading
 import time
 import urllib.request
+from concurrent.futures import wait
+
+from . import douyin_quality
+from .douyin_quality import QUALITY_LABEL as DOUYIN_QUALITY_LABEL, QUALITY_ORDER as DOUYIN_QUALITY_ORDER
 
 # ==================== 常量 ====================
 
+_EVENT_WRITE_LOCK = threading.Lock()
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 _TAG_HDR = 11            # FLV tag 头（11 字节）
@@ -46,12 +51,6 @@ _MB = 1024 * 1024
 _MAX_TAG = 16 * _MB      # 单 tag 上限，超过视为失步
 _SEAM_GAP_MS = 33        # 接缝处补的帧间隔（约 1 帧）
 _SEAM_TOL_MS = 100       # 时间戳回退判定容差
-
-# 抖音清晰度优先级（值越大越优先）
-DOUYIN_QUALITY_ORDER = {"_origin": 100, "_md": 95, "FULL_HD1": 90, "UHD": 85,
-                        "HD1": 80, "SD1": 70, "SD2": 60, "LD": 50}
-DOUYIN_QUALITY_LABEL = {"_origin": "原画", "_md": "蓝光", "FULL_HD1": "1080P",
-                        "HD1": "720P", "SD1": "540P", "SD2": "360P", "LD": "360P"}
 
 PLATFORMS = {
     "douyin": {"name": "抖音直播", "referer": "https://live.douyin.com/"},
@@ -150,12 +149,17 @@ class FlvWriter:
          时间戳单调递增（播放器不会因回退而解错帧）。
     """
 
-    def __init__(self, path, resume=False, seam_fix=False):
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        self._f = open(path, "ab" if resume else "wb")
+    def __init__(self, path, resume=False, seam_fix=False, *, sink=None, observe=None):
+        self._observe = observe
+        self._own_file = sink is None
+        if self._own_file:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            sink = open(path, "ab" if resume else "wb")
+        self._f = sink
         self.path = path
         self.off = os.path.getsize(path) if resume else 0
-        self._f.seek(self.off)
+        if self._own_file:
+            self._f.seek(self.off)
         self._buf = bytearray()
         self._state = 0 if self.off == 0 else 1
         self.tags = 0
@@ -258,8 +262,11 @@ class FlvWriter:
                     break
                 if bytes(buf[pos:pos + 3]) != b"FLV":
                     raise FlvDownloadError(
-                        "响应不是 FLV 流（开头 %r）" % bytes(buf[pos:pos + 16]))
-                self._f.write(bytes(buf[pos:pos + _FLV_HEADER]))
+                        "响应不是 FLV 流")
+                header = bytes(buf[pos:pos + _FLV_HEADER])
+                self._f.write(header)
+                if self._observe:
+                    self._observe("flv", header)
                 written += _FLV_HEADER
                 pos += _FLV_HEADER
                 self.off += _FLV_HEADER
@@ -311,6 +318,8 @@ class FlvWriter:
             data[7] = (ts >> 24) & 0xFF
             data[-4:] = (size + _TAG_HDR).to_bytes(4, "big")
             self._f.write(data)
+            if self._observe:
+                self._observe("flv", data)
             written += block
             pos += block
             self.off += block
@@ -351,7 +360,8 @@ class FlvWriter:
             self._f.flush()
         finally:
             try:
-                self._f.close()
+                if self._own_file:
+                    self._f.close()
             except Exception:
                 pass
 
@@ -368,7 +378,11 @@ class StreamDownloader:
 
     def __init__(self, url, path, headers=None, stop_minutes=0,
                  segment_minutes=0, segment_mb=0, base_name="record",
-                 outdir=None, label="", refresh_url=None, on_media_start=None):
+                 outdir=None, label="", refresh_url=None, on_media_start=None, quality_session=None):
+        self._quality = quality_session
+        self._sink = None
+        self._cleanup_ok = True
+        self.limit_reached = self.counted_disconnect = False
         self.url = url
         self.path = path
         self.headers = dict(headers or {})
@@ -432,7 +446,7 @@ class StreamDownloader:
         t = self._thread
         if t and t.is_alive():
             t.join(timeout=timeout)
-        return not (t and t.is_alive())
+        return self._cleanup_ok and not (t and t.is_alive())
 
     # ---------- 文件轮转 ----------
     def _new_writer(self, resume=False):
@@ -441,7 +455,14 @@ class StreamDownloader:
         else:
             p = self.path
         self._last_file = p
-        w = FlvWriter(p, resume=resume, seam_fix=True)
+        if self._quality:
+            from .recording_stream_output import RecordingOutput
+            if self._sink is None:
+                self._sink = RecordingOutput(p, sidecars=True).open()
+            else:
+                self._sink.rotate(p)
+        w = FlvWriter(p, resume=resume, seam_fix=True, sink=self._sink,
+                      observe=self._quality.feed if self._quality else None)
         self._seg_started = time.time()
         self._anchor_pending = p       # 等第一段字节真正写下去再记锚点
         return w
@@ -462,9 +483,11 @@ class StreamDownloader:
         writer = None
         self._start = time.time()
         self._elapsed_at_end = 0
+        reconnecting = False
         try:
             while not self._stop.is_set():
                 if self.stop_minutes and time.time() - self._start >= self.stop_minutes * 60:
+                    self.limit_reached = True
                     break
                 if self._should_segment(writer):
                     writer.close()
@@ -477,7 +500,9 @@ class StreamDownloader:
                     continue
 
                 # 断线重连前刷新直链（地址过期是 B站/抖音断流的常见原因）
-                if self._reconnects and self._refresh_url:
+                if reconnecting and self._quality:
+                    self._quality.reconnects += 1
+                if reconnecting and self._refresh_url:
                     try:
                         new_url = self._refresh_url()
                         if new_url:
@@ -486,12 +511,13 @@ class StreamDownloader:
                         pass
                 # 重连后的新连接从「onMetaData + seq header + 关键帧」重新开始，
                 # 标记接缝：写入器丢弃到关键帧为止的帧，接缝处才不会花屏
-                if self._reconnects:
+                if reconnecting:
                     try:
                         writer.begin_seam()
                     except Exception:
                         pass
 
+                self.counted_disconnect = False
                 got_before = self._received
                 try:
                     verdict = self._drain(writer)
@@ -499,10 +525,27 @@ class StreamDownloader:
                     self.error = str(e)
                     break
                 except Exception as e:
+                    if self._quality and getattr(e, "code", None) == "cleanup":
+                        self._cleanup_ok = False
+                        break
                     if self._stop.is_set():
                         break
-                    self.error = str(e)
+                    if self._quality and (isinstance(e, OSError) or getattr(e, "code", "") in {"budget", "input"}):
+                        self.error = "录制输入或输出校验失败"
+                        break
+                    self.error = "直播流读取中断" if self._quality else str(e)
                     verdict = "error"
+
+                if self._quality:
+                    if self._received > got_before:
+                        self.error = ""
+                    if verdict == "segment":
+                        reconnecting = False
+                        continue
+                    if verdict == "stopped" or self._stop.is_set() or self.limit_reached:
+                        break
+                    self._quality.breaks += 1
+                    self.counted_disconnect = True
 
                 # 连续零进度 → 判定流已结束（避免永远重连）
                 if self._received <= got_before:
@@ -518,15 +561,23 @@ class StreamDownloader:
                     break
                 if self._stop.is_set():
                     break
+                reconnecting = True
                 self._reconnects += 1
                 if self._reconnects >= _MAX_RECONNECT:
                     self.error = "连续重连 %d 次仍失败：%s" % (_MAX_RECONNECT, self.error)
                     break
-                time.sleep(backoff)
+                self._stop.wait(backoff)
                 backoff = min(backoff * 2, _RECONNECT_MAX)
+        except (OSError, ValueError):
+            self.error = "录制文件无法安全写入"
         finally:
-            if writer:
-                writer.close()
+            try:
+                if writer:
+                    writer.close()
+            except OSError:
+                self._cleanup_ok = False
+            if self._sink:
+                self._cleanup_ok &= self._sink.close()
             self._w = None
             self._elapsed_at_end = int(time.time() - self._start) if self._start else 0
 
@@ -538,18 +589,27 @@ class StreamDownloader:
         拉，由 FlvWriter 的接缝逻辑（关键帧对齐 + 时间戳平移）把新老两段
         缝到一起。这样断流只会丢掉一两帧，不会产生花屏，也不会再换新文件。
         """
-        req = urllib.request.Request(self.url)
-        for k, v in self.headers.items():
-            if v:
-                req.add_header(k, v)
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            code = getattr(resp, "status", None) or resp.getcode()
-            if code not in (200, 206):
-                raise FlvDownloadError("HTTP %s" % code)
+        if self._quality:
+            from .media_stream_input import open_media_stream
+            from .recording_probe import check_douyin_url
+            check_douyin_url(self.url)
+            response = open_media_stream(self.url, headers=self.headers, cancel=self._stop.is_set)
+        else:
+            req = urllib.request.Request(self.url)
+            for k, v in self.headers.items():
+                if v:
+                    req.add_header(k, v)
+            response = urllib.request.urlopen(req, timeout=90)
+        with response as resp:
+            if not self._quality:
+                code = getattr(resp, "status", None) or resp.getcode()
+                if code not in (200, 206):
+                    raise FlvDownloadError("HTTP %s" % code)
             while not self._stop.is_set():
                 if self._should_segment(writer):
                     return "segment"
                 if self.stop_minutes and time.time() - self._start >= self.stop_minutes * 60:
+                    self.limit_reached = True
                     return "eof"
                 chunk = resp.read(_READ_CHUNK)
                 if not chunk:
@@ -619,18 +679,25 @@ def find_ffmpeg():
 class FfmpegRecorder:
     """ffmpeg -c copy 录制（江湖「录制流」等价实现）。
 
-    stderr 必须落文件而不是 PIPE：长跑时 PIPE 写满 64KB 会让 ffmpeg 卡死，
-    表现为「显示录制中但文件不再增长」（参考项目踩过的坑）。
+    抖音走受控输入、输出与有界诊断丢弃；其它平台沿用文件诊断。
+    stderr 不能使用无人读取的 PIPE，以免长跑时写满管道、阻塞媒体输出。
 
-    fmt="ts"（抖音默认）走 MPEG-TS：TS 每个 PES 自带 PTS，播放器/Premiere
-    遇到时间戳跳变会自行重新同步，不像 FLV 那样整段花屏；而且 TS 可以任意
-    拼接，断流后 ffmpeg 进程退出重连时用 -output_ts_offset 接着时间戳追加，
-    一个文件录到底，不产生碎文件。
+    fmt="ts"（抖音默认）走 MPEG-TS。抖音仅在媒体时间戳和一次性续写
+    能力均可确认时，使用 -output_ts_offset 接续同一文件；其余情况新建文件。
     """
 
     def __init__(self, url, path, headers=None, stop_minutes=0,
                  segment_minutes=0, segment_mb=0, audio_only=False, log_dir=None,
-                 fmt="flv", ts_offset_ms=0, on_media_start=None):
+                 fmt="flv", ts_offset_ms=0, on_media_start=None, quality_session=None, resume=None):
+        self._quality = quality_session
+        self._resume_input = resume
+        self.resume_capability = None
+        self.keep_output = False
+        self._cancel = threading.Event()
+        self._reader = None
+        self._timestamps = None
+        self._cleanup_ok = True
+        self.limit_reached = False
         self.url = url
         self.path = path
         self.headers = dict(headers or {})
@@ -687,7 +754,150 @@ class FfmpegRecorder:
         args += ["-f", "flv", self.path]
         return args, False
 
+    def _start_douyin(self):
+        """抖音只接收受控 FLV 字节。FFmpeg 不接触平台 URL、请求头或输出路径。"""
+        from .media_stream_process import spawn_media_stream
+        from .recording_probe import check_douyin_url
+        from .recording_stream_output import RecordingOutput, SegmentPipeOutput
+        from .utils import find_ffmpeg_exe
+        try:
+            check_douyin_url(self.url)
+            args = [find_ffmpeg_exe(strict=True), "-nostdin", "-hide_banner", "-loglevel", "error",
+                    "-protocol_whitelist", "pipe", "-f", "flv", "-i", "pipe:0"]
+            args += ["-vn", "-c:a", "copy"] if self.audio_only else ["-c", "copy"]
+            if self.stop_minutes:
+                args += ["-t", str(int(self.stop_minutes * 60))]
+            container = "mpegts" if self.fmt == "ts" else "flv"
+            if self.segment_minutes:
+                self._out = SegmentPipeOutput(self.path, sidecars=True, on_media_start=self.on_media_start,
+                    on_error=self._segment_error, on_chunk=self._observe, publish_progress=True).open()
+                if self.fmt == "flv":
+                    # Named pipes cannot seek back to rewrite the FLV metadata header.
+                    args += ["-segment_format_options", "flvflags=no_duration_filesize"]
+                args += ["-f", "segment", "-segment_time", str(int(self.segment_minutes * 60)),
+                         "-reset_timestamps", "1", "-segment_format", container, "-segment_wrap",
+                         str(self._out.wrap), "-y", self._out.pattern]
+            else:
+                self._out = RecordingOutput(self.path, resume=self._resume_input, sidecars=True,
+                                            publish_progress=True).open()
+                if self.fmt == "ts":
+                    from .recording_probe import TsTimestamps
+                    self._timestamps = TsTimestamps(self.ts_offset_ms)
+                    args += ["-muxdelay", "0"]
+                else:
+                    args += ["-flvflags", "no_duration_filesize"]
+                if self.ts_offset_ms and self.fmt == "ts":
+                    args += ["-output_ts_offset", "%.3f" % (self.ts_offset_ms / 1000)]
+                args += ["-f", container, "pipe:1"]
+            self._proc = spawn_media_stream(args, stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL if self.segment_minutes else subprocess.PIPE)
+            if self.segment_minutes:
+                self._out.bind_pid(self._proc.pid)
+            else:
+                self._pump_t = threading.Thread(target=self._pump, name="douyin-mux", daemon=True)
+                self._pump_t.start()
+            self.start_ts = int(time.time() * 1000)
+            self._reader = threading.Thread(target=self._input_flv, name="douyin-flv", daemon=True)
+            self._reader.start()
+            return True
+        except Exception:
+            self.error = "抖音录制启动失败，请检查媒体工具、直播地址和输出目录"
+            self._stop_douyin(1)
+            return False
+
+    def _segment_error(self):
+        self._cancel.set()
+        if self._proc is not None:
+            self._proc.terminate()
+
+    def _input_flv(self):
+        from .media_stream_input import open_media_stream
+        from .recording_flv_input import FlvPackets
+        proc = self._proc
+        packets = FlvPackets()
+        try:
+            with open_media_stream(self.url, headers=self.headers, cancel=self._cancel.is_set) as stream:
+                while not self._cancel.is_set() and proc.poll() is None:
+                    chunk = stream.read(_READ_CHUNK)
+                    if not chunk:
+                        if not self._cancel.is_set():
+                            packets.finish()
+                        break
+                    for packet in packets.feed(chunk):
+                        if self._cancel.is_set() or proc.poll() is not None:
+                            return
+                        # Once started, finish this complete tag even if stop
+                        # arrives during a short pipe write. EOF then remains
+                        # on a packet boundary, without truncating a video NAL.
+                        view = memoryview(packet)
+                        while view:
+                            written = proc.stdin.write(view)
+                            if not written:
+                                raise OSError
+                            view = view[written:]
+        except Exception as exc:
+            if getattr(exc, "code", None) == "cleanup":
+                self._cleanup_ok = False
+            if not self._cancel.is_set() and proc.poll() is None:
+                self.error = "直播流读取中断"
+        finally:
+            try:
+                proc.stdin.close()  # EOF 让转封装器排空并写尾，不能混入交互命令。
+            except OSError:
+                pass
+
+    def _observe(self, data):
+        if self._timestamps:
+            self._timestamps.feed(data)
+        self._quality.feed(self.fmt, data)
+
+    def _stop_douyin(self, timeout):
+        self._cancel.set()
+        self._elapsed_at_end = int(time.time() - self.start_ts / 1000) if self.start_ts else 0
+        proc = self._proc
+        if proc:
+            try:
+                if (self._reader is None or self._reader.ident is None) and proc.stdin:
+                    proc.stdin.close()
+                code = proc.wait(timeout=timeout)
+                if code:
+                    self.error = self.error or "转封装异常结束"
+                elif self.stop_minutes and self._elapsed_at_end >= int(self.stop_minutes * 60) - 1:
+                    self.limit_reached = True
+            except Exception:
+                proc.terminate()
+                self.error = "转封装收尾超时或失败"
+        for worker in (self._reader, self._pump_t):
+            if worker and worker.ident is not None:
+                worker.join(timeout=5)
+                if worker.is_alive():
+                    self._cleanup_ok = False
+        if proc:
+            self._cleanup_ok &= proc.close()
+        if (self.stop_minutes and self._timestamps and self._timestamps.minimum is not None
+                and self._timestamps.maximum is not None):
+            media_seconds = (self._timestamps.maximum - self._timestamps.minimum) / 90000
+            self.limit_reached |= media_seconds >= int(self.stop_minutes * 60) - .1
+        if self._out is not None and not (self._pump_t and self._pump_t.is_alive()):
+            if self.segment_minutes:
+                self._cleanup_ok &= self._out.finish()
+                self._written = self._out.bytes_written
+            else:
+                if (self.keep_output and self._cleanup_ok and self.fmt == "ts" and not self.audio_only
+                        and self._written and not self.limit_reached):
+                    try:
+                        self._timestamps.finish()
+                        offset = self._timestamps.next_offset_ms()
+                        if offset is not None:
+                            self.resume_capability = self._out.resume_capability(offset)
+                    except OSError:
+                        self.error = "续录输出无法确认，下一次另建文件"
+                self._cleanup_ok &= self._out.close()
+        return self._cleanup_ok
+
     def start(self):
+        if self._quality:
+            return self._start_douyin()
         exe = find_ffmpeg()
         if not exe:
             self.error = "未找到 ffmpeg（请把 ffmpeg 放到 bin/ 或加入 PATH）"
@@ -764,7 +974,7 @@ class FfmpegRecorder:
             time.sleep(1.0)
 
     def _pump(self):
-        """ffmpeg stdout（TS 字节流）→ 文件。必须在独立线程里读，否则管道堵死。"""
+        """ffmpeg stdout 媒体字节流→文件；独立线程持续读取，避免管道阻塞。"""
         p = self._proc
         if p is None or p.stdout is None:
             return
@@ -777,7 +987,13 @@ class FfmpegRecorder:
                     try:
                         self._out.write(chunk)
                         self._written += len(chunk)
+                        if self._quality:
+                            self._observe(chunk)
                     except Exception:
+                        if self._quality:
+                            self.error = "录制写入失败"
+                            self._cancel.set()
+                            p.terminate()
                         break
                     if not self._media_started:
                         self._media_started = True
@@ -807,6 +1023,8 @@ class FfmpegRecorder:
 
     def stop(self, timeout=20):
         """发 'q' 让 ffmpeg 写完文件尾；超时才 terminate（会丢尾）。"""
+        if self._quality:
+            return self._stop_douyin(timeout)
         p, self._proc = self._proc, None
         if p is None:
             return getattr(self, "_last_stop_ok", True)
@@ -951,7 +1169,7 @@ def has_login(platform: str) -> bool:
 
 
 def _pick_douyin_stream(streams, quality="", metadata=None):
-    """手选优先；自动先按档位，元数据可比较时选择更高尺寸/同编码码率。"""
+    """手选优先。自动按档位起选，比较尺寸、帧率和同编码码率。"""
     from toolbox.douyin_live import _better_stream, _valid_stream
     if not streams:
         return "", ""
@@ -1002,6 +1220,14 @@ def fetch_douyin(room, quality=""):
         "stream": url,
         "quality": DOUYIN_QUALITY_LABEL.get(qk, qk),
         "quality_key": qk,
+        "stream_meta": (info.get("stream_meta") or {}).get(qk, {}),
+        "access": ("登录态" if info.get("login_used") else
+                   "游客态（登录态回退）" if info.get("login_note") else "游客态"),
+        # 自动（空串）和显式优选都在开录前做有界实测；手动档位不追加取样。
+        "candidates": [(k, streams[k], (info.get("stream_meta") or {}).get(k, {}))
+                       for k in sorted(streams, key=lambda k: -DOUYIN_QUALITY_ORDER.get(k, 0))
+                       if douyin_live._valid_stream(streams[k])]
+                      if quality in ("", "best_verified") else [],
         "qualities": {DOUYIN_QUALITY_LABEL.get(k, k): k for k in
                       sorted(streams, key=lambda x: -DOUYIN_QUALITY_ORDER.get(x, 0))},
         "error": err,
@@ -1059,7 +1285,8 @@ def fetch_info(platform, room, quality=""):
         from toolbox import live_stream
         return live_stream.fetch(platform, room, quality)
     except Exception as e:  # noqa: BLE001
-        return {"live": False, "error": str(e), "stream": "", "title": "",
+        return {"live": False, "error": "抖音取流失败" if platform == "douyin" else str(e),
+                "stream": "", "title": "",
                 "name": "", "online": "", "cover": "", "qualities": {}}
 
 
@@ -1086,6 +1313,9 @@ def fetch_status(platform, room):
                           cover=info.get("cover") or info.get("avatar") or "")
         return result
     except Exception as error:
+        if platform == "douyin":
+            from toolbox.douyin_live import room_request_error
+            return {"error": room_request_error(error)}
         return {"error": str(error)}
 
 
@@ -1129,6 +1359,7 @@ class _DouyinMediaStart:
         self.outdir, self.base, self.save = outdir, base, save
         self._lock = threading.Lock()
         self._started = self._anchored = self._closed = self._deferred = False
+        self._bind_thread = None
 
     def video_started(self):
         with self._lock:
@@ -1156,7 +1387,33 @@ class _DouyinMediaStart:
             self._bind()
 
     def _bind(self):
-        return self.recorder.bind_output(self.outdir, self.base, save=self.save)
+        # 刷出几千条缓存可能需要数秒，不能占用视频写入首帧的线程。
+        with self._lock:
+            if self._closed:
+                return False
+            if self._bind_thread is not None:
+                return True
+            worker = threading.Thread(
+                target=self.recorder.bind_output, args=(self.outdir, self.base),
+                kwargs={"save": self.save}, name="dy-danmaku-bind", daemon=True)
+            try:
+                worker.start()
+            except RuntimeError:
+                self.recorder._log("弹幕文件接入失败（不影响视频录制）", "warn")
+                return False
+            self._bind_thread = worker
+        return True
+
+    def wait_binding(self):
+        with self._lock:
+            self._closed = True
+            worker = self._bind_thread
+        if worker is None:
+            return True
+        if worker is threading.current_thread():
+            return False
+        worker.join(timeout=15)
+        return not worker.is_alive()
 
     def finish(self):
         with self._lock:
@@ -1186,6 +1443,8 @@ class RecordManager:
         self._danmaku = {}     # key -> DanmakuRecorder（含抖音取流中的预接入）
         self._retry = {}       # key -> {"count": n, "next": ts}
         self._resume = {}      # key -> {"path": .., "offset_ms": ..}（TS 续录）
+        self._quality = {}     # 抖音单场统计，跨自动重连，绝不写入主播配置
+        self._reports = set()
         self._timelines = {}   # key -> TimelineRecorder（P1 时间轴锚点）
         self._lock = threading.RLock()
         self._thread = None
@@ -1200,6 +1459,39 @@ class RecordManager:
         self._monitor_generation = 0
         self._monitor_threads = []
         self._stop_failures = {}  # key -> complete retained owner; never retried
+        self._session_complete = None
+
+    def set_session_complete(self, callback):
+        """注册整场录制结束回调；回调由后台线程执行，不得直接操作界面。"""
+        self._session_complete = callback
+
+    def _notify_session_complete(self, a, task, manual):
+        callback = self._session_complete
+        if callback is None:
+            return
+        try:
+            from .organize_engine import VIDEO_EXTS
+            outdir = getattr(a, '_auto_upload_outdir', '')
+            base = getattr(a, '_auto_upload_base', '')
+            output = task.output_of() if task is not None else ''
+            if not outdir and output:
+                outdir = os.path.dirname(output)
+            if not base and output:
+                base = os.path.splitext(os.path.basename(output))[0]
+            if not outdir or not base or not os.path.isdir(outdir):
+                return
+            pattern = re.compile(r'^%s(?:_\d{3})?\.[^.]+$' % re.escape(base), re.I)
+            files = sorted(entry.path for entry in os.scandir(outdir)
+                           if entry.is_file() and pattern.match(entry.name)
+                           and os.path.splitext(entry.name)[1].lower() in VIDEO_EXTS)
+            if not files:
+                return
+            event = {'platform': a.platform, 'name': a.name or a.room, 'room': a.room,
+                     'files': files, 'manual': bool(manual),
+                     'reason': getattr(a, '_auto_upload_reason', '')}
+            threading.Thread(target=callback, args=(event,), daemon=True).start()
+        except Exception:  # noqa: BLE001
+            return
 
     # ---------- 事件 / 推送 / 记录 ----------
     def emit(self, text, level="info"):
@@ -1227,10 +1519,40 @@ class RecordManager:
             header = ["时间", "平台", "主播名称", "房间号", "动作", "详情"]
             row = [time.strftime("%Y-%m-%d %H:%M:%S"), PLATFORMS[a.platform]["name"],
                    str(a.name or a.room), str(a.room), str(action), str(detail)]
-            if not append_recording_csv(path, row, header):
+            with _EVENT_WRITE_LOCK:
+                saved = append_recording_csv(path, row, header)
+            if not saved:
                 self.emit("录制事件未写入，请检查记录文件和可用空间", "warn")
         except (OSError, ValueError):
             self.emit("录制事件目录不可用，请检查保存目录", "warn")
+
+    def quality_details(self, a):
+        session = self._quality.get(a.key)
+        return session.details() if session else ""
+
+    def _finish_quality(self, a, reason, *, confirmed=True):
+        session = self._quality.pop(a.key, None)
+        if session is None:
+            return
+        # 原因只接受内部常量，不能把异常文本、地址或上游字段串入技术记录。
+        if reason not in {"关播", "手动停止", "删除", "一键停止", "已录时间归零", "录满停止",
+                          "异常中断", "收尾未确认", "重连取消", "录制停止", "重连失败"}:
+            reason = "录制停止"
+        resume = self._resume.pop(a.key, None)
+        if resume and resume.get("capability") is not None:
+            confirmed = resume["capability"].close() and confirmed
+        self._reports = {job for job in self._reports if not job.done() or job.exception()}
+        # Freeze identity before asynchronous finalization, even if the user edits this row.
+        identity = Anchor(platform=a.platform, room=a.room, name=a.name)
+        self._reports.add(session.finish(reason, lambda detail: self.record_event(
+            identity, "录制技术记录", detail), confirmed=confirmed))
+
+    def _verify_quality(self, a, info, cancel):
+        if (a.platform == "douyin" and a.quality in ("", "best_verified")
+                and info.get("stream") and not a.content):
+            return douyin_quality.choose(info, {"User-Agent": UA,
+                "Referer": PLATFORMS["douyin"]["referer"]}, cancel)
+        return info
 
     def changed(self):
         try:
@@ -1281,6 +1603,9 @@ class RecordManager:
             if not self._preparing_danmaku(a):
                 a._record_serial = getattr(a, '_record_serial', 0) + 1
             a._record_suppressed = False
+            a._auto_upload_outdir = ''
+            a._auto_upload_base = ''
+            a._auto_upload_reason = ''
             a._want_record = True
             return self.record_intent(a)
 
@@ -1354,9 +1679,12 @@ class RecordManager:
         except Exception as exc:
             self._stop_failures[key]['stop_error_type'] = type(exc).__name__
             stopped = False
+        if stopped and info and info.get("media_start"):
+            stopped = info["media_start"].wait_binding()
         if stopped:
             stopped = self._stop_danmaku(key) is True
         if not stopped:
+            self._finish_quality(a, '收尾未确认', confirmed=False)
             a.recording = True
             a.rec_state = '收尾未确认'
             self.changed()
@@ -1523,8 +1851,8 @@ class RecordManager:
             if a.error and info.get("status") is None:
                 # 查询失败不是关播；保留上一状态，正常收流的任务继续运行。
                 if a.error != prev_error:
-                    # 表格只显示「取流失败」，真实原因进运行日志，便于排查
-                    self.emit("「%s」取流失败：%s" % (a.name or a.room, a.error), "warn")
+                    operation = "开播检测" if status_only else "取流"
+                    self.emit("「%s」%s失败：%s" % (a.name or a.room, operation, a.error), "warn")
                 self.changed()
                 return
             if info.get("note") and info["note"] != getattr(a, "_note", ""):
@@ -1552,7 +1880,7 @@ class RecordManager:
                 a._force_flv = False      # 新一场直播重新按默认格式来
                 self.record_event(a, "关播", "")
                 self.push(a, "关播", "「%s」已关播" % (a.name or a.room), "notify_offline")
-                if a.recording or self._preparing_danmaku(a):
+                if a.recording or self._preparing_danmaku(a) or a.key in self._quality:
                     self.stop_record(a, reason="关播", keep_intent=True)
             # 在线人数提醒（阈值全局，逐主播开关）
             if a.live and a.notify_online:
@@ -1564,7 +1892,8 @@ class RecordManager:
                 except (TypeError, ValueError):
                     pass
             # 自动开录
-            should_start = a.live and a.monitoring and self._auto_record(a) and not a.recording
+            should_start = (a.live and a.monitoring and self._auto_record(a) and not a.recording
+                            and a.key not in self._retry)
             start_info = info if "stream" in info else None
             self.changed()
         if should_start:
@@ -1614,6 +1943,7 @@ class RecordManager:
 
     def _start_video(self, a, info, intent, check, auto, early):
         info = info or fetch_info(a.platform, a.room, a.quality)
+        info = self._verify_quality(a, info, lambda: not self._intent_current(a, intent, auto=auto))
         if check is not None:
             check()
         with self._lock:
@@ -1633,15 +1963,28 @@ class RecordManager:
                         if re.search(pat, info["title"]):
                             self.emit("「%s」标题命中过滤规则「%s」，本次不录" % (
                                 a.name or a.room, pat), "warn")
+                            self._finish_quality(a, "重连取消")
                             return False, "标题命中过滤规则"
                     except re.error:
                         continue
             if not url:
+                self._finish_quality(a, "重连失败")
                 self.emit("「%s」没有可用直播流（未开播或被限制）" % (a.name or a.room), "warn")
                 return False, "无可用直播流"
             outdir = record_dir(self.out_dir(), a.name or a.room,
                                 date_folder=bool(self.settings.get("date_folder", True)))
-            os.makedirs(outdir, exist_ok=True)
+            if a.platform == "douyin":
+                from .recording_stream_output import ensure_recording_directory
+                from .recording_probe import check_douyin_url
+                try:
+                    check_douyin_url(url)
+                    ensure_recording_directory(outdir)
+                except (OSError, ValueError, RuntimeError):
+                    self._finish_quality(a, "重连失败")
+                    self.emit("抖音录制地址或保存目录未通过校验", "error")
+                    return False, "抖音录制地址或保存目录未通过校验"
+            else:
+                os.makedirs(outdir, exist_ok=True)
             ts = time.strftime("%Y%m%d-%H%M%S")
             base = "%s_%s" % (safe_name(a.name or a.room), ts)
             audio_only = int(getattr(a, "content", 0) or 0) == 1
@@ -1651,16 +1994,28 @@ class RecordManager:
                 fmt = "flv"        # 本场 TS 直录失败过 → 退回 FLV 原样下载
             ext = ".ts" if (audio_only or fmt == "ts") else ".flv"
             path = os.path.join(outdir, base + ext)
+            if not getattr(a, '_auto_upload_outdir', ''):
+                a._auto_upload_outdir = outdir
+                a._auto_upload_base = base
             ts_off = 0
             # 同一场直播补录：ffmpeg 进程意外退出后回到同一个文件，时间戳接着
             # 上一次继续（-output_ts_offset），不会出现回退跳变，也不会碎文件
             rs = self._resume.pop(a.key, None)
-            if rs and fmt == "ts" and not audio_only and os.path.exists(rs.get("path") or ""):
+            resume = rs.get("capability") if rs else None
+            if resume is not None:
+                if fmt == "ts" and not audio_only and not self._record_params(a)[0] and time.monotonic() < resume.deadline:
+                    path, ts_off = resume.path, resume.offset_ms
+                else:
+                    if not resume.close():
+                        return False, "上次录制收尾未确认"
+                    resume = None
+            elif (a.platform != "douyin" and rs and fmt == "ts" and not audio_only
+                  and os.path.exists(rs.get("path") or "")):
                 path = rs["path"]
                 ts_off = int(rs.get("offset_ms") or 0)
             # P1 时间轴：首帧墙钟 ↔ 视频 PTS 锚点，供弹幕对齐/写时间码使用
             from toolbox import timeline as TL
-            previous = self._timelines.get(a.key) if early is not None and ts_off else None
+            previous = self._timelines.get(a.key) if a.platform == "douyin" and ts_off else None
             if previous is not None and previous.video_path == os.path.abspath(path):
                 tl = previous  # 同一 TS 续录，沿用首帧及此前的锚点。
             else:
@@ -1672,7 +2027,14 @@ class RecordManager:
                     tl.data["danmaku_start_ms"] = early.start_ms
                 sync = _DouyinMediaStart(tl, early, outdir, base, save)
 
+            session = None
+            if a.platform == "douyin":
+                session = self._quality.get(a.key) or douyin_quality.RecordingQuality()
+                session.source(info, audio_only)
+
             def _anchor(wall_ms, file_path=None, pts_ms=0):
+                if session:
+                    session.add_path(file_path or path)
                 if sync is not None:
                     sync.on_media(wall_ms, file_path, pts_ms)
                 else:
@@ -1691,10 +2053,19 @@ class RecordManager:
                                       segment_minutes=seg_min, log_dir=outdir,
                                       audio_only=audio_only, fmt=fmt,
                                       ts_offset_ms=ts_off,
-                                      on_media_start=_anchor)
+                                      on_media_start=_anchor,
+                                      **({"quality_session": session, "resume": resume} if session else {}))
                 ok = task.start()
                 kind = "ff"
             else:
+                def refresh():
+                    fresh = fetch_info(a.platform, a.room, a.quality)
+                    if session and fresh.get("stream"):
+                        fresh = self._verify_quality(a, fresh, task._stop.is_set)
+                        check_douyin_url(fresh["stream"])
+                        session.source(fresh)
+                    return fresh.get("stream") or ""
+
                 task = StreamDownloader(url, path, headers=headers,
                                         stop_minutes=stop_min,
                                         segment_minutes=seg_min,
@@ -1702,14 +2073,24 @@ class RecordManager:
                                         base_name=base, outdir=outdir,
                                         label=a.name or a.room,
                                         on_media_start=_anchor,
-                                        refresh_url=lambda: fetch_info(
-                                            a.platform, a.room, a.quality).get("stream") or "")
+                                        refresh_url=refresh,
+                                        **({"quality_session": session} if session else {}))
                 ok = task.start()
                 kind = "dl"
             if not ok:
+                if resume is not None:
+                    resume.close()
+                self._timelines.pop(a.key, None)
+                self._finish_quality(a, "重连失败")
                 err = getattr(task, "error", "") or "录制启动失败"
                 self.emit("「%s」%s" % (a.name or a.room, err), "error")
                 return False, err
+            if session:
+                if a.key in self._quality:
+                    session.reconnects += 1
+                self._quality[a.key] = session
+                if session.selection:
+                    self.emit(session.selection, "info" if info.get("verified_count") else "warn")
             self._tasks[a.key] = task
             self._timelines[a.key] = tl
             self._task_info[a.key] = {"kind": kind, "out": path}
@@ -1718,8 +2099,9 @@ class RecordManager:
             a.recording = True
             a.rec_state = "录制中"
             a.elapsed = 0
-            if info.get("quality"):
+            if info.get("quality") and a.quality != "best_verified":
                 a.quality_label = info["quality"]
+            chosen = session.tier if session else a.quality_label
             self._retry.pop(a.key, None)
             # 录播姬的「保存直播封面」：开录时把封面存到该主播目录（失败不影响录制）
             if info.get("cover") and self.settings.get("save_cover", True):
@@ -1733,9 +2115,9 @@ class RecordManager:
                 self._start_danmaku(a, outdir, base)
             text = "「%s」开始录制（%s · %s · %s）" % (
                 a.name or a.room, mode, fmt.upper(),
-                a.quality_label or info.get("quality") or "默认清晰度")
+                chosen or info.get("quality") or "默认清晰度")
             self.emit(text, "ok")
-            self.record_event(a, "开始录制", "%s | %s" % (path, a.quality_label or ""))
+            self.record_event(a, "开始录制", "%s | %s" % (path, chosen or ""))
             self.push(a, "开始录制", text, "notify_rec_start")
             self.changed()
             return True, ""
@@ -1811,6 +2193,10 @@ class RecordManager:
                     pass
             if not preparing and not self._stop_owned(a, task):
                 return False
+            if task and a.key in self._quality and getattr(task, "error", ""):
+                reason = "异常中断"
+            a._auto_upload_reason = reason
+            self._finish_quality(a, reason)
             self._tasks.pop(a.key, None)
             self._task_info.pop(a.key, None)
             self._timelines.pop(a.key, None)
@@ -1827,6 +2213,8 @@ class RecordManager:
             self.record_event(a, '停止录制', reason or '')
             self.push(a, '停止录制', text, 'notify_rec_stop')
         self.changed()
+        if task is not None and reason in ('手动停止', '一键停止'):
+            self._notify_session_complete(a, task, True)
         return task is not None or preparing
 
     def stop_all(self):
@@ -1925,9 +2313,19 @@ class RecordManager:
                 return
             if getattr(task, "_reaped", False):
                 return
+            session = self._quality.get(a.key)
+            timed = bool(getattr(task, "limit_reached", False))
+            retry = (not self._closed and not timed and a.live and a.monitoring
+                     and (getattr(a, "_want_record", False) or (session and self.settings.get("record_all")))
+                     and not getattr(a, "_record_suppressed", False)
+                     and (session.reconnects if session else 0) < int(self.settings.get("max_retry") or 30))
+            if session:
+                task.keep_output = retry
             if not self._stop_owned(a, task):
                 return
             task._reaped = True
+            if getattr(task, "limit_reached", False):
+                timed, retry = True, False
             err = getattr(task, "error", "") or ""
             a.elapsed = task.elapsed()
             with self._lock:
@@ -1952,20 +2350,30 @@ class RecordManager:
             else:
                 self.emit("「%s」录制结束（已录 %s）" % (
                     a.name or a.room, fmt_duration(a.elapsed)), "info")
-            if not (not self._closed
-                    and a.live and a.monitoring and getattr(a, "_want_record", False)
-                    and not getattr(a, "_record_suppressed", False)):
+            if session:
+                if timed:
+                    a._record_suppressed = True
+                elif not getattr(task, "counted_disconnect", False):
+                    session.breaks += 1
+                if not retry:
+                    self._finish_quality(a, "录满停止" if timed else "异常中断")
+                else:
+                    self.record_event(a, "录制断流", session.details())
+            if not retry:
+                if not err:
+                    self._notify_session_complete(a, task, False)
                 return
             # 直播还在 + 还开着录制 → 按间隔重试（录播姬 TimingStreamRetry 同款）
             r = self._retry.setdefault(a.key, {"count": 0, "next": 0})
             if r["count"] >= int(self.settings.get("max_retry") or 30):
                 return
-            r["count"] += 1
+            r["count"] = session.reconnects + 1 if session else r["count"] + 1
             r["next"] = time.time() + int(self.settings.get("retry_delay") or 6)
             # TS 续录：回到同一个文件、时间戳接着上次（避免碎文件 / 跳变花屏）
             try:
                 self._resume[a.key] = {
                     "path": task.output_of() or "",
+                    "capability": getattr(task, "resume_capability", None),
                     "offset_ms": (int(getattr(task, "ts_offset_ms", 0) or 0)
                                   + a.elapsed * 1000 + 300),
                 }
@@ -1989,14 +2397,21 @@ class RecordManager:
             if not r.get("next") or now < r["next"]:
                 continue
             a = next((x for x in self.anchors if x.key == key), None)
-            if a is None or not a.live or not getattr(a, "_want_record", False):
+            if a is None or not a.live or not self._auto_record(a) or not a.monitoring:
+                if a is not None:
+                    with self._lock:
+                        self._finish_quality(a, "重连取消")
                 self._retry.pop(key, None)
                 continue
             if key in self._stop_failures:
                 continue
             intent = self.record_intent(a)
             self._retry.pop(key, None)
-            self.start_record(a, intent=intent, auto=True)
+            ok, _ = self.start_record(a, intent=intent, auto=True)
+            if not ok:
+                with self._lock:
+                    if not a.recording and self.record_intent(a) == intent:
+                        self._finish_quality(a, "重连失败")
 
     def sync_tasks(self):
         """轻量同步（界面每秒调用）：任务结束时按同一套规则收尾并续录。"""
@@ -2043,7 +2458,9 @@ class RecordManager:
         for thread in threads:
             if thread is not threading.current_thread():
                 thread.join(timeout=1.0)
-        return (stopped and not self._stop_failures and not self._tasks
+        done, pending = wait(self._reports, timeout=15)
+        return (stopped and not pending and not any(job.exception() for job in done)
+                and not self._stop_failures and not self._tasks
                 and not self._danmaku and not any(thread.is_alive() for thread in threads))
 
 

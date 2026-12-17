@@ -174,6 +174,7 @@ def _number(value):
 
 
 def _account_records(context, files, source):
+    from .tracker_history_store import history_session
     from .utils import sanitize_filename
     all_accounts=[item for item in context["accounts"] if item["source"]==source]
     accounts=[item for item in all_accounts
@@ -184,26 +185,21 @@ def _account_records(context, files, source):
         filename=sanitize_filename(item["name"],120,"账号",collapse_ws=False)+".xlsx"
         if filename.casefold() in paths: raise store.DashboardReadError("账号历史文件归属存在重名冲突")
         paths.add(filename.casefold())
+    category = "tracker" if source == "tracker" else "music_tracker"
     for account in accounts:
-        filename=sanitize_filename(account["name"],120,"账号",collapse_ws=False)+".xlsx"
-        folder=config_manager.export_category_path("tracker" if source=="tracker" else "music_tracker", context["export"])
-        path=folder/filename
-        # Historical owner keys by sanitized name; collisions cannot establish ownership.
-        handle=files.open(path)
-        if handle is None: continue
-        raw=files.read(handle,8*1024**2); budget["compressed"]+=len(raw)
-        if budget["compressed"]>32*1024**2: raise store.DashboardReadError("账号历史达到累计读取预算")
-        binding=files.binding(handle,raw)
-        rows=store.workbook_rows(raw,budget)
-        if not rows: continue
-        headers=rows[0]
-        if any(type(key) is not str or len(key)>64 for key in headers) or len(set(headers))!=len(headers) or "time" not in headers: raise store.DashboardReadError("账号历史表头不支持")
+        try:
+            with history_session(category, account["name"], []) as session:
+                records = list(reversed(session.records))
+                binding = session.binding
+        except Exception:
+            raise store.DashboardReadError("账号历史暂时无法安全完整读取") from None
+        if not records:
+            continue
         previous=None
-        for index,values in enumerate(rows[1:],2):
-            files.check(); budget["rows"]+=1
+        for index, original in enumerate(records, 1):
+            budget["rows"]+=1
             if budget["rows"]>20000: raise store.DashboardReadError("账号历史达到累计记录预算")
-            if not any(value not in (None,"") for value in values): continue
-            original=dict(zip(headers,values)); when=_time(original.get("time"))
+            when=_time(original.get("_time") or original.get("time"))
             if not when: raise store.DashboardReadError("账号历史缺少记录时间")
             current={key:(_text(value,8192) if isinstance(value,(str,datetime,date)) else value)
                      for key,value in original.items() if key in _FIELDS}
@@ -221,7 +217,6 @@ def _account_records(context, files, source):
             if len(result)>WINDOW+1: heapq.heappop(result)
             previous=current
     return [row[2] for row in result]
-
 
 def _doc_names(context):
     values=context["convert"].get("tcdocs") or []

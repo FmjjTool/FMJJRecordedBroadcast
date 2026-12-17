@@ -280,7 +280,8 @@ class DanmakuRecorder:
             elif self.platform == "douyin":
                 from toolbox.douyin_live import DouyinLiveFetcher
                 fetcher = DouyinLiveFetcher(self.room, on_message=self._on_msg,
-                                            on_room_info=None, on_status=self._on_status)
+                                            on_room_info=None, on_status=self._on_status,
+                                            interactive=False)
             else:
                 from toolbox.live_chat import BrowserChatFetcher
                 fetcher = BrowserChatFetcher(
@@ -393,6 +394,14 @@ class DanmakuRecorder:
                 self._log("弹幕连接失败（不影响视频录制）", "warn")
             elif status == "not_live":
                 self._log("弹幕连接：直播未开播或已结束", "warn")
+            elif status == "auth_login":
+                self._log("弹幕账号：登录态已核验，正在接入推送", "info")
+            elif status == "auth_unverified":
+                self._log("弹幕账号：已携带现有登录态，平台暂未确认身份", "warn")
+            elif status == "auth_guest":
+                self._log("弹幕已回退游客：礼物和部分资料可能缺失", "warn")
+            elif status == "auth_changed":
+                self._log("弹幕账号状态已变化，本次弹幕连接已停止", "warn")
 
     def _on_msg(self, name, text, m=None):
         if self._stopped:

@@ -6,8 +6,8 @@
 - 音乐追踪：`music_accounts.json`（music_account.accounts）
 - 粉丝群快照：`config/fan_groups_targets.json`（toolbox.fan_groups_task）
 
-本模块把「账号是否出现在某个主数据里」当作「该功能是否可以使用这个账号」：
-勾选某功能 → 写入该功能的主数据；取消勾选 → 从该主数据移除。
+信息获取行同时保留账号身份；其 info_enabled 决定是否可用于信息获取，
+取消勾选只停用，不删除账号树中的身份。其它功能仍以名单成员关系表示用途。
 同一平台+规范化链接被视为同一账号，分组按功能各自保存（写入时保持同步）。
 粉丝群快照只对抖音/微博/B站开放，且属于订阅型使用位置（加入名单即每天存快照）。
 """
@@ -100,8 +100,8 @@ def _merge_kind(left: str, right: str) -> str:
 # ==================== 读取 ====================
 
 def _info_items():
-    from accounts_manager import load_accounts
-    return load_accounts()
+    from accounts_manager import load_account_rows
+    return load_account_rows()
 
 
 def _tracker_items():
@@ -125,7 +125,7 @@ def list_accounts() -> list[dict]:
     merged: dict[str, dict] = {}
     order: list[str] = []
 
-    def add(module, name, url, group_ids, kind="", platform=""):
+    def add(module, name, url, group_ids, kind="", platform="", enabled=True):
         url = (url or "").strip()
         if not url:
             return
@@ -137,22 +137,38 @@ def list_accounts() -> list[dict]:
                       "modules": {}, "names": {}}
             merged[key] = record
             order.append(key)
+        gids = [str(g) for g in group_ids if str(g).strip()]
+        if module == "info":
+            if type(enabled) is not bool:
+                raise ValueError("信息获取用途状态无效，请先核对账号配置")
+            if plat == "bilibili":
+                from accounts_manager import infer_kind_from_url
+                kind = kind or infer_kind_from_url(url) or "all"
+            retained = record.setdefault("info_profile", {
+                "url": url, "name": name or "", "group_ids": [], "kind": kind or ""})
+            if not retained["name"]:
+                retained["name"] = name or ""
+            retained["kind"] = _merge_kind(retained["kind"], kind)
+            retained["group_ids"].extend(g for g in gids if g not in retained["group_ids"])
+        if name and module not in record["names"]:
+            record["names"][module] = name
+        if not enabled:
+            return
         previous = record["modules"].get(module)
         if previous is not None:
             # 同一账号在同功能出现多条记录（如 B 站「作品 + 全部」）时合并采集类型；
             # /dynamic 是独立账号，不会走到这里。
             kind = _merge_kind(previous.get("kind", ""), kind)
+            gids = list(dict.fromkeys([*previous.get("group_ids", []), *gids]))
         record["modules"][module] = {
             "url": url,
             "name": name or "",
-            "group_ids": [str(g) for g in group_ids if str(g).strip()],
+            "group_ids": gids,
             "kind": kind or "",
         }
-        if name:
-            record["names"][module] = name
-
     for acc in _info_items():
-        add("info", acc.name, acc.url, acc.group_ids, acc.kind)
+        add("info", acc.name, acc.url, acc.group_ids, acc.kind,
+            enabled=getattr(acc, "info_enabled", True))
     for acc in _tracker_items():
         add("tracker", acc.get("name", ""), acc.get("url", ""),
             acc.get("group_ids") or [], "", acc.get("platform", ""))
@@ -182,7 +198,7 @@ def list_accounts() -> list[dict]:
                 record["names"]["live"] = live["name"]
         record["name"] = next(
             (record["names"][m] for m in MODULES if record["names"].get(m)), "")
-        gids: list[str] = []
+        gids: list[str] = list(record.get("info_profile", {}).get("group_ids", []))
         for module in MODULES:
             for gid in record["modules"].get(module, {}).get("group_ids", []):
                 if gid not in gids:
@@ -204,7 +220,7 @@ def _raw_url(account: dict) -> str:
         item = account["modules"].get(module)
         if item and item.get("url"):
             return item["url"]
-    return account["url"]
+    return account.get("info_profile", {}).get("url") or account["url"]
 
 
 # ==================== 写入：账号 ====================
@@ -316,8 +332,8 @@ def update_account(account_id: str, name=None, url=None, kind=None) -> tuple[boo
 
 
 def _update_info(account, raw, new_name, new_url, kind):
-    from accounts_manager import infer_kind_from_url, load_accounts, save_accounts
-    accounts = load_accounts()
+    from accounts_manager import infer_kind_from_url, load_account_rows, save_accounts
+    accounts = load_account_rows()
     matches = [a for a in accounts if _same_url(a.url, raw)]
     if not matches:
         return
@@ -396,6 +412,8 @@ def _update_fan(account, raw, new_name, new_url):
 def set_module(account_id: str, module: str, enabled: bool,
                group_id: str = "") -> bool:
     """勾选/取消某个功能对该账号的使用权。"""
+    if type(enabled) is not bool:
+        return False
     account = get_account(account_id)
     if account is None or module not in MODULES:
         return False
@@ -404,6 +422,13 @@ def set_module(account_id: str, module: str, enabled: bool,
     present = module in account["modules"]
     if enabled == present:
         return False
+    if module == "info":
+        from toolbox.account_config_operations import default_operations
+        try:
+            return default_operations().execute(
+                "module", id=account_id, module=module, enabled=enabled).get("ok") is True
+        except Exception:
+            return False
     name = account["name"]
     gids = [group_id] if (group_id or "").strip() else list(account["group_ids"])
     if enabled:
@@ -441,13 +466,11 @@ def live_binding(account_id: str) -> dict:
 
 def _remove_from_module(account, module, raw) -> bool:
     if module == "info":
-        from accounts_manager import load_accounts, save_accounts
-        accounts = load_accounts()
-        keep = [a for a in accounts if not _same_url(a.url, raw)]
-        if len(keep) == len(accounts):
+        from accounts_manager import remove_account
+        try:
+            return remove_account(raw)
+        except Exception:
             return False
-        save_accounts(keep)
-        return True
     if module == "tracker":
         from tracker import accounts as tracker_accounts
         accounts = tracker_accounts.load_accounts()
@@ -489,83 +512,27 @@ def remove_account(account_id: str) -> bool:
 
 
 def set_group(account_id: str, group_ids) -> bool:
-    """把该账号在所有已启用功能里的分组改成同一组（音乐功能只保存第一个组号）。"""
-    account = get_account(account_id)
-    if account is None:
-        return False
-    # 粉丝群快照只是订阅名单，没有分组概念
-    if not any(m in account["modules"] for m in ("info", "tracker", "music")):
-        return False
-    gids = [str(g).strip() for g in group_ids if str(g).strip()]
-    for gid in gids:
-        if not GROUP_ID_PATTERN.match(gid):
+    """保存各用途及保留身份的分组；停用信息获取不会丢失分组。"""
+    from toolbox.account_config_operations import default_operations
+    try:
+        account = get_account(account_id)
+        if account is None or not (account.get("info_profile") or any(
+                module in account["modules"] for module in ("tracker", "music"))):
             return False
-    raw = _raw_url(account)
-    group_map = groups()
-    gname = group_map.get(gids[0], "") if gids else ""
-    for module in account["modules"]:
-        if module == "info":
-            from accounts_manager import load_accounts, save_accounts
-            accounts = load_accounts()
-            changed = False
-            for row in accounts:
-                if _same_url(row.url, raw):
-                    row.group_ids = gids
-                    row.group_name = gname
-                    changed = True
-            if changed:
-                save_accounts(accounts)
-        elif module == "tracker":
-            from tracker import accounts as tracker_accounts
-            accounts = tracker_accounts.load_accounts()
-            changed = False
-            for row in accounts:
-                if _same_url(row.get("url", ""), raw):
-                    row["group_ids"] = gids
-                    changed = True
-            if changed:
-                tracker_accounts.save_accounts(accounts)
-        elif module == "music":
-            from music_account import accounts as music_accounts
-            accounts = music_accounts.load_accounts()
-            changed = False
-            for row in accounts:
-                if _same_url(row.get("url", ""), raw):
-                    row["group_id"] = gids[0] if gids else ""
-                    changed = True
-            if changed:
-                music_accounts.save_accounts(accounts)
-    return True
+        return default_operations().execute(
+            "groups", id=account_id, group_ids=list(group_ids)).get("ok") is True
+    except Exception:
+        return False
 
 
 def move_account(account_id: str, delta: int) -> bool:
-    """在账号所在的每个功能里上移/下移一位（顺序即采集顺序）。"""
-    account = get_account(account_id)
-    if account is None or delta == 0:
+    """调整账号各用途及保留身份的顺序，经过规范 owner 回读验收。"""
+    from toolbox.account_config_operations import default_operations
+    try:
+        return default_operations().execute(
+            "move", id=account_id, delta=delta).get("ok") is True
+    except Exception:
         return False
-    raw = _raw_url(account)
-    moved = False
-    for module in account["modules"]:
-        if module == "info":
-            from accounts_manager import move_account as info_move
-            target = next((a for a in _info_items() if _same_url(a.url, raw)), None)
-            if target is not None:
-                moved = info_move(target.url, delta) or moved
-        elif module == "tracker":
-            from tracker import accounts as tracker_accounts
-            accounts = tracker_accounts.load_accounts()
-            index = next((i for i, a in enumerate(accounts)
-                          if _same_url(a.get("url", ""), raw)), -1)
-            if index >= 0:
-                moved = tracker_accounts.move_account(index, delta) or moved
-        elif module == "music":
-            from music_account import accounts as music_accounts
-            accounts = music_accounts.load_accounts()
-            index = next((i for i, a in enumerate(accounts)
-                          if _same_url(a.get("url", ""), raw)), -1)
-            if index >= 0:
-                moved = music_accounts.move_account(index, delta) or moved
-    return moved
 
 
 # ==================== 写入：分组 ====================

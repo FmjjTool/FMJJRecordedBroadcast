@@ -994,6 +994,33 @@ def save_memory_limit_settings(primary, fallback, limit_mb):
         return limit_mb
 
 
+def save_page_lifecycle_settings(primary, fallback, limit_mb, unload_minutes, unload_on_pressure):
+    """Patch memory and idle-page unload keys in one native transaction."""
+    if type(limit_mb) is not int or not 0 <= limit_mb <= 131072:
+        raise ValueError("invalid_memory_limit")
+    if type(unload_minutes) is not int or not 0 <= unload_minutes <= 1440:
+        raise ValueError("invalid_page_unload_minutes")
+    if type(unload_on_pressure) is not bool:
+        raise ValueError("invalid_unload_on_pressure")
+    with _open_document_transaction(primary, fallback, filename="config.json",
+                                     lock_name=".subtitle-settings.lock") as session:
+        document = copy.deepcopy(session._document)
+        convert = document.get("convert", {})
+        if type(convert) is not dict:
+            raise ConvertCacheError()
+        document["convert"] = dict(
+            convert, memory_limit_mb=limit_mb, page_unload_minutes=unload_minutes,
+            unload_pages_on_memory_pressure=unload_on_pressure)
+        try:
+            session._save_document(document)
+        except ConvertCacheError:
+            raise
+        except Exception:
+            raise ConvertCacheError() from None
+        return {"memory_limit_mb": limit_mb, "page_unload_minutes": unload_minutes,
+                "unload_pages_on_memory_pressure": unload_on_pressure}
+
+
 def save_organize_auto_upload(primary, fallback, enabled):
     """Change the fixed organize.json switch; never rewrite credential stores."""
     if type(enabled) is not bool:

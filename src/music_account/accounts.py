@@ -1,4 +1,4 @@
-"""音乐账号追踪：单账号单平台配置 + 采集 + xlsx 长期缓存。
+"""音乐账号追踪：单账号单平台配置 + 采集 + SQLite 历史。
 
 每个账号：{name: 昵称, url: 链接, platform: netease/qq/kugou/kuwo/fivesing,
           kind: user/artist/singer（可空，采集时从链接识别）}。
@@ -247,7 +247,7 @@ def collect_account(account):
     return collect(platform, pid, kind)
 
 
-# ==================== xlsx 长期缓存 ====================
+# ==================== 历史存储（SQLite；旧 xlsx 回退） ====================
 
 def _xlsx_path(name):
     from toolbox.utils import sanitize_filename
@@ -299,3 +299,14 @@ def load_history_snapshot(name):
 def save_history_verified(name, record):
     with open_history_session(name, write=True) as session:
         return session.append(record)
+
+def history_storage_status():
+    """Read-only migration report for the desktop history-storage dialog."""
+    from toolbox.tracker_history_store import history_migration_status
+    return history_migration_status('music_tracker')
+
+
+def migrate_history_storage():
+    """Explicit confirmed migration from legacy workbooks to SQLite."""
+    from toolbox.tracker_history_store import migrate_history
+    return migrate_history('music_tracker', confirmed=True)

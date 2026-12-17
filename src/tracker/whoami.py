@@ -24,6 +24,14 @@ except ImportError:  # 直接以顶层模块方式导入（个别脚本 sys.path
     import nick_cache  # type: ignore[no-redef]
 
 
+_FIXED_WARNING_REASONS = {
+    "invalid_input", "missing_fields", "web_verification_unsupported", "busy",
+    "cancelled", "timeout", "network", "platform_restricted",
+    "response_incompatible", "identity_mismatch", "profile_unconfirmed",
+    "cleanup_failed", "unsupported", "unknown",
+}
+
+
 def _cookie_field(cookie: str, name: str) -> str:
     for part in (cookie or "").split(";"):
         k, _, v = part.strip().partition("=")
@@ -130,8 +138,9 @@ def verify_details(platform: str, cookie: str) -> dict:
     try:
         result = verify(platform, cookie)
         if type(result) is dict and result.get("ok") is None:
-            return {**result, "reason": "unsupported" if platform not in _VERIFIERS
-                    and platform not in ("douyin", "qqgroup") else "unknown"}
+            if result.get("reason") not in _FIXED_WARNING_REASONS:
+                return {**result, "reason": "unsupported" if platform not in _VERIFIERS
+                        and platform not in ("douyin", "qqgroup") else "unknown"}
         return result
     except Exception:
         return {"ok": None, "username": "", "reason": "unknown"}
@@ -498,49 +507,120 @@ def _qq(cookie: str) -> dict:
         return {"ok": None, "username": ""}
 
 
+def _kuaishou_browser_check(uid: str):
+    """用与采集相同的浏览器主页链路确认登录态；仅对已保存 Cookie 调用。"""
+    try:
+        from platforms.kuaishou import KuaishouParser
+        posts = KuaishouParser().fetch_user_posts(
+            "https://www.kuaishou.com/profile/" + uid, count=1)
+        return True if posts else None
+    except RuntimeError as exc:
+        text = str(exc)
+        if "需要登录" in text or "未捕获到作品数据" in text:
+            return False
+        return None
+    except Exception:
+        return None
+
+
+def _kuaishou_browser_fallback(uid: str, stored: bool, nick: str):
+    if not stored:
+        return None
+    state = _kuaishou_browser_check(uid)
+    if state is True:
+        return {"ok": True, "username": nick or "已登录"}
+    if state is False:
+        return {"ok": False, "username": ""}
+    return None
+
+
 def _kuaishou(cookie: str) -> dict:
-    # graphql userInfo 已失效（2026-10 实测登录态也返回 null）——改为 Cookie
-    # 票据判定：web_st(30天)/webday7_st(7天) 存在即登录态；QQ 授权残留的
-    # ptnick_XXX 可提昵称；userId 游客也有不能单独作准
+    """真实会话校验：主页 feed 接口 result=1 才算登录。
+
+    仅凭 Cookie 名会把过期票误判为已登录；result=109/loginUrl 明确失效，
+    result=50 属前端签名风控（无法判定，不冒充成功）。
+    """
+    import json
+    import re
     import urllib.parse
 
-    for key in ("kuaishou.server.web_st", "kuaishou.server.webday7_st"):
-        if _cookie_field(cookie, key):
-            import re
-            m = re.search(r"ptnick_\d+=([^;]+)", cookie)
-            if m:
-                raw = m.group(1).strip()
-                nick = ""
-                # 实测 ptnick 是纯 hex 的 UTF-8（如 e6ad86e68595），也可能是 URL 编码
-                try:
-                    if re.fullmatch(r"[0-9a-fA-F]+", raw) and len(raw) % 6 == 0:
-                        nick = bytes.fromhex(raw).decode("utf-8", "ignore")
-                    elif raw.startswith("%") or raw.startswith("%25"):
-                        nick = urllib.parse.unquote(raw)
-                except Exception:
-                    nick = ""
-                if nick:
-                    return {"ok": True, "username": nick}
-            uid = _cookie_field(cookie, "userId")
-            cached = nick_cache.get("kuaishou", uid) if uid else ""
-            if cached:
-                return {"ok": True, "username": cached}
-            return {"ok": True, "username": f"快手用户 {uid}" if uid else "已登录"}
+    ticket = any(_cookie_field(cookie, key) for key in
+                 ("kuaishou.server.web_st", "kuaishou.server.webday7_st",
+                  "passToken"))
+    nick = ""
+    match = re.search(r"ptnick_\d+=([^;]+)", cookie)
+    if match:
+        raw = match.group(1).strip()
+        try:
+            if re.fullmatch(r"[0-9a-fA-F]+", raw) and len(raw) % 6 == 0:
+                nick = bytes.fromhex(raw).decode("utf-8", "ignore")
+            elif raw.startswith("%") or raw.startswith("%25"):
+                nick = urllib.parse.unquote(raw)
+        except Exception:
+            nick = ""
+    if not ticket:
+        return {"ok": False, "username": ""}
+    uid = ((_cookie_field(cookie, "userId")
+            or _cookie_field(cookie, "userid")) or "").strip()
+    if not re.fullmatch(r"[0-9]{1,32}", uid):
+        return {"ok": None, "username": nick or "已保存登录票",
+                "reason": "identity_mismatch"}
+    stored = False
+    try:
+        import auth
+        current = (auth.load_cookies().get("kuaishou", "") or "").strip()
+        stored = bool(current) and current == cookie.strip()
+    except Exception:
+        stored = False
     import requests
 
-    h = _headers(cookie)
-    h["Referer"] = "https://www.kuaishou.com/"
-    q = {"query": "query { userInfo { id name } }", "variables": {}}
+    headers = _headers(cookie)
+    headers.update({
+        "Referer": "https://www.kuaishou.com/new-reco",
+        "Origin": "https://www.kuaishou.com",
+        "Accept": "application/json",
+    })
     try:
-        d = requests.post("https://www.kuaishou.com/graphql", json=q, headers=h, timeout=10).json()
-    except Exception:
-        d = {}
-    user = ((d.get("data") or {}).get("userInfo")) or {}
-    if user.get("name"):
-        return {"ok": True, "username": user["name"]}
-    if user.get("id"):
-        return {"ok": True, "username": f"ID {user['id']}"}
-    return {"ok": False, "username": ""}
+        with requests.get("https://www.kuaishou.com/rest/wd/user/profile",
+                          headers=headers, timeout=(5, 10), stream=True) as response:
+            if response.status_code in (401, 403):
+                return {"ok": False, "username": ""}
+            if response.status_code != 200:
+                return {"ok": None, "username": nick, "reason": "network"}
+            length = response.headers.get("content-length")
+            if length is not None and (not re.fullmatch(r"[0-9]{1,10}", length)
+                                       or int(length) > 1024 * 1024):
+                return {"ok": None, "username": nick,
+                        "reason": "response_incompatible"}
+            raw = bytearray()
+            for chunk in response.iter_content(16384):
+                if len(raw) + len(chunk) > 1024 * 1024:
+                    return {"ok": None, "username": nick,
+                            "reason": "response_incompatible"}
+                raw.extend(chunk)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            return {"ok": None, "username": nick, "reason": "response_incompatible"}
+        result = data.get("result")
+        if result in (2, 109) or data.get("loginUrl"):
+            return {"ok": False, "username": ""}
+        profile = data.get("userProfile") or data.get("user") or {}
+        if result == 1 and isinstance(profile, dict) and profile:
+            name = profile.get("user_name") or profile.get("userName") or nick
+            return {"ok": True, "username": str(name or "已登录")[:64]}
+        if result in (50, 2001):
+            fallback = _kuaishou_browser_fallback(uid, stored, nick)
+            if fallback is not None:
+                return fallback
+            return {"ok": None, "username": nick, "reason": "platform_restricted"}
+        fallback = _kuaishou_browser_fallback(uid, stored, nick)
+        if fallback is not None:
+            return fallback
+        return {"ok": None, "username": nick, "reason": "response_incompatible"}
+    except requests.RequestException:
+        return {"ok": None, "username": nick, "reason": "network"}
+    except (ValueError, TypeError, RecursionError):
+        return {"ok": None, "username": nick, "reason": "response_incompatible"}
 
 
 def _kuwo(cookie: str) -> dict:

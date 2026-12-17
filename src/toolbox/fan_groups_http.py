@@ -35,6 +35,7 @@ _ROUTES = {
     ('GET', 'www.douyin.com', '/aweme/v1/web/im_group_api/list/other/'): 'douyin',
     ('GET', 'weibo.com', '/ajax/profile/sidedetail'): 'weibo',
     ('GET', 'api.vc.bilibili.com', '/link_group/v1/member/my_groups'): 'bilibili',
+    ('GET', 'api.vc.bilibili.com', '/link_group/v1/group/member_list'): 'bilibili',
 }
 _IMAGES = {
     'qqgroup': ('qlogo.cn', 'gtimg.cn'),

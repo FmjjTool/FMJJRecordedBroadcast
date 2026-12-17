@@ -23,6 +23,7 @@ from toolbox.config_manager import load_convert_config, save_convert_config
 
 from gui_qt import common, table_columns, theme
 from gui_qt.navigation import line_icon, tool_icon_name
+from gui_qt.navigation_hover import NavigationHoverGuard
 from gui_qt.page_index import (
     ALIASES as PAGE_ALIASES, PAGE_CLASSES, PAGE_INDEX, container_tabs,
     nav_groups as _index_nav_groups, nav_keys, page_meta, page_title,
@@ -167,7 +168,8 @@ class MainWindow(QMainWindow):
         self.lifecycle_policy = PagePolicy.CORE
         self.task_manager = common.TASKS
         self.page_lifecycle = PageLifecycleManager(self)
-        self.page_preloader = PagePreloader(self, preload_keys(PAGE_CLASSES))
+        self.page_preloader = PagePreloader(
+            self, preload_keys(PAGE_CLASSES), prepare_page=_page_class)
         self.nav_buttons = {}
         self._search_buttons = {}
         self._tool_names = {
@@ -1025,10 +1027,16 @@ class MainWindow(QMainWindow):
     def _open_cookie_manager(self):
         from gui_qt.cookie_manager import CookieManagerDialog
         dlg = CookieManagerDialog(self)
+        dlg.accounts_changed.connect(self._refresh_account_pages)
         dlg.exec()
         self._refresh_cookie_status()
-        # 账号配置在同一对话框里维护：关闭后刷新已实例化的账号页
-        for key in ("info_accounts", "tracker", "music_tracker"):
+
+    def _refresh_account_pages(self, module=""):
+        """保存账号配置后只通知对应的已加载页面。"""
+        pages = {"info": "info_accounts", "tracker": "tracker",
+                 "music": "music_tracker"}
+        keys = (pages[module],) if module in pages else (() if module else tuple(pages.values()))
+        for key in keys:
             refresh = getattr(self.pages.get(key), "refresh_accounts", None)
             if not callable(refresh):
                 continue
@@ -1044,6 +1052,10 @@ class MainWindow(QMainWindow):
             return
         key = _resolve_page_key(key)
         self.page_preloader.defer_for_navigation()
+        preparing_key = "toolbox_editor" if key == "toolbox_convert" else key
+        if self.page_preloader.defer_navigation(
+                preparing_key, lambda _ready_key: self.show_page(key)):
+            return
         monitor = self.performance_monitor
         try:
             token = monitor.page_started() if monitor is not None and key in PAGE_CLASSES else None
@@ -1110,14 +1122,19 @@ class MainWindow(QMainWindow):
                 pass
         page.on_show()
 
-    def _ensure_page(self, key):
+    def _ensure_page(self, key, *, preload=False):
         """导航与预载共用一个创建入口，不切页、不触发 on_show。"""
         key = _resolve_page_key(key)
         if key not in self.pages:
             page = self.page_lifecycle.take(key)
             if page is None:
-                page = _page_class(key)(self)
-                restore_page_state(page, self.page_lifecycle.states.get(key))
+                page_cls = _page_class(key)
+                factory = getattr(page_cls, "create_for_preload", page_cls) if preload else page_cls
+                page = factory(self)
+                state = self.page_lifecycle.states.get(key)
+                if state and hasattr(page, "ensure_ready"):
+                    page.ensure_ready()
+                restore_page_state(page, state)
                 self.page_lifecycle.states.pop(key, None)
             self.stack.addWidget(page)
             self.pages[key] = page
@@ -1127,6 +1144,10 @@ class MainWindow(QMainWindow):
             common.bind_checkbox_toasts(page)
             # 构造函数可能启动界面计时器，隐藏预载不能持续渲染或播放。
             page.on_hide()
+        if not preload:
+            ready = getattr(self.pages[key], "ensure_ready", None)
+            if ready is not None:
+                ready()
         return self.pages[key]
 
     def closeEvent(self, event):
@@ -1384,6 +1405,11 @@ class MainWindow(QMainWindow):
         transitions = getattr(self, "_window_transitions", None)
         if transitions is not None and not event.spontaneous():
             transitions.prepare_show()
+        hover_guard = getattr(self, "_navigation_hover_guard", None)
+        if hover_guard is None:
+            self._navigation_hover_guard = NavigationHoverGuard(self)
+        else:
+            hover_guard.attach()
 
     def nativeEvent(self, event_type, message):
         transitions = getattr(self, "_window_transitions", None)

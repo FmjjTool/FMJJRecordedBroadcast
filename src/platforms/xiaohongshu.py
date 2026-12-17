@@ -110,6 +110,45 @@ def _fetch(url: str, cookie: str = "") -> str:
     return fetch_html("xiaohongshu", url, cookie=cookie, user_agent=UA)
 
 
+def _fetch_via_browser(url: str, timeout_ms: int = 30000) -> str:
+    """SSR 空壳或风控时的无头浏览器兜底；失败返回空，由调用方给出原错误。"""
+    try:
+        from toolbox.browser_process import sync_playwright
+        from toolbox.browser import launch as browser_launch
+    except Exception:
+        return ""
+    try:
+        with sync_playwright() as playwright:
+            browser = browser_launch(
+                playwright, headless=True,
+                args=["--disable-blink-features=AutomationControlled"], timeout=30000)
+            try:
+                context = browser.new_context(
+                    user_agent=UA, viewport={"width": 414, "height": 896}, locale="zh-CN")
+                context.add_init_script(
+                    "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
+                page = context.new_page()
+                page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                try:
+                    page.wait_for_selector("#noteContainer, .note-container, .media-container",
+                                           timeout=8000)
+                except Exception:
+                    pass
+                try:
+                    page.evaluate("() => window.scrollTo(0, document.body.scrollHeight / 3)")
+                    page.wait_for_timeout(800)
+                except Exception:
+                    pass
+                content = page.content()
+                if not isinstance(content, str) or len(content) > 8 * 1024 * 1024:
+                    return ""
+                return content
+            finally:
+                browser.close()
+    except Exception:
+        return ""
+
+
 def _video_stream_items(note: dict) -> list:
     """收集笔记全部视频流条目（2026-09 起 stream 键名被混淆为 EF4~EF7，遍历全部键）。"""
     stream = (((note.get("video") or {}).get("media") or {}).get("stream") or {})
@@ -220,6 +259,10 @@ class XiaohongshuParser(PlatformBase):
                 if info:
                     info.raw_url = url
                     return info
+        if not data:
+            browser_html = _fetch_via_browser(url)
+            if browser_html:
+                data = _balanced_json(browser_html, r"window\.__INITIAL_STATE__")
         if data:
             note_map = (data.get("note") or {}).get("noteDetailMap") or {}
             first_id = (data.get("note") or {}).get("firstNoteId") or ""

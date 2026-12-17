@@ -278,9 +278,30 @@ class GlobalSettingsPage(BasePage):
         self.memory_save_btn.setProperty("variant", "primary")
         memory_row.addWidget(self.memory_save_btn)
         card.content_layout.addLayout(memory_row)
+        unload_row = QHBoxLayout()
+        unload_row.setSpacing(8)
+        unload_label = QLabel("空闲页卸载:")
+        self.page_unload_minutes = QSpinBox()
+        self.page_unload_minutes.setRange(0, 1440)
+        self.page_unload_minutes.setSuffix(" 分钟")
+        self.page_unload_minutes.setSpecialValueText("不自动卸载")
+        self.page_unload_minutes.setMinimumWidth(150)
+        self.page_unload_minutes.setAccessibleName("离开页面后卸载空闲页")
+        unload_label.setBuddy(self.page_unload_minutes)
+        self.unload_on_pressure_cb = QCheckBox("达到软上限后卸载空闲页")
+        self.unload_on_pressure_cb.setToolTip(
+            "达到软上限时先释放缓存；仍超限时每 5 秒按 250ms 预算最多卸载 3 个最久未用的空闲页。"
+            "当前页、运行任务、常驻服务和受保护页不卸载。")
+        unload_row.addWidget(unload_label)
+        unload_row.addWidget(self.page_unload_minutes)
+        unload_row.addWidget(self.unload_on_pressure_cb)
+        unload_row.addStretch(1)
+        card.content_layout.addLayout(unload_row)
         memory_note = QLabel(
-            "达到软上限时仅释放隐藏页可重建的空闲缓存，并暂停预载。"
-            "当前页、运行任务、常驻服务和未保存输入不清理，不强制压低内存。"
+            "达到软上限时先释放隐藏页可重建的缓存，并暂停预载；开启右侧开关后，"
+            "仍超限时每 5 秒按 250ms 预算最多卸载 3 个最久未用的空闲页。离开页面超过设定分钟也会卸载。"
+            "卸载后该页下次打开为初始状态，未保存输入和文件列表会清空。"
+            "当前页、运行任务、常驻服务、未保存输入和受保护页不卸载。"
             "0 为关闭；仅统计桌面进程工作集，不含子进程。")
         memory_note.setWordWrap(True)
         memory_note.setProperty("role", "muted")
@@ -393,13 +414,30 @@ class GlobalSettingsPage(BasePage):
         card.content_layout.addWidget(self.info_label)
         info_cache_card = card
         info_row = QHBoxLayout()
-        info_row.addWidget(self._btn("刷新信息", self._refresh_info))
-        info_row.addWidget(self._btn("清理 Python 缓存 (__pycache__)", self._clean_pycache))
-        info_row.addWidget(self._btn("清理媒体筛选缓存", self._clean_media_sorter_cache))
+        self.cache_refresh_btn = self._btn("刷新信息", self._refresh_info)
+        info_row.addWidget(self.cache_refresh_btn)
+        self.pycache_clean_btn = self._btn("清理 Python 缓存 (__pycache__)", self._clean_pycache)
+        self.pycache_clean_btn.setToolTip("清理本程序源码缓存，工作数据与其它程序副本保留")
+        info_row.addWidget(self.pycache_clean_btn)
+        self.media_cache_clean_btn = self._btn("清理媒体筛选缓存", self._clean_media_sorter_cache)
+        info_row.addWidget(self.media_cache_clean_btn)
         info_row.addStretch(1)
         card.content_layout.addLayout(info_row)
+        self._pycache_cancel = None
+        self._media_cache_cleaning = False
+        cache_progress_row = QHBoxLayout()
+        self.pycache_progress = QProgressBar()
+        self.pycache_progress.setRange(0, 0)
+        self.pycache_progress.setTextVisible(False)
+        self.pycache_progress.hide()
+        cache_progress_row.addWidget(self.pycache_progress, 1)
+        self.pycache_cancel_btn = self._btn("取消清理", self._cancel_pycache_cleanup)
+        self.pycache_cancel_btn.hide()
+        cache_progress_row.addWidget(self.pycache_cancel_btn)
+        card.content_layout.addLayout(cache_progress_row)
         self.clean_result_label = QLabel("")
-        self.clean_result_label.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
+        self.clean_result_label.setWordWrap(True)
+        self.clean_result_label.setStyleSheet("color: palette(text); font-size: 11px;")
         card.content_layout.addWidget(self.clean_result_label)
         v.addWidget(card)
 
@@ -549,7 +587,7 @@ class GlobalSettingsPage(BasePage):
             ("无料周边汇总", "https://docs.qq.com/smartsheet/DRkZIbkZtQ0taTHd4"),
             ("用户协议与编辑须知",
              "https://docs.qq.com/aio/p/scisutrcci3apy1?p=w5TSrLIyhtOn7j9KjoGXP3"),
-            ("数据库 Wiki", "https://mandisa.wiki"),
+            ("数据库 Wiki", "https://mandisa.cn"),
         ]
         for start in (0, 2):
             site_row = QHBoxLayout()
@@ -641,19 +679,25 @@ class GlobalSettingsPage(BasePage):
         label.setStyleSheet(f"color: palette({color}); font-size: 11px;")
 
     def _load_memory_limit(self):
-        from toolbox.config_manager import get_memory_limit_mb
+        from toolbox.config_manager import get_memory_limit_mb, get_page_lifecycle_settings
         try:
             self.memory_limit.setValue(get_memory_limit_mb())
-            self._set_status(self.memory_status, "保存后立即生效；不能安全释放的页面会跳过。")
+            minutes, unload = get_page_lifecycle_settings()
+            self.page_unload_minutes.setValue(minutes)
+            self.unload_on_pressure_cb.setChecked(unload)
+            self._set_status(self.memory_status, "保存后立即生效；当前页、运行任务和未保存输入会跳过。")
         except Exception:
             self._set_status(self.memory_status, "读取内存设置失败：配置不可用，请检查后重试。", "warn")
 
     def _save_memory_limit(self):
-        from toolbox.config_manager import save_memory_limit_settings
+        from toolbox.config_manager import save_page_lifecycle_settings
         self.memory_save_btn.setEnabled(False)
         try:
+            value = self.memory_limit.value()
+            minutes = self.page_unload_minutes.value()
+            unload = self.unload_on_pressure_cb.isChecked()
             try:
-                value = save_memory_limit_settings(self.memory_limit.value())
+                save_page_lifecycle_settings(value, minutes, unload)
             except Exception:
                 import logging
                 logging.getLogger(__name__).exception("保存内存设置失败")
@@ -666,14 +710,17 @@ class GlobalSettingsPage(BasePage):
                 return
             try:
                 lifecycle.set_memory_limit(value)
+                lifecycle.set_page_lifecycle_settings(minutes, unload)
             except Exception:
                 import logging
                 logging.getLogger(__name__).exception("内存设置已保存，但应用到桌面会话失败")
                 self._set_status(self.memory_status,
                     "已保存，但当前桌面会话未生效；请稍后重新保存，或在任务结束后自行重启软件。", "warn")
                 return
-            self._set_status(self.memory_status,
-                "已保存并关闭自动回收" if value == 0 else f"已保存：{value} MiB 软回收线，当前桌面会话已生效。", "ok")
+            detail = "已保存并关闭内存软回收" if value == 0 else f"已保存：{value} MiB 软回收线"
+            detail += f"，离开 {minutes} 分钟后卸载空闲页" if minutes else "，不按时间卸载"
+            detail += "，超限卸载已开启" if unload else "，超限卸载已关闭"
+            self._set_status(self.memory_status, detail + "，当前桌面会话已生效。", "ok")
         finally:
             self.memory_save_btn.setEnabled(True)
 
@@ -1553,57 +1600,102 @@ class GlobalSettingsPage(BasePage):
         self._refresh_dependencies()
         self.app.toast("FFmpeg 位置已保存" if path else "已恢复默认：使用系统 PATH", "success")
 
-    def _clean_pycache(self):
-        """清理程序根目录与工作目录下所有 __pycache__ 和 .pyc（后台执行，结果写入标签）。
+    def _release_cache_action_focus(self, *buttons):
+        """失效按钮的焦点留在缓存卡，避免跨卡滚动并保留原生键盘导航。"""
+        if any(button.hasFocus() for button in buttons):
+            self.cache_refresh_btn.setFocus(Qt.OtherFocusReason)
 
-        两处都清：work_dir 常被设到纯数据目录（无代码），只清它等于没清。
-        """
-        import shutil
-        wd = getattr(self.app, "work_dir", None)
-        wd = str(wd) if wd else ""
-        if not os.path.isdir(wd):
-            wd = ""
-        targets = [str(get_app_root())]
-        if wd and os.path.normpath(wd) != os.path.normpath(str(get_app_root())):
-            targets.append(wd)
+    def _clean_pycache(self):
+        """只清理本程序源码字节码；扫描与删除由独立用例执行。"""
+        from toolbox.python_cache import clean_python_cache
+        if self._pycache_cancel is not None or self._media_cache_cleaning:
+            return
+        cancel = threading.Event()
+        self._pycache_cancel = cancel
+
+        def update_progress(state):
+            if self._pycache_cancel is cancel:
+                if state.phase == 'scan':
+                    self.clean_result_label.setText(
+                        f"正在统计：已扫描 {state.scanned_dirs} 个源码目录，"
+                        f"找到 {state.total_files} 个待删文件")
+                elif state.phase == 'delete':
+                    self.pycache_progress.setTextVisible(True)
+                    self.pycache_progress.setRange(0, max(1, state.total_files))
+                    self.pycache_progress.setValue(state.processed_files)
+                    self.pycache_progress.setFormat(
+                        "%p% · %v / %m" if state.total_files else "正在检查空缓存目录")
+                    self.clean_result_label.setText(
+                        f"删除中：已处理 {state.processed_files} / {state.total_files} 个文件，"
+                        f"已删除 {state.deleted_files} 个 · {format_size(state.deleted_bytes)}；"
+                        f"失败 {state.failed_items} 项")
 
         def work():
-            deleted_dirs = deleted_files = 0
-            for target in targets:
-                for root, dirs, files in os.walk(target, topdown=False):
-                    if os.path.basename(root) == "__pycache__":
-                        continue  # 已在删除目录内，跳过
-                    for d in dirs:
-                        if d == "__pycache__":
-                            try:
-                                shutil.rmtree(os.path.join(root, d))
-                                deleted_dirs += 1
-                            except Exception:
-                                pass
-                    for f in files:
-                        if f.endswith(".pyc"):
-                            try:
-                                os.remove(os.path.join(root, f))
-                                deleted_files += 1
-                            except Exception:
-                                pass
-            return deleted_dirs, deleted_files
+            return clean_python_cache(
+                cancel=cancel, progress=lambda state: post_to_main(update_progress, state))
 
         def done(result, err):
+            self._pycache_cancel = None
+            self.pycache_clean_btn.setEnabled(True)
+            self.media_cache_clean_btn.setEnabled(True)
+            self._release_cache_action_focus(self.pycache_cancel_btn)
+            self.pycache_cancel_btn.hide()
             if err:
-                self.clean_result_label.setText(f"清理失败: {str(err)[:50]}")
+                self.pycache_progress.setRange(0, 1)
+                self.pycache_progress.setValue(0)
+                self.pycache_progress.setTextVisible(True)
+                self.pycache_progress.setFormat("清理失败")
+                self.clean_result_label.setText("清理失败：程序目录无法访问或任务未能执行，请检查后重试。")
                 self.clean_result_label.setStyleSheet("color: palette(bright-text); font-size: 11px;")
                 return
-            d_n, f_n = result or (0, 0)
-            scope = " + 工作目录" if len(targets) > 1 else ""
+            state = "已取消" if result.cancelled else (
+                "已停止（达到条目或时间上限）" if result.limited else (
+                    "部分完成" if result.failed_items else "已完成"))
+            self.pycache_progress.setTextVisible(True)
+            if result.scan_complete:
+                self.pycache_progress.setRange(0, max(1, result.total_files))
+                self.pycache_progress.setValue(
+                    result.processed_files if result.total_files else 1)
+                self.pycache_progress.setFormat(
+                    "%p% · %v / %m" if result.total_files else "未发现可删除文件")
+                counts = f"已处理 {result.processed_files} / {result.total_files} 个文件；"
+            else:
+                self.pycache_progress.setRange(0, 1)
+                self.pycache_progress.setValue(0)
+                self.pycache_progress.setFormat("扫描已停止")
+                counts = f"已扫描 {result.scanned_dirs} 个目录（扫描未完成，尚未删除）；"
             self.clean_result_label.setText(
-                f"清理完成: {d_n} 个 __pycache__ 目录, {f_n} 个 .pyc"
-                f"（程序目录{scope}；运行中新生导入会重建，属正常）")
-            self.clean_result_label.setStyleSheet("color: palette(link-visited); font-size: 11px;")
+                f"{state}：{counts}删除 {result.deleted_files} 个 .pyc，"
+                f"移除 {result.deleted_dirs} 个空缓存目录，"
+                f"{format_size(result.deleted_bytes)} · {result.elapsed_seconds:.1f} 秒；"
+                f"失败 {result.failed_items} 项，保留 {result.retained_items} 项"
+                "（仅程序源码；运行中新导入可能重建缓存）"
+                + ("。未清理项请检查占用或目录权限后重试。" if result.failed_items else ""))
+            color = "bright-text" if result.failed_items or result.limited else "link-visited"
+            self.clean_result_label.setStyleSheet(f"color: palette({color}); font-size: 11px;")
 
-        self.clean_result_label.setText("清理中...")
-        self.clean_result_label.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
-        run_bg(work, done)
+        self._release_cache_action_focus(self.pycache_clean_btn, self.media_cache_clean_btn)
+        self.pycache_clean_btn.setEnabled(False)
+        self.media_cache_clean_btn.setEnabled(False)
+        self.pycache_cancel_btn.setEnabled(True)
+        self.pycache_cancel_btn.setText("取消清理")
+        self.pycache_progress.setRange(0, 0)
+        self.pycache_progress.setTextVisible(False)
+        self.pycache_progress.show()
+        self.pycache_cancel_btn.show()
+        self.clean_result_label.setText("正在统计本程序源码缓存，完成后显示删除数量和百分比")
+        self.clean_result_label.setStyleSheet("color: palette(text); font-size: 11px;")
+        try:
+            run_bg(work, done, owner=self)
+        except Exception:
+            done(None, "清理任务未能启动")
+
+    def _cancel_pycache_cleanup(self):
+        if self._pycache_cancel is not None:
+            self._pycache_cancel.set()
+            self._release_cache_action_focus(self.pycache_cancel_btn)
+            self.pycache_cancel_btn.setEnabled(False)
+            self.pycache_cancel_btn.setText("取消中")
 
     def _clean_media_sorter_cache(self):
         """清理媒体筛选页缓存（点击直接清理，无选择/确认弹窗）。
@@ -1612,6 +1704,14 @@ class GlobalSettingsPage(BasePage):
         已加载筛选页的内存预览缓存。
         不动「已分类 MD5 记录」——清掉后历史已分类文件会重新出现在待筛选列表。
         """
+        if self._pycache_cancel is not None or self._media_cache_cleaning:
+            return
+        self._media_cache_cleaning = True
+        self._release_cache_action_focus(self.pycache_clean_btn, self.media_cache_clean_btn)
+        self.pycache_progress.hide()
+        self.pycache_clean_btn.setEnabled(False)
+        self.media_cache_clean_btn.setEnabled(False)
+
         def work():
             cm = CacheManager()
             cm.clear_scan_cache()
@@ -1620,6 +1720,9 @@ class GlobalSettingsPage(BasePage):
             return str(cm.base_dir)
 
         def done(result, err):
+            self._media_cache_cleaning = False
+            self.pycache_clean_btn.setEnabled(True)
+            self.media_cache_clean_btn.setEnabled(True)
             if err:
                 self.clean_result_label.setText(f"清理失败: {str(err)[:50]}")
                 self.clean_result_label.setStyleSheet("color: palette(bright-text); font-size: 11px;")
@@ -1637,7 +1740,10 @@ class GlobalSettingsPage(BasePage):
 
         self.clean_result_label.setText("清理媒体筛选缓存中...")
         self.clean_result_label.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
-        run_bg(work, done)
+        try:
+            run_bg(work, done)
+        except Exception:
+            done(None, "清理任务未能启动")
 
     # ----- 检测依赖 -----
 

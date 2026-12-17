@@ -130,9 +130,152 @@ def _fmt_ts(value) -> str:
         return ""
 
 
+def save_overview(info: dict, captured_at: float | None = None) -> dict:
+    """只保存超话头部运营指标快照，不创建帖子采集批次。"""
+    import re
+
+    if type(info) is not dict or len(info) > 64:
+        raise ValueError("超话运营数据格式无效")
+    topic_id = info.get("topic_id") or ""
+    if (type(topic_id) is not str
+            or re.fullmatch(r"10080[0-9a-fA-F]{10,64}", topic_id) is None):
+        raise ValueError("超话运营数据格式无效")
+    for key in ("nick", "desc", "post_count_str", "fans_label", "fans_str", "url"):
+        value = info.get(key)
+        if value is not None and (type(value) is not str or len(value) > 4096):
+            raise ValueError("超话运营数据格式无效")
+    labels = info.get("labels") or []
+    if (type(labels) is not list or len(labels) > 128
+            or any(type(item) is not str or len(item) > 1024 for item in labels)):
+        raise ValueError("超话运营数据格式无效")
+    if captured_at is None:
+        now = time.time()
+    elif type(captured_at) not in (int, float) or not 0 < captured_at < 10 ** 12:
+        raise ValueError("超话运营数据格式无效")
+    else:
+        now = float(captured_at)
+    category_text = next((item for item in labels if "签到" not in item), "")
+    checkin_text = next((item for item in labels if "签到" in item), "")
+
+    conn = _connect()
+    try:
+        with conn:
+            conn.execute(
+                'INSERT INTO topics (topic_id, nick, first_seen, last_seen, labels, "desc",'
+                " post_count_str, fans_label, fans_str, url)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(topic_id) DO UPDATE SET"
+                " nick=excluded.nick, last_seen=excluded.last_seen, labels=excluded.labels,"
+                ' "desc"=excluded."desc", post_count_str=excluded.post_count_str,'
+                " fans_label=excluded.fans_label, fans_str=excluded.fans_str, url=excluded.url",
+                (topic_id, info.get("nick") or "", now, now,
+                 json.dumps(labels, ensure_ascii=False), info.get("desc") or "",
+                 info.get("post_count_str") or "", info.get("fans_label") or "",
+                 info.get("fans_str") or "", info.get("url") or ""),
+            )
+            conn.execute(
+                "INSERT INTO topic_snapshots (run_id, topic_id, captured_at, labels,"
+                " category_text, checkin_text, post_count_str, fans_label, fans_str)"
+                " VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (topic_id, now, json.dumps(labels, ensure_ascii=False),
+                 category_text, checkin_text, info.get("post_count_str") or "",
+                 info.get("fans_label") or "", info.get("fans_str") or ""),
+            )
+            total_snapshots = conn.execute(
+                "SELECT COUNT(*) FROM topic_snapshots WHERE topic_id = ?",
+                (topic_id,)).fetchone()[0]
+    finally:
+        conn.close()
+    return {"snapshot_count": int(total_snapshots), "db_path": str(db_path())}
+
+
+def _metric_number(value: str):
+    """Parse a compact Chinese count like 4.9万 / 21万 / 1.2亿."""
+    import re
+    if type(value) is not str or len(value) > 128:
+        return None
+    match = re.search(r"(\d+(?:\.\d+)?)(亿|万)?", value.replace(",", "").replace(" ", ""))
+    if match is None:
+        return None
+    number = float(match.group(1))
+    if match.group(2) == "亿":
+        number *= 100000000
+    elif match.group(2) == "万":
+        number *= 10000
+    return int(round(number))
+
+
+def _rank_number(value: str):
+    import re
+    if type(value) is not str or len(value) > 128:
+        return None
+    match = re.search(r"(?:No\.?|第)\s*(\d+)", value, re.I)
+    return int(match.group(1)) if match else None
+
+
+def load_overview_history(topic_id: str, limit: int = 500, *, days=None,
+                          keyword: str = "") -> list[dict]:
+    """运营快照时间序列（按时间正序），带与上一条的增量。"""
+    import re
+    if (type(topic_id) is not str
+            or re.fullmatch(r"10080[0-9a-fA-F]{10,64}", topic_id) is None
+            or type(limit) is not int or not 1 <= limit <= 2000):
+        raise ValueError("超话运营历史参数无效")
+    if days is not None and (type(days) is not int or not 1 <= days <= 3650):
+        raise ValueError("超话运营历史参数无效")
+    if (type(keyword) is not str or len(keyword) > 100
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in keyword)):
+        raise ValueError("超话运营历史参数无效")
+    clauses = ["topic_id = ?"]
+    args = [topic_id]
+    if days is not None:
+        clauses.append("captured_at >= ?")
+        args.append(time.time() - days * 86400)
+    if keyword:
+        pattern = "%" + keyword + "%"
+        clauses.append(
+            "(category_text LIKE ? OR checkin_text LIKE ? OR post_count_str LIKE ?"
+            " OR fans_str LIKE ? OR strftime('%Y-%m-%d', captured_at, 'unixepoch',"
+            " 'localtime') LIKE ?)")
+        args.extend([pattern] * 5)
+    args.append(limit)
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT captured_at, category_text, checkin_text, post_count_str,"
+            " fans_label, fans_str FROM topic_snapshots WHERE " + " AND ".join(clauses)
+            + " ORDER BY captured_at DESC, id DESC LIMIT ?",
+            args).fetchall()[::-1]
+    finally:
+        conn.close()
+    result = []
+    previous = None
+    for row in rows:
+        item = dict(row)
+        item["captured_at"] = float(item["captured_at"])
+        item["category_rank"] = _rank_number(item.get("category_text") or "")
+        item["checkin"] = _metric_number(item.get("checkin_text") or "")
+        item["post_count"] = _metric_number(item.get("post_count_str") or "")
+        item["fans"] = _metric_number(item.get("fans_str") or "")
+        for key in ("rank_delta", "checkin_delta", "post_delta", "fans_delta"):
+            item[key] = None
+        if previous is not None:
+            if (previous["category_rank"] is not None
+                    and item["category_rank"] is not None):
+                item["rank_delta"] = previous["category_rank"] - item["category_rank"]
+            for key, delta_key in (("checkin", "checkin_delta"),
+                                   ("post_count", "post_delta"), ("fans", "fans_delta")):
+                if previous[key] is not None and item[key] is not None:
+                    item[delta_key] = item[key] - previous[key]
+        result.append(item)
+        previous = item
+    return result
+
+
 def save_crawl(info: dict, data: dict[str, list[dict]], started_at: float,
                finished_at: float, status: str = "done") -> dict:
     """把一次采集结果写入长效库，返回本次新增/累计统计。"""
+
     from platforms.weibo_chaohua import merge_posts
 
     merged = merge_posts(data)
@@ -248,6 +391,9 @@ def load_analysis(topic_id: str, days: int = 90) -> dict:
             "SELECT COUNT(*) FROM posts WHERE topic_id = ?", (topic_id,)).fetchone()[0]
         total_runs = conn.execute(
             "SELECT COUNT(*) FROM runs WHERE topic_id = ?", (topic_id,)).fetchone()[0]
+        snapshot_count = conn.execute(
+            "SELECT COUNT(*) FROM topic_snapshots WHERE topic_id = ?",
+            (topic_id,)).fetchone()[0]
         span = conn.execute(
             "SELECT MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen"
             " FROM posts WHERE topic_id = ?", (topic_id,)).fetchone()
@@ -285,6 +431,7 @@ def load_analysis(topic_id: str, days: int = 90) -> dict:
         "topic": dict(topic) if topic else None,
         "total_posts": int(total_posts),
         "total_runs": int(total_runs),
+        "snapshot_count": int(snapshot_count),
         "first_seen": span["first_seen"] if span else None,
         "last_seen": span["last_seen"] if span else None,
         "last_run": dict(last_run) if last_run else None,
@@ -365,6 +512,8 @@ def load_analysis_readonly(topic_id, days=90):
             "SELECT COUNT(*) FROM posts WHERE topic_id=?", (topic_id,)).fetchone()[0]
         total_runs = conn.execute(
             "SELECT COUNT(*) FROM runs WHERE topic_id=?", (topic_id,)).fetchone()[0]
+        snapshot_count = conn.execute(
+            "SELECT COUNT(*) FROM topic_snapshots WHERE topic_id=?", (topic_id,)).fetchone()[0]
         span = conn.execute(
             "SELECT MIN(first_seen), MAX(last_seen) FROM posts WHERE topic_id=?",
             (topic_id,)).fetchone()
@@ -400,7 +549,8 @@ def load_analysis_readonly(topic_id, days=90):
             (topic_id,)).fetchall()
         return {
             "topic": dict(topic), "total_posts": int(total_posts),
-            "total_runs": int(total_runs), "first_seen": span[0], "last_seen": span[1],
+            "total_runs": int(total_runs), "snapshot_count": int(snapshot_count),
+            "first_seen": span[0], "last_seen": span[1],
             "last_run": dict(runs[0]) if runs else None,
             "runs": [dict(row) for row in runs],
             "snapshots": [dict(row) for row in snapshots],
@@ -418,7 +568,8 @@ def format_history(result: dict) -> str:
     topic = result["topic"]
     lines = [
         f'超话：{topic.get("nick") or "-"}（{topic.get("topic_id") or "-"}）',
-        f'数据库累计：{result["total_posts"]} 个帖子 ｜ {result["total_runs"]} 次采集',
+        f'数据库累计：{result["total_posts"]} 个帖子 ｜ {result["total_runs"]} 次帖子采集'
+        f' ｜ {result.get("snapshot_count", 0)} 次运营快照',
         f'首次入库：{_fmt_ts(result.get("first_seen")) or "-"}',
         f'最近入库：{_fmt_ts(result.get("last_seen")) or "-"}',
         f'数据库：{result.get("db_path") or "-"}',

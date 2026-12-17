@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from toolbox.quark import download_http as wire
 
-URL = 'https://mandisa.wiki/api/internal/analytics'
+URL = 'https://mandisa.cn/api/internal/analytics'
 MAX_BODY = 1024 * 1024
 MAX_REQUEST = 4096
 

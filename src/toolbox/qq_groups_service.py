@@ -67,13 +67,14 @@ def _qq_targets() -> dict[str, dict]:
     return out
 
 
-def _row_from_target(no: str, default_name: str, target: dict | None) -> QQGroupRow:
+def _row_from_target(no: str, default_name: str, target: dict | None,
+                     latest: dict | None = None) -> QQGroupRow:
     share_url = str((target or {}).get("input") or "").strip()
     source = ""
     if share_url:
         source = "share" if fg.is_qq_share_text(share_url) else "login"
     name = str((target or {}).get("name") or "").strip() or default_name or no
-    latest = store.latest_group(no)
+    latest = latest if latest is not None else store.latest_group(no)
     count = None
     fetched_at = ""
     avatar = ""
@@ -107,18 +108,22 @@ def _row_from_target(no: str, default_name: str, target: dict | None) -> QQGroup
 def catalog() -> list[QQGroupRow]:
     """官方目录 + 已订阅群合并后的展示行；目录顺序固定，自定义群追加在后面。"""
     targets = _qq_targets()
+    official = fg.qq_group_catalog()
+    latest = store.latest_many(
+        list(targets) + [str(item.get("no") or "") for item in official])
     rows: list[QQGroupRow] = []
     seen: set[str] = set()
-    for item in fg.qq_group_catalog():
+    for item in official:
         no = str(item.get("no") or "")
         if not no or no in seen:
             continue
-        rows.append(_row_from_target(no, str(item.get("name") or ""), targets.get(no)))
+        rows.append(_row_from_target(no, str(item.get("name") or ""),
+                                      targets.get(no), latest.get(no, {})))
         seen.add(no)
     for no, target in targets.items():
         if no in seen:
             continue
-        rows.append(_row_from_target(no, "", target))
+        rows.append(_row_from_target(no, "", target, latest.get(no, {})))
     return rows
 
 
@@ -154,6 +159,15 @@ def safe_catalog() -> list[QQGroupRow]:
 def safe_history(no,limit=200):
     try:
         with store.safe_history_session() as (history,_):return history.history(no,limit)
+    except FileNotFoundError:
+        return []
+
+
+def safe_history_all(limit=200):
+    """一次会话读取全部群各自最近的记录，供历史窗口概览使用。"""
+    try:
+        with store.safe_history_session() as (history, _):
+            return history.all_history(limit)
     except FileNotFoundError:
         return []
 
@@ -198,11 +212,17 @@ def remove(group_no: str) -> bool:
 
 
 def refresh_all(progress=None, cancel=None) -> dict:
-    """刷新全部已订阅群；单个失败不阻断其他群。"""
+    """刷新全部已订阅群；单个失败不阻断其他群。
+
+    登录态只读取一次；已有本地头像不再重复下载；成功结果一次批量入库。
+    """
     targets = _qq_targets()
     total = len(targets)
     results: list[QQGroupRow] = []
     errors: list[tuple[str, str]] = []
+    pending = []
+    latest = store.latest_many(list(targets))
+    cookie = fg.qqgroup_cookie()
     cancelled = False
     for index, (group_no, target) in enumerate(targets.items(), 1):
         if cancel is not None and cancel.is_set():
@@ -212,20 +232,32 @@ def refresh_all(progress=None, cancel=None) -> dict:
         if progress:
             progress(index, total, label)
         try:
-            _, groups = fg.fetch_groups("qqgroup", str(target.get("input") or ""))
+            _, groups = fg.fetch_groups("qqgroup", str(target.get("input") or ""),
+                                         cookie=cookie)
             group = groups[0]
-            fg.download_group_avatar(group)
-            previous = store.latest_snapshot(group.group_id)
-            changes = fg.diff_members(groups, previous)
-            store.record(group, source=("share" if fg.is_qq_share_text(
-                str(target.get("input") or "")) else "login"))
+            previous = latest.get(group.group_id)
+            previous_payload = None
+            if previous is not None:
+                previous_payload = {
+                    "platform": "qqgroup", "platform_label": "QQ群",
+                    "owner_id": group.group_id, "fetched_at": previous["fetched_at"],
+                    "note": "", "groups": [previous],
+                }
+            changes = fg.diff_members([group], previous_payload)
+            source = ("share" if fg.is_qq_share_text(
+                str(target.get("input") or "")) else "login")
+            cached_avatar = str((previous or {}).get("avatar_path") or "")
+            if cached_avatar and Path(cached_avatar).is_file():
+                group.avatar_path = cached_avatar
+            elif group.avatar:
+                fg.download_group_avatar(group)
+            pending.append((group, source))
             change = changes.get(group.group_id)
             results.append(QQGroupRow(
                 no=group.group_id,
                 name=group.name or label,
                 share_url=str(target.get("input") or ""),
-                source=("share" if fg.is_qq_share_text(str(target.get("input") or ""))
-                        else "login"),
+                source=source,
                 member_count=group.member_count,
                 fetched_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 status="已更新",
@@ -236,6 +268,11 @@ def refresh_all(progress=None, cancel=None) -> dict:
             ))
         except Exception as exc:  # noqa: BLE001 - 单个群失败不影响其他群
             errors.append((label, str(exc)))
+    if pending:
+        try:
+            store.record_many(pending)
+        except Exception as exc:  # noqa: BLE001 - 入库失败按整体错误返回
+            errors.append(("保存历史", str(exc)))
     return {"total": total, "ok": len(results), "errors": errors,
             "results": results, "cancelled": cancelled}
 

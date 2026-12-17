@@ -7,7 +7,7 @@
 - 一键 Wiki 部署更新全部四个仓库 → 安装依赖 → 重建并构建 Wiki → 启动 Wiki 网站
 - 启动后自动打开系统浏览器，也可随时点「打开网站」
 - 数据复用「腾讯文档监控」已同步的 tables.db，不重复联网拉取
-- 站点访问监控：查询 mandisa.wiki 后台统计（内部 analytics API），按日期落本地库并支持每日定时
+- 站点访问监控：查询 mandisa.cn 后台统计（内部 analytics API），按日期落本地库并支持每日定时
 """
 
 from __future__ import annotations
@@ -20,8 +20,8 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QPushButton, QScrollArea, QSizePolicy, QSpinBox, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from gui_qt import table_sort, theme
@@ -58,12 +58,15 @@ class LocalWikiPage(BasePage):
         self.miniapp_api = miniappapi.MiniappApiService()
         self._busy = False
         self._deploy_cancel = False
+        self._status_pending = False
+        self._status_refresh_again = False
+        self._status_epoch = 0
+        self._runtime_status_pending = False
+        self._miniapp_state: dict = {}
         self._task_buttons: list[QPushButton] = []
         self._build_ui()
-        self._refresh_status()
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
-        self._timer.start(5000)
 
     # ==================== UI ====================
 
@@ -73,6 +76,7 @@ class LocalWikiPage(BasePage):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         root.addWidget(scroll)
         body = QWidget()
         body.setObjectName("wikiBody")
@@ -107,7 +111,8 @@ class LocalWikiPage(BasePage):
         if subtitle:
             sub = QLabel(subtitle)
             sub.setObjectName("wikiMuted")
-            head.addWidget(sub)
+            sub.setWordWrap(True)
+            head.addWidget(sub, 1)
         head.addStretch(1)
         box.addLayout(head)
         return card, box
@@ -300,10 +305,10 @@ class LocalWikiPage(BasePage):
         box.addLayout(opts)
         return card
 
-    # ---------- 站点访问监控（mandisa.wiki 内部 analytics API） ----------
+    # ---------- 站点访问监控（mandisa.cn 内部 analytics API） ----------
 
     def _build_analytics_card(self):
-        card, box = self._card("站点访问监控", "mandisa.wiki 后台访问统计")
+        card, box = self._card("站点访问监控", "mandisa.cn 后台访问统计")
         self._analytics_has_password = analytics.has_password()
 
         row = QHBoxLayout()
@@ -329,6 +334,7 @@ class LocalWikiPage(BasePage):
         scope_cap.setObjectName("wikiMuted")
         row2.addWidget(scope_cap)
         self.analytics_scope = QComboBox()
+        self.analytics_scope.setMinimumWidth(120)
         for key, label in analytics.SCOPES:
             self.analytics_scope.addItem(label, key)
         self.analytics_scope.setCurrentIndex(
@@ -347,7 +353,7 @@ class LocalWikiPage(BasePage):
         row2.addWidget(self.analytics_collect_btn)
         admin_btn = QPushButton("打开后台")
         admin_btn.setObjectName("wikiButton")
-        admin_btn.setToolTip("在浏览器打开 mandisa.wiki/admin")
+        admin_btn.setToolTip("在浏览器打开 mandisa.cn/admin")
         admin_btn.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl(analytics.ADMIN_URL)))
         row2.addWidget(admin_btn)
@@ -409,7 +415,7 @@ class LocalWikiPage(BasePage):
         card, box = self._card("腾讯文档预览", "站点数据与源文档同源")
         row = QHBoxLayout()
         self.doc_combo = QComboBox()
-        self.doc_combo.setMinimumWidth(260)
+        self.doc_combo.setMinimumWidth(200)
         for doc in tcdoc_cfg.load_docs():
             self.doc_combo.addItem(doc.get("name") or doc.get("key"), doc.get("url") or "")
         row.addWidget(self.doc_combo, 1)
@@ -437,6 +443,7 @@ class LocalWikiPage(BasePage):
         self.path_label.setObjectName("wikiMuted")
         self.path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.path_label.setWordWrap(True)
+        self.path_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         row.addWidget(self.path_label, 1)
         change = QPushButton("更改目录")
         change.setObjectName("wikiButton")
@@ -553,6 +560,9 @@ class LocalWikiPage(BasePage):
     def on_show(self):
         self._timer.start(5000)
         self._reload_docs()
+        self._update_service_label()
+        self._refresh_actions()
+        self._refresh_runtime_status()
         self._refresh_status()
         self._refresh_analytics()
 
@@ -589,57 +599,126 @@ class LocalWikiPage(BasePage):
 
     def _tick(self):
         if not self._busy:
+            self._refresh_runtime_status()
             self._update_service_label()
             self._refresh_actions()
 
     def _refresh_status(self):
         if self._busy:
+            self._status_refresh_again = True
             return
-        data = wiki_creds.load()
-        if data.get("token"):
-            login = data.get("login") or "已登录"
+        if self._status_pending:
+            self._status_refresh_again = True
+            return
+        root = wiki_cfg.root_dir()
+        epoch = self._status_epoch
+        self._status_pending = True
+        self._status_refresh_again = False
+        self.refresh_btn.setEnabled(False)
+        self.refresh_btn.setText("刷新中…")
+
+        def work():
+            data = wiki_creds.load()
+            lines = []
+            for option in wiki_cfg.REPO_OPTIONS:
+                name = option["name"]
+                label = option["label"]
+                try:
+                    state = gitops.repo_state(name, root)
+                except Exception as exc:  # noqa: BLE001
+                    lines.append(f"{label}：{exc}")
+                    continue
+                if state.get("exists"):
+                    extra = "（有本地改动）" if state.get("dirty") else ""
+                    lines.append(f"{label}@{state.get('commit') or '?'}{extra}")
+                else:
+                    lines.append(f"{label}：未拉取")
+
+            status = deploy.data_status(root)
+            try:
+                local_images = localimages.available_count()
+            except Exception:  # noqa: BLE001
+                local_images = 0
+            return {
+                "root": root,
+                "logged_in": bool(data.get("token")),
+                "login": data.get("login") or "已登录",
+                "repos": "　".join(lines),
+                "data": status,
+                "local_images": local_images,
+            }
+
+        def done(result, err):
+            self._status_pending = False
+            self.refresh_btn.setEnabled(True)
+            self.refresh_btn.setText("刷新状态")
+            # 操作可能已更新仓库，或切换了目录；旧读取不得覆盖新状态。
+            if self._busy or epoch != self._status_epoch or root != wiki_cfg.root_dir():
+                self._status_refresh_again = True
+                if not self._busy:
+                    QTimer.singleShot(0, self._refresh_status)
+                return
+            if err:
+                if self._status_refresh_again and not self._busy:
+                    self._status_refresh_again = False
+                    QTimer.singleShot(0, self._refresh_status)
+                self.status_label.setText("资料站状态读取失败，请点击「刷新状态」重试")
+                self._log(f"资料站状态读取失败：{err}")
+                return
+            if not result:
+                return
+            self._apply_status(result)
+            if self._status_refresh_again:
+                self._status_refresh_again = False
+                QTimer.singleShot(0, self._refresh_status)
+
+        run_bg(work, done, owner=self)
+
+    def _apply_status(self, result: dict):
+        if result.get("logged_in"):
             ok_color = theme.color("success")
             self.github_status.setText(
-                f"<span style='color:{ok_color}'>● 已登录</span> @{login}")
+                f"<span style='color:{ok_color}'>● 已登录</span> @{result.get('login')}")
         else:
             warn_color = theme.color("danger")
             self.github_status.setText(
                 f"<span style='color:{warn_color}'>● 未登录</span> 拉取与一键部署已锁定")
 
-        lines = []
-        for option in wiki_cfg.REPO_OPTIONS:
-            name = option["name"]
-            label = option["label"]
-            try:
-                state = gitops.repo_state(name)
-            except Exception as exc:  # noqa: BLE001
-                lines.append(f"{label}：{exc}")
-                continue
-            if state.get("exists"):
-                extra = "（有本地改动）" if state.get("dirty") else ""
-                lines.append(f"{label}@{state.get('commit') or '?'}{extra}")
-            else:
-                lines.append(f"{label}：未拉取")
-        self.repo_status.setText("　".join(lines))
-
-        status = deploy.data_status()
-        try:
-            local_images = localimages.available_count()
-        except Exception:  # noqa: BLE001
-            local_images = 0
+        self.repo_status.setText(result.get("repos") or "—")
+        status = result.get("data") or {}
         if status.get("exists"):
             text = (f"已重建 {status.get('mtime')} · 歌曲 {status.get('songs', 0)}"
                     f" / 活动 {status.get('events', 0)} / 周边 {status.get('goods', 0)}"
                     f" / 动态 {status.get('posts', 0)}")
-            if local_images:
-                text += f" · 本地图片 {local_images} 张优先"
+            if result.get("local_images"):
+                text += f" · 本地图片 {result['local_images']} 张优先"
             self.data_status.setText(text)
         else:
             self.data_status.setText(
                 "尚未重建（点「重建站点数据」或「一键更新全部并部署 Wiki 网站」）")
-        self.path_label.setText(str(wiki_cfg.root_dir()))
+        self.path_label.setText(str(result.get("root") or self.service.root))
         self._update_service_label()
         self._refresh_actions()
+        if self.status_label.text() == "资料站状态读取失败，请点击「刷新状态」重试":
+            self.status_label.setText("就绪")
+
+    def _refresh_runtime_status(self):
+        if self._busy or self._runtime_status_pending:
+            return
+        miniapp_api = self.miniapp_api
+        epoch = self._status_epoch
+        self._runtime_status_pending = True
+
+        def done(state, err):
+            self._runtime_status_pending = False
+            if (err or self._busy or epoch != self._status_epoch
+                    or miniapp_api is not self.miniapp_api):
+                return
+            self._miniapp_state = state or {}
+            self._update_service_label()
+            self._refresh_actions()
+
+        run_bg(miniapp_api.status, done, owner=self)
 
     def _update_service_label(self):
         if self.service.running:
@@ -652,11 +731,14 @@ class LocalWikiPage(BasePage):
         else:
             self.service_status.setText("● 未启动")
             self.url_label.setText("")
-        self._update_miniapp_label()
+        self._update_miniapp_label(self._miniapp_state)
 
-    def _update_miniapp_label(self):
+    def _update_miniapp_label(self, state: dict | None = None):
         """小程序后端单独一行：它决定原生预览读的是本地数据还是线上数据。"""
-        state = self.miniapp_api.status()
+        state = state if state is not None else self._miniapp_state
+        if not state:
+            self.miniapp_status.setText("正在读取状态…")
+            return
         if not state.get("repo_ready"):
             self.miniapp_status.setText("● 代码未拉取")
             return
@@ -714,6 +796,8 @@ class LocalWikiPage(BasePage):
         self.log_view.clear()
 
     def _set_busy(self, busy: bool, text: str = ""):
+        if busy:
+            self._status_epoch += 1
         self._busy = busy
         if text:
             self.status_label.setText(text)
@@ -765,6 +849,7 @@ class LocalWikiPage(BasePage):
                         on_ok(result)
                     except Exception as exc:  # noqa: BLE001
                         self._log(f"后处理失败：{exc}")
+            self._refresh_runtime_status()
             self._refresh_status()
 
         run_bg(work, done)
@@ -1132,7 +1217,7 @@ class LocalWikiPage(BasePage):
         if not text:
             QMessageBox.information(
                 self, "保存后台密码",
-                "请输入 mandisa.wiki 后台（/admin）当前使用的密码。\n"
+                "请输入 mandisa.cn 后台（/admin）当前使用的密码。\n"
                 "后台改密后这里也要跟着改，旧密码会立即失效。")
             return
         try:
@@ -1169,7 +1254,7 @@ class LocalWikiPage(BasePage):
         if not self._analytics_has_password:
             QMessageBox.information(
                 self, "采集站点统计",
-                "还缺后台密码：先在上面填 mandisa.wiki 后台密码并保存。")
+                "还缺后台密码：先在上面填 mandisa.cn 后台密码并保存。")
             return
         scope = self.analytics_scope.currentData() or "human"
         self._start_task("采集站点统计",

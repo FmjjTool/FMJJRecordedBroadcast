@@ -24,7 +24,8 @@ from toolbox.wechat_capture_proxy import (
     WechatCaptureProxy, _CaptureServer, _CaptureHandler, _connect_host,
 )
 from toolbox.wechat_video_protocol import (
-    VIDEO_HOST, MAX_PAYLOAD, DIAGNOSTIC_STAGES, BRIDGE_EVENTS, bridge_script, extract_videos,
+    VIDEO_HOST, LITEAPP_HOST, MAX_PAYLOAD, DIAGNOSTIC_STAGES, BRIDGE_EVENTS,
+    bridge_script, extract_videos,
 )
 
 _HTML_LIMIT = 8 * 1024 * 1024
@@ -152,10 +153,11 @@ class _WebsocketReader:
 
 def _websocket(owner, client, stream, headers):
     """One private channel; never reconnect or forward a media callback upstream."""
+    origins = ('https://' + VIDEO_HOST, 'https://' + LITEAPP_HOST)
     if (headers.get('upgrade', '').lower() != 'websocket'
             or 'upgrade' not in headers.get('connection', '').lower().replace(' ', '').split(',')
             or headers.get('sec-websocket-version') != '13'
-            or headers.get('origin') != 'https://' + VIDEO_HOST):
+            or headers.get('origin') not in origins):
         return
     key = headers.get('sec-websocket-key', '')
     try:
@@ -284,7 +286,7 @@ class _VideoHandler(_CaptureHandler):
                             'sec-websocket-key', 'sec-websocket-version', 'upgrade') and name in values:
                     return
                 values[name] = value
-            if values.get('host', '').lower() not in (VIDEO_HOST, VIDEO_HOST + ':443'):
+            if values.get('host', '').lower().split(':', 1)[0] not in (VIDEO_HOST, LITEAPP_HOST):
                 return
             owner._record_stage('http_requests')
             if 'transfer-encoding' in values:
@@ -298,7 +300,8 @@ class _VideoHandler(_CaptureHandler):
                 if method == 'GET' and not body:
                     return _websocket(owner, client, stream, values)
                 if (method == 'POST' and values.get('content-type', '').split(';')[0] == 'application/json'
-                        and values.get('origin', 'https://' + VIDEO_HOST) == 'https://' + VIDEO_HOST):
+                        and values.get('origin', 'https://' + VIDEO_HOST)
+                        in ('https://' + VIDEO_HOST, 'https://' + LITEAPP_HOST)):
                     _capture_message(owner, body)
                     client.sendall(b'HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n')
                 return

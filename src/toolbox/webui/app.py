@@ -23,6 +23,7 @@ from toolbox.webui.services.image_sorter import ImageSorterService
 from toolbox.webui.services.livestream_summary import LivestreamSummaryService
 from toolbox.webui.services.local_llm import LocalLLMService
 from toolbox.webui.services.localwiki import LocalWikiService
+
 from toolbox.webui.services.music_playlist import MusicPlaylistService
 from toolbox.webui.services.music_download import MusicDownloadService
 from toolbox.webui.services.music_ranking import MusicRankingService
@@ -76,6 +77,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     publish = PublishService(jobs)
     shopping = ShoppingService(jobs)
     localwiki = LocalWikiService(jobs)
+
     livestream_summary = LivestreamSummaryService(jobs)
     local_llm = LocalLLMService(jobs)
     image_sorter = ImageSorterService(jobs)
@@ -112,6 +114,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
 
     server.get("/api/health", lambda req: {
         "ok": True, "name": "录播工具箱 WebUI", "version": APP_VERSION})
+
     server.get("/api/dashboard/overview", lambda req: dashboard.overview())
 
     def dashboard_query(req, allowed):
@@ -377,6 +380,13 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.get("/api/fangroups/history", lambda req: fangroups.history(
         req.q("no"), req.q_int("limit", 200, 1, 500)))
 
+    def fangroup_public_history(req):
+        if (set(req.query) != {"platform", "text", "limit"}
+                or any(len(values) != 1 for values in req.query.values())):
+            raise ValueError("粉丝群历史参数无效")
+        return fangroups.public_history(req.q("platform"), req.q("text"), int(req.q("limit")))
+    server.get("/api/fangroups/public-history", fangroup_public_history)
+
     def fangroup_avatar(req):
         path = fangroups.avatar(req.q("no"))
         if path is None:
@@ -516,6 +526,13 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
 
     server.get("/api/wechat/accounts", lambda req: wechat.accounts(wechat_query(req)))
     server.get("/api/wechat/articles", lambda req: wechat.articles(wechat_query(req)))
+
+    def wechat_rss(req):
+        data, fmt = wechat.rss(wechat_query(req))
+        return BytesResponse(data, "application/feed+json; charset=utf-8"
+                             if fmt == "json" else "application/rss+xml; charset=utf-8")
+
+    server.get("/api/wechat/rss", wechat_rss)
     server.post("/api/wechat/accounts/save", lambda req: wechat.save_account(req.json))
     server.post("/api/wechat/collect", lambda req: wechat.start("collect", req.json))
     server.post("/api/wechat/sync", lambda req: wechat.start("sync", req.json))

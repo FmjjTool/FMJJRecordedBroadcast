@@ -13,16 +13,23 @@ schema_version=1，只保存公开统计、歌手与乐迷团名称，不保存�
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
+import stat
 import tempfile
 from datetime import datetime
 from pathlib import Path
 
 SCHEMA_VERSION = 1
 MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_HISTORY_ROWS = 1000
+MAX_HISTORY_ENTRIES = 20000
+MAX_HISTORY_READ_BYTES = 32 * 1024 * 1024
 _MAX_COUNT = 2**53 - 1
 _HISTORY_PREFIX = "乐迷团统计_"
+_HISTORY_NAME = re.compile(r"乐迷团统计_([0-9]{8}_[0-9]{6})(?:_([1-9][0-9]{0,3}))?\.json\Z")
 
 
 def _config_manager():
@@ -140,6 +147,12 @@ def _folder_name(artist_name: str, artist_id: str) -> str:
 def _reject_link(path: Path) -> None:
     if path.is_symlink() or getattr(os.path, "isjunction", lambda _p: False)(path):
         raise OSError("乐迷团快照保存路径不安全")
+    try:
+        attributes = path.lstat()
+    except FileNotFoundError:
+        return
+    if getattr(attributes, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+        raise OSError("乐迷团快照保存路径不安全")
 
 
 def save_snapshot(data) -> Path:
@@ -194,16 +207,110 @@ def save_snapshot(data) -> Path:
         Path(temporary).unlink(missing_ok=True)
 
 
-def _load_file(path: Path) -> dict | None:
+def _load_file(path: Path, *, remaining: list[int] | None = None) -> dict | None:
     try:
-        if (not path.is_file() or path.stat().st_size > MAX_FILE_BYTES
-                or path.is_symlink()
-                or getattr(os.path, "isjunction", lambda _p: False)(path)):
+        path = path.absolute()
+        for candidate in (*path.parents, path):
+            _reject_link(candidate)
+        size = path.stat().st_size
+        if (not path.is_file() or size > MAX_FILE_BYTES
+                or (remaining is not None and size > remaining[0])):
             return None
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        allowance = MAX_FILE_BYTES + 1
+        if remaining is not None:
+            allowance = min(allowance, remaining[0])
+        with path.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > allowance:
+                return None
+            raw = stream.read(allowance)
+            if remaining is not None:
+                remaining[0] -= len(raw)
+            if len(raw) > MAX_FILE_BYTES or os.fstat(stream.fileno()).st_size > len(raw):
+                return None
+        for candidate in (*path.parents, path):
+            _reject_link(candidate)
+        data = json.loads(raw.decode("utf-8-sig"))
         return validate_snapshot(data)
     except (OSError, ValueError, UnicodeError, RecursionError):
         return None
+
+
+def history_snapshots() -> list[dict]:
+    """只读历史，保留同秒多次抓取；latest 仅补充缺失的有效历史。
+
+    全局最多枚举 MAX_HISTORY_ENTRIES 个目录项、读取 MAX_HISTORY_READ_BYTES
+    字节；目录项超限时只处理已枚举子集，文件按名称时间倒序读取，字节不足的
+    文件跳过。最终按抓取时间倒序返回最多 MAX_HISTORY_ROWS 条，不删除磁盘数据。
+    """
+    try:
+        root = Path(_root_readonly()).absolute()
+        for candidate in (*root.parents, root):
+            _reject_link(candidate)
+        if not root.is_dir():
+            return []
+    except (OSError, ValueError):
+        return []
+
+    entries_left = MAX_HISTORY_ENTRIES
+
+    def entries(directory):
+        nonlocal entries_left
+        try:
+            _reject_link(directory)
+            with os.scandir(directory) as iterator:
+                while entries_left > 0:
+                    entry = next(iterator, None)
+                    if entry is None:
+                        break
+                    entries_left -= 1
+                    yield Path(entry.path)
+        except OSError:
+            return
+
+    folders = []
+    for folder in entries(root):
+        try:
+            _reject_link(folder)
+            if folder.is_dir():
+                folders.append(folder)
+        except OSError:
+            continue
+
+    candidates = []
+    for folder in sorted(folders):
+        for path in entries(folder):
+            match = _HISTORY_NAME.fullmatch(path.name)
+            if match:
+                candidates.append((match[1], int(match[2] or 1), path, False))
+            elif path.name == "latest.json":
+                # Read latest first so a missing/corrupt history still has a fallback.
+                candidates.append(("~", 0, path, True))
+
+    remaining = [MAX_HISTORY_READ_BYTES]
+    rows, latest = [], []
+    history_keys = set()
+
+    def content_key(data):
+        encoded = json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        return hashlib.sha256(encoded).digest()
+
+    for stamp, sequence, path, is_latest in sorted(candidates, reverse=True):
+        data = _load_file(path, remaining=remaining)
+        if data is None or path.parent.name.rsplit("_", 1)[-1] != data["meta"]["artist_id"]:
+            continue
+        key = content_key(data)
+        if is_latest:
+            latest.append((key, data))
+        else:
+            history_keys.add(key)
+            rows.append((data["meta"]["fetched_at"], stamp, sequence, path.parent.name, data))
+    for key, data in latest:
+        if key not in history_keys:
+            history_keys.add(key)
+            rows.append((data["meta"]["fetched_at"], "~", 0, "", data))
+    rows.sort(key=lambda item: item[:4], reverse=True)
+    return [item[4] for item in rows[:MAX_HISTORY_ROWS]]
 
 
 def latest_snapshots() -> list[dict]:

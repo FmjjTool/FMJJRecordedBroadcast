@@ -79,8 +79,8 @@ def _meta_lines(art) -> str:
     return "　|　".join(parts)
 
 
-def _content_soup(art) -> Tag:
-    """正文的 soup（img.src = data URI，便于 HTML/PDF 内嵌）。"""
+def _content_soup(art, video_sources=None) -> Tag:
+    """正文的 soup（img.src = data URI，video.src = 导出目录相对路径）。"""
     soup = BeautifulSoup(art.content_html or "", "html.parser")
     for img in soup.find_all("img"):
         w = art.image_by_url(img.get("src") or "")
@@ -89,6 +89,24 @@ def _content_soup(art) -> Tag:
             img["style"] = "max-width:100%;height:auto;"
         else:
             img.decompose()
+    for node in soup.select("[data-wechat-video]"):
+        try:
+            index = int(node.get("data-wechat-video"))
+        except (TypeError, ValueError):
+            node.decompose()
+            continue
+        video = art.video_by_index(index)
+        src = (video_sources or {}).get(index)
+        if video and video.data and src:
+            tag = soup.new_tag("video")
+            tag["controls"] = ""
+            tag["style"] = "max-width:100%;height:auto;"
+            tag["src"] = src
+            node.replace_with(tag)
+        elif video:
+            node.string = f"视频链接：{video.url}"
+        else:
+            node.decompose()
     return soup
 
 
@@ -117,8 +135,8 @@ h1.title {{ font-size:22px; line-height:1.5; margin:0 0 14px; color:#222; }}
 </div></body></html>"""
 
 
-def export_html(art, out_path: str) -> str:
-    content = _content_soup(art).decode_contents()
+def export_html(art, out_path: str, video_sources=None) -> str:
+    content = _content_soup(art, video_sources).decode_contents()
     html = _HTML_TMPL.format(
         title=escape_text(art.title), meta=escape_text(_meta_lines(art)),
         url=art.url, content=content)
@@ -128,9 +146,9 @@ def export_html(art, out_path: str) -> str:
     return str(p)
 
 
-def build_full_html(art) -> str:
+def build_full_html(art, video_sources=None) -> str:
     """PDF 渲染用完整 HTML（与 HTML 导出同款，仅标题区紧凑些）。"""
-    content = _content_soup(art).decode_contents()
+    content = _content_soup(art, video_sources).decode_contents()
     return _HTML_TMPL.format(
         title=escape_text(art.title), meta=escape_text(_meta_lines(art)),
         url=art.url, content=content)
@@ -142,8 +160,8 @@ def escape_text(s: str) -> str:
 
 # ==================== Markdown（图片文本） ====================
 
-def export_markdown(art, folder: str) -> str:
-    """导出 Markdown + 图片文件夹到文章目录：folder/{stem}.md + folder/图片/N.ext"""
+def export_markdown(art, folder: str, video_sources=None) -> str:
+    """导出 Markdown + 图片/视频文件夹到文章目录。"""
     folder = Path(folder)
     stem = folder.name      # 文章目录名即实际 stem（长路径可能已缩短）
     img_dir = folder / "图片"
@@ -155,7 +173,10 @@ def export_markdown(art, folder: str) -> str:
     for img in soup.find_all("img"):
         w = art.image_by_url(img.get("src") or "")
         if not (w and w.data):
-            img.replace_with("[图片下载失败]")
+            if w and w.filtered:
+                img.decompose()
+            else:
+                img.replace_with("[图片下载失败]")
             continue
         idx = index.get(w.url, 0)
         name = f"{idx:03d}.{w.fmt if w.fmt != 'jpeg' else 'jpg'}"
@@ -163,6 +184,25 @@ def export_markdown(art, folder: str) -> str:
         if not target.exists():
             target.write_bytes(w.data)
         img.replace_with(f"![图片{name}](图片/{name})")
+    video_dir = folder / "视频"
+    for node in soup.select("[data-wechat-video]"):
+        try:
+            idx = int(node.get("data-wechat-video"))
+        except (TypeError, ValueError):
+            node.decompose()
+            continue
+        video = art.video_by_index(idx)
+        src = (video_sources or {}).get(idx)
+        if video and video.data and src:
+            video_dir.mkdir(parents=True, exist_ok=True)
+            target = folder / src
+            if not target.exists():
+                target.write_bytes(video.data)
+            node.replace_with(f'<video controls src="{src}"></video>')
+        elif video:
+            node.replace_with(f"视频链接：{video.url}")
+        else:
+            node.decompose()
 
     lines = [f"# {art.title}", "", f"> {_meta_lines(art)}  ", f"> 原文链接：{art.url}", "", "---", ""]
     lines.extend(_soup_to_markdown(soup))
@@ -322,6 +362,16 @@ def _docx_walk(root, blocks, art):
             if name == "img":
                 emit_runs_as_para()
                 blocks.append({"kind": "image", "image": art.image_by_url(child.get("src") or "")})
+                continue
+            if name == "p" and child.get("data-wechat-video") is not None:
+                emit_runs_as_para()
+                try:
+                    index = int(child.get("data-wechat-video"))
+                except (TypeError, ValueError):
+                    index = -1
+                video = art.video_by_index(index)
+                text = f"[视频] {video.url}" if video else "[视频]"
+                blocks.append({"kind": "text", "runs": [new_run(text)]})
                 continue
             if name == "br":
                 get_runs().append({"br": True})

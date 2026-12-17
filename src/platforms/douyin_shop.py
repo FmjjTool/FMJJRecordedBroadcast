@@ -299,7 +299,10 @@ def save_product_json(p: DouyinProduct, dest_dir: Path | None = None) -> Path:
     d = dest_dir or product_dir(p)
     d = inside(d, shop_dir())
     path = inside(layout(d)["info"] / f"商品信息_{key}.json", d)
-    atomic_write_json(path, dict(p.to_dict(), schema_version=1))
+    data = dict(p.to_dict(), schema_version=1)
+    atomic_write_json(path, data)
+    from toolbox.shopping_archive_db import archive_json
+    archive_json('douyin', path, data)
     return path
 
 
@@ -346,9 +349,12 @@ def save_products_json(products: list[DouyinProduct], path: Path | None = None) 
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         path = batch_dir(ts) / f"抖音商品列表_{ts}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
+    payload = [p.to_dict() for p in products]
     path.write_text(
-        json.dumps([p.to_dict() for p in products], ensure_ascii=False, indent=2),
+        json.dumps(payload, ensure_ascii=False, indent=2),
         encoding="utf-8")
+    from toolbox.shopping_archive_db import archive_json
+    archive_json('douyin', path, payload)
     return path
 
 

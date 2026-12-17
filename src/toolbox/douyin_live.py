@@ -5,11 +5,11 @@
   1. room/enter 接口（web_rid 短号换 roomId）+ 主播信息
   2. im/fetch 接口（带 ttwid cookie）→ cursor / internalExt / pushServer
   3. Playwright 真实浏览器（真实指纹 + 真实 mssdk.js）→ frontierSign 生成有效签名
-  4. WebSocket 连接（握手凭证 = ttwid 匿名会话 + sessionid 登录凭证：
-     ttwid 过握手强制校验，sessionid 决定礼物消息是否推送）
+  4. WebSocket 连接（临时 ttwid + 统一账号提供的完整有效登录凭据，
+     优先核验登录，明确失效或首次接入失败时回退一次游客并提示资料可能缺失）
      → 完整协议（ack + 心跳 hb）保持连接
   5. 解析 PushFrame → Response → Webcast* 消息（弹幕/礼物/进场/点赞/关注）
-  6. WS 确认收到服务端推送后才关闭浏览器释放登录 Cookie（出弹幕后才断 Cookie 链接）
+  6. WS 确认收到服务端推送后关闭匿名浏览器；账号仅在握手内存中使用
 
 用法：
   fetcher = DouyinLiveFetcher(room_num, on_message=..., on_room_info=..., on_status=...)
@@ -18,9 +18,12 @@
 """
 
 import time
+import re
 import json
 import threading
 import hashlib
+import socket
+import ssl
 from collections import deque
 from urllib.parse import parse_qs, urlsplit
 
@@ -29,6 +32,10 @@ import httpx
 from toolbox import live_config_store
 from toolbox.avatar_cache import checked_url
 from toolbox.browser import launch as pw_launch
+from toolbox.douyin_danmaku_transport import (
+    checked_target as _checked_ws_target, cookie_fields as _ws_cookie_fields,
+    open_socket as _open_danmaku_socket, new_websocket as _new_danmaku_websocket,
+)
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 SDK_VERSION = "1.0.14-beta.0"
@@ -413,6 +420,8 @@ def _recording_room_info(room_num, login_cookie, cache):
             if str(public.get("roomId")) == str(room_num):
                 info.update(public)
                 info.pop("login_used", None)
+                if login_cookie:
+                    info["login_note"] = "登录态取流不可用，本次已回退游客态"
         if page is None and info.get("status") == 2:
             page = read_page()
             _merge_room_streams(info, page)
@@ -437,8 +446,8 @@ def _recording_room_info(room_num, login_cookie, cache):
                 try:
                     _query_enter(out, c, room_num, _recording_cookie(cookie), cache, room_num,
                                  cache_result=False, timeout=timeout)
-                except Exception:
-                    out["error"] = "抖音房间信息读取失败，请稍后重试"
+                except Exception as error:
+                    out["error"] = room_request_error(error)
                 return out
 
             result = enter(_merge_login_cookie(public_cookie, login_cookie), 15)
@@ -464,6 +473,8 @@ def _recording_room_info(room_num, login_cookie, cache):
                 elif page.get("roomId"):
                     info.update(page)
                     info["from_page"] = True
+                    if used_login:
+                        info["login_used"] = True
                     info.pop("error", None)
     if info.get("roomId") and not info.get("_biz_error"):
         cache[room_num] = {"roomId": info["roomId"], "anchor": info.get("anchor", ""),
@@ -474,6 +485,47 @@ def _recording_room_info(room_num, login_cookie, cache):
     info.pop("_empty_body", None)
     info.pop("_biz_error", None)
     return info
+
+
+def room_request_error(error, stage="房间状态查询"):
+    """只返回固定阶段和原因，不把异常中的地址、签名或请求头带入日志。"""
+    if stage not in {"直播间页面", "房间状态查询", "直播间请求"}:
+        stage = "直播间请求"
+    chain, seen = [], set()
+    for _ in range(8):
+        if not isinstance(error, BaseException) or id(error) in seen:
+            break
+        seen.add(id(error))
+        chain.append(error)
+        error = error.__cause__ or error.__context__
+    messages = " ".join(str(item)[:2048].lower() for item in chain)
+
+    def is_kind(*classes):
+        return any(isinstance(item, classes) for item in chain)
+
+    if is_kind(ssl.SSLCertVerificationError) or "certificate_verify_failed" in messages:
+        reason = "TLS 证书校验失败"
+    elif "handshake" in messages and ("timed out" in messages or "timeout" in messages):
+        reason = "TLS 握手超时"
+    elif is_kind(httpx.ReadTimeout) or "read operation timed out" in messages:
+        reason = "响应读取超时"
+    elif is_kind(httpx.ConnectTimeout):
+        reason = "连接超时"
+    elif is_kind(httpx.WriteTimeout):
+        reason = "请求发送超时"
+    elif is_kind(httpx.PoolTimeout):
+        reason = "等待可用连接超时"
+    elif is_kind(httpx.TimeoutException, TimeoutError):
+        reason = "请求超时"
+    elif is_kind(socket.gaierror):
+        reason = "域名解析失败"
+    elif is_kind(ssl.SSLError):
+        reason = "TLS 连接失败"
+    elif is_kind(httpx.ConnectError, ConnectionError):
+        reason = "连接失败"
+    else:
+        reason = "请求失败，未取得有效响应"
+    return stage + "：" + reason
 
 
 def fetch_room_info(room_num, login=True, *, best_quality=False):
@@ -505,6 +557,7 @@ def fetch_room_info(room_num, login=True, *, best_quality=False):
         info["error"] = "房间不存在或已结束（19 位房间 ID 读取失败）"
         return info
 
+    request_stage = "直播间请求"
     try:
         with httpx.Client(headers={"User-Agent": UA, "Referer": "https://live.douyin.com/"}, follow_redirects=True) as c:
             def _session_cookies(extra_login: str) -> str:
@@ -517,6 +570,7 @@ def fetch_room_info(room_num, login=True, *, best_quality=False):
                 c.cookies.set("ttwid", _ttwid_cache["value"], domain=".douyin.com")
                 used_cache = True
             else:
+                request_stage = "直播间页面"
                 c.get(f"https://live.douyin.com/{room_num}", timeout=15)
                 ttwid = c.cookies.get("ttwid") or ""
                 if ttwid:
@@ -524,16 +578,19 @@ def fetch_room_info(room_num, login=True, *, best_quality=False):
                     _ttwid_cache["ts"] = time.time()
             # 游客态优先：room/enter 带 sessionid 时抖音会对非浏览器请求回 200 空包
             # （2026-11 实测，登录态刷新后依旧），游客态反而能读到完整数据且含原画直链
+            request_stage = "房间状态查询"
             ok = _query_enter(info, c, room_num, _session_cookies(""), cache, room_num)
             if not ok and used_cache:
                 # 缓存的 ttwid 可能已失效：回源刷新一次再试
                 c.cookies.delete("ttwid", domain=".douyin.com")
                 try:
+                    request_stage = "直播间页面"
                     c.get(f"https://live.douyin.com/{room_num}", timeout=15)
                     ttwid = c.cookies.get("ttwid") or ""
                     if ttwid:
                         _ttwid_cache["value"] = ttwid
                         _ttwid_cache["ts"] = time.time()
+                    request_stage = "房间状态查询"
                     ok = _query_enter(info, c, room_num, _session_cookies(""), cache, room_num)
                 except Exception:
                     pass
@@ -541,6 +598,7 @@ def fetch_room_info(room_num, login=True, *, best_quality=False):
                 # 游客态读不到（需要登录的房间）时再带上登录态试一次；
                 # 用独立 dict 收结果，被空包拒绝也不污染游客态的 error
                 with_login = {}
+                request_stage = "房间状态查询"
                 ok2 = _query_enter(with_login, c, room_num,
                                    _session_cookies(login_cookie), cache, room_num)
                 if ok2:
@@ -550,6 +608,7 @@ def fetch_room_info(room_num, login=True, *, best_quality=False):
                     info["login_note"] = "抖音拒绝了带登录态的请求（200 空包），本次按游客态读取"
             if not ok and not info.get("roomId") and not info.get("_biz_error"):
                 # enter 兜底：直播间页面 SSR（roomStore）里也有房间状态/标题/在线
+                request_stage = "直播间页面"
                 page = _page_room_state(room_num, _session_cookies(login_cookie))
                 if page:
                     info.update(page)
@@ -561,7 +620,7 @@ def fetch_room_info(room_num, login=True, *, best_quality=False):
                         _save_room_cache({room_num: cache[room_num]})
                         info.pop("error", None)
     except Exception as e:
-        info["error"] = str(e)
+        info["error"] = room_request_error(e, request_stage)
     info.pop("_empty_body", None)
     # 缓存兜底：room/enter 失败（被风控/网络故障）时，用缓存的 roomId 继续连接；
     # 业务错误（内容不可查看/房间不存在）不兜底
@@ -632,6 +691,27 @@ def _get_douyin_cookie():
         return ""
 
 
+def _verify_douyin_login(cookie, cancelled):
+    """复用统一账号的只读平台核验；未知与明确失效分开，不保存响应票据。"""
+    try:
+        from multi_downloader import UA_PC, _douyin_abogus
+        from platforms.douyin_posts_http import PostsSession
+        with PostsSession(cookie, user_agent=UA_PC, cancelled=cancelled,
+                          signer=_douyin_abogus) as session:
+            result = session.login_status()
+        return result.get("ok") if type(result) is dict else None
+    except Exception:
+        return None
+
+
+class _DanmakuAccountChanged(RuntimeError):
+    pass
+
+
+class _DanmakuNoPush(RuntimeError):
+    pass
+
+
 def _json_dict(value):
     # 上游 stream_data / sdk_params 有单层或双重 JSON 字符串两种返回。
     for _ in range(2):
@@ -651,25 +731,49 @@ def _positive_int(value):
         return 0
 
 
+_VIDEO_CODECS = {"avc": "h264", "avc1": "h264", "h264": "h264", "h.264": "h264",
+                 "h265": "hevc", "h.265": "hevc", "hevc": "hevc", "hvc1": "hevc",
+                 "av01": "av1", "av1": "av1", "vp9": "vp9"}
+
+
 def _stream_metadata(value):
-    """只保留接口声明的尺寸/码率/编码，不保留 URL 或会话参数。"""
-    import re
+    """只保留声明值中的有限数值和已知编码。各字段独立，尺寸必须成对。"""
     params = _json_dict(value)
-    params = _json_dict(params.get("sdk_params")) or params
+    params = {**params, **_json_dict(params.get("sdk_params"))}
     out = {}
     resolution = params.get("resolution")
-    match = re.fullmatch(r"\s*(\d+)\s*[xX]\s*(\d+)\s*", resolution) if isinstance(resolution, str) else None
+    match = (re.fullmatch(r"\s*(\d{1,5})\s*[xX×]\s*(\d{1,5})\s*", resolution)
+             if isinstance(resolution, str) else None)
     width = _positive_int(match[1] if match else params.get("width"))
     height = _positive_int(match[2] if match else params.get("height"))
-    if width and height:
+    if 0 < width <= 16384 and 0 < height <= 16384:
         out.update(width=width, height=height)
-    bitrate = _positive_int(params.get("vbitrate"))
-    if bitrate:
+    bitrate = _positive_int(params.get("vbitrate") or params.get("v_bit_rate") or params.get("bitrate"))
+    if 0 < bitrate <= 1_000_000_000:
         out["bitrate"] = bitrate
-    codec = params.get("VCodec")
-    if isinstance(codec, str) and codec.strip():
-        out["codec"] = codec.strip().lower()
+    fps = params.get("fps") or params.get("v_fps")
+    try:
+        if not isinstance(fps, bool) and 0 < float(fps) <= 240:
+            out["fps"] = round(float(fps), 3)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    codec = params.get("VCodec") or params.get("v_codec") or params.get("codec")
+    if isinstance(codec, str) and codec.strip().lower() in _VIDEO_CODECS:
+        out["codec"] = _VIDEO_CODECS[codec.strip().lower()]
     return out
+
+
+def _quality_options(pull, name):
+    """只使用当前 pull 中精确匹配 sdk_key 的声明，遇到多来源歧义不借值。"""
+    options = _json_dict(pull.get("options"))
+    rows = options.get("qualities")
+    rows = rows[:64] if isinstance(rows, list) else []
+    matches = [_stream_metadata(row) for row in rows if isinstance(row, dict)
+               and row.get("sdk_key") == name]
+    if matches:
+        return matches[0] if all(item == matches[0] for item in matches) else {}
+    default = _json_dict(options.get("default_quality"))
+    return _stream_metadata(default) if default.get("sdk_key") == name else {}
 
 
 def _better_stream(current, candidate):
@@ -679,8 +783,11 @@ def _better_stream(current, candidate):
     new_area = _positive_int(candidate.get("width")) * _positive_int(candidate.get("height"))
     if area and new_area and area != new_area:
         return new_area > area
-    if area != new_area:
+    if not area or not new_area:
         return False
+    fps, new_fps = current.get("fps"), candidate.get("fps")
+    if fps and new_fps and fps != new_fps:
+        return new_fps > fps
     codec = current.get("codec")
     rate, new_rate = _positive_int(current.get("bitrate")), _positive_int(candidate.get("bitrate"))
     return bool(codec and codec == candidate.get("codec") and rate and new_rate > rate)
@@ -716,7 +823,7 @@ def _extract_core_streams(stream_url, metadata=None):
             flv = main.get("flv")
             if not _valid_stream(flv):
                 continue
-            candidate = _stream_metadata(main)
+            candidate = {**_quality_options(pull, name), **_stream_metadata(main)}
             _add_stream(outs, meta, key, flv.strip(), candidate)
     if metadata is not None:
         metadata.update(meta)
@@ -729,7 +836,8 @@ def _set_room_streams(info, stream_url):
     streams = _extract_core_streams(stream_url, meta)
     params = _json_dict(stream_url.get("flv_pull_url_params"))
     for key, url in _json_dict(stream_url.get("flv_pull_url")).items():
-        if not _valid_stream(url):
+        if (not _valid_stream(url) or not isinstance(key, str)
+                or not re.fullmatch(r"[A-Za-z0-9_]{1,32}", key) or key == "best_verified"):
             continue
         candidate = _stream_metadata(params.get(key))
         _add_stream(streams, meta, key, url.strip(), candidate)
@@ -901,9 +1009,8 @@ async (args) => {
 
 
 # ==================== Python 端 protobuf 编解码（WS 弹幕消息） ====================
-# 浏览器负责过风控 + 拿连接参数（signature/cursor/internalExt/pushServer）+ 提供
-# ttwid/sessionid 握手凭证；WS 确认收流后才关浏览器释放登录 Cookie。之后弹幕 WS
-# 由 Python 直连，握手仅带 ttwid+sessionid（会话凭证，连接保持期不占浏览器登录态）。
+# 浏览器准备连接参数与临时 ttwid；完整有效账号只在 Python 的受控握手中使用。
+# WS 确认收流后关闭匿名浏览器，不读取或保存浏览器登录快照。
 
 import gzip as _gzip
 import io as _io
@@ -1844,6 +1951,13 @@ def build_ws_url(push_server, room_id, unique_id, cursor, internal_ext, signatur
                  screen_h=1080, screen_w=1920):
     """组 WS 连接地址（参数与 JS wsParams 一致）。"""
     import urllib.parse as up
+    target = _checked_ws_target(push_server)
+    if (target.query or not re.fullmatch(r"[0-9]{1,30}", str(room_id))
+            or not re.fullmatch(r"[0-9]{1,30}", str(unique_id))
+            or any(type(value) is not str or not 0 < len(value) <= 8192
+                   or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+                   for value in (cursor, internal_ext, signature))):
+        raise ValueError("弹幕连接参数无效")
     params = {
         "aid": "6383", "app_name": "douyin_web", "browser_language": "zh-CN",
         "browser_name": "Mozilla", "browser_online": "true", "browser_platform": "Win32",
@@ -1864,7 +1978,8 @@ def build_ws_url(push_server, room_id, unique_id, cursor, internal_ext, signatur
 class DouyinLiveFetcher:
     """抖音直播真实数据抓取器（后台线程）。"""
 
-    def __init__(self, room_num, on_message=None, on_room_info=None, on_status=None):
+    def __init__(self, room_num, on_message=None, on_room_info=None, on_status=None,
+                 *, interactive=True):
         """
         on_message(name, text, fields): 收到一条消息。name 为中文类型（弹幕/礼物/进场/点赞/关注...），text 为内容。
         on_room_info(info): 房间信息 dict（anchor/title/online/status...）。
@@ -1874,6 +1989,7 @@ class DouyinLiveFetcher:
         self.on_message = on_message
         self.on_room_info = on_room_info
         self.on_status = on_status
+        self.interactive = interactive
         self._stop = threading.Event()
         self._captcha_event = threading.Event()
         self._thread = None
@@ -2108,7 +2224,8 @@ class DouyinLiveFetcher:
     def _run(self):
         try:
             self._emit(self.on_status, "connecting", "正在获取房间信息...")
-            info = fetch_room_info(self.room_num)
+            # 房间与签名准备保持匿名；统一账号只在受控握手中按需使用。
+            info = fetch_room_info(self.room_num, login=False)
             received_ms = int(time.time() * 1000)
             self._emit(self.on_room_info, info)
             if not info.get("roomId"):
@@ -2131,24 +2248,11 @@ class DouyinLiveFetcher:
 
             from toolbox.browser_process import sync_playwright
             with sync_playwright() as p:
-                # 登录态：若已保存，加载它以绕过风控
-                ls = _login_state_path()
+                # 不加载旧登录快照，也不把真实账号注入临时浏览器。
                 ctx_kwargs = {"user_agent": UA, "viewport": {"width": 1920, "height": 1080}}
-                if ls.exists():
-                    ctx_kwargs["storage_state"] = str(ls)
-                # 复用主程序 Cookie 管理里保存的抖音 Cookie（优先于登录态文件）
-                douyin_cookie = _get_douyin_cookie()
-
-                def _inject_cookie(ctx):
-                    if douyin_cookie:
-                        try:
-                            ctx.add_cookies(_parse_cookie_str(douyin_cookie, ".douyin.com"))
-                        except Exception:
-                            pass
 
                 browser = pw_launch(p, headless=True, args=["--mute-audio"])
                 ctx = browser.new_context(**ctx_kwargs)
-                _inject_cookie(ctx)
                 page = ctx.new_page()
                 # 页面自己那条 im/fetch 响应是连接参数的可靠来源，必须在
                 # goto 之前就挂上监听（页面加载后会自动发起）
@@ -2165,12 +2269,16 @@ class DouyinLiveFetcher:
                 # （原固定 4 秒等待，实测 acrawler 在 goto 后 0~1 秒内就绪，白等 3 秒+）
                 if not self._wait_acrawler(page, timeout=4.0):
                     browser.close()
+                    if self._stop.is_set():
+                        return
+                    if not self.interactive:
+                        self._emit(self.on_status, "error", "弹幕连接受限，本次未建立推送通道")
+                        return
                     self._emit(self.on_status, "captcha", "检测到抖音风控，请在弹出的浏览器窗口手动完成验证码...")
                     # 切换有头浏览器，弹出验证窗口，等待用户手动过验证码
                     # 可见窗口（验证码弹窗）走统一浏览器层（Edge → Chrome → 默认）
                     browser = pw_launch(p, headless=False, args=["--mute-audio"])
                     ctx = browser.new_context(**ctx_kwargs)
-                    _inject_cookie(ctx)
                     page = ctx.new_page()
                     cap = self._arm_im_capture(page)
                     try:
@@ -2186,11 +2294,6 @@ class DouyinLiveFetcher:
                     if self._stop.is_set():
                         browser.close()
                         return
-                    # 用户点了继续：保存 cookie 状态（下次免验证），继续连接
-                    try:
-                        ctx.storage_state(path=str(ls))
-                    except Exception:
-                        pass
                     self._emit(self.on_status, "connecting", "验证通过，继续连接...")
 
                 result = self._prep_ws_params(page, cap, info, md5hex)
@@ -2205,27 +2308,21 @@ class DouyinLiveFetcher:
                     browser.close()
                     self._emit(self.on_status, "error", "连接参数不完整（可能被抖音风控拦截）")
                     return
-                # WS 握手凭证：ttwid（匿名会话，握手强制）+ sessionid（登录凭证）。
-                # 实测：无 Cookie 握手被 417 拒绝；仅 ttwid 弹幕正常但礼物消息被服务器
-                # 过滤（同房间同窗口：全量 Cookie 848 条礼物 / 仅 ttwid 0 条）——
-                # 礼物推送需要 sessionid 登录凭证。WS 仅在握手时携带，连接建立后
-                # 照旧确认收流即释放浏览器 Cookie，不长期占用账号。
+                # 页面仅提供本房间匿名会话；完整有效账号在 _ws_loop 内存合并。
                 ck = {}
                 try:
-                    ck = {c["name"]: c["value"] for c in ctx.cookies()}
+                    ck = {c["name"]: c["value"] for c in
+                          ctx.cookies([f"https://live.douyin.com/{self.room_num}"])}
                 except Exception:
                     pass
                 cred = []
                 if ck.get("ttwid"):
                     cred.append("ttwid=" + ck["ttwid"])
-                if ck.get("sessionid"):
-                    cred.append("sessionid=" + ck["sessionid"])
                 if not cred:
                     browser.close()
                     self._emit(self.on_status, "error", "未获取到会话凭证（ttwid），无法建立弹幕通道")
                     return
                 result["wsCookie"] = "; ".join(cred)
-                result["guest"] = not ck.get("sessionid")
 
                 # Cookie 链接（浏览器）保持到弹幕通道确认收流后再释放：
                 # 握手失败 / 收不到服务端推送时立即报错，不会带着假连接状态放走。
@@ -2255,6 +2352,68 @@ class DouyinLiveFetcher:
             return
 
     def _ws_loop(self, params, info, release=None):
+        """优先完整有效账号；明确失效或首次握手失败时仅回退一次游客。"""
+        import websocket
+        # 先校验目标，拒绝后不读取账号、不发出任何握手。
+        build_ws_url(params["pushServer"], info["roomId"],
+                     params.get("uniqueId") or info["uniqueId"],
+                     params["cursor"], params["internalExt"], params["signature"])
+        identity = _get_douyin_cookie()
+        login = _ws_cookie_fields(identity)
+        # 不接受调用者夹带的旧登录态，游客票据仅保留 ttwid。
+        supplied = _ws_cookie_fields(params.get("wsCookie", ""))
+        guest = {"ttwid": supplied["ttwid"]} if supplied.get("ttwid") else {}
+        params = dict(params)
+        self._ws_confirmed = False
+
+        def check_account():
+            if _get_douyin_cookie() != identity:
+                raise _DanmakuAccountChanged("账号状态已变化，本次弹幕连接已停止")
+
+        def cancelled():
+            check_account()
+            return self._stop.is_set()
+
+        try:
+            check_account()
+            authenticated = bool(login.get("sessionid") or login.get("sessionid_ss"))
+            verified = _verify_douyin_login(identity, cancelled) if authenticated else False
+            check_account()
+            if self._stop.is_set():
+                return
+            if verified is False:
+                authenticated = False
+            if authenticated:
+                merged = {**login, **guest}
+                params["wsCookie"] = "; ".join(k + "=" + v for k, v in merged.items())
+                params["guest"], params["loginVerified"] = False, verified is True
+                status = "auth_login" if verified is True else "auth_unverified"
+                self._emit(self.on_status, status, "已核验登录态" if verified is True
+                           else "已携带现有登录态，平台暂未确认身份")
+                try:
+                    return self._receive_ws(params, info, release, cancelled)
+                except (websocket.WebSocketException, OSError, _DanmakuNoPush):
+                    check_account()
+                    if self._ws_confirmed or self._stop.is_set():
+                        raise
+            if not guest:
+                raise ValueError("缺少弹幕临时会话，无法回退游客连接")
+            self._emit(self.on_status, "auth_guest",
+                       "登录态不可用，已回退游客；礼物和部分资料可能缺失")
+            params["wsCookie"] = "ttwid=" + guest["ttwid"]
+            params["guest"], params["loginVerified"] = True, False
+            return self._receive_ws(params, info, release, cancelled)
+        except _DanmakuAccountChanged:
+            self._emit(self.on_status, "auth_changed", "账号状态已变化，本次弹幕连接已停止")
+            raise
+        finally:
+            params.pop("wsCookie", None)
+            login.clear()
+            identity = ""
+            if release:
+                release()
+
+    def _receive_ws(self, params, info, release=None, cancelled=None):
         """首个有效业务推送确认连接。空包和心跳不确认，失败或停止时释放资源。"""
         import websocket
         ws_url = build_ws_url(
@@ -2263,18 +2422,25 @@ class DouyinLiveFetcher:
             params["cursor"], params["internalExt"], params["signature"],
             screen_h=params.get("screenHeight") or 1080,
             screen_w=params.get("screenWidth") or 1920)
-        headers = ["User-Agent: " + UA, "Origin: https://live.douyin.com"]
+        headers = ["User-Agent: " + UA]
         if params.get("wsCookie"):
             headers.append("Cookie: " + params["wsCookie"])
-        ws = websocket.WebSocket()
+        ws = _new_danmaku_websocket()
+        stream = None
         confirmed = False
         try:
-            ws.connect(ws_url, header=headers, timeout=10)
+            if cancelled and cancelled():
+                return
+            stream = _open_danmaku_socket(ws_url, cancelled or self._stop.is_set)
+            ws.connect(ws_url, header=headers, origin="https://live.douyin.com",
+                       timeout=10, socket=stream, redirect_limit=0)
             ws.settimeout(2)
             ws.send(_heartbeat())
             last_hb = time.monotonic()
             confirm_deadline = last_hb + 20
             while not self._stop.is_set():
+                if cancelled and cancelled():
+                    break
                 now = time.monotonic()
                 if not confirmed and now >= confirm_deadline:
                     break
@@ -2299,8 +2465,8 @@ class DouyinLiveFetcher:
                         continue
                     frame_headers = frame.get("headers") or {}
                     if frame_headers.get("compress_type") == "gzip":
-                        with _gzip.GzipFile(fileobj=_io.BytesIO(payload)) as stream:
-                            payload = stream.read(_MAX_PUSH_PAYLOAD + 1)
+                        with _gzip.GzipFile(fileobj=_io.BytesIO(payload)) as compressed:
+                            payload = compressed.read(_MAX_PUSH_PAYLOAD + 1)
                     response = decode_response(payload)
                 except Exception:
                     continue  # 不能让一个损坏的帧打断后续接收。
@@ -2310,19 +2476,22 @@ class DouyinLiveFetcher:
                     ws.send(_ack_msg(ext, frame.get("logId")))
                 if received and not confirmed and not self._stop.is_set():
                     confirmed = True
+                    self._ws_confirmed = True
                     if release:
                         release()
-                    note = "游客模式，部分礼物消息可能缺失" if params.get("guest") else "已收到推送"
+                    note = ("游客模式，礼物和部分资料可能缺失" if params.get("guest")
+                            else "登录态已核验，已收到推送" if params.get("loginVerified")
+                            else "已携带登录态，身份尚未确认")
                     self._emit(self.on_status, "connected", f"已连接 · 房间 {self.room_num}（{note}）")
             if not confirmed and not self._stop.is_set():
-                raise RuntimeError("未收到有效的弹幕推送")
+                raise _DanmakuNoPush("未收到有效的弹幕推送")
         finally:
             try:
                 ws.close()
             except Exception:
                 pass
-            if release and not confirmed:
-                release()
+            if stream is not None:
+                stream.close()
 
 
 # 弹幕姬页统一抓取器入口（bili_live.LiveFetcher 同名同构）

@@ -24,6 +24,7 @@ if __name__ == "__main__":
 # below mirror the dispatch branches in this module; aliases that choose a
 # different target are intentionally separate selectors.
 _EARLY_ENTRY_SELECTORS = (
+    "--migrate-compare-worker",
     "--tcdoc-image-probe-worker",
     "--tcdoc-audio-probe-worker",
     "--tcdoc-job-worker",
@@ -58,6 +59,11 @@ def _reject_ambiguous_early_entry(argv):
 
 
 _reject_ambiguous_early_entry(sys.argv)
+
+if "--migrate-compare-worker" in sys.argv:
+    from toolbox.migrate_compare_worker import worker_main as _migrate_compare_main
+
+    sys.exit(_migrate_compare_main())
 
 if "--tcdoc-image-probe-worker" in sys.argv:
     from toolbox.tcdoc.image_probe import worker_main as _image_probe_main

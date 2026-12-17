@@ -1,17 +1,21 @@
-"""L5 bounded workbook sessions delegated by the canonical tracker owners.
+"""L5 account-history sessions delegated by the canonical tracker owners.
 
-No source paths are supplied by HTTP. Readers never create directories; writers
-use native NTFS directory locks, pinned sources and recoverable CAS publication.
-Unknown publication is explicit and must never be retried automatically.
-ZIP expansion/cell counts are bounded. The 5-second scan check is cooperative;
-openpyxl's package parsing itself is not a preemptible hard timeout.
+The primary backend is a per-category SQLite database; the legacy XLSX workbook
+remains available as the explicit migration source and rollback backend.
+Readers never create directories; writers use native NTFS directory locks,
+pinned sources and recoverable CAS publication. Unknown publication is explicit
+and must never be retried automatically. XLSX ZIP expansion/cell counts and the
+5-second scan check remain bounded; openpyxl's package parsing itself is not a
+preemptible hard timeout.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
 from datetime import datetime
+import ctypes
 import hashlib
 import io
+import json
 import math
 from pathlib import Path
 import re
@@ -24,11 +28,14 @@ from toolbox.convert_cache_store import config_readonly_session_probe
 from toolbox.media_file_guard import locked_directory, valid_name
 from toolbox.recording_file_store import (recording_directory, RecordingBusyError,
                                          RecordingPartialError, RecordingStoreError)
+from toolbox.tracker_history_db import DB_NAME, DatabaseSession, MAX_DB as DB_MAX_BYTES
 
 MAX_BYTES = 8 * 1024**2
 MAX_ROWS = 20000
 MAX_CELLS = 250000
 MAX_RECOVERIES = 16
+BACKEND_FILE = '账号历史设置.json'
+BACKEND_VALUES = ('auto', 'db', 'xlsx')
 
 
 class HistoryError(ValueError):
@@ -138,6 +145,81 @@ def workbook(data, *, editable=False):
         raise HistoryError('历史工作簿损坏或不可安全读取') from None
 
 
+def _records_from_book(book):
+    if book is None:
+        return []
+    sheet = book.active
+    if sheet.title == '直播历史':
+        sheet = next((item for item in book if item.title != '直播历史'), None)
+    if sheet is None:
+        raise HistoryError('指标历史页不存在')
+    rows = iter(sheet.iter_rows(values_only=True))
+    headers = list(next(rows, ()))
+    if (not headers or headers[0] != 'time' or len(set(headers)) != len(headers)
+            or any(type(key) is not str or not key or len(key) > 80 for key in headers)):
+        raise HistoryError('指标历史表头无效')
+    result = []
+    for values in rows:
+        if not any(value not in (None, '') for value in values):
+            continue
+        item = dict(zip(headers, (cell(value) for value in values)))
+        item['_time'] = item.pop('time', '') or ''
+        result.append(item)
+    result.reverse()
+    return result
+
+
+def _live_rows_from_book(book):
+    if book is None or '直播历史' not in book.sheetnames:
+        return []
+    expected = ['开播时间', '结束时间', '时长(分钟)', '标题', '房间号', '隐藏']
+    header = next(book['直播历史'].iter_rows(max_row=1, values_only=True), ())
+    if list(header) != expected:
+        raise HistoryError('直播历史表头无效，原文件已保留')
+    result = []
+    for values in book['直播历史'].iter_rows(min_row=2, values_only=True):
+        values = list(values) + [None] * 6
+        if not values[4] and not values[0]:
+            continue
+        result.append({'start': cell(values[0]) or '', 'end': cell(values[1]) or '',
+                       'dur': cell(values[2]) if values[2] is not None else '',
+                       'title': cell(values[3]) or '', 'room_id': str(cell(values[4]) or ''),
+                       'hide': cell(values[5]) or '否'})
+    def key(row):
+        try:
+            value = datetime.fromisoformat(str(row['start']).strip())
+            return (value.year, value.month, value.day, value.hour,
+                    value.minute, value.second, value.microsecond)
+        except (TypeError, ValueError):
+            return (0,) * 7
+    return sorted(result, key=key, reverse=True)
+
+
+def _recovery_mtime(owner, name):
+    with owner.native.opened(name, owner.handle, directory=False) as (_, info, _path):
+        return (int(info.modified.dwHighDateTime) << 32) | int(info.modified.dwLowDateTime)
+
+
+def _delete_recovery(owner, name):
+    native = owner.native
+    value = ctypes.c_ubyte(1)
+    with native.opened(name, owner.handle, directory=False, delete=True, links=1) as (handle, _, _path):
+        if not native.k.SetFileInformationByHandle(
+                handle, 4, ctypes.byref(value), ctypes.sizeof(value)):
+            raise OSError('账号历史恢复副本无法清理')
+
+
+def _prune_xlsx_recoveries(owner, name):
+    pattern = re.compile(re.escape(name) + r'\.fmjj-recovery-[0-9a-f]{32}\.bak\Z')
+    recoveries = [item for item in owner.names(10000) if pattern.fullmatch(item)]
+    excess = len(recoveries) - (MAX_RECOVERIES - 1)
+    if excess <= 0:
+        return
+    ordered = sorted(recoveries, key=lambda item: (_recovery_mtime(owner, item), item))
+    for item in ordered[:excess]:
+        _delete_recovery(owner, item)
+
+
 class Session:
     def __init__(self, owner, name, fields, *, write=False, context=''):
         self.owner, self.name, self.fields, self.write = owner, name, list(fields), write
@@ -156,27 +238,7 @@ class Session:
             self.book.close()
 
     def _records(self):
-        if self.book is None:
-            return []
-        sheet = self.book.active
-        if sheet.title == '直播历史':
-            sheet = next((item for item in self.book if item.title != '直播历史'), None)
-        if sheet is None:
-            raise HistoryError('指标历史页不存在')
-        rows = iter(sheet.iter_rows(values_only=True))
-        headers = list(next(rows, ()))
-        if (not headers or headers[0] != 'time' or len(set(headers)) != len(headers)
-                or any(type(key) is not str or not key or len(key) > 80 for key in headers)):
-            raise HistoryError('指标历史表头无效')
-        result = []
-        for values in rows:
-            if not any(value not in (None, '') for value in values):
-                continue
-            item = dict(zip(headers, (cell(value) for value in values)))
-            item['_time'] = item.pop('time', '') or ''
-            result.append(item)
-        result.reverse()
-        return result
+        return _records_from_book(self.book)
 
     def _ensure_book(self):
         if not self.write or self.owner is None:
@@ -219,29 +281,7 @@ class Session:
         return self.commit()
 
     def live_rows(self):
-        if self.book is None or '直播历史' not in self.book.sheetnames:
-            return []
-        expected = ['开播时间', '结束时间', '时长(分钟)', '标题', '房间号', '隐藏']
-        header = next(self.book['直播历史'].iter_rows(max_row=1, values_only=True), ())
-        if list(header) != expected:
-            raise HistoryError('直播历史表头无效，原文件已保留')
-        result = []
-        for values in self.book['直播历史'].iter_rows(min_row=2, values_only=True):
-            values = list(values) + [None] * 6
-            if not values[4] and not values[0]:
-                continue
-            result.append({'start': cell(values[0]) or '', 'end': cell(values[1]) or '',
-                           'dur': cell(values[2]) if values[2] is not None else '',
-                           'title': cell(values[3]) or '', 'room_id': str(cell(values[4]) or ''),
-                           'hide': cell(values[5]) or '否'})
-        def key(row):
-            try:
-                value = datetime.fromisoformat(str(row['start']).strip())
-                return (value.year, value.month, value.day, value.hour,
-                        value.minute, value.second, value.microsecond)
-            except (TypeError, ValueError):
-                return (0,) * 7
-        return sorted(result, key=key, reverse=True)
+        return _live_rows_from_book(self.book)
 
     def merge_live(self, rows, headers):
         if type(rows) is not list or len(rows) > MAX_ROWS:
@@ -284,9 +324,10 @@ class Session:
         data = output.getvalue()
         checked = workbook(data)
         checked.close()
-        recoveries = [name for name in self.owner.names(10000) if name.startswith(self.name + '.fmjj-recovery-') and name.endswith('.bak')]
-        if len(recoveries) >= MAX_RECOVERIES:
-            raise HistoryError('历史恢复副本已达上限，原文件保留')
+        try:
+            _prune_xlsx_recoveries(self.owner, self.name)
+        except Exception:
+            raise HistoryError('历史恢复副本已达上限，原文件保留') from None
         receipt = self.owner.backup_replace(self.name, data, self.snapshot)
         try:
             self.snapshot = self.owner.snapshot(self.name)
@@ -299,9 +340,65 @@ class Session:
         return dict(self.last_receipt)
 
 
+def _read_backend(path):
+    try:
+        with locked_directory(path) as directory:
+            try:
+                with directory.file(BACKEND_FILE) as stream:
+                    raw = stream.read(4097)
+            except FileNotFoundError:
+                return 'auto'
+    except FileNotFoundError:
+        return 'auto'
+    if len(raw) > 4096:
+        raise HistoryError('账号历史存储设置无效')
+    try:
+        payload = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError):
+        raise HistoryError('账号历史存储设置无效') from None
+    if (type(payload) is not dict or set(payload) != {'version', 'backend'}
+            or payload.get('version') != 1 or payload.get('backend') not in BACKEND_VALUES):
+        raise HistoryError('账号历史存储设置无效')
+    return payload['backend']
+
+
+def _write_backend_owner(owner, backend):
+    if backend not in BACKEND_VALUES:
+        raise HistoryError('账号历史存储设置无效')
+    data = json.dumps({'version': 1, 'backend': backend},
+                      ensure_ascii=False, sort_keys=True,
+                      separators=(',', ':')).encode('utf-8')
+    snapshot = owner.snapshot(BACKEND_FILE, missing_ok=True)
+    owner.backup_replace(BACKEND_FILE, data, snapshot)
+
+
+def _effective_backend(category, path):
+    backend = _read_backend(path)
+    if backend != 'auto':
+        return backend
+    try:
+        for attempt in range(40):
+            try:
+                with recording_directory(path, write=False) as owner:
+                    if owner.snapshot(DB_NAME, missing_ok=True) is not None:
+                        return 'db'
+                    if any(_legacy_name(name) for name in owner.names(10000)):
+                        return 'xlsx'
+                    return 'db'
+            except RecordingStoreError:
+                if attempt == 39:
+                    raise
+                time.sleep(0.02)
+    except (FileNotFoundError, RecordingStoreError):
+        if path.exists():
+            raise
+        return 'db'
+
+
 @contextmanager
 def history_session(category, name, fields, *, write=False):
     filename = leaf(name)
+    account = filename[:-5]
     if type(write) is not bool:
         raise HistoryError()
     with location(category) as path, ExitStack() as stack:
@@ -310,8 +407,11 @@ def history_session(category, name, fields, *, write=False):
         except FileNotFoundError:
             if write:
                 raise HistoryError() from None
-            session = Session(None, filename, fields, context=str(path))
+            backend = _effective_backend(category, path)
+            session = (DatabaseSession(None, account, fields, context=str(path))
+                       if backend == 'db' else Session(None, filename, fields, context=str(path)))
         else:
+            backend = _effective_backend(category, path)
             deadline = time.monotonic() + 5
             while True:
                 try:
@@ -321,8 +421,128 @@ def history_session(category, name, fields, *, write=False):
                     if not write or time.monotonic() >= deadline:
                         raise HistoryError('账号历史正在写入，请稍后重试') from None
                     threading.Event().wait(0.02)
-            session = Session(owner, filename, fields, write=write, context=str(path))
+            session = (DatabaseSession(owner, account, fields, write=write, context=str(path))
+                       if backend == 'db' else Session(owner, filename, fields, write=write, context=str(path)))
         try:
             yield session
         finally:
             session.close()
+
+
+def _legacy_name(name):
+    return (type(name) is str and name.endswith('.xlsx')
+            and '.fmjj-recovery-' not in name and not name.endswith('.migrated.bak'))
+
+
+def _read_legacy(owner, name):
+    data = owner.read(name, MAX_BYTES)
+    book = workbook(data)
+    try:
+        return _records_from_book(book), _live_rows_from_book(book)
+    finally:
+        book.close()
+
+
+def history_migration_status(category):
+    """Read-only dry-run report for the legacy workbook history."""
+    with location(category) as path:
+        backend = _read_backend(path)
+        db_exists = False
+        legacy, errors = [], []
+        try:
+            with recording_directory(path, write=False) as owner:
+                db_exists = owner.snapshot(DB_NAME, missing_ok=True) is not None
+                for name in owner.names(10000):
+                    if not _legacy_name(name):
+                        continue
+                    try:
+                        records, live = _read_legacy(owner, name)
+                        legacy.append({'file': name, 'records': len(records), 'live': len(live)})
+                    except Exception as exc:  # noqa: BLE001 - report each bad file
+                        errors.append({'file': name, 'error': str(exc)[:200]})
+        except (FileNotFoundError, RecordingStoreError):
+            if path.exists():
+                raise
+        effective = _effective_backend(category, path)
+        return {'category': category, 'backend': backend, 'effective': effective,
+                'db_exists': db_exists, 'db_path': str(path / DB_NAME),
+                'legacy': legacy, 'errors': errors,
+                'total_records': sum(item['records'] for item in legacy),
+                'total_live': sum(item['live'] for item in legacy)}
+
+
+def _snapshot_dir(path):
+    root = path / '迁移快照'
+    with locked_directory(root, create=True):
+        pass
+    stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    candidate = root / stamp
+    suffix = 1
+    while candidate.exists():
+        suffix += 1
+        candidate = root / f'{stamp}_{suffix}'
+    with locked_directory(candidate, create=True):
+        return candidate
+
+
+def migrate_history(category, *, confirmed=False):
+    """Copy legacy workbooks to a snapshot and import them into the database."""
+    if confirmed is not True:
+        raise HistoryError('迁移前需要确认历史存储报告')
+    status = history_migration_status(category)
+    if status['errors']:
+        names = '、'.join(item['file'] for item in status['errors'][:3])
+        raise HistoryError(f'存在无法读取的旧历史文件，已停止迁移：{names}')
+    with location(category) as path:
+        with recording_directory(path, write=True) as owner:
+            names = [name for name in owner.names(10000) if _legacy_name(name)]
+            db_snapshot = owner.snapshot(DB_NAME, missing_ok=True)
+            if not names and db_snapshot is None:
+                return {'status': 'empty', 'category': category,
+                        'db_path': str(path / DB_NAME), 'legacy': []}
+            snapshot_dir = _snapshot_dir(path)
+            manifest = {'version': 1, 'category': category,
+                        'created_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                        'source_dir': str(path), 'files': []}
+            normalized = {'version': 1, 'category': category,
+                          'created_at': manifest['created_at'], 'accounts': []}
+            with locked_directory(snapshot_dir) as snapshot:
+                if db_snapshot is not None:
+                    db_data = owner.read(DB_NAME, DB_MAX_BYTES)
+                    snapshot.publish_bytes(DB_NAME, db_data, DB_MAX_BYTES)
+                    manifest['db_before'] = {
+                        'file': DB_NAME, 'size': len(db_data),
+                        'sha256': hashlib.sha256(db_data).hexdigest()}
+                for name in names:
+                    data = owner.read(name, MAX_BYTES)
+                    records, live = _read_legacy(owner, name)
+                    snapshot.publish_bytes(name, data, MAX_BYTES)
+                    manifest['files'].append({
+                        'file': name, 'size': len(data),
+                        'sha256': hashlib.sha256(data).hexdigest(),
+                        'records': len(records), 'live': len(live)})
+                    normalized['accounts'].append({
+                        'name': Path(name).stem, 'records': records, 'live': live})
+                normalized_data = json.dumps(normalized, ensure_ascii=False).encode('utf-8')
+                if len(normalized_data) > 64 * 1024**2:
+                    raise HistoryError('历史迁移数据超过大小预算，已停止迁移')
+                snapshot.publish_bytes('normalized.json', normalized_data, 64 * 1024**2)
+                manifest_data = json.dumps(manifest, ensure_ascii=False).encode('utf-8')
+                snapshot.publish_bytes('manifest.json', manifest_data, 1024**2)
+            receipt = None
+            if normalized['accounts']:
+                session = DatabaseSession(owner, None, [], write=True, context=str(path))
+                try:
+                    for item in normalized['accounts']:
+                        session.import_account(item['name'], item['records'], item['live'])
+                    receipt = session.commit()
+                finally:
+                    session.close()
+            _write_backend_owner(owner, 'db')
+            return {'status': 'done', 'category': category,
+                    'snapshot_dir': str(snapshot_dir),
+                    'db_path': str(path / DB_NAME),
+                    'accounts': len(normalized['accounts']),
+                    'records': sum(len(item['records']) for item in normalized['accounts']),
+                    'live': sum(len(item['live']) for item in normalized['accounts']),
+                    'receipt': receipt}

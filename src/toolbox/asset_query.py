@@ -365,6 +365,46 @@ class AssetQueryService:
             items = [item for item in items if item.get("platform") == platform]
         return [dict(item) for item in items]
 
+    def entry_for(self, platform: str, video_id: str) -> dict | None:
+        """按平台 + 作品 ID 定位资产数据条目（供评论归档到条目目录）。"""
+        target = str(platform or "").lower()
+        aliases = {"bili": "bilibili", "bilibili": "bilibili"}
+        target = aliases.get(target, target)
+        key = str(video_id or "").strip().lower()
+        if not target or not key:
+            return None
+        exact = None
+        loose = None
+        for row in self.entry_rows():
+            row_platform = _platform_of(str(row.get("platform") or ""))
+            if aliases.get(row_platform, row_platform) != target:
+                continue
+            row_id = str(row.get("video_id") or "").strip().lower()
+            row_url = " ".join((str(row.get("raw_url") or ""),
+                                str(row.get("url") or ""))).lower()
+            if row_id and row_id == key:
+                exact = row
+                break
+            if loose is None and key in row_url:
+                loose = row
+        row = exact or loose
+        if not row:
+            return None
+        root = (get_export_dir_readonly() / EXPORT_CATEGORIES["video_data"]).resolve()
+        rel = str(row.get("path") or "").replace("\\", "/").strip("/")
+        if not rel or ".." in rel.split("/"):
+            return None
+        target_path = (root / rel)
+        try:
+            target_path = target_path.resolve()
+            target_path.relative_to(root)
+        except (OSError, ValueError):
+            return None
+        if target_path.suffix.lower() != ".json":
+            return None
+        return {"dir": str(target_path.parent), "stem": target_path.stem,
+                "file_path": str(target_path)}
+
     def refresh_entry_paths(self, paths: list[str]) -> dict:
         """只重读指定 JSON，并修补现有清单；不触发目录枚举或全量加载。"""
         root = (get_export_dir_readonly() / EXPORT_CATEGORIES["video_data"]).resolve()
@@ -787,6 +827,7 @@ class AssetQueryService:
             "play": _num(item.get("play_count")),
             "like": _num(item.get("like_count")),
             "url": item.get("video_url") or "",
+            "raw_url": item.get("raw_url") or "",
             "file": os.path.basename(file_path),
             "path": rel,
             "video_id": str(item.get("video_id") or ""),
@@ -866,6 +907,7 @@ def _entry_payload(root: Path, path: Path, payload: dict) -> dict:
                 or _num(payload.get("play_count")),
         "like": _num(payload.get("点赞数") or payload.get("like_count")),
         "url": payload.get("原始URL") or payload.get("链接") or payload.get("video_url") or "",
+        "raw_url": payload.get("原始URL") or "",
         "file": path.name, "path": path.relative_to(root).as_posix(),
         "video_id": str(payload.get("视频ID") or payload.get("video_id") or ""),
         "cover": payload.get("封面") or payload.get("cover_url") or "",

@@ -19,7 +19,7 @@ import re
 import socket
 import threading
 import time
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from .recording_cover_http import _resolve, _connect
 from .recording_sidecar_output import locked_recording_directory as locked_directory
@@ -42,6 +42,21 @@ _FAMILIES = (
     ('xhscdn.com', 'xiaohongshu.com'),
     ('126.net', '163.com', 'netease.com'),
 )
+# Douyin currently emits this dedicated live-edge host family alongside the
+# older CDN families above. Keep the exception constrained to media pull hosts
+# instead of allowing arbitrary subdomains of douyinliving.com.
+_DOUYIN_LIVING_EDGE = re.compile(
+    r'pull-flv-[a-z0-9]+(?:-admin)?\.douyinliving\.com\Z')
+_DOUYIN_PULL_EDGE = re.compile(
+    r'(?:pull-flv-[a-z0-9]+(?:-admin)?\.(?:douyincdn|douyinliving)\.com'
+    r'|pull-hs-[a-z0-9]+\.flive\.douyincdn\.com'
+    r'|pull-h5\.douyincdn\.com)\Z')
+# These dispatch names are accepted only immediately after an authenticated
+# pull-host redirect. They are never standalone media sources or family roots.
+_DOUYIN_DISPATCH_EDGE = re.compile(
+    r'(?:[a-f0-9]{32}\.v\.smtcdns\.net|[a-z0-9]{32,63}\.mediaainet\.com'
+    r'|(?:[0-9]{1,3}-){4}[a-z0-9]{4,16}\.ksyungslb\.com'
+    r'|rc[0-9]{1,6}[a-z]-[0-9]{1,4}\.jomodns\.com)\Z')
 _REFS = frozenset({'https://live.douyin.com/', 'https://live.bilibili.com/',
     'https://live.kuaishou.com/', 'https://weibo.com/',
     'https://www.xiaohongshu.com/', 'https://look.163.com/'})
@@ -65,7 +80,18 @@ class MediaInputError(RuntimeError):
         super().__init__('媒体输入安全校验或传输失败（%s）' % self.code)
 
 
-def _target(url, family=None):
+def _public_ipv4_host(host):
+    try:
+        address = ipaddress.ip_address(host)
+        return bool(isinstance(address, ipaddress.IPv4Address) and address.is_global
+                    and not any((address.is_private, address.is_loopback, address.is_reserved,
+                                 address.is_link_local, address.is_multicast,
+                                 address.is_unspecified)))
+    except (TypeError, ValueError):
+        return False
+
+
+def _target(url, family=None, *, allow_douyin_edge_redirect=False):
     try:
         if (not isinstance(url, str) or not 0 < len(url) <= 16384
                 or any(ord(c) <= 32 or ord(c) >= 127 for c in url)
@@ -73,12 +99,21 @@ def _target(url, family=None):
             raise ValueError
         p = urlsplit(url)
         host = (p.hostname or '').lower()
-        if (p.scheme not in ('http', 'https') or not _HOST.fullmatch(host)
+        if (p.scheme not in ('http', 'https')
+                or (not _HOST.fullmatch(host) and not _public_ipv4_host(host))
                 or len(host) > 253 or p.username is not None or p.password is not None
                 or p.port not in (None, 443 if p.scheme == 'https' else 80)):
             raise ValueError
-        selected = next((i for i, group in enumerate(_FAMILIES)
-            if any(host == suffix or host.endswith('.' + suffix) for suffix in group)), None)
+        if _public_ipv4_host(host):
+            selected = 1 if allow_douyin_edge_redirect and family == 1 else None
+        else:
+            selected = next((i for i, group in enumerate(_FAMILIES)
+                if any(host == suffix or host.endswith('.' + suffix) for suffix in group)), None)
+        if selected is None and _DOUYIN_LIVING_EDGE.fullmatch(host):
+            selected = 1
+        if (selected is None and allow_douyin_edge_redirect and family == 1
+                and _DOUYIN_DISPATCH_EDGE.fullmatch(host)):
+            selected = 1
         if selected is None or (family is not None and selected != family):
             raise ValueError
         path = p.path or '/'
@@ -87,6 +122,17 @@ def _target(url, family=None):
         return host, path, p.scheme, selected
     except Exception:
         raise MediaInputError('input') from None
+
+
+def _secure_media_source(url):
+    """Authenticate dedicated Douyin pull hosts before trusting edge redirects."""
+    host, _path, scheme, family = _target(url)
+    if family != 1 or scheme != 'http' or not _DOUYIN_PULL_EDGE.fullmatch(host):
+        return url
+    parsed = urlsplit(url)
+    upgraded = urlunsplit(('https', host, parsed.path, parsed.query, ''))
+    _target(upgraded, family=family)
+    return upgraded
 
 
 def _headers(values):
@@ -288,10 +334,15 @@ class _Relay:
             raise MediaInputError('playlist') from None
 
     def _open(self, url, range_value):
-        current = url
+        current = _secure_media_source(url)
+        allow_edge_redirect = False
         for hop in range(4):
             self._check()
-            host, path, scheme, _ = _target(current, self.family)
+            host, path, scheme, family = _target(
+                current, self.family, allow_douyin_edge_redirect=allow_edge_redirect)
+            trusted_douyin_edge = bool(family == 1 and scheme == 'https'
+                                      and _DOUYIN_PULL_EDGE.fullmatch(host))
+            allow_edge_redirect = False
             addresses = _resolve(host, self._cancelled, self._deadline)
             sock = stop = watcher = response = None
             try:
@@ -347,7 +398,13 @@ class _Relay:
                     if not location or hop >= 3:
                         raise MediaInputError('network')
                     current = urljoin(current, location)
-                    _target(current, self.family)
+                    allow_edge_redirect = trusted_douyin_edge
+                    next_host, _next_path, next_scheme, _ = _target(
+                        current, self.family, allow_douyin_edge_redirect=allow_edge_redirect)
+                    if next_scheme == 'http' and (_DOUYIN_PULL_EDGE.fullmatch(next_host)
+                            or _DOUYIN_DISPATCH_EDGE.fullmatch(next_host)):
+                        parsed = urlsplit(current)
+                        current = urlunsplit(('https', next_host, parsed.path, parsed.query, ''))
                     if not self._release(sock, stop, watcher, response):
                         raise MediaInputError('cleanup')
                     continue

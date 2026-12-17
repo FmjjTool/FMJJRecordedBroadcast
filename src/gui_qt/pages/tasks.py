@@ -431,6 +431,9 @@ class TasksPage(BasePage):
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setWordWrap(False)
+        self.table.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
+        self.table.verticalHeader().setDefaultSectionSize(34)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setStretchLastSection(True)
         # 表头排序：数据只在单元格 / 按钮闭包里，最后一列是操作控件 → 跳过
@@ -474,8 +477,12 @@ class TasksPage(BasePage):
             name_item = QTableWidgetItem(t["label"])
             name_item.setToolTip(f"Windows 任务名：{t['task_name']}")
             self.table.setItem(i, 0, name_item)
-            self.table.setItem(i, 1, QTableWidgetItem(t["usage"]))
-            self.table.setItem(i, 2, QTableWidgetItem(t["schedule"]))
+            usage_item = QTableWidgetItem(t["usage"])
+            usage_item.setToolTip(t["usage"])
+            self.table.setItem(i, 1, usage_item)
+            schedule_item = QTableWidgetItem(t["schedule"])
+            schedule_item.setToolTip(t["schedule"])
+            self.table.setItem(i, 2, schedule_item)
             installed = t.get("installed")
             if installed is True:
                 status_text, status_color = "● 已安装", "success"
@@ -488,9 +495,10 @@ class TasksPage(BasePage):
             if installed is not True and installed is not False:
                 status.setToolTip("系统计划任务状态无法核实，请刷新后重试；本次查询未更改任务。")
             self.table.setItem(i, 3, status)
-            self.table.setItem(i, 4, QTableWidgetItem(t["next_run"]))
+            next_item = QTableWidgetItem(t["next_run"])
+            next_item.setToolTip(t["next_run"])
+            self.table.setItem(i, 4, next_item)
             self.table.setCellWidget(i, 5, self._ops_widget(t))
-        self.table.resizeRowsToContents()
 
     def _ops_widget(self, t) -> QWidget:
         w = QWidget()

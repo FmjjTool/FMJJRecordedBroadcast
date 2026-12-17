@@ -14,6 +14,7 @@ import random
 import shutil
 import stat
 import subprocess
+import threading
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
@@ -72,12 +73,53 @@ def _abogus_child_env(node: str, query: str, user_agent: str) -> dict[str, str]:
 
 
 def _douyin_abogus(query: str, user_agent: str = UA_PC) -> str:
-    """Run the held bundled signer with bounded, private stdin input."""
+    """纯 Python 签名优先；Node 仅作兼容兜底，最终失败返回空由上层降级浏览器。"""
+    try:
+        from toolbox.douyin_sign import sign_detail
+        signed = sign_detail(query, user_agent)
+        if signed:
+            return signed
+    except Exception:
+        pass
     try:
         from toolbox.node_signer_process import sign_douyin_query
         return sign_douyin_query(_find_node(), query, user_agent)
     except Exception:
         return ""
+
+
+_DY_GUEST_LOCK = threading.Lock()
+_DY_GUEST_COOKIES: dict[str, str] = {}
+_DY_GUEST_KEEP = ("ttwid", "UIFID", "UIFID_TEMP", "msToken")
+
+
+def _refresh_douyin_guest() -> dict[str, str]:
+    """刷新匿名 ttwid/uifid；仅保存在本次进程内存，不写入凭据存储。"""
+    cookies: dict[str, str] = {}
+    try:
+        with httpx.Client(timeout=10, follow_redirects=True,
+                          headers={"User-Agent": UA_PC}) as client:
+            client.get("https://www.douyin.com/")
+            cookies = {key: value for key, value in client.cookies.items()
+                       if key in _DY_GUEST_KEEP and value}
+    except Exception:
+        cookies = {}
+    with _DY_GUEST_LOCK:
+        _DY_GUEST_COOKIES.clear()
+        _DY_GUEST_COOKIES.update(cookies)
+    return dict(cookies)
+
+
+def _douyin_signed_url(url: str, cookies: dict[str, str]) -> str:
+    """有 uifid 时附加 x-secsdk-web-signature；纯计算失败保持原 URL。"""
+    uifid = cookies.get("UIFID") or cookies.get("UIFID_TEMP") or ""
+    if not uifid:
+        return url
+    try:
+        from toolbox.douyin_sign import sign_secsdk_url
+        return sign_secsdk_url(url, uifid=uifid)
+    except Exception:
+        return url
 
 
 _DY_DETAIL_PARAMS = ("device_platform=webapp&aid=6383&channel=channel_pc_web"
@@ -256,19 +298,38 @@ def _parse_douyin(url: str, quality: str | None = None) -> dict:
                 return r.json()
             except Exception:
                 return {}
-        # 游客：先访问首页拿 ttwid 等游客票据，否则接口直接拒绝
-        with httpx.Client(headers=headers, timeout=15, follow_redirects=True) as c:
-            try:
-                c.get("https://www.douyin.com/")
-            except Exception:
-                pass
-            try:
-                r = c.get(full_url)
-                if r.status_code == 403:
-                    blocked[0] = True
-                return r.json()
-            except Exception:
+        # 游客：复用进程内匿名票据；403 时刷新 ttwid/uifid 后重试一次
+        with _DY_GUEST_LOCK:
+            guest = dict(_DY_GUEST_COOKIES)
+        if not guest:
+            guest = _refresh_douyin_guest()
+        try:
+            with httpx.Client(headers=headers, cookies=guest, timeout=15,
+                              follow_redirects=True) as c:
+                if not guest:
+                    try:
+                        c.get("https://www.douyin.com/")
+                        guest = {key: value for key, value in c.cookies.items()
+                                 if key in _DY_GUEST_KEEP}
+                        with _DY_GUEST_LOCK:
+                            _DY_GUEST_COOKIES.update(guest)
+                    except Exception:
+                        pass
+                for attempt in range(2):
+                    response = c.get(_douyin_signed_url(full_url, guest))
+                    if response.status_code == 403:
+                        blocked[0] = True
+                        if attempt == 0:
+                            guest = _refresh_douyin_guest() or guest
+                            continue
+                        return {}
+                    try:
+                        return response.json()
+                    except Exception:
+                        return {}
                 return {}
+        except Exception:
+            return {}
 
     blocked = [False]
     # 游客优先；拿不到详情才接入登录 Cookie（三级兜底）

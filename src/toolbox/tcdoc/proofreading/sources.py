@@ -50,12 +50,12 @@ _CATALOG = (
     ("wechat", "公众号文章", "内容采集 → 采集工具 → 公众号文章", ("SQLite", "HTML", "DOCX", "Markdown", "PDF", "CSV")),
     ("bili_resources", "B站资源", "内容采集 → 采集工具 → B站资源", ("图片", "视频", "SVGA")),
     ("douyin_emoji", "抖音表情", "内容采集 → 采集工具 → 抖音表情", ("PNG", "GIF", "WebP", "JPEG")),
-    ("tracker_metrics", "网媒账号指标", "账户追踪 → 网媒账号 → 历史数据", ("XLSX",)),
-    ("tracker_lives", "网媒账号直播记录", "账户追踪 → 网媒账号 → 历史数据 → 直播记录", ("XLSX",)),
-    ("music_tracker", "音乐账号指标", "账户追踪 → 音乐账号 → 历史数据", ("XLSX",)),
+    ("tracker_metrics", "网媒账号指标", "账户追踪 → 网媒账号 → 历史数据", ("SQLite", "XLSX")),
+    ("tracker_lives", "网媒账号直播记录", "账户追踪 → 网媒账号 → 历史数据 → 直播记录", ("SQLite", "XLSX")),
+    ("music_tracker", "音乐账号指标", "账户追踪 → 音乐账号 → 历史数据", ("SQLite", "XLSX")),
     ("douyin_index", "抖音指数", "账户追踪 → 抖音指数", ("JSON",)),
     ("weibo_chaohua", "微博超话", "账户追踪 → 微博超话", ("SQLite", "XLSX")),
-    ("fan_groups", "平台粉丝群", "账户追踪 → 粉丝群", ("JSON", "XLSX")),
+    ("fan_groups", "平台粉丝群", "账户追踪 → 粉丝群", ("SQLite", "JSON", "XLSX")),
     ("qq_groups", "QQ群人数历史", "账户追踪 → 粉丝群 → QQ群", ("SQLite", "JSON")),
     ("tcdoc_history", "腾讯文档历史", "账户追踪 → 腾讯文档 → 已保存历史", ("SQLite", "TCDOC")),
     ("tickets", "票务演出", "票务购物 → 票务解析", ("JSON", "图片")),
@@ -584,6 +584,12 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
     if sid in {"tracker_metrics", "tracker_lives", "music_tracker"}:
         music = sid == "music_tracker"
         root = category("music_tracker" if music else "tracker")
+        database = root / "账号历史.db"
+        if database.is_file():
+            tables = ("live_records",) if sid == "tracker_lives" else ("records",)
+            return [_Input(database, root, group="账号历史", tables=tables)], []
+        # Legacy XLSX remains a read-only fallback until the account history DB
+        # has been created by the explicit migration.
         main = find_files(root, 0, ext({".xlsx"}), cancel)
         legacy_root = r["app"] / "src" / ("music_account" if music else "tracker") / "data"
         if probe is not None:
@@ -625,6 +631,13 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
                                (p.name.startswith("快照_") and p.suffix.lower() == ".json"), cancel)
                 return _history(files, {"最新.json"})
             return primary, fallback
+        database = root / "fan_groups.db"
+        if database.is_file():
+            excel_fallback = lambda: find_files(
+                root, 2, lambda p, parts: "QQ群" not in parts and p.suffix.lower() == ".xlsx",
+                cancel)
+            return ([_Input(database, root, group="平台粉丝群",
+                            tables=("snapshots", "groups"))], excel_fallback)
         files = find_files(root, 2, lambda p, parts: "QQ群" not in parts and
                        (p.name == "最新.json" or (p.name.startswith("快照_") and p.suffix.lower() == ".json")), cancel)
         if probe is not None:

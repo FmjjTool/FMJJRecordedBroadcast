@@ -28,6 +28,12 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+try:
+    from tracker import kuaishou_health as _kuaishou_health
+    _kuaishou_health.install()
+except Exception:  # 登录健康层不能因单个平台的兼容钩子失效而整体不可用
+    _kuaishou_health = None
+
 # ==================== 常量 ====================
 
 CACHE_NAME = "account_health.json"
@@ -353,8 +359,13 @@ def _has_stored(platform: str) -> bool:
 def probe_platform(platform: str) -> tuple[str, str, str]:
     """跑一次平台登录态校验，返回 (state, username, detail)。不写缓存、不碰界面。"""
     try:
-        from tracker import whoami
-        info = whoami.probe_details(platform)
+        if platform == "kuaishou":
+            from tracker import kuaishou_health
+            kuaishou_health.install()
+            info = kuaishou_health.probe()
+        else:
+            from tracker import whoami
+            info = whoami.probe_details(platform)
     except Exception:  # noqa: BLE001 - 单个平台异常不影响整批
         return STATE_WARN, "", _WARNING_MESSAGES["unknown"][1]
     if type(info) is not dict:

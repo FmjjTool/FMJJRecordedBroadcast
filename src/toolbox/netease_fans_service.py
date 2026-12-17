@@ -7,6 +7,9 @@
 
 from __future__ import annotations
 
+from datetime import date
+from itertools import groupby
+
 LOGIN_HINT = "未登录网易云时，今日听歌人数与今日发布笔记人数可能为 0；请先登录网易云后再抓取。"
 LOGIN_EXPIRED_WARNING = "当前未使用网易云登录，今日听歌人数与今日发布笔记人数可能为 0。"
 DEFAULT_ARTIST = "封茗囧菌"
@@ -68,12 +71,52 @@ def fetch_and_save(text, *, is_cancelled=None) -> dict:
 
 
 def list_snapshots() -> list[dict]:
-    """只读返回本地最新快照摘要（每个歌手一条，按抓取时间倒序）。"""
+    """只读返回本地历史快照（最多 1000 条，按抓取时间倒序）。"""
     from toolbox import netease_fans_store as store
     try:
-        return store.latest_snapshots()
+        return store.history_snapshots()
     except Exception:  # noqa: BLE001 - 读取失败按无本地快照展示
         return []
+
+
+def snapshot_deltas(rows: list[dict]) -> list[dict]:
+    """比较有效快照的前次统计，结果与输入同序且不修改输入。
+
+    同秒记录各自比较更早的一次；前次同秒有不同统计时无法确定先后，省略标记。
+    日计数只在同日、登录标记相同时比较，周计数只在同 ISO 年/周比较。
+    """
+    result = [{"previous_at": "", "deltas": {}} for _ in rows]
+    groups = {}
+    for index, snapshot in enumerate(rows):
+        meta = snapshot["meta"]
+        groups.setdefault((meta["artist_id"], meta["group_id"]), []).append(index)
+    for indices in groups.values():
+        indices.sort(key=lambda index: rows[index]["meta"]["fetched_at"])
+        previous = None
+        for _stamp, bucket in groupby(indices, key=lambda i: rows[i]["meta"]["fetched_at"]):
+            current_indices = list(bucket)
+            for index in current_indices:
+                if previous is None:
+                    continue
+                current = rows[index]
+                meta, old_meta = current["meta"], previous["meta"]
+                keys = ["total_members", "active_members"]
+                if (meta["date"] == old_meta["date"]
+                        and meta["logged_in"] == old_meta["logged_in"]):
+                    keys.extend(("played_song_uv", "fans_note_uv"))
+                if (date.fromisoformat(meta["date"]).isocalendar()[:2]
+                        == date.fromisoformat(old_meta["date"]).isocalendar()[:2]):
+                    keys.append("new_members_week")
+                changes = {key: current["stats"][key] - previous["stats"][key]
+                           for key in keys}
+                result[index] = {"previous_at": old_meta["fetched_at"],
+                                 "deltas": {key: value for key, value in changes.items() if value}}
+            candidate = rows[current_indices[0]]
+            previous = candidate if all(
+                rows[i]["stats"] == candidate["stats"]
+                and rows[i]["meta"]["logged_in"] == candidate["meta"]["logged_in"]
+                for i in current_indices) else None
+    return result
 
 
 def latest_for(artist_id) -> dict | None:

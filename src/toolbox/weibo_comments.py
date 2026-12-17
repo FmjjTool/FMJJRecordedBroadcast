@@ -1,9 +1,7 @@
-"""微博评论区：抓取（文本原始数据）/ 搜索筛选 / 导出长图。
+"""微博评论用例：详情预检、顶层与楼中楼分页、筛选和导出。
 
-- 视频号 fid（1034:xxx）→ h5 playinfo 游客拿 mid/标题/作者
-- 普通微博 bid → m.weibo.cn 详情游客拿 mid
-- 评论：m.weibo.cn/api/comments/show 翻页（游客可用；被拒且配置了
-  微博 Cookie 时带登录态重试）
+普通 BID 在本地转换 MID；详情受限不等于内容不存在。评论使用同一
+登录身份读取，hotflow 与旧接口兼容，楼中楼预览和分页按评论 ID 去重。
 """
 
 from __future__ import annotations
@@ -15,9 +13,8 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-import httpx
-
-from platforms.weibo import WeiboParser
+from toolbox.comments_fetch_result import FetchResult
+from toolbox.weibo_comments_http import CommentsClient, CommentHTTPError, numeric, checked_url
 
 PAGE_SIZE = 10
 IMG_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -28,230 +25,378 @@ M_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1
 M_COMMENTS_API = "https://m.weibo.cn/api/comments/show"
 HOTFLOW_API = "https://m.weibo.cn/comments/hotflow"
 
-_FID_RE = re.compile(
-    r"(?:video\.weibo\.com/show\?fid=|h5\.video\.weibo\.com/show/|weibo\.com/tv/show/)"
-    r"(\d+:\d+)")
-_BID_RE = re.compile(r"(?:weibo\.com|m\.weibo\.cn)/(?:\d+/|status/|detail/)([A-Za-z0-9]{8,16})")
-
-
-def _login_cookie() -> str:
-    try:
-        from auth import get_cookie
-        return get_cookie("weibo") or ""
-    except Exception:
-        return ""
+_FID_RE = re.compile(r'[0-9]{1,8}:[0-9]{1,24}\Z')
+_BID_RE = re.compile(r'[A-Za-z0-9]{8,24}\Z')
+_BASE62 = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+MAX_COMMENTS = 5000
 
 
 # ==================== 输入解析 ====================
 
 def parse_input(text: str) -> tuple[str, str]:
-    """解析输入 → (kind, id)。kind: fid(视频号) / bid(普通微博) / ''。
-
-    支持：tv/show、video.weibo.com/show?fid=、h5 播放器链接、普通微博链接、
-    m.weibo.cn 链接、纯 1034:xxx、纯 base62 bid、t.cn 短链（网络跳转解析）。
-    """
+    """仅识别官方链接/ID；短链限官方 HTTPS 跳转且不携带登录态。"""
     s = (text or "").strip()
-    if not s:
+    if not s or len(s) > 4096:
         return "", ""
-    if re.fullmatch(r"\d+:\d+", s):
+    if _FID_RE.fullmatch(s):
         return "fid", s
-    m = re.search(r"t\.cn/([A-Za-z0-9]+)", s)
-    if m:
-        try:
-            with httpx.Client(timeout=10, follow_redirects=True,
-                              headers={"User-Agent": M_UA}) as c:
-                r = c.get(f"https://t.cn/{m.group(1)}")
-                s = str(r.url)
-        except Exception:
-            return "", ""
-    m = _FID_RE.search(s)
-    if m:
-        return "fid", m.group(1)
-    m = _BID_RE.search(s)
-    if m:
-        return "bid", m.group(1)
-    if re.fullmatch(r"[A-Za-z0-9]{8,16}", s):
+    if _BID_RE.fullmatch(s):
         return "bid", s
+    if re.match(r'^(?:(?:www\.)?weibo\.com|m\.weibo\.cn|video\.weibo\.com|h5\.video\.weibo\.com|t\.cn)/', s, re.I):
+        s = 'https://' + s
+    match = re.search(r'https?://[^\s<>]+', s)
+    if not match:
+        return '', ''
+    url = match.group(0).rstrip('，。；)）')
+    if url.startswith('http://'):
+        url = 'https://' + url[len('http://'):]
+    try:
+        parts = checked_url(url)
+        if parts.hostname == 't.cn':
+            if not re.fullmatch(r'/[A-Za-z0-9]{1,32}', parts.path):
+                return '', ''
+            with CommentsClient() as client:
+                url = client.resolve(url)
+            parts = checked_url(url)
+        if parts.hostname == 'video.weibo.com' and parts.path == '/show':
+            from urllib.parse import parse_qs
+            ident = (parse_qs(parts.query).get('fid') or [''])[0]
+            return ('fid', ident) if _FID_RE.fullmatch(ident) else ('', '')
+        match = re.fullmatch(r'/(?:tv/show|show)/([0-9]+:[0-9]+)', parts.path)
+        if match and parts.hostname in {'weibo.com', 'www.weibo.com', 'h5.video.weibo.com'}:
+            return ('fid', match[1]) if _FID_RE.fullmatch(match[1]) else ('', '')
+        match = re.fullmatch(r'/(?:[0-9]+|status|detail)/([A-Za-z0-9]{8,24})/?', parts.path)
+        if match and parts.hostname in {'weibo.com', 'www.weibo.com', 'm.weibo.cn'}:
+            return 'bid', match[1]
+    except CommentHTTPError:
+        return '', ''
     return "", ""
+
+
+def bid_to_mid(ident: str) -> str:
+    """微博原生四位 base62 → 七位十进制分组，不依赖详情网络。"""
+    if type(ident) is not str or not _BID_RE.fullmatch(ident):
+        raise CommentHTTPError('input')
+    if ident.isdigit():
+        return numeric(ident, zero=False)
+    if len(ident) > 16:
+        raise CommentHTTPError('input')
+    groups = []
+    for end in range(len(ident), 0, -4):
+        value = 0
+        for char in ident[max(0, end - 4):end]:
+            value = value * 62 + _BASE62.index(char)
+        groups.append(str(value).zfill(7) if end > 4 else str(value))
+    return numeric(''.join(reversed(groups)), zero=False)
 
 
 # ==================== 抓取 ====================
 
-def fetch_video_info(ident: str, cookie: str = "") -> dict:
-    """视频详情预检。返回 {exists, unknown, desc, author, comment_count, mid}。"""
-    out = {"exists": False, "unknown": False, "desc": "", "author": "",
-           "comment_count": 0, "mid": ""}
-    if re.fullmatch(r"\d+:\d+", ident or ""):
-        # 视频号：h5 playinfo（游客可用；client 不能用移动端 UA）
-        try:
-            with httpx.Client(timeout=15) as c:
-                play = WeiboParser()._fetch_playinfo(ident, c)
-        except Exception:
-            play = None
-        if not play:
-            return {**out, "unknown": True}
-        out.update({
-            "exists": True,
-            "desc": WeiboParser._clean_rich(play.get("text") or "")
-            or str(play.get("title") or "")[:40],
-            "author": play.get("nickname") or play.get("author") or "",
-            "comment_count": int(play.get("comments_count") or 0),
-            "mid": str(play.get("mid") or play.get("media_id") or ""),
-        })
-        return out
-    # 普通微博：m端详情（游客可用）。
-    # statuses/show 顶层直接是 status 对象（无 ok/data 包装），与 comments/show 不同。
+def _credentials(cookie):
+    # A task holds one snapshot. Each request rechecks it without storing
+    # response tickets or switching accounts part way through pagination.
+    if type(cookie) is not str:
+        raise CommentHTTPError('input')
+    if cookie:
+        return cookie, None
     try:
-        with httpx.Client(timeout=15,
-                          headers={"User-Agent": M_UA,
-                                   "Referer": "https://m.weibo.cn/",
-                                   "X-Requested-With": "XMLHttpRequest"},
-                          follow_redirects=True) as c:
-            c.get("https://m.weibo.cn/")
-            r = c.get(f"https://m.weibo.cn/api/statuses/show?id={ident}")
-            d = r.json()
+        from auth import cookie_identity_snapshot
+        snapshot = cookie_identity_snapshot('weibo')
     except Exception:
-        return {**out, "unknown": True}
-    st = d.get("data") or d
-    if not (st.get("mid") or st.get("idstr") or st.get("id")):
-        return out
-    out.update({
-        "exists": True,
-        "desc": WeiboParser._clean_rich(st.get("text") or "")[:60] or "微博",
-        "author": (st.get("user") or {}).get("screen_name") or "",
-        "comment_count": int(st.get("comments_count") or 0),
-        "mid": str(st.get("mid") or st.get("id") or ""),
-    })
-    return out
+        raise CommentHTTPError('identity') from None
+    def check():
+        current = cookie_identity_snapshot('weibo')
+        return current.token == snapshot.token and current.value == snapshot.value
+    return snapshot.value, check
 
 
-def fetch_comments(mid: str, cookie: str = "", pages: int = 10,
+def _error(document):
+    msg = document.get('msg') or document.get('message') or ''
+    code = str(document.get('errno') or document.get('error_code') or '')
+    if type(msg) is not str:
+        raise CommentHTTPError('parse')
+    if code == '20101' or any(s in msg for s in ('不存在', '已删除', '已被删除')):
+        return 'not_found'
+    if any(s in msg for s in ('还没有人评论', '暂无数据', '暂无评论')):
+        return 'empty'
+    if any(s in msg for s in ('登录', '登陆')):
+        return 'auth'
+    if any(s in msg for s in ('频繁', '频次', '请求过多')):
+        return 'rate'
+    return 'blocked'
+
+
+def fetch_video_info(ident: str, cookie: str = '') -> dict:
+    """只有明确删除响应才认定不存在；其余预检失败返回 unknown。"""
+    out = dict(exists=False, unknown=False, desc='', author='', comment_count=0, mid='')
+    if type(ident) is not str:
+        raise CommentHTTPError('input')
+    fid = bool(_FID_RE.fullmatch(ident))
+    mid = '' if fid else bid_to_mid(ident)
+    try:
+        ck, identity_check = _credentials(cookie)
+        with CommentsClient(ck, identity_check=identity_check) as client:
+            if fid:
+                d = client.playinfo(ident)
+                data = d.get('data') or {}
+                st = data.get('Component_Play_Playinfo') if type(data) is dict else None
+            else:
+                d = client.get('/api/statuses/show', {'id': mid})
+                if d.get('ok') == 0 or d.get('error_code') or d.get('errno'):
+                    reason = _error(d)
+                    return {**out, 'unknown': reason != 'not_found', 'mid': mid, 'reason': reason}
+                st = d.get('data', d)
+            if type(st) is not dict:
+                raise CommentHTTPError('parse')
+            found = st.get('mid') or st.get('idstr') or st.get('id') or (st.get('media_id') if fid else '')
+            if not found:
+                raise CommentHTTPError('parse')
+            numeric(found, zero=False)
+            user = st.get('user')
+            user = {} if user is None else user
+            if type(user) is not dict:
+                raise CommentHTTPError('parse')
+            for value in (st.get('text', ''), st.get('title', ''),
+                          user.get('screen_name', ''), st.get('nickname', '')):
+                if type(value) is not str:
+                    raise CommentHTTPError('parse')
+            count = st.get('comments_count') or 0
+            numeric(count)
+            out.update(exists=True, mid=str(found),
+                desc=_strip_html(st.get('text') or st.get('title') or '')[:60] or '微博',
+                author=user.get('screen_name') or st.get('nickname') or '',
+                comment_count=int(count))
+            return out
+    except CommentHTTPError as exc:
+        return {**out, 'unknown': True, 'mid': mid, 'reason': exc.code}
+
+
+def _items(value):
+    if type(value) is not list or len(value) > 500:
+        raise CommentHTTPError('parse')
+    for item in value:
+        if type(item) is not dict:
+            raise CommentHTTPError('parse')
+        numeric(item.get('id') or item.get('idstr'), zero=False)
+        for field in ('text', 'text_raw', 'source'):
+            if field in item and (type(item[field]) is not str or len(item[field]) > 128 * 1024):
+                raise CommentHTTPError('parse')
+        if item.get('user') is not None and type(item['user']) is not dict:
+            raise CommentHTTPError('parse')
+        for field in ('screen_name', 'profile_image_url', 'avatar_hd'):
+            field_value = (item.get('user') or {}).get(field)
+            if field_value is not None and type(field_value) is not str:
+                raise CommentHTTPError('parse')
+        for field in ('pic', 'pic_infos'):
+            if field in item and item[field] is not None and type(item[field]) not in (dict, list):
+                raise CommentHTTPError('parse')
+        pic = item.get('pic')
+        pic = {} if pic is None else pic
+        infos = item.get('pic_infos')
+        infos = {} if infos is None else infos
+        if type(pic) is not dict:
+            raise CommentHTTPError('parse')
+        pictures = list(infos.values()) if type(infos) is dict else infos
+        if len(pictures) > 256:
+            raise CommentHTTPError('parse')
+        for picture in [pic] + pictures:
+            if type(picture) is not dict or (picture.get('large') is not None and type(picture['large']) is not dict):
+                raise CommentHTTPError('parse')
+            for url in ((picture.get('large') or {}).get('url', ''), picture.get('bmiddle', '')):
+                if type(url) is not str:
+                    raise CommentHTTPError('parse')
+        for field in ('total_number', 'reply_count', 'reply_id'):
+            if item.get(field) not in (None, ''):
+                numeric(item[field])
+    return value
+
+
+def _cursor(value):
+    return numeric(value or 0)
+
+
+def fetch_comments(mid: str, cookie: str = '', pages: int = 10,
                    progress=None, should_stop=None) -> list:
-    """翻页抓顶层评论。返回原始评论 dict 列表。
-
-    hotflow（m端网页同款，max_id 链式翻页）优先：有登录 Cookie 直接
-    登录态翻页（游客 max_id 与登录会话不互通，无法续翻）；无 Cookie
-    游客翻到被拒为止（通常第 1 页约 20 条）。
-    hotflow 整体不可用（无热评流的老微博）时回退 api/comments/show。
-    """
-    if not str(mid).isdigit():
-        info = fetch_video_info(mid)
-        mid = info.get("mid") or ""
+    """顶层和每根楼中楼分别最多 pages 页，返回兼容 list 的部分结果状态。"""
+    if type(pages) is not int or not 1 <= pages <= 50:
+        raise CommentHTTPError('input')
+    if type(mid) is not str:
+        raise CommentHTTPError('input')
+    result, seen = FetchResult(), set()
+    roots = []
+    if should_stop and should_stop():
+        result.cancelled = True
+        return result
+    if _FID_RE.fullmatch(mid):
+        info = fetch_video_info(mid, cookie)
+        mid = info.get('mid') or ''
         if not mid:
-            raise RuntimeError("无法解析微博 mid")
-    ck = cookie or _login_cookie()
-    if ck:
-        out, _, _ = _fetch_hotflow(mid, pages, _parse_cookies(ck),
-                                    progress=progress, should_stop=should_stop)
+            raise CommentHTTPError(info.get('reason') or 'parse')
     else:
-        out, _, _ = _fetch_hotflow(mid, pages, {}, progress=progress,
-                                    should_stop=should_stop)
-    if not out:
-        out, _ = _fetch_legacy(mid, pages, ck, progress, should_stop)
-    return out
+        mid = bid_to_mid(mid)
 
+    def report(message):
+        if progress:
+            progress(message, len(result), MAX_COMMENTS)
 
-def _fetch_hotflow(mid: str, pages: int, cookies: dict,
-                   resume: dict | None = None,
-                   progress=None, should_stop=None):
-    """m端 comments/hotflow 翻页（max_id 链式，每页约 20 条）。
+    def partial(message):
+        result.mark_partial(message)
+        report(message)
 
-    resume：断点续翻 {max_id, max_id_type, used}。
-    返回 (评论列表, 被拒标记, 断点 state)。
-    """
-    headers = {"User-Agent": M_UA,
-               "Referer": f"https://m.weibo.cn/detail/{mid}",
-               "X-Requested-With": "XMLHttpRequest"}
-    out, denied = [], False
-    max_id = (resume or {}).get("max_id") or ""
-    mtype = (resume or {}).get("max_id_type") or 0
-    used = (resume or {}).get("used") or 0
-    state = {"max_id": "", "max_id_type": 0, "used": used}
-    with httpx.Client(timeout=15, cookies=cookies, headers=headers,
-                      follow_redirects=True) as c:
-        c.get("https://m.weibo.cn/")
-        while used < pages:
-            if should_stop and should_stop():
-                break
-            pn = used + 1
-            url = (f"{HOTFLOW_API}?id={mid}&mid={mid}"
-                   + (f"&max_id={max_id}&max_id_type={mtype}" if max_id
-                      else "&max_id_type=0"))
-            try:
-                r = c.get(url)
-                d = r.json()
-            except Exception as e:
-                if progress:
-                    progress(f"第{pn}页请求失败：{e}", pn, pages)
-                break
-            if d.get("ok") != 1:
-                msg = str(d.get("msg") or "")
-                if "还没有人评论" in msg or "暂无数据" in msg:
-                    break  # 确实没有评论，不算被拒
-                denied = True
-                if progress:
-                    progress(f"hotflow 第{pn}页被拒（{msg[:20] or '需登录'}）",
-                             pn, pages)
-                break
-            data = d.get("data") or {}
-            items = data.get("data") or []
-            out.extend(items)
-            used += 1
-            max_id = data.get("max_id") or ""
-            mtype = data.get("max_id_type") or 0
-            state.update({"max_id": max_id, "max_id_type": mtype, "used": used})
-            if progress:
-                progress(f"已获取 {len(out)} 条评论", used, pages)
-            if not items or not max_id:
-                state["max_id"] = ""
-                break
-            time.sleep(0.25)
-    return out, denied, state
+    def add(item, root=None):
+        ident = str(item.get('id') or item.get('idstr'))
+        if ident in seen:
+            return False
+        if len(result) >= MAX_COMMENTS:
+            raise CommentHTTPError('limit')
+        row = {k: v for k, v in item.items() if k != 'comments'}
+        row['root_id'] = str(root.get('id') or root.get('idstr')) if root else ident
+        row['is_reply'] = root is not None
+        quoted = item.get('reply_comment') or {}
+        reply = item.get('reply_id') or (quoted.get('id') if type(quoted) is dict else '')
+        if reply in (None, '', 0, '0'):
+            reply = ''
+        row['reply_id'] = str(reply or row['root_id']) if root else ''
+        target = item.get('reply_to_user') or ''
+        if type(target) is dict:
+            target = target.get('screen_name') or ''
+        if not target and type(quoted) is dict and type(quoted.get('user')) is dict:
+            target = quoted['user'].get('screen_name') or ''
+        if not target and root and row['reply_id'] == row['root_id']:
+            target = (root.get('user') or {}).get('screen_name') or ''
+        row['reply_to_user'] = target if type(target) is str else ''
+        seen.add(ident)
+        result.append(row)
+        return True
 
+    if should_stop and should_stop():
+        result.cancelled = True
+        return result
+    ck, identity_check = _credentials(cookie)
+    try:
+        with CommentsClient(ck, should_stop=should_stop, identity_check=identity_check) as client:
+            # Old posts without a hot flow still expose the legacy page API.
+            legacy = False
+            cursor, mtype, cursors = '0', '0', set()
+            for page in range(1, pages + 1):
+                client.check()
+                if legacy:
+                    d = client.get('/api/comments/show', {'id': mid, 'page': page})
+                else:
+                    d = client.get('/comments/hotflow', {'id': mid, 'mid': mid,
+                        'max_id': cursor, 'max_id_type': mtype})
+                if d.get('ok') != 1:
+                    reason = _error(d)
+                    if reason == 'empty':
+                        break
+                    if not legacy and page == 1 and reason == 'blocked':
+                        legacy = True
+                        report('微博热评流不可用，尝试兼容评论接口')
+                        d = client.get('/api/comments/show', {'id': mid, 'page': 1})
+                        if d.get('ok') != 1:
+                            reason = _error(d)
+                            if reason == 'empty':
+                                break
+                            raise CommentHTTPError(reason)
+                    else:
+                        raise CommentHTTPError(reason)
+                data = d.get('data')
+                if type(data) is not dict:
+                    raise CommentHTTPError('parse')
+                items = _items(data.get('data'))
+                added = 0
+                for item in items:
+                    if add(item):
+                        roots.append(item)
+                        added += 1
+                        preview = item.get('comments') or []
+                        if type(preview) is dict:
+                            preview = preview.get('data') or []
+                        for child in _items(preview):
+                            add(child, item)
+                report(f'已抓取 {len(roots)} 条顶层评论 / 共 {len(result)} 条（含楼中楼）')
+                if not items:
+                    break
+                if not added:
+                    partial('顶层分页未产生新评论，已保留部分结果')
+                    break
+                if not legacy:
+                    cursor, mtype = _cursor(data.get('max_id')), _cursor(data.get('max_id_type'))
+                    if cursor == '0':
+                        break
+                    key = (cursor, mtype)
+                    if key in cursors:
+                        partial('顶层分页游标重复，已保留部分结果')
+                        break
+                    cursors.add(key)
+                if page == pages:
+                    partial('顶层评论已达本次页数上限，仅保留已抓取部分')
+                else:
+                    time.sleep(.25)
 
-def _fetch_legacy(mid: str, pages: int, cookie: str,
-                  progress=None, should_stop=None):
-    """老接口 api/comments/show 翻页（page 翻页，游客可翻前 2 页）兜底。"""
-    headers = {"User-Agent": M_UA, "Referer": "https://m.weibo.cn/",
-               "X-Requested-With": "XMLHttpRequest"}
-    out, denied = [], False
-    with httpx.Client(timeout=15, headers=headers,
-                      cookies=_parse_cookies(cookie), follow_redirects=True) as c:
-        c.get("https://m.weibo.cn/")
-        for pn in range(1, pages + 1):
-            if should_stop and should_stop():
-                break
-            try:
-                r = c.get(f"{M_COMMENTS_API}?id={mid}&page={pn}")
-                d = r.json()
-            except Exception as e:
-                if progress:
-                    progress(f"第{pn}页请求失败：{e}", pn, pages)
-                break
-            if d.get("ok") != 1:
-                msg = str(d.get("msg") or "")
-                if progress and pn == 1:
-                    progress(f"m端接口被拒：{msg[:30]}", pn, pages)
-                if msg and "暂无数据" not in msg:
-                    denied = True
-                break
-            data = ((d.get("data") or {}).get("data")) or []
-            out.extend(data)
-            if progress:
-                progress(f"已获取 {len(out)} 条评论", pn, pages)
-            if not data:
-                break
-            time.sleep(0.25)
-    return out, denied
-
-
-def _parse_cookies(cookie: str) -> dict:
-    out = {}
-    for part in (cookie or "").split(";"):
-        if "=" in part:
-            k, v = part.split("=", 1)
-            out[k.strip()] = v.strip()
-    return out
+            for root in roots:
+                client.check()
+                rid = str(root.get('id') or root.get('idstr'))
+                count = root.get('total_number', root.get('reply_count'))
+                have = sum(1 for row in result if row.get('is_reply') and row['root_id'] == rid)
+                if count is not None:
+                    numeric(count)
+                    if int(count) <= have:
+                        continue
+                cursor, mtype, cursors = '0', '0', set()
+                for page in range(1, pages + 1):
+                    client.check()
+                    try:
+                        d = client.get('/comments/hotFlowChild', {'cid': rid,
+                            'max_id': cursor, 'max_id_type': mtype})
+                        if d.get('ok') != 1:
+                            reason = _error(d)
+                            if reason == 'empty':
+                                break
+                            raise CommentHTTPError(reason)
+                        data = d.get('data')
+                        if type(data) is dict:
+                            paging = data
+                            data = data['data'] if 'data' in data else data.get('comments')
+                        else:
+                            paging = d
+                        children = _items(data)
+                        added = sum(add(child, root) for child in children)
+                        report(f'楼中楼抓取中，已抓取 {len(result)} 条评论')
+                        cursor = _cursor(paging.get('max_id'))
+                        mtype = _cursor(paging.get('max_id_type'))
+                        if not children or cursor == '0':
+                            if count is not None and sum(1 for row in result if row.get('is_reply') and row['root_id'] == rid) < int(count):
+                                partial('部分楼中楼未由平台返回，已保留当前结果')
+                            break
+                        if page > 1 and not added:
+                            partial('楼中楼分页未产生新回复，已保留部分结果')
+                            break
+                        key = (cursor, mtype)
+                        if key in cursors:
+                            partial('楼中楼分页游标重复，已保留部分结果')
+                            break
+                        cursors.add(key)
+                        if page == pages:
+                            partial('楼中楼已达本次页数上限，仅保留已抓取部分')
+                        else:
+                            time.sleep(.25)
+                    except CommentHTTPError as exc:
+                        if exc.code in {'cancelled', 'limit', 'identity', 'rate', 'auth'}:
+                            raise
+                        partial('部分楼中楼抓取失败：' + str(exc))
+                        break
+    except CommentHTTPError as exc:
+        if exc.code == 'cancelled':
+            result.cancelled = True
+            report(f'已取消，保留 {len(result)} 条评论')
+        elif result:
+            partial('仅保留已抓取部分：' + str(exc))
+        else:
+            raise
+    order = {str(root.get('id') or root.get('idstr')): index for index, root in enumerate(roots)}
+    result.sort(key=lambda row: (order.get(row['root_id'], len(order)), bool(row['is_reply'])))
+    return result
 
 
 # ==================== 字段提取 ====================
@@ -269,11 +414,9 @@ def _strip_html(text: str) -> str:
 
 def comment_text(c: dict) -> str:
     text = _strip_html(c.get("text") or c.get("text_raw") or "")
-    # 回复引用前缀（"回复@xxx:"）——HTML 清洗后再剥离，避免链接内冒号干扰
-    if c.get("reply_id"):
-        m = re.match(r"回复[^:：]{1,30}[:：]\s*", text)
-        if m:
-            text = text[m.end():]
+    if c.get('is_reply') and not re.match(r'回复[^:：]{1,80}[:：]', text):
+        target = c.get('reply_to_user') or ''
+        text = (f'回复@{target}：' if target else '楼中楼：') + text
     return text
 
 
@@ -400,9 +543,11 @@ def filter_comments(comments: list, keyword: str = "", user: str = "",
 
 
 def save_raw(comments: list, out_dir: Path, progress=None,
-             task_event=None, threads: int = 4, *, output=None) -> dict:
+             task_event=None, threads: int = 4, *, output=None,
+             basename: str = "comments") -> dict:
     return _cc.save_raw(sys.modules[__name__], comments, out_dir, progress,
-                        task_event=task_event, threads=threads, output=output)
+                        task_event=task_event, threads=threads, output=output,
+                        basename=basename)
 
 
 def export_comments_png(comments: list, meta: dict, out_path: Path,

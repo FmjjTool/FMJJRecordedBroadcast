@@ -35,6 +35,13 @@ _CDNS = {
     'xiaohongshu': ('xhscdn.com', 'xhscdn.net'),
     'kuaishou': ('kwaicdn.com', 'yximgs.com', 'gifshow.com', 'ksyuncdn.com'),
 }
+_EXACT_CDNS = {
+    'douyin': frozenset({
+        'lf3-webcastcdn-tos.douyinstatic.com',
+        'lf5-webcastcdn-tos.douyinstatic.com',
+        'lf6-webcastcdn-tos.douyinstatic.com',
+    }),
+}
 _REFERERS = {
     'bilibili': 'https://www.bilibili.com/', 'douyin': 'https://www.douyin.com/',
     'weibo': 'https://weibo.com/', 'xiaohongshu': 'https://www.xiaohongshu.com/',
@@ -172,8 +179,9 @@ def target(url, platform, *, api=False, page=False):
         elif api:
             allowed = (platform, host, urlsplit(url).path) in _ROUTES
         else:
-            allowed = any(host == suffix or host.endswith('.' + suffix)
-                          for suffix in _CDNS[platform])
+            allowed = (host in _EXACT_CDNS.get(platform, ())
+                       or any(host == suffix or host.endswith('.' + suffix)
+                              for suffix in _CDNS[platform]))
         if not allowed:
             raise ValueError
         return host, path

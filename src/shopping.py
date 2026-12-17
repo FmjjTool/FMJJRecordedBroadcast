@@ -1375,6 +1375,8 @@ def save_latest_products(products, shop_name: str = "", base_dir=None) -> str:
     }
     path = base / "_latest.json"
     atomic_write_json(path, payload)
+    from toolbox.shopping_archive_db import archive_json
+    archive_json('taobao', path, payload)
     return str(path)
 
 
@@ -1481,6 +1483,8 @@ def download_item_images(detail: TaobaoItemDetail, base_dir, log=None,
                 atomic_write_json(paths["info"] / "item.json", data)
             else:
                 output.atomic_json(paths["info"] / "item.json", data)
+            from toolbox.shopping_archive_db import archive_json
+            archive_json('taobao', paths["info"] / "item.json", data)
         except Exception:
             if output is not None:
                 output.reject()

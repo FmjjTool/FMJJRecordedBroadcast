@@ -119,6 +119,52 @@ def record(group, source: str = "") -> None:
             conn.close()
 
 
+def record_many(entries) -> None:
+    """一次连接追加一批群快照，减少刷新时的开库次数。"""
+    if type(entries) not in (list, tuple):
+        raise ValueError('QQ群历史写入参数无效')
+    now = datetime.now()
+    fetched_at = now.strftime("%Y-%m-%d %H:%M:%S")
+    rows = []
+    for group, source in entries:
+        group_no = str(getattr(group, "group_no", "") or getattr(group, "group_id", ""))
+        if not group_no:
+            continue
+        rows.append((
+            group_no, str(getattr(group, "name", "") or ""),
+            getattr(group, "member_count", None), getattr(group, "member_limit", None),
+            str(getattr(group, "avatar", "") or ""),
+            str(getattr(group, "avatar_path", "") or ""),
+            str(source or ""), fetched_at, now.timestamp(),
+        ))
+    if not rows:
+        return
+    with _LOCK:
+        conn = _connect()
+        if conn is None:
+            return
+        try:
+            for values in rows:
+                exists = conn.execute(
+                    "SELECT 1 FROM group_snapshot WHERE group_no = ? AND fetched_at = ?",
+                    (values[0], fetched_at)).fetchone()
+                if exists is None:
+                    conn.execute(
+                        "INSERT INTO group_snapshot (group_no, name, member_count, "
+                        "member_limit, avatar, avatar_path, source, fetched_at, recorded_ts) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
+                else:
+                    conn.execute(
+                        "UPDATE group_snapshot SET name = ?, member_count = ?, "
+                        "member_limit = ?, avatar = ?, avatar_path = ?, source = ? "
+                        "WHERE group_no = ? AND fetched_at = ?",
+                        (values[1], values[2], values[3], values[4], values[5], values[6],
+                         values[0], fetched_at))
+            conn.commit()
+        finally:
+            conn.close()
+
+
 def latest_group(group_no: str) -> dict | None:
     """该群最新一条记录（没有则 None）。"""
     group_no = str(group_no or "").strip()
@@ -147,6 +193,37 @@ def latest_snapshot(group_no: str) -> dict | None:
     return {"platform": "qqgroup", "platform_label": "QQ群",
             "owner_id": str(group_no), "fetched_at": item["fetched_at"],
             "note": "", "groups": [item]}
+
+
+def latest_many(group_nos) -> dict[str, dict]:
+    """一次连接读取多个群的最新记录，避免列表页逐群开库。"""
+    if type(group_nos) not in (list, tuple, set):
+        raise ValueError('QQ群历史查询参数无效')
+    numbers = []
+    for value in group_nos:
+        number = str(value or '').strip()
+        if number and number not in numbers:
+            numbers.append(number)
+    if not numbers:
+        return {}
+    with _LOCK:
+        conn = _connect(create=False)
+        if conn is None:
+            return {}
+        try:
+            placeholders = ','.join('?' for _ in numbers)
+            rows = conn.execute(
+                'SELECT * FROM group_snapshot WHERE group_no IN (' + placeholders + ') '
+                'ORDER BY recorded_ts DESC, id DESC', numbers).fetchall()
+        except sqlite3.Error:
+            return {}
+        finally:
+            conn.close()
+    latest: dict[str, dict] = {}
+    for row in rows:
+        item = _row_to_dict(row)
+        latest.setdefault(item['group_no'], item)
+    return latest
 
 
 def history(group_no: str, limit: int = 500) -> list[dict]:
@@ -316,6 +393,17 @@ class SafeHistorySession:
             raise ValueError('QQ群历史查询参数无效')
         rows=self.conn.execute('SELECT * FROM group_snapshot WHERE group_no=? ORDER BY recorded_ts DESC,id DESC LIMIT ?',
                                (no,limit)).fetchall()
+        return [_row_to_dict(row) for row in rows]
+
+    def all_history(self,limit):
+        """Each group keeps at most ``limit`` newest rows, all in one query."""
+        if type(limit) is not int or not 1<=limit<=501:
+            raise ValueError('QQ群历史查询参数无效')
+        rows=self.conn.execute(
+            'SELECT * FROM (SELECT *, ROW_NUMBER() OVER '
+            '(PARTITION BY group_no ORDER BY recorded_ts DESC,id DESC) AS rn '
+            'FROM group_snapshot) WHERE rn<=? ORDER BY recorded_ts DESC,id DESC',
+            (limit,)).fetchall()
         return [_row_to_dict(row) for row in rows]
 
     def record(self,group,source):

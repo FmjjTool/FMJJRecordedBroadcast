@@ -184,6 +184,8 @@ class RenamePage(BasePage):
 
     def __init__(self, app):
         super().__init__(app)
+        self._params_ready = False
+        self.type_checks = {}
         self.folders = []
         self.current_folder = None
         self.current_videos = []
@@ -213,22 +215,42 @@ class RenamePage(BasePage):
         self.sub_tabs = QTabWidget()
         layout.addWidget(self.sub_tabs, 1)
         self.sub_tabs.addTab(self._build_rename_tab(), "命名投稿")
-        self.sub_tabs.addTab(self._build_params_tab(), "参数设置")
+        # 参数设置控件较重：先占位，预载任务或首次打开时再构建。
+        self._params_placeholder = QWidget()
+        self.sub_tabs.addTab(self._params_placeholder, "参数设置")
 
         self._rebuild_account_radios()
-        self._rebuild_type_checkboxes()
-        self._rebuild_platform_radios()
         self._set_title_mode("none")
 
         # 懒加载：先渲染框架，再加载内容（避免切换页面时卡顿）
         self.post_progress.connect(self._log)
 
+    def _preload_params_tab(self):
+        if self._params_ready or self._disposed:
+            return
+        self._params_ready = True
+        tab = self._build_params_tab()
+        index = self.sub_tabs.indexOf(self._params_placeholder)
+        self.sub_tabs.removeTab(index)
+        self._params_placeholder.deleteLater()
+        self._params_placeholder = None
+        self.sub_tabs.insertTab(1, tab, "参数设置")
+        self._rebuild_type_checkboxes()
+        self._rebuild_platform_radios()
+        self._set_title_mode(self.title_mode)
+
     def _lazy_load(self):
+        self._preload_params_tab()
+        if self._params_loaded:
+            return
         self._load_params_to_ui()
         self._params_loaded = True
 
+    def ensure_ready(self):
+        self._preload_params_tab()
+
     def preload_tasks(self):
-        return (self._lazy_load,)
+        return (self._preload_params_tab, self._lazy_load)
 
     def has_active_tasks(self):
         return self._busy
@@ -617,7 +639,7 @@ class RenamePage(BasePage):
             self.folder_list.addItem("（未找到日期文件夹）")
             self.folder_count_label.setText("无日期文件夹")
         else:
-            for fn, _dt in self.folders:
+            for fn, _dt in reversed(self.folders):
                 self.folder_list.addItem(f"{fn}")
             self.folder_count_label.setText(f"共 {len(self.folders)} 个文件夹")
         # 清空文件列表
@@ -955,6 +977,8 @@ class RenamePage(BasePage):
         return "_".join(parts) + suffix
 
     def _update_preview(self):
+        if not self._params_ready:
+            return
         self.new_name_label.setText(self._build_filename())
 
     def _clear_preview(self):
@@ -1250,6 +1274,8 @@ class RenamePage(BasePage):
         self._arrange_params(event.size().width())
 
     def _arrange_params(self, width):
+        if not self._params_ready:
+            return
         compact = width < 1000
         if self._compact_params == compact:
             return

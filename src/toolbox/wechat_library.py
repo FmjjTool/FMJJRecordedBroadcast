@@ -335,7 +335,7 @@ def _formats(formats):
 def _export_one(article, formats, out_dir, on_log, on_progress, is_cancelled, index, total, on_phase=None):
     if on_phase:
         on_phase('准备导出组件')
-    from platforms.wechat_article import download_images
+    from platforms.wechat_article import download_images, download_videos
     from exporters import wechat_writer
     if on_phase:
         on_phase('写入归档')
@@ -350,6 +350,14 @@ def _export_one(article, formats, out_dir, on_log, on_progress, is_cancelled, in
     _check(is_cancelled)
     if failed:
         raise WechatUserError(f'{failed} 张图片抓取失败，整篇未导出，请稍后重试')
+    if article.videos:
+        if on_phase:
+            on_phase('读取视频')
+        _, videos_failed = download_videos(
+            article, should_cancel=is_cancelled or (lambda: False))
+        _check(is_cancelled)
+        if videos_failed:
+            _log(on_log, f'[{index}/{total}] {videos_failed} 个视频未能下载，导出中保留原链接')
     if on_phase:
         on_phase('写入文件')
     rel_dir, stem = wechat_writer.build_article_path(article, str(out_dir))
@@ -361,12 +369,23 @@ def _export_one(article, formats, out_dir, on_log, on_progress, is_cancelled, in
     with tempfile.TemporaryDirectory(prefix='.wechat-', dir=target.parent) as tmp:
         stage = Path(tmp) / stem
         stage.mkdir()
+        video_sources = {}
+        if article.videos:
+            video_dir = stage / '视频'
+            video_dir.mkdir()
+            for video_index, video in enumerate(article.videos):
+                if not video.data:
+                    continue
+                name = f'{video_index + 1:03d}.mp4'
+                (video_dir / name).write_bytes(video.data)
+                video_sources[video_index] = f'视频/{name}'
         if 'html' in formats:
-            wechat_writer.export_html(article, str(stage / (stem + '.html')))
+            wechat_writer.export_html(article, str(stage / (stem + '.html')),
+                                      video_sources=video_sources)
         if 'docx' in formats:
             wechat_writer.export_docx(article, str(stage / (stem + '.docx')))
         if 'md' in formats:
-            wechat_writer.export_markdown(article, str(stage))
+            wechat_writer.export_markdown(article, str(stage), video_sources=video_sources)
         _check(is_cancelled)
         if on_phase:
             on_phase('写入文件')
@@ -447,8 +466,10 @@ def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cance
                 # 日志回调与进度回调一样，不能在取消或身份变化后继续发请求。
                 _check(is_cancelled)
                 check_session()
-                article = (fetch_article(public_url, session_snapshot=session_snapshot)
-                           if session_snapshot is not None else fetch_article(public_url))
+                article = (fetch_article(public_url, session_snapshot=session_snapshot,
+                                         should_cancel=is_cancelled)
+                           if session_snapshot is not None
+                           else fetch_article(public_url, should_cancel=is_cancelled))
                 _check(is_cancelled)
                 check_session()
                 phase = '写入归档'

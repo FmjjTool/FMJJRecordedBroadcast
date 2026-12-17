@@ -59,6 +59,9 @@ class AudioPage(BasePage):
         self.running = False
         self._batch_active = False
         self._enter_stage = 0  # 回车快捷：0=待扫描，1=待提取
+        self._asr_state_serial = 0
+        self._asr_state_running = False
+        self._asr_state_pending = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -367,6 +370,10 @@ class AudioPage(BasePage):
         self._refresh_asr_state()
 
     def _refresh_asr_state(self):
+        if self._disposed:
+            return
+        self._asr_state_serial += 1
+        self._asr_state_pending = None
         engine = self.engine_combo.currentData()
         enabled = self.asr_check.isChecked()
         self.auto_summary_check.setEnabled(enabled)
@@ -378,12 +385,10 @@ class AudioPage(BasePage):
             text, color = "未启用", "palette(placeholder-text)"
         elif engine == ENGINE_LOCAL:
             model = configured_local_model(load_convert_config())
-            if not local_program_ready():
-                text, color = "本地程序未下载（点 语音设置）", "palette(bright-text)"
-            elif not local_model_ready(model):
-                text, color = f"模型 {model} 未下载（点 语音设置）", "palette(bright-text)"
-            else:
-                text, color = f"本地就绪 · {model}", "palette(link-visited)"
+            self._set_asr_status("正在检测本地组件…", "palette(placeholder-text)")
+            self._asr_state_pending = (self._asr_state_serial, engine, enabled, model)
+            self._start_local_asr_state_check()
+            return
         elif engine == ENGINE_WHISPER_API:
             cfg = load_convert_config()
             if (cfg.get("asr_whisper_key") or "").strip():
@@ -394,9 +399,54 @@ class AudioPage(BasePage):
             self.asr_status.clear()
             self.asr_status.hide()
             return
+        self._set_asr_status(text, color)
+
+    def _set_asr_status(self, text, color):
         self.asr_status.setText(text)
         self.asr_status.show()
         self.asr_status.setStyleSheet(f"font-size: 11px; color: {color};")
+
+    def _start_local_asr_state_check(self):
+        if self._disposed or self._asr_state_running or self._asr_state_pending is None:
+            return
+        request = self._asr_state_pending
+        self._asr_state_pending = None
+        self._asr_state_running = True
+        _serial, _engine, _enabled, model = request
+
+        def work():
+            # 保留本地程序的完整性校验，只把状态读取移出界面线程。
+            program_ready = local_program_ready()
+            return program_ready, local_model_ready(model) if program_ready else False
+
+        def done(result, err):
+            self._asr_state_running = False
+            if self._disposed:
+                return
+            latest = self._asr_state_pending or request
+            # 相同状态的重复刷新复用本次结果，变化后的请求只保留最后一次。
+            if latest[1:] == request[1:]:
+                self._asr_state_pending = None
+                if latest[0] == self._asr_state_serial:
+                    if err:
+                        text = "本地组件检测失败，请在语音设置检查后重试"
+                        color = "palette(bright-text)"
+                    elif not result[0]:
+                        text, color = "本地程序未下载（点 语音设置）", "palette(bright-text)"
+                    elif not result[1]:
+                        text, color = f"模型 {model} 未下载（点 语音设置）", "palette(bright-text)"
+                    else:
+                        text, color = f"本地就绪 · {model}", "palette(link-visited)"
+                    self._set_asr_status(text, color)
+            self._start_local_asr_state_check()
+
+        try:
+            run_bg(work, done, owner=self)
+        except Exception:
+            done(None, "background_start_failed")
+
+    def preload_is_pending(self):
+        return not self._disposed and (self._asr_state_running or self._asr_state_pending is not None)
 
     def _open_asr_settings(self):
         dlg = AsrSettingsDialog(self)

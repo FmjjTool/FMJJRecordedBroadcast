@@ -309,10 +309,11 @@ def _first_value(data: dict, keys: tuple[str, ...]):
     return None
 
 
-def _fetch_qqgroup_qinfo(group_no: str, timeout: float = 20.0) -> "FanGroup":
+def _fetch_qqgroup_qinfo(group_no: str, timeout: float = 20.0,
+                         cookie: str | None = None) -> "FanGroup":
     """用 QQ 群登录态读取官方群资料（qinfo，可能不含人数）。"""
     group_no = extract_qq_group_no(group_no)
-    cookie = _cookie("qqgroup")
+    cookie = _cookie("qqgroup") if cookie is None else cookie
     if not cookie:
         raise ValueError("需要 QQ 群登录态，请先完成 QQ 群登录后重试")
     bkn = _qq_bkn(cookie)
@@ -406,9 +407,10 @@ def _clean_qq_text(text) -> str:
     return re.sub(r"[​‌‍﻿]", "", str(text or "")).strip()
 
 
-def _fetch_qqgroup_search(group_no: str, timeout: float = 20.0) -> "FanGroup":
+def _fetch_qqgroup_search(group_no: str, timeout: float = 20.0,
+                          cookie: str | None = None) -> "FanGroup":
     """登录态下用 QQ 群搜索接口按群号取群名与人数（QQ-Groups-Spider 同源接口）。"""
-    cookie = _cookie("qqgroup")
+    cookie = _cookie("qqgroup") if cookie is None else cookie
     if not cookie:
         raise ValueError("需要 QQ 群登录态，请先完成 QQ 群登录后重试")
     bkn = _qq_bkn(cookie)
@@ -498,29 +500,36 @@ def qq_login_probe(cookie: str, timeout: float = 15.0) -> dict:
     return unknown
 
 
-def fetch_qqgroup_by_cookie(group_no: str, timeout: float = 20.0) -> "FanGroup":
+def qqgroup_cookie() -> str:
+    """只读读取当前 QQ 群登录态，供一次刷新复用。"""
+    return _cookie("qqgroup")
+
+
+def fetch_qqgroup_by_cookie(group_no: str, timeout: float = 20.0, *,
+                             cookie: str | None = None) -> "FanGroup":
     """登录态按群号取群资料：群搜索优先（任意群可查），qinfo 作备用。"""
     group_no = extract_qq_group_no(group_no)
-    cookie = _cookie("qqgroup")
+    cookie = _cookie("qqgroup") if cookie is None else cookie
     if not cookie:
         raise ValueError("需要 QQ 群登录态，请先完成 QQ 群登录后重试")
     errors: list[str] = []
     for fetcher in (_fetch_qqgroup_search, _fetch_qqgroup_qinfo):
         _http.check()
         try:
-            return fetcher(group_no, timeout=timeout)
+            return fetcher(group_no, timeout=timeout, cookie=cookie)
         except ValueError as exc:
             errors.append(str(exc))
     # 群搜索的报错更贴近真实原因（未公开/无权/失效），优先展示
     raise ValueError(errors[0] if errors else "QQ 群资料读取失败")
 
 
-def fetch_qqgroup_any(text: str, timeout: float = 20.0) -> "FanGroup":
+def fetch_qqgroup_any(text: str, timeout: float = 20.0, *,
+                      cookie: str | None = None) -> "FanGroup":
     """分享链接优先；群号/加群链接走 QQ 群登录态兜底。"""
     if is_qq_share_text(text):
         return fetch_qqgroup(text, timeout=timeout)
     group_no = extract_qq_group_no(text)
-    return fetch_qqgroup_by_cookie(group_no, timeout=timeout)
+    return fetch_qqgroup_by_cookie(group_no, timeout=timeout, cookie=cookie)
 
 
 def extract_owner_id(platform: str, text: str) -> str:
@@ -664,6 +673,14 @@ def _int_or_none(v) -> int | None:
         return None
 
 
+def _first_int(mapping, *keys) -> int | None:
+    for key in keys:
+        value = mapping.get(key)
+        if value is not None:
+            return _int_or_none(value)
+    return None
+
+
 # ==================== 微博 ====================
 
 def fetch_weibo(uid: str, timeout: float = 25.0) -> list[FanGroup]:
@@ -692,8 +709,8 @@ def fetch_weibo(uid: str, timeout: float = 25.0) -> list[FanGroup]:
             platform="weibo",
             group_id=str(g.get("id") or ""),
             name=str(g.get("name") or g.get("system_name") or ""),
-            member_count=_int_or_none(g.get("member_count")),
-            member_limit=_int_or_none(g.get("max_member")),
+            member_count=_first_int(g, "member_count", "member_num", "memberCount"),
+            member_limit=_first_int(g, "max_member", "max_member_num", "member_max"),
             group_no=str(g.get("no") or ""),
             owner_uid=str(g.get("owner") or ""),
             avatar=_url_of(g.get("avatar")) or _url_of(g.get("round_avatar")),
@@ -707,6 +724,28 @@ def fetch_weibo(uid: str, timeout: float = 25.0) -> list[FanGroup]:
 
 
 # ==================== B站 ====================
+
+def _bili_member_count(group_id: str, cookie: str, timeout: float = 20.0) -> int | None:
+    """Count members through the public 应援团 member list; None if unavailable."""
+    if not group_id:
+        return None
+    try:
+        response = _http.get(
+            "https://api.vc.bilibili.com/link_group/v1/group/member_list",
+            params={"group_id": group_id},
+            headers={"User-Agent": UA_PC, "Cookie": cookie,
+                     "Referer": f"https://space.bilibili.com/{group_id}/fansgroup"},
+            timeout=timeout,
+        )
+        payload = response.json()
+        data = payload.get("data") if isinstance(payload, dict) else None
+        members = data.get("list") if isinstance(data, dict) else None
+        if type(members) is list and 0 <= len(members) <= 100000:
+            return len(members)
+    except Exception:  # noqa: BLE001 - count is optional, list remains usable
+        pass
+    return None
+
 
 def fetch_bili(mid: str, timeout: float = 20.0) -> list[FanGroup]:
     ck = _require_cookie("bilibili")
@@ -729,11 +768,12 @@ def fetch_bili(mid: str, timeout: float = 20.0) -> list[FanGroup]:
     out: list[FanGroup] = []
     from toolbox.fan_groups_store import group_rows
     for g in group_rows((d.get("data") or {}).get("list")):
+        group_id = str(g.get("group_id") or "")
         out.append(FanGroup(
             platform="bilibili",
-            group_id=str(g.get("group_id") or ""),
+            group_id=group_id,
             name=str(g.get("group_name") or ""),
-            member_count=None,          # my_groups 不返回人数
+            member_count=_bili_member_count(group_id, ck, timeout),
             group_no="",
             owner_uid=str(g.get("owner_uid") or ""),
             avatar=_url_of(g.get("group_cover")),
@@ -753,13 +793,14 @@ FETCHERS = {"douyin": fetch_douyin, "weibo": fetch_weibo, "bilibili": fetch_bili
 
 
 @_http.bounded
-def fetch_groups(platform: str, text: str, progress=None) -> tuple[str, list[FanGroup]]:
+def fetch_groups(platform: str, text: str, progress=None, *,
+                 cookie: str | None = None) -> tuple[str, list[FanGroup]]:
     """输入主页链接/ID → (owner_id, 群列表)。"""
     if platform == "qqgroup":
         owner_id = extract_qq_group_no(text)
         if progress:
             progress(f"QQ群 {owner_id}：正在读取群资料...")
-        return owner_id, [fetch_qqgroup_any(text)]
+        return owner_id, [fetch_qqgroup_any(text, cookie=cookie)]
     owner_id = extract_owner_id(platform, text)
     if progress:
         progress(f"{PLATFORM_LABELS[platform]} ID：{owner_id}，正在查询...")
@@ -934,7 +975,7 @@ def download_avatars(platform: str, owner_id: str, groups: list[FanGroup],
 
     默认复用已下载文件（按群 ID 匹配）；force=True 重新下载并覆盖。
     """
-    from toolbox.fan_groups_store import save_avatar, safe_groups
+    from toolbox.fan_groups_store import save_avatar_change, safe_groups
     safe_groups(platform, owner_id, groups)
     ok = total = 0
     for idx, g in enumerate(groups, 1):
@@ -950,7 +991,9 @@ def download_avatars(platform: str, owner_id: str, groups: list[FanGroup],
             _http.reserve_output(len(data))
             name = _safe_name(g.name, 30) or "群"
             gid = _safe_name(g.group_id, 40) or f"{idx:02d}"
-            path = save_avatar(platform, owner_id, f"{idx:02d}_{name}_{gid}.jpg", data, force=force)
+            path = save_avatar_change(
+                platform, owner_id, g.group_id,
+                f"{idx:02d}_{name}_{gid}.jpg", data)
             g.avatar_path = str(path)
             ok += 1
         except _http.FanGroupCancelled:

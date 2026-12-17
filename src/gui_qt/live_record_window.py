@@ -52,7 +52,7 @@ COLUMNS = [
     ("content", "录制内容", 62, A.AlignCenter),
     ("monitoring", "监控状态", 62, A.AlignCenter),
     ("want_record", "是否录制", 58, A.AlignCenter),
-    ("quality", "录制质量", 88, A.AlignCenter),
+    ("quality", "录制质量", 118, A.AlignCenter),
     ("segment", "分段录制", 76, A.AlignCenter),
     ("online", "在线人数", 78, A.AlignCenter),
     ("title", "直播标题", 180, A.AlignLeft | A.AlignVCenter),
@@ -63,7 +63,8 @@ VOLATILE = ("live", "checked", "elapsed", "monitoring",
 
 # 清晰度档位（手动可选，不必等「识别」返回）
 QUALITY_PRESETS = {
-    "douyin": [("自动（最高可用）", ""), ("原画", "_origin"), ("蓝光", "_md"),
+    "douyin": [("自动（最高可用）", ""), ("最高质量优选", "best_verified"),
+               ("原画", "_origin"), ("蓝光", "_md"),
                ("1080P", "FULL_HD1"), ("720P", "HD1"), ("540P", "SD1"),
                ("360P", "SD2")],
     "bili": [("自动（最高可用）", ""), ("原画", "10000"), ("蓝光", "400"),
@@ -295,8 +296,7 @@ class AnchorModel(QAbstractTableModel):
             return a.title or ""
         return ""
 
-    @staticmethod
-    def _tooltip(a):
+    def _tooltip(self, a):
         lines = [f"房间号：{a.room or '待开播（按账号主页自动获取）'}",
                  f"主播：{a.name or '-'}",
                  f"状态：{'已开播' if a.live else '等待开播'}",
@@ -304,6 +304,9 @@ class AnchorModel(QAbstractTableModel):
                  f"录制质量：{a.quality_label or a.quality or '自动'}",
                  f"录制内容：{'音频' if int(getattr(a, 'content', 0) or 0) == 1 else '视频'}",
                  f"录满停止：{'%d 分钟' % a.stop_minutes if a.stop_minutes else '不限'}"]
+        details = self.manager.quality_details(a)
+        if details:
+            lines.extend(details.split("　|　"))
         if a.error:
             lines.append("失败原因：" + a.error)
         note = getattr(a, "_note", "")
@@ -376,6 +379,8 @@ class Bridge(QObject):
 class PlatformPane(QWidget):
     """一个平台的录制面板（表格 + 日志 + 工具栏 + 右键菜单）。"""
 
+    autoUpload = Signal(object)
+
     def __init__(self, win, platform, parent=None):
         super().__init__(parent)
         self.win = win
@@ -400,6 +405,8 @@ class PlatformPane(QWidget):
                                         on_record_state=self.bridge.record_state.emit,
                                         on_danmaku=self.bridge.danmaku.emit)
         self.manager.load_dict(state)
+        self.autoUpload.connect(self._on_auto_upload, Qt.ConnectionType.QueuedConnection)
+        self.manager.set_session_complete(self.autoUpload.emit)
 
         lay = QVBoxLayout(self)
         if getattr(win, "embedded", False):
@@ -416,9 +423,9 @@ class PlatformPane(QWidget):
         self.info.setStyleSheet(
             "background:#FFFFFF;border:1px solid #E0E0E0;padding:3px 8px;color:#333;")
         self.info.setMinimumHeight(24)
-        if getattr(win, "embedded", False):
-            self.info.setWordWrap(True)
-            self.info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.info.setTextFormat(Qt.TextFormat.PlainText)
+        self.info.setWordWrap(True)
+        self.info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lay.addWidget(self.info)
 
         # ---- 表格 + 日志 ----
@@ -619,12 +626,51 @@ class PlatformPane(QWidget):
     def _log(self, text, level="debug"):
         color = {"ok": "#0A7A0A", "warn": "#B06000",
                  "error": "#C00000", "info": "#0A5AA0"}.get(level, "#777777")
-        ts = time.strftime("%H:%M:%S")
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
         safe = (str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
         self.log.appendHtml('<span style="color:#9A9A9A">[%s]</span> '
                             '<span style="color:%s">%s</span>' % (ts, color, safe))
         sb = self.log.verticalScrollBar()
         sb.setValue(sb.maximum())
+
+    def _on_auto_upload(self, event):
+        """整场录制结束后自动命名并上传；手动停止先确认。"""
+        from gui_qt.common import run_bg
+        from toolbox import live_auto_upload
+        if event.get('manual'):
+            answer = QMessageBox.question(
+                self, '自动上传', '本场为手动停止，是否自动上传网盘和 B站？',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                self.bridge.logged.emit('info', '已跳过本场自动上传')
+                return
+        files = list(event.get('files') or [])
+        platform = str(event.get('platform') or '')
+        if not files:
+            return
+        self.bridge.logged.emit('info', '本场录制结束，开始自动命名与上传')
+
+        def work():
+            return live_auto_upload.process_session(
+                files, platform, manual=bool(event.get('manual')),
+                on_progress=lambda text: self.bridge.logged.emit('info', str(text)))
+
+        def done(result, error):
+            if error:
+                self.bridge.logged.emit('warn', '自动上传失败：%s' % error)
+                return
+            state = (result or {}).get('state')
+            message = (result or {}).get('message') or ''
+            if state == 'done':
+                self.bridge.logged.emit(
+                    'ok', '自动上传完成：%s' % ((result or {}).get('title') or ''))
+            elif state == 'skipped':
+                self.bridge.logged.emit('info', '自动上传跳过：%s' % message)
+            else:
+                self.bridge.logged.emit('warn', '自动上传结果待核对：%s' % message)
+
+        run_bg(work, done, owner=self)
 
     def _on_log(self, level, text):
         self._log(text, level)
@@ -1130,7 +1176,9 @@ class PlatformPane(QWidget):
                 continue
             a.elapsed = 0
             if was and restart and a.live:
-                self.manager.start_record(a)
+                intent = self.manager.request_start(a)
+                if intent is not None:
+                    self._run_bg(lambda a=a, intent=intent: self.manager.start_record(a, intent=intent))
         self.model.refresh_volatile()
         self.save()
         self._log("已录时间归零（%d 个）" % len(items), "ok")
@@ -2446,6 +2494,9 @@ class LiveRecordWindow(QMainWindow):
             text += "　|　音频"
         if a.remark:
             text += "　|　备注：" + a.remark
+        details = m.quality_details(a)
+        if details:
+            text += "\n" + details
         pane.info.setText(text)
 
     # ---------- 状态保存 / 关闭 ----------

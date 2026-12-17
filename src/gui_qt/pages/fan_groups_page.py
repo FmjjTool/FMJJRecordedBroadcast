@@ -1,9 +1,9 @@
 """粉丝群查询页（PySide6）：抖音 / 微博 / B站 三平台公开群 ID 与人数。
 
-- 顶部选平台 + 粘贴主页链接/UID → 查询
+- 顶部选平台 + 选择订阅 → 获取更新；粘贴新主页链接/UID 也可直接获取并加入订阅
 - 表格：头像 / 群名 / 群ID / 群号 / 人数 / 人数变化 / 进群条件
-- 查询时自动把群头像下载到 download/粉丝群/<平台>/<UID>/头像/，
-  表格首列显示缩略图，双击行打开原图；「刷新头像」强制重新下载
+- 「获取头像」把群头像下载到 download/粉丝群/<平台>/<UID>/头像/，
+  表格首列显示缩略图，双击行打开原图；头像变化时旧文件备份为原文件名bak.扩展名
 - 每次查询自动存快照，并与上次快照对比人数
 - 导出 Excel / 打开保存目录 / 右键复制单元格或整行文字
 
@@ -42,7 +42,7 @@ _PLATFORMS = [
 _HINTS = {
     "douyin": "需要抖音登录态。可查该账号全部公开粉丝群（含 VIP 群）与人数。",
     "weibo": "需要微博登录态。可查该账号全部公开粉丝群（群号 / 人数 / 上限）。",
-    "bilibili": "需要 B站登录态。网页端只列出当前账号已加入的应援团，无法列出 UP 全部群。",
+    "bilibili": "需要 B站登录态。网页端只列出当前账号已加入的应援团，无法列出 UP 全部群；人数按应援团成员列表统计。",
     "qqgroup": "可粘贴群号（需先完成 QQ 群登录）或群资料分享链接（免登录）；"
                "登录后可在「订阅列表 → 更多 → 按群号订阅全部」批量订阅预置的 8 个官方群。",
 }
@@ -101,6 +101,7 @@ class FanGroupsPage(BasePage):
         self._qq_dialog = None
         self._qq_configured: set[str] = set()
         self._qq_sources: dict[str, str] = {}
+        self._history_dialogs = {}
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -123,6 +124,12 @@ class FanGroupsPage(BasePage):
         self.platform_box.currentIndexChanged.connect(self._on_platform_change)
         row.addWidget(self.platform_box)
 
+        self.subscription_box = QComboBox()
+        self.subscription_box.setMinimumWidth(170)
+        self.subscription_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.subscription_box.currentIndexChanged.connect(self._on_subscription_change)
+        row.addWidget(self.subscription_box)
+
         self.input_edit = QLineEdit()
         self.input_edit.setPlaceholderText(_PLACEHOLDERS["douyin"])
         self.input_edit.setText(_default_owner_url(self._platform))
@@ -136,9 +143,14 @@ class FanGroupsPage(BasePage):
         self.qq_btn.clicked.connect(self._open_qq_groups)
         row.addWidget(self.qq_btn)
 
-        self.query_btn = QPushButton("查询")
-        self.query_btn.setStyleSheet(
-            "background: #2e7d32; color: white; padding: 6px 16px; border-radius: 4px;")
+        self.history_btn = QPushButton("查看历史")
+        self.history_btn.setToolTip("查看输入账号的本地历史；未输入时查看当前结果，无需重新查询")
+        self.history_btn.clicked.connect(self._open_history)
+        row.addWidget(self.history_btn)
+
+        self.query_btn = QPushButton("获取更新")
+        self.query_btn.setProperty("variant", "primary")
+        self.query_btn.setToolTip("按当前平台和订阅选择获取最新群资料与人数")
         self.query_btn.clicked.connect(self._do_query)
         row.addWidget(self.query_btn)
         tv.addLayout(row)
@@ -153,8 +165,8 @@ class FanGroupsPage(BasePage):
         self.export_btn.clicked.connect(self._do_export)
         row2.addWidget(self.export_btn)
 
-        self.avatar_btn = QPushButton("刷新头像")
-        self.avatar_btn.setToolTip("强制重新下载当前列表的群头像（查询时已有文件会自动复用）")
+        self.avatar_btn = QPushButton("获取头像")
+        self.avatar_btn.setToolTip("更新当前列表的群头像；内容变化时旧头像备份为原文件名bak.扩展名")
         self.avatar_btn.setEnabled(False)
         self.avatar_btn.clicked.connect(self._do_refresh_avatars)
         row2.addWidget(self.avatar_btn)
@@ -217,6 +229,7 @@ class FanGroupsPage(BasePage):
         self.status_label = QLabel("选平台 → 粘贴主页链接 → 查询")
         self.status_label.setStyleSheet("color: palette(placeholder-text);")
         layout.addWidget(self.status_label)
+        self._reload_subscription_box()
 
     # ---------- 状态 ----------
     def _refresh_task_label(self):
@@ -304,8 +317,10 @@ class FanGroupsPage(BasePage):
     def _set_busy(self, busy: bool, text: str = ""):
         self._busy = busy
         self.platform_box.setEnabled(not busy)
+        self.subscription_box.setEnabled(not busy)
         self.query_btn.setEnabled(not busy)
         self.qq_btn.setEnabled(not busy)
+        self.history_btn.setEnabled(not busy)
         self.export_btn.setEnabled((not busy) and bool(self._groups))
         self.avatar_btn.setEnabled((not busy) and bool(self._groups))
         self.qq_avatar_btn.setEnabled((not busy) and bool(self._groups))
@@ -318,6 +333,40 @@ class FanGroupsPage(BasePage):
             return self._groups[row]
         return None
 
+    def _subscription_targets(self):
+        try:
+            from toolbox import fan_groups_task
+            return [item for item in fan_groups_task.load_targets()
+                    if item.get("platform") == self._platform]
+        except Exception:  # noqa: BLE001 - 订阅列表读取失败不阻断页面
+            return []
+
+    def _reload_subscription_box(self):
+        current = self.subscription_box.currentData()
+        self.subscription_box.blockSignals(True)
+        self.subscription_box.clear()
+        targets = self._subscription_targets()
+        if self._platform == "qqgroup":
+            self.subscription_box.addItem(f"全部群（{len(targets)}）", "")
+        if not targets:
+            self.subscription_box.addItem("暂无订阅", "")
+        for item in targets:
+            label = str(item.get("name") or item.get("input") or "")
+            self.subscription_box.addItem(label, str(item.get("input") or ""))
+        index = self.subscription_box.findData(current)
+        self.subscription_box.setCurrentIndex(max(0, index))
+        self.subscription_box.blockSignals(False)
+        value = str(self.subscription_box.currentData() or "")
+        if value:
+            self.input_edit.setText(value)
+
+    def _on_subscription_change(self, _index):
+        value = str(self.subscription_box.currentData() or "")
+        if value:
+            self.input_edit.setText(value)
+        elif self._platform == "qqgroup":
+            self.input_edit.clear()
+
     def _on_platform_change(self):
         self._platform = self.platform_box.currentData() or "douyin"
         self._apply_columns()
@@ -325,19 +374,20 @@ class FanGroupsPage(BasePage):
         if self._platform == "qqgroup":
             self.qq_btn.setVisible(True)
             self.input_edit.clear()
-            self.avatar_btn.setText("刷新人数")
-            self.avatar_btn.setToolTip("刷新全部已配置分享链接的 QQ 群人数")
-            self.qq_avatar_btn.setVisible(True)
+            self.avatar_btn.setText("获取头像")
+            self.avatar_btn.setToolTip("更新 QQ 群头像；内容变化时旧头像备份为原文件名bak.扩展名")
+            self.qq_avatar_btn.setVisible(False)
             self.clear_btn.setText("重载列表")
         else:
             self.qq_btn.setVisible(False)
             self.input_edit.setText(_default_owner_url(self._platform))
-            self.avatar_btn.setText("刷新头像")
+            self.avatar_btn.setText("获取头像")
             self.avatar_btn.setToolTip(
-                "强制重新下载当前列表的群头像（查询时已有文件会自动复用）")
+                "更新当前列表的群头像；内容变化时旧头像备份为原文件名bak.扩展名")
             self.qq_avatar_btn.setVisible(False)
             self.clear_btn.setText("清空")
         self.hint_label.setText(_HINTS[self._platform])
+        self._reload_subscription_box()
         self._clear()
         if self._platform == "qqgroup":
             self._load_qq_groups()
@@ -354,28 +404,42 @@ class FanGroupsPage(BasePage):
         if self._busy:
             return
         text = self.input_edit.text().strip()
-        if not text:
-            self.status_label.setText(
-                "请先粘贴 QQ 群分享链接" if self._platform == "qqgroup"
-                else "请先粘贴主页链接或输入 UID")
-            return
+        selected = str(self.subscription_box.currentData() or "")
         if self._platform == "qqgroup":
-            self._do_qq_query(text)
+            if text:
+                self._do_qq_query(text)
+                return
+            target = str(self.subscription_box.currentData() or "")
+            if target:
+                self._do_qq_query(target)
+                return
+            self._do_refresh_qq_counts()
+            return
+        target = text if text and text != selected else (selected or text)
+        if not target:
+            targets = self._subscription_targets()
+            if targets:
+                target = str(targets[0].get("input") or "")
+        if not target:
+            self.status_label.setText("请先在订阅列表选择账号，或粘贴主页链接")
+            return
+        self._do_update_profile(target)
+
+    def _do_update_profile(self, text: str):
+        if self._busy:
             return
         platform = self._platform
-        self._set_busy(True, "正在查询...")
+        self._set_busy(True, "正在获取更新...")
 
         def prog(msg):
             post_to_main(self.status_label.setText, f"{msg}")
 
         def work():
             owner_id, groups = fg.fetch_groups(platform, text, progress=prog)
-            av_ok, av_total = fg.download_avatars(platform, owner_id, groups, progress=prog)
             previous = fg.load_latest(platform, owner_id)
             changes = fg.diff_members(groups, previous)
             snap = fg.save_snapshot(platform, owner_id, groups)
-            return (owner_id, groups, changes, (previous or {}).get("fetched_at", ""),
-                    snap, av_ok, av_total)
+            return (owner_id, groups, changes, (previous or {}).get("fetched_at", ""), snap)
 
         def done(result, err):
             self._set_busy(False)
@@ -383,7 +447,7 @@ class FanGroupsPage(BasePage):
                 self.status_label.setText(f"{err}")
                 self.app.toast(str(err)[:80], "warning")
                 return
-            owner_id, groups, changes, prev_at, snap, av_ok, av_total = result
+            owner_id, groups, changes, prev_at, snap = result
             self._owner_id = owner_id
             self._groups = groups
             self._changes = changes
@@ -394,14 +458,14 @@ class FanGroupsPage(BasePage):
             self.export_btn.setEnabled(bool(groups))
             self.dir_btn.setEnabled(True)
             self.avatar_btn.setEnabled(bool(groups))
-            avatar_text = f"，头像 {av_ok}/{av_total}" if av_total else ""
             subscribed, sub_msg = False, ""
             try:
                 from toolbox import account_registry as registry
                 subscribed, sub_msg = registry.subscribe_fan_groups(platform, owner_id)
-            except Exception:  # noqa: BLE001 - 订阅名单写入失败不阻断查询
+            except Exception:  # noqa: BLE001 - 订阅名单写入失败不阻断更新
                 pass
             self._refresh_task_label()
+            self._reload_subscription_box()
             suffix = ""
             if subscribed:
                 suffix = "，已加入定时快照名单"
@@ -409,8 +473,8 @@ class FanGroupsPage(BasePage):
                 suffix = "，已在定时快照名单里"
             self.status_label.setText(
                 f"{fg.PLATFORM_LABELS[platform]} {owner_id}：{len(groups)} 个群"
-                f"{avatar_text}，快照已保存（{os.path.basename(str(snap))}）" + suffix)
-            self.app.toast(f"查到 {len(groups)} 个群", "success")
+                f"，快照已保存（{os.path.basename(str(snap))}）" + suffix)
+            self.app.toast(f"获取到 {len(groups)} 个群", "success")
 
         run_bg(work, done)
 
@@ -517,7 +581,7 @@ class FanGroupsPage(BasePage):
         self.avatar_btn.setEnabled(bool(self._groups))
 
     def _delta_text(self, g: fg.FanGroup) -> str:
-        if g.member_count is None:      # B站应援团不返回人数，无法对比
+        if g.member_count is None:      # 平台未返回人数或本次读取失败
             return "-"
         if g.group_id not in self._changes:
             return "-"
@@ -529,6 +593,57 @@ class FanGroupsPage(BasePage):
         return str(d)
 
     # ---------- 详情 ----------
+    def _open_history(self, _checked=False, *, from_selection=False):
+        if self._busy:
+            return
+        from toolbox import fan_groups_history as history
+        from gui_qt.pages.fan_groups_history_dialog import FanGroupHistoryDialog
+
+        group = self._selected()
+        text = self.input_edit.text().strip()
+        default_group = group.group_id if from_selection and group is not None else ""
+        if self._platform == "qqgroup":
+            if from_selection and group is not None:
+                owner_id = group.group_id
+            elif text:
+                try:
+                    owner_id = history.resolve_owner("qqgroup", text)
+                except ValueError:
+                    self.status_label.setText("输入内容无法识别，请检查群号后再查看历史")
+                    return
+                default_group = owner_id
+            else:
+                owner_id = "all"
+        else:
+            owner_id = self._owner_id
+            if not from_selection and text:
+                try:
+                    input_owner = history.resolve_owner(self._platform, text)
+                except ValueError:
+                    self.status_label.setText("输入内容无法识别，请检查主页链接或编号后再查看历史")
+                    return
+                if input_owner != owner_id:
+                    group = None
+                owner_id = input_owner
+            elif not owner_id:
+                try:
+                    owner_id = history.resolve_owner(self._platform, text)
+                except ValueError:
+                    self.status_label.setText("请先输入主页链接或 UID，再查看本地历史")
+                    return
+        key = (self._platform, owner_id)
+        dialog = self._history_dialogs.get(key)
+        if dialog is None:
+            dialog = FanGroupHistoryDialog(
+                self, self._platform, owner_id, default_group)
+            self._history_dialogs[key] = dialog
+            dialog.destroyed.connect(lambda _obj=None, target=key: self._history_dialogs.pop(target, None))
+        else:
+            dialog.select_group(default_group)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
     def _on_select(self):
         g = self._selected()
         if not g:
@@ -580,21 +695,19 @@ class FanGroupsPage(BasePage):
     # ---------- 头像 ----------
     def _do_refresh_avatars(self):
         if self._platform == "qqgroup":
-            self._do_refresh_qq_counts()
+            self._do_download_qq_avatars()
             return
         if not self._groups or self._busy:
             return
         platform, owner_id = self._platform, self._owner_id
         groups = list(self._groups)
-        self._set_busy(True, "正在重新下载群头像...")
+        self._set_busy(True, "正在获取群头像...")
 
         def prog(msg):
             post_to_main(self.status_label.setText, f"{msg}")
 
         def work():
-            ok, total = fg.download_avatars(platform, owner_id, groups,
-                                            progress=prog, force=True)
-            fg.update_latest(platform, owner_id, groups, note="头像刷新")
+            ok, total = fg.download_avatars(platform, owner_id, groups, progress=prog, force=False)
             return ok, total
 
         def done(result, err):
@@ -749,8 +862,14 @@ class FanGroupsPage(BasePage):
         copy_cell.setEnabled(bool(cell_text))
         copy_row = menu.addAction("复制整行")
         copy_row.setEnabled(any(row_values))
+        menu.addSeparator()
+        view_history = menu.addAction("查看历史…")
+        view_history.setEnabled(not self._busy)
         action = menu.exec(self.table.viewport().mapToGlobal(pos))
         menu.deleteLater()
+        if action == view_history and view_history.isEnabled():
+            self._open_history(from_selection=True)
+            return
         if action == copy_cell and copy_cell.isEnabled():
             text, message = cell_text, "单元格已复制"
         elif action == copy_row and copy_row.isEnabled():

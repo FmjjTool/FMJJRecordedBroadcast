@@ -144,8 +144,10 @@ class InfoCodec:
             raise ValueError('信息账号名单结构无效')
         tokens = set()
         for row in rows:
-            if type(row) is not dict or set(row) - {'url', 'name', 'group_ids', 'group_name', 'note', 'kind', '_line'}:
+            if type(row) is not dict or set(row) - {'url', 'name', 'group_ids', 'group_name', 'note', 'kind', 'info_enabled', '_line'}:
                 raise ValueError('信息账号条目无效')
+            if type(row.get('info_enabled', True)) is not bool:
+                raise ValueError('信息获取启用状态无效')
             for key in ('url', 'name', 'group_name', 'note', 'kind'):
                 text(row.get(key, ''), 2048 if key in ('url', 'note') else 300, empty=key != 'url')
             gids = row.get('group_ids', [])
@@ -178,7 +180,7 @@ class InfoCodec:
                 continue
             account = self.account_type.from_line(stripped)
             row = {key: deepcopy(getattr(account, key)) for key in
-                   ('url', 'name', 'group_ids', 'group_name', 'note', 'kind')}
+                   ('url', 'name', 'group_ids', 'group_name', 'note', 'kind', 'info_enabled')}
             row['_line'] = index
             self.original[index] = deepcopy(row)
             rows.append(row)

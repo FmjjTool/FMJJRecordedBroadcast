@@ -1,6 +1,6 @@
 """L5 facilities for one explicitly armed reading/video network round.
 
-One ephemeral CA/leaf covers the two named page hosts.  The shared worker owns
+One ephemeral CA/leaf covers the three named page hosts.  The shared worker owns
 the only proxy lease and reuses the existing cross-process mutex and retryable
 restoration.  Construction is inert; no account or application state is read.
 """
@@ -16,9 +16,9 @@ from toolbox.wechat_capture_windows import (
     CaptureCertificate, CaptureNativeError, ProxySettings, WindowsCaptureLease,
     _HOST as READING_HOST, _private_directory, _WindowsAPI,
 )
-from toolbox.wechat_video_native import VIDEO_HOST
+from toolbox.wechat_video_native import VIDEO_HOST, LITEAPP_HOST
 
-UNIFIED_HOSTS = (READING_HOST, VIDEO_HOST)
+UNIFIED_HOSTS = (READING_HOST, VIDEO_HOST, LITEAPP_HOST)
 
 
 class UnifiedCertificate(CaptureCertificate):

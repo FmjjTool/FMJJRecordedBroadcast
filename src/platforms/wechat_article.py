@@ -6,13 +6,14 @@
 """
 from __future__ import annotations
 
+import hashlib
 import html as html_lib
 import io
 import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
@@ -22,8 +23,13 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 WX_URL_RE = re.compile(r"https?://mp\.weixin\.qq\.com/[^\s<>\"']+", re.I)
 _IMAGE_HOSTS = {"mmbiz.qpic.cn", "mmbiz.qlogo.cn", "wx.qlogo.cn"}
+_VIDEO_HOSTS = {"mpvideo.qpic.cn"}
+_MPVIDEO_RE = re.compile(r"(?:https?:)?//mpvideo\.qpic\.cn/[^\"'\s<>]+?\.mp4(?:\?[^\"'\s<>]+)?", re.I)
 _SECRET_NAMES = {"key", "uin", "pass_ticket", "appmsg_token", "wxtoken", "token"}
 _MAX_HTML, _MAX_IMAGE, _MAX_PIXELS = 8 * 1024 * 1024, 20 * 1024 * 1024, 20_000_000
+_MAX_VIDEO, _MAX_VIDEOS = 200 * 1024 * 1024, 5
+_IMG_MIN_SIDE, _IMG_MIN_AREA = 200, 80000
+_IMG_MAX_ASPECT, _IMG_MIN_STD, _IMG_MAX_TRANSPARENT = 12.0, 4.0, 0.9
 
 
 class WechatAdapterError(ValueError):
@@ -151,6 +157,15 @@ class WechatImage:
     data: bytes = b""
     width: int = 0
     height: int = 0
+    filtered: str = ""
+
+
+@dataclass
+class WechatVideo:
+    url: str
+    data: bytes = b""
+    fmt: str = "mp4"
+    error: str = ""
 
 
 @dataclass
@@ -162,11 +177,15 @@ class WechatArticle:
     publish_time: str = ""
     content_html: str = ""
     images: List[WechatImage] = field(default_factory=list)
+    videos: List[WechatVideo] = field(default_factory=list)
     biz: str = ""
     avatar: str = ""
 
     def image_by_url(self, url: str) -> Optional[WechatImage]:
         return next((image for image in self.images if image.url == url), None)
+
+    def video_by_index(self, index: int) -> Optional[WechatVideo]:
+        return self.videos[index] if isinstance(index, int) and 0 <= index < len(self.videos) else None
 
 
 def _make_session():
@@ -193,9 +212,10 @@ def _upstream_article_url(value):
 
 def _read_url(session, url, *, kind="html", params=None, authenticated=False):
     """逐跳验证目标、限制响应；异常不含请求地址或服务端原文。"""
-    limit = _MAX_IMAGE if kind == "image" else _MAX_HTML
+    limit = {"image": _MAX_IMAGE, "video": _MAX_VIDEO}.get(kind, _MAX_HTML)
     for hop in range(4):
-        allowed = _IMAGE_HOSTS if kind == "image" else {"mp.weixin.qq.com"}
+        allowed = ({"mp.weixin.qq.com"} if kind == "html"
+                   else _IMAGE_HOSTS if kind == "image" else _VIDEO_HOSTS)
         if _parts(url).hostname not in allowed:
             raise Blocked("平台返回了不受支持的目标", phase=kind, reason="untrusted_target")
         response = None
@@ -214,7 +234,12 @@ def _read_url(session, url, *, kind="html", params=None, authenticated=False):
                                   reason="redirect" if authenticated else "redirect_limit")
                 try:
                     target = urljoin(url, response.headers.get("Location", ""))
-                    target = _clean_url(target, image=True) if kind == "image" else canonical_article_url(target)
+                    if kind == "image":
+                        target = _clean_url(target, image=True)
+                    elif kind == "video":
+                        target = _clean_video_url(target)
+                    else:
+                        target = canonical_article_url(target)
                 except (Unsupported, ValueError):
                     # 验证页和非文章目标均拒绝跟随；不能误当单篇类型不支持后继续整批。
                     raise Blocked("平台返回了验证或不受支持的跳转，已停止访问",
@@ -236,7 +261,8 @@ def _read_url(session, url, *, kind="html", params=None, authenticated=False):
             content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
             expected = {"html": ("text/html", "application/xhtml+xml"),
                         "json": ("application/json", "text/javascript", "text/plain"),
-                        "image": ("image/",)}[kind]
+                        "image": ("image/",),
+                        "video": ("video/mp4", "application/octet-stream")}[kind]
             if kind == "json" and content_type in ("text/html", "application/xhtml+xml"):
                 raise Blocked("平台要求验证，已停止访问", phase=kind, reason="verification")
             if not any(content_type.startswith(item) for item in expected):
@@ -340,8 +366,60 @@ def _check_article_reflection(article, parameters):
             value = decoded
 
 
+def _fetch_article_html_browser(url, *, should_cancel=None, timeout_ms=30000):
+    """公开正文被平台风控拦截时的无头浏览器兜底；仅当次使用、显式有界。"""
+    cancel = should_cancel or (lambda: False)
+    if cancel():
+        raise NetworkError("操作已取消", phase="article", reason="cancelled")
+    try:
+        from toolbox.browser_process import sync_playwright
+        from toolbox.browser import launch as browser_launch
+    except Exception:
+        raise NetworkError("浏览器渲染组件不可用", phase="article",
+                           reason="browser_unavailable") from None
+    try:
+        with sync_playwright() as playwright:
+            browser = browser_launch(
+                playwright, headless=True,
+                args=["--disable-blink-features=AutomationControlled"], timeout=30000)
+            try:
+                context = browser.new_context(
+                    user_agent=UA, viewport={"width": 414, "height": 896},
+                    extra_http_headers={"X-Requested-With": "com.tencent.mm"})
+                context.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+                page = context.new_page()
+                page.set_default_timeout(timeout_ms)
+                if cancel():
+                    raise NetworkError("操作已取消", phase="article", reason="cancelled")
+                page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                try:
+                    page.wait_for_selector("#js_content, #js_article, .rich_media_content",
+                                           timeout=8000)
+                except Exception:
+                    pass
+                if cancel():
+                    raise NetworkError("操作已取消", phase="article", reason="cancelled")
+                try:
+                    page.evaluate("() => window.scrollTo(0, document.body.scrollHeight / 3)")
+                    page.wait_for_timeout(600)
+                except Exception:
+                    pass
+                html = page.content()
+                if not isinstance(html, str) or len(html.encode("utf-8", "ignore")) > _MAX_HTML:
+                    raise ParseChanged("渲染页面超过安全大小限制", phase="article")
+                return html
+            finally:
+                browser.close()
+    except NetworkError:
+        raise
+    except Exception:
+        raise NetworkError("浏览器渲染失败，请稍后再试", phase="article",
+                           reason="browser_failed") from None
+
+
 def fetch_article(url: str, session: Optional[requests.Session] = None, *,
-                  session_snapshot=None) -> WechatArticle:
+                  session_snapshot=None, should_cancel: Optional[Callable[[], bool]] = None) -> WechatArticle:
     """默认公开读取；仅明确同公众号长链复用既有会话，认证拒绝不回退。"""
     public_url = canonical_article_url(url)
     biz = dict(parse_qsl(urlsplit(public_url).query)).get("__biz", "")
@@ -349,8 +427,16 @@ def fetch_article(url: str, session: Optional[requests.Session] = None, *,
     parameters = _article_session_parameters(session_snapshot) if authenticated else {}
     owned, session = session is None, session or _make_session()
     try:
-        page = _read_url(session, public_url, params=parameters,
-                         authenticated=authenticated).decode("utf-8", errors="replace")
+        try:
+            page = _read_url(session, public_url, params=parameters, authenticated=authenticated)
+            page = page.decode("utf-8", errors="replace")
+        except (Blocked, ParseChanged) as exc:
+            if authenticated:
+                raise
+            try:
+                page = _fetch_article_html_browser(public_url, should_cancel=should_cancel)
+            except NetworkError:
+                raise exc
         if authenticated:
             _article_session_parameters(session_snapshot)
     finally:
@@ -478,6 +564,37 @@ def _clean_style(style):
     return ";".join(result)
 
 
+def _clean_video_url(value):
+    """只接受公众号视频 CDN 的 mp4 直链，其余一律丢弃。"""
+    try:
+        value = html_lib.unescape(str(value or ""))
+        if value.startswith("//"):
+            value = "https:" + value
+        match = _MPVIDEO_RE.match(value)
+        if match is None:
+            return ""
+        parts = _parts(match.group(0))
+        if parts.hostname not in _VIDEO_HOSTS:
+            return ""
+        return urlunsplit(("https", parts.hostname, parts.path, parts.query, ""))
+    except (WechatAdapterError, ValueError):
+        return ""
+
+
+def _video_source_from_tag(tag):
+    candidates = []
+    if tag.name == "iframe":
+        candidates = [tag.get("data-src"), tag.get("src")]
+    elif tag.name == "video":
+        candidates = [tag.get("src"), tag.get("data-src")]
+        candidates.extend(source.get("src") for source in tag.find_all("source"))
+    for value in candidates:
+        url = _clean_video_url(value)
+        if url:
+            return url
+    return ""
+
+
 def _clean_content(soup, content, art):
     for node in content.find_all(string=lambda value: isinstance(value, Comment)):
         node.extract()
@@ -489,11 +606,21 @@ def _clean_content(soup, content, art):
                      "mp-common-product", ".reward_area", "#js_sponsor_ad_area"):
         for tag in content.select(selector):
             tag.decompose()
-    for tag_name, replacement in (("iframe", "视频内容"), ("video", "视频内容"),
-                                  ("audio", "语音消息"), ("mpvoice", "语音消息")):
+    for tag in content.find_all(["iframe", "video"]):
+        source = _video_source_from_tag(tag)
+        paragraph = soup.new_tag("p")
+        if source and len(art.videos) < _MAX_VIDEOS:
+            index = len(art.videos)
+            art.videos.append(WechatVideo(url=source))
+            paragraph["data-wechat-video"] = str(index)
+            paragraph.string = "视频内容"
+        else:
+            paragraph.string = "视频内容"
+        tag.replace_with(paragraph)
+    for tag_name in ("audio", "mpvoice"):
         for tag in content.find_all(tag_name):
             paragraph = soup.new_tag("p")
-            paragraph.string = replacement
+            paragraph.string = "语音消息"
             tag.replace_with(paragraph)
     seen = set()
     for image in content.find_all("img"):
@@ -505,8 +632,10 @@ def _clean_content(soup, content, art):
         if source not in seen:
             seen.add(source)
             art.images.append(WechatImage(url=source))
-    allowed = {"href", "src", "alt", "title", "style", "class", "id", "width", "height", "colspan", "rowspan", "align"}
+    base_allowed = {"href", "src", "alt", "title", "style", "class", "id", "width",
+                    "height", "colspan", "rowspan", "align"}
     for tag in content.find_all(True):
+        allowed = base_allowed | ({"data-wechat-video"} if tag.name == "p" else set())
         for attr in list(tag.attrs):
             if attr not in allowed:
                 del tag[attr]
@@ -626,7 +755,7 @@ def fetch_history_page(biz, offset, session_snapshot) -> dict:
 
 
 def _image_data(data):
-    from PIL import Image
+    from PIL import Image, ImageStat
     with Image.open(io.BytesIO(data)) as image:
         width, height = image.size
         if width <= 0 or height <= 0 or width * height > _MAX_PIXELS:
@@ -634,8 +763,15 @@ def _image_data(data):
         fmt = str(image.format or "").lower()
         if fmt not in ("jpeg", "png", "gif", "webp"):
             raise ValueError("图片格式不受支持")
+        image.load()
+        std = float(ImageStat.Stat(image.convert("L")).stddev[0])
+        transparent_ratio = 0.0
+        if "A" in image.getbands() or image.mode == "P":
+            alpha = image.convert("RGBA").getchannel("A")
+            histogram = alpha.histogram()
+            total = sum(histogram) or 1
+            transparent_ratio = sum(histogram[:16]) / total
         if fmt == "webp":
-            image.load()
             if image.mode in ("RGBA", "P", "LA"):
                 foreground = image.convert("RGBA")
                 background = Image.new("RGB", image.size, (255, 255, 255))
@@ -645,9 +781,67 @@ def _image_data(data):
                 image = image.convert("RGB")
             output = io.BytesIO()
             image.save(output, "JPEG", quality=92)
-            return output.getvalue(), "jpeg", width, height
-        image.verify()
-        return data, fmt, width, height
+            return output.getvalue(), "jpeg", width, height, std, transparent_ratio
+
+        return data, fmt, width, height, std, transparent_ratio
+
+
+def judge_image(width: int, height: int, std: float, transparent_ratio: float) -> str:
+    """保守质量筛选：只过滤形态上确定无用的图，避免误杀正文配图。"""
+    if min(width, height) < _IMG_MIN_SIDE or width * height < _IMG_MIN_AREA:
+        return "tiny"
+    if max(width, height) / max(1, min(width, height)) > _IMG_MAX_ASPECT:
+        return "strip"
+    if std < _IMG_MIN_STD:
+        return "flat"
+    if transparent_ratio > _IMG_MAX_TRANSPARENT:
+        return "transparent"
+    return ""
+
+
+def _is_mp4(data):
+    return bool(data) and b"ftyp" in data[:64]
+
+
+def download_videos(art: WechatArticle, session: Optional[requests.Session] = None,
+                    progress: Optional[Callable[[int, int, str], None]] = None,
+                    should_cancel: Optional[Callable[[], bool]] = None,
+                    *, raise_errors: bool = False) -> Tuple[int, int]:
+    """下载正文内嵌视频；单条失败保留原始 URL 供导出回退，不阻断整篇。"""
+    if len(art.videos) > _MAX_VIDEOS:
+        raise Unsupported("单篇视频数量超过限制", phase="video")
+    total, cancel = len(art.videos), should_cancel or (lambda: False)
+    ok = fail = 0
+    own, use_session = session is None, session or _make_session()
+    try:
+        for index, video in enumerate(art.videos, 1):
+            if cancel():
+                break
+            url = _clean_video_url(video.url)
+            if not url:
+                video.error = "unsupported"
+                fail += 1
+                continue
+            try:
+                data = _read_url(use_session, url, kind="video")
+                if not _is_mp4(data):
+                    raise ValueError("视频格式不正确")
+                video.url, video.data, video.fmt, video.error = url, data, "mp4", ""
+                ok += 1
+            except WechatAdapterError:
+                if raise_errors:
+                    raise
+                video.error = "download_failed"
+                fail += 1
+            except (ValueError, OSError):
+                video.error = "invalid"
+                fail += 1
+            if progress:
+                progress(index, total, art.title)
+    finally:
+        if own:
+            use_session.close()
+    return ok, fail
 
 
 def download_images(art: WechatArticle, session: Optional[requests.Session] = None,
@@ -655,8 +849,9 @@ def download_images(art: WechatArticle, session: Optional[requests.Session] = No
                     should_cancel: Optional[Callable[[], bool]] = None,
                     threads: int = 1, *, raise_errors: bool = False) -> Tuple[int, int]:
     """默认返回成功/失败数；导出编排可保留类型化网络错误以停止受限批次。"""
-    from threading import Event
+    from threading import Event, Lock
     aborted = Event()
+    seen_digests, seen_lock = set(), Lock()
     total, cancel = len(art.images), should_cancel or (lambda: False)
 
     def fetch(image, supplied=None):
@@ -670,9 +865,24 @@ def download_images(art: WechatArticle, session: Optional[requests.Session] = No
             data = _read_url(use_session, url, kind="image")
             if cancel():
                 return False
-            data, fmt, width, height = _image_data(data)
-            image.url, image.data, image.fmt = url, data, fmt
+            data, fmt, width, height, std, transparent_ratio = _image_data(data)
+            if cancel():
+                return False
+            reason = judge_image(width, height, std, transparent_ratio)
+            if not reason:
+                digest = hashlib.sha256(data).hexdigest()
+                with seen_lock:
+                    if digest in seen_digests:
+                        reason = "dup"
+                    else:
+                        seen_digests.add(digest)
+            image.url, image.fmt = url, fmt
             image.width, image.height = width, height
+            if reason:
+                image.filtered = reason
+                image.data = b""
+                return True
+            image.data = data
             return True
         except WechatAdapterError:
             if raise_errors:

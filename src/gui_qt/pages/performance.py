@@ -428,11 +428,11 @@ class PerformancePage(BasePage):
     def _export(self):
         from toolbox.config_manager import get_export_subdir
         stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d_%H%M%S")
-        target = get_export_subdir("性能诊断") / f"性能诊断_{stamp}.json"
-        path, _ = QFileDialog.getSaveFileName(self, "导出性能诊断", str(target), "JSON (*.json)")
-        if not path:
-            return
         try:
+            target = get_export_subdir("performance") / f"性能诊断_{stamp}.json"
+            path, _ = QFileDialog.getSaveFileName(self, "导出性能诊断", str(target), "JSON (*.json)")
+            if not path:
+                return
             Path(path).parent.mkdir(parents=True, exist_ok=True)
             report = self._history_report if self.tabs.currentWidget() is self.report_panel and self._history_report else self.monitor.recorder.report()
             Path(path).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

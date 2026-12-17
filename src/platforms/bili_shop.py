@@ -322,7 +322,10 @@ def save_shop_json(shop: BiliShop, dest_dir: Path | None = None) -> Path:
     d = inside(d, shop_dir())
     shop.local_dir = str(d)
     path = inside(d / "小店信息.json", d)
-    atomic_write_json(path, dict(shop.to_dict(), schema_version=1))
+    data = dict(shop.to_dict(), schema_version=1)
+    atomic_write_json(path, data)
+    from toolbox.shopping_archive_db import archive_json
+    archive_json('bili', path, data)
     return path
 
 
@@ -383,8 +386,11 @@ def save_shop_items(shop: BiliShop, progress=None, is_cancelled=None) -> dict:
                 item.image_file = image.name if image else ""
                 if is_cancelled and is_cancelled():
                     raise InterruptedError("已取消商品保存")
-                atomic_write_json(metadata, {"schema_version": 1, "platform": "bili",
-                                             "shop": shop_data, "item": item.to_dict()})
+                payload = {"schema_version": 1, "platform": "bili",
+                           "shop": shop_data, "item": item.to_dict()}
+                atomic_write_json(metadata, payload)
+                from toolbox.shopping_archive_db import archive_json
+                archive_json('bili', metadata, payload)
                 result["saved"] += 1
                 result["images"] += int(image is not None)
         except InterruptedError:

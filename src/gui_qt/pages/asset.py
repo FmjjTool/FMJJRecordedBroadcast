@@ -5483,6 +5483,7 @@ class AssetPage(BasePage):
                     flow.addWidget(c)
                 v.addWidget(grid_holder)
         v.addStretch(1)
+        self._add_related_collections(v, item)
 
         # 底部操作栏
         bottom = QHBoxLayout()
@@ -5496,6 +5497,46 @@ class AssetPage(BasePage):
         bottom.addWidget(exp_btn)
         outer.addLayout(bottom)
         win.exec()
+
+    def _add_related_collections(self, v, item):
+        """详情窗集中显示同一作品的评论、弹幕归档产物。"""
+        try:
+            from toolbox.asset_related import comments_for, danmaku_for
+            comments = comments_for(item.get("platform"), item.get("video_id"),
+                                    entry_path=item.get("file_path") or "")
+            if not comments.get("files"):
+                comments = comments_for(item.get("platform"), item.get("video_id"))
+            groups = [
+                ("评论", comments),
+                ("弹幕", danmaku_for(item.get("platform"), item.get("video_id"))),
+            ]
+        except Exception:
+            return
+        groups = [(label, data) for label, data in groups if data.get("files")]
+        if not groups:
+            return
+        head = QLabel("关联采集资料")
+        head.setStyleSheet("color: palette(placeholder-text); font-weight: bold;")
+        v.addWidget(head)
+        for label, data in groups:
+            row = QHBoxLayout()
+            names = "、".join(f["name"] for f in data["files"][:4])
+            if len(data["files"]) > 4:
+                names += f" 等 {len(data['files'])} 个文件"
+            text = QLabel(f"{label}：{names}")
+            text.setWordWrap(True)
+            text.setTextFormat(Qt.PlainText)
+            text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            text.setMinimumSize(1, 1)
+            text.setStyleSheet("font-size: 12px;")
+            text.setToolTip(data.get("dir") or "")
+            row.addWidget(text, 1)
+            btn = QPushButton(f"打开{label}目录")
+            btn.clicked.connect(
+                lambda _=False, p=data.get("dir"): (
+                    os.startfile(p) if p and os.path.isdir(p) else None))
+            row.addWidget(btn)
+            v.addLayout(row)
 
     def _add_detail_cover(self, v, item):
         """详情窗封面预览：本地文件优先（视频同名官方封面/首图），网络封面兜底。

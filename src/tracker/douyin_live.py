@@ -22,7 +22,6 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
-from .accounts import _xlsx_path
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
@@ -459,7 +458,7 @@ def _history_record(record):
 
 
 def save_live_history(name: str, rows: list) -> int:
-    """Merge through the same native workbook owner as metric appends."""
+    """Merge through the same account-history owner as metric appends."""
     from .accounts import open_history_session
     with open_history_session(name, write=True) as session:
         return session.merge_live(rows, _LIVE_HEADERS)

@@ -45,7 +45,7 @@ def log(message: str) -> None:
 
 def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None) -> tuple[int, int]:
     """抓取全部信息获取账号的最新作品，返回 (账号数, 入库条数)。"""
-    from accounts_manager import Account, open_registry_session
+    from accounts_manager import Account, open_registry_session, unique_accounts
     from toolbox.account_collection import collect_accounts, validate_collection_limits
     from toolbox.collected_store import ingest_items
     from platforms import URLRecognizer
@@ -111,6 +111,7 @@ def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None) -> tuple[int, int
             except (TypeError, ValueError):
                 raise ValueError("信息获取账号链接无效，请先在账号页核对") from None
             accounts.append(account)
+        accounts = unique_accounts([account for account in accounts if account.info_enabled])
         if not accounts:
             return 0, 0
         collect_accounts(

@@ -6,7 +6,7 @@
 """
 import logging
 
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                              QPushButton, QRadioButton, QCheckBox, QLineEdit,
                              QTextEdit, QButtonGroup, QScrollArea, QMessageBox,
                              QFrame, QSizePolicy, QProgressBar)
@@ -53,6 +53,8 @@ class PracticePanel(QWidget):
         self.button_group = None
         self.checkboxes = []
         self.fill_blank_inputs = []
+        self._fill_confirmed_answer = None
+        self._fill_input_generation = 0
 
         # center / right 在本控件内构造，并挂到 self 的 QHBoxLayout。
         # ⚠️ 关键：PracticePanel 绝不能游离在布局之外，否则会以默认几何浮在
@@ -406,7 +408,11 @@ class PracticePanel(QWidget):
                 if study_mode != StudyMode.MEMORIZE:
                     edit.returnPressed.connect(self._on_fill_return_pressed)
                 if study_mode in (StudyMode.ANSWER, StudyMode.EXAM, StudyMode.PRACTICE):
-                    edit.editingFinished.connect(self.on_fill_blank_changed)
+                    generation = self._fill_input_generation
+                    question_id = question.id
+                    edit.editingFinished.connect(
+                        lambda qid=question_id, gen=generation:
+                            self._queue_fill_blank_save(qid, gen))
                 if study_mode == StudyMode.MEMORIZE:
                     edit.setEnabled(False)
                 row.addWidget(label)
@@ -459,6 +465,8 @@ class PracticePanel(QWidget):
         self.button_group = None
 
     def _clear_fill_inputs(self):
+        self._fill_input_generation += 1
+        self._fill_confirmed_answer = None
         while self.answer_input_layout.count():
             item = self.answer_input_layout.takeAt(0)
             if item.widget():
@@ -497,7 +505,7 @@ class PracticePanel(QWidget):
         self.answer_submitted.emit(question, user_answer)
 
     def on_fill_blank_changed(self):
-        """填空题输入框失去焦点时自动保存"""
+        """保存当前填空答案；组内切换焦点时由调用方跳过。"""
         if not self.practice_session or self._restoring_answer:
             return
         question = self.practice_session.get_current_question()
@@ -510,11 +518,37 @@ class PracticePanel(QWidget):
         user_answer = self.get_user_input()
         if not user_answer:
             return
+        if self.practice_session.get_user_answer(question.id) == user_answer:
+            return
         self.practice_session.submit_answer(user_answer)
         if self.practice_session.study_mode == StudyMode.PRACTICE:
             self.show_answer_result(user_answer)
         self.update_answer_card()
         self.answer_submitted.emit(question, user_answer)
+
+    def _queue_fill_blank_save(self, question_id: int, generation: int):
+        """等焦点切换完成后判断是否已离开整组输入框。"""
+        QTimer.singleShot(
+            0, lambda qid=question_id, gen=generation:
+                self._save_fill_blank_if_focus_left(qid, gen))
+
+    def _save_fill_blank_if_focus_left(self, question_id: int, generation: int):
+        if generation != self._fill_input_generation or not self.practice_session:
+            return
+        question = self.practice_session.get_current_question()
+        if not question or question.id != question_id:
+            return
+        if QApplication.focusWidget() in self.fill_blank_inputs:
+            return
+        self.on_fill_blank_changed()
+
+    def save_current_fill_answer(self):
+        """在翻页或交卷前同步保存，避免延迟失焦回调丢失当前答案。"""
+        if not self.practice_session:
+            return
+        question = self.practice_session.get_current_question()
+        if question and question.question_type == QuestionType.FILL_BLANK:
+            self.on_fill_blank_changed()
 
     def restore_answer_selection(self, question, user_answer):
         self._restoring_answer = True
@@ -562,8 +596,8 @@ class PracticePanel(QWidget):
                       for cb in self.checkboxes if cb.isChecked()]
             return ''.join(sorted(picked))
 
-        answers = [f.text().strip() for f in self.fill_blank_inputs if f.text().strip()]
-        return '|'.join(answers) if len(answers) > 1 else (answers[0] if answers else "")
+        answers = [f.text().strip() for f in self.fill_blank_inputs]
+        return '|'.join(answers) if any(answers) else ""
 
     def submit_answer(self):
         if not self.practice_session:
@@ -615,6 +649,7 @@ class PracticePanel(QWidget):
     def next_question(self):
         if not self.practice_session:
             return
+        self.save_current_fill_answer()
         # 已是最后一题：不再翻页，提示保存并可交卷
         if self.practice_session.current_index >= len(self.practice_session.questions) - 1:
             self.show_end_hint()
@@ -627,6 +662,7 @@ class PracticePanel(QWidget):
     def previous_question(self):
         if not self.practice_session:
             return
+        self.save_current_fill_answer()
         if self.practice_session.previous_question():
             self.question_changed.emit(self.practice_session.current_index)
             self.display_question()
@@ -635,6 +671,7 @@ class PracticePanel(QWidget):
     def jump_to_question(self, index: int):
         if not self.practice_session:
             return
+        self.save_current_fill_answer()
         if self.practice_session.jump_to_question(index):
             self.question_changed.emit(index)
             self.display_question()
@@ -685,8 +722,20 @@ class PracticePanel(QWidget):
         self.select_option(1)
 
     def _on_fill_return_pressed(self):
-        """填空题输入框回车：首次=提交答案；已提交后再次回车=下一题"""
+        """多空依次聚焦，末空确认后再次回车切题；单空保持提交/切题。"""
         if not self.practice_session:
+            return
+        if len(self.fill_blank_inputs) > 1:
+            field = self.sender()
+            if field in self.fill_blank_inputs[:-1]:
+                self.fill_blank_inputs[self.fill_blank_inputs.index(field) + 1].setFocus()
+                return
+            answer = self.get_user_input()
+            if answer and answer == self._fill_confirmed_answer:
+                self.next_question()
+            elif answer:
+                self.on_fill_blank_changed()
+                self._fill_confirmed_answer = answer
             return
         q = self.practice_session.get_current_question()
         if q and self.practice_session.is_answered(q.id):

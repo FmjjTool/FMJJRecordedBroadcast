@@ -9,9 +9,9 @@ from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QTabWidget,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
+    QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+    QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from gui_qt import table_sort, theme
@@ -23,16 +23,24 @@ from toolbox import live_room_resolver as live_rooms
 
 _KIND_OPTIONS = (("自动", ""), ("作品", "video"), ("动态", "dynamic"), ("全部", "all"))
 _SEARCH_PLATFORMS = (("网易云", "netease"), ("QQ音乐", "qq"), ("酷狗", "kugou"), ("酷我", "kuwo"))
+_PLATFORM_ORDER = {
+    "video": registry.MEDIA_PLATFORMS,
+    "music": registry.MUSIC_PLATFORMS,
+}
+_ACCOUNT_TABS_QSS = """
+QTabWidget#accountTabs::pane { border: none; background: transparent; }
+QTabWidget#accountTabs QTabBar { background: transparent; }
+QTabWidget#accountTabs QTabBar::tab { background: transparent; border: none;
+    padding: 6px 12px; margin-right: 4px; color: palette(placeholder-text); }
+QTabWidget#accountTabs QTabBar::tab:hover { background: transparent; color: palette(link); }
+QTabWidget#accountTabs QTabBar::tab:selected { background: transparent; color: palette(link);
+    font-weight: bold; }
+"""
 
 
 def _mark_unavailable(box: QCheckBox) -> None:
-    """该平台用不了的勾选项：红字 + 红框，深色主题里也能一眼看出是禁用态。"""
-    danger = theme.color("danger")
-    box.setStyleSheet(
-        f"QCheckBox {{ color: {danger}; }}"
-        f"QCheckBox::indicator {{ border: 1px solid {danger}; background: transparent;"
-        f" border-radius: 3px; }}"
-    )
+    """该平台用不了的勾选项保持原生禁用态；不使用常驻红色，避免列表出现红色线框。"""
+    box.setStyleSheet("")
 
 
 def _clear_unavailable(box: QCheckBox) -> None:
@@ -40,7 +48,7 @@ def _clear_unavailable(box: QCheckBox) -> None:
 
 
 class AccountCenterWidget(QWidget):
-    changed = Signal()
+    changed = Signal(str)
 
     def __init__(self, app=None, parent=None):
         super().__init__(parent)
@@ -98,8 +106,12 @@ class AccountCenterWidget(QWidget):
         # 列表不再自己滚动：整页由外层（弹窗页签）统一滚动，
         # 避免「页内 + 页外」两条并排的滚动条，也避免列表高度把弹窗最小尺寸顶大。
         # 二级页签：视频账号 / 音乐账号，各自一个列表。
+        # 列表卡片内的页签属于三级层级：用下划线式，不套全局卡片式页签外观。
         self.acc_tabs = QTabWidget()
+        self.acc_tabs.setObjectName("accountTabs")
+        self.acc_tabs.setStyleSheet(_ACCOUNT_TABS_QSS)
         self.acc_tabs.setDocumentMode(True)
+        self.acc_tabs.tabBar().setDrawBase(False)
         self.acc_layouts: dict[str, QVBoxLayout] = {}
         for key in ("video", "music"):
             page = QWidget()
@@ -378,7 +390,6 @@ class AccountCenterWidget(QWidget):
             del_btn = self._small_button("", "删除该分组（各功能中绑定该组的账号会解绑）",
                                          lambda g=gid: self._delete_group(g), icon="close")
             del_btn.setFixedSize(28, 24)
-            del_btn.setProperty("variant", "danger")
             h.addWidget(del_btn)
             self.group_layout.takeAt(self.group_layout.count() - 1)
             self.group_layout.addWidget(row)
@@ -392,10 +403,10 @@ class AccountCenterWidget(QWidget):
         music = [a for a in self._accounts if a["platform"] in registry.MUSIC_PLATFORMS]
         self.acc_tabs.setTabText(0, f"视频账号 {len(video)}")
         self.acc_tabs.setTabText(1, f"音乐账号 {len(music)}")
-        self._fill_account_tab(self.acc_layouts["video"], video, "视频账号")
-        self._fill_account_tab(self.acc_layouts["music"], music, "音乐账号")
+        self._fill_account_tab(self.acc_layouts["video"], video, "视频账号", "video")
+        self._fill_account_tab(self.acc_layouts["music"], music, "音乐账号", "music")
 
-    def _fill_account_tab(self, layout, accounts, title):
+    def _fill_account_tab(self, layout, accounts, title, kind):
         self._clear_layout(layout)
         layout.addStretch(1)
         if not accounts:
@@ -406,14 +417,30 @@ class AccountCenterWidget(QWidget):
             layout.addWidget(label)
             layout.addStretch(1)
             return
-        for pos, account in enumerate(accounts):
+        buckets: dict[str, list[dict]] = {}
+        for account in accounts:
+            buckets.setdefault(account["platform"], []).append(account)
+        order = _PLATFORM_ORDER.get(kind, ())
+        ordered = [platform for platform in order if platform in buckets]
+        ordered.extend(platform for platform in buckets if platform not in ordered)
+        for platform in ordered:
+            rows = buckets[platform]
+            group = QGroupBox(f"{registry.platform_name(platform)} · {len(rows)}")
+            group.setObjectName("accountPlatformGroup")
+            group_layout = QVBoxLayout(group)
+            group_layout.setContentsMargins(10, 12, 10, 10)
+            group_layout.setSpacing(4)
+            for pos, account in enumerate(rows):
+                row = self._build_account_row(account, pos, len(rows))
+                group_layout.addWidget(row)
+                refs = self._row_refs.get(account["id"])
+                if refs is not None:
+                    refs["layout"] = group_layout
+                    refs["tab_layout"] = layout
+                    refs["group"] = group
             layout.takeAt(layout.count() - 1)
-            row = self._build_account_row(account, pos, len(accounts))
-            layout.addWidget(row)
+            layout.addWidget(group)
             layout.addStretch(1)
-            refs = self._row_refs.get(account["id"])
-            if refs is not None:
-                refs["layout"] = layout
 
     def _build_account_row(self, account: dict, pos: int, group_size: int) -> QWidget:
         row = QFrame()
@@ -429,11 +456,12 @@ class AccountCenterWidget(QWidget):
         head.addWidget(name)
         # B 站动态与 B 站作品是两条账号，名字可能相同，这里加标记区分
         dynamic_tag = None
-        if account["platform"] == "bilibili" and \
-                account["modules"].get("info", {}).get("kind") == "dynamic":
+        if account["platform"] == "bilibili":
             dynamic_tag = QLabel("动态")
             dynamic_tag.setProperty("role", "caption")
             head.addWidget(dynamic_tag)
+            dynamic_tag.setVisible(account["modules"].get(
+                "info", account.get("info_profile", {})).get("kind") == "dynamic")
         platform = QLabel(f"[{account['platform_name']}]")
         platform.setProperty("role", "caption")
         head.addWidget(platform)
@@ -462,13 +490,13 @@ class AccountCenterWidget(QWidget):
         del_btn = self._small_button("", "从所有功能中删除该账号",
                                      lambda aid=account["id"]: self._delete_account(aid), icon="close")
         del_btn.setFixedSize(28, 24)
-        del_btn.setProperty("variant", "danger")
         head.addWidget(del_btn)
         v.addLayout(head)
 
         opts = QHBoxLayout()
         opts.setSpacing(6)
         opts.addWidget(QLabel("可用于:"))
+        module_boxes = {}
         for module in registry.MODULES:
             if module == "live":
                 continue  # 单独放在后面：要先填直播间号
@@ -482,6 +510,7 @@ class AccountCenterWidget(QWidget):
             box.toggled.connect(
                 lambda checked, aid=account["id"], m=module: self._toggle_module(aid, m, checked))
             opts.addWidget(box)
+            module_boxes[module] = box
 
         opts.addSpacing(10)
         opts.addWidget(QLabel("分组:"))
@@ -490,7 +519,8 @@ class AccountCenterWidget(QWidget):
         group_sel.set_selected(account["group_ids"])
         group_sel.changed.connect(
             lambda aid=account["id"], sel=group_sel: self._change_group(aid, sel.selected()))
-        if not any(m in account["modules"] for m in ("info", "tracker", "music")):
+        if not account.get("info_profile") and not any(
+                m in account["modules"] for m in ("info", "tracker", "music")):
             group_sel.setEnabled(False)
             group_sel.setToolTip("粉丝群快照不使用分组")
         opts.addWidget(group_sel)
@@ -501,6 +531,7 @@ class AccountCenterWidget(QWidget):
         # 第二行：采集类型 / 直播（与「可用于+分组」分开，避免一行挤满被截断）
         opts2 = QHBoxLayout()
         opts2.setSpacing(6)
+        kind_combo = None
 
         if account["platform"] == "bilibili":
             kind_label = QLabel("采集类型:")
@@ -508,7 +539,8 @@ class AccountCenterWidget(QWidget):
             kind_combo = QComboBox()
             for label, _value in _KIND_OPTIONS:
                 kind_combo.addItem(label, _value)
-            current_kind = account["modules"].get("info", {}).get("kind", "")
+            current_kind = account["modules"].get(
+                "info", account.get("info_profile", {})).get("kind", "")
             kind_combo.setCurrentIndex(max(0, kind_combo.findData(current_kind)))
             kind_combo.setFixedWidth(82)
             kind_combo.setEnabled("info" in account["modules"])
@@ -567,7 +599,9 @@ class AccountCenterWidget(QWidget):
             opts2.addStretch(1)
             v.addLayout(opts2)
         self._row_refs[account["id"]] = {
-            "row": row, "name": name, "url": url, "tag": dynamic_tag}
+            "row": row, "name": name, "url": url, "tag": dynamic_tag,
+            "modules": module_boxes, "groups": group_sel, "kind": kind_combo,
+            "platform": account["platform"]}
         return row
 
     # ==================== 操作 ====================
@@ -652,22 +686,37 @@ class AccountCenterWidget(QWidget):
         run_bg(work, done)
 
     def _do_add(self, url, name, modules, gids):
-        ok, message = registry.add_account(name, url, modules, group_id=gids)
+        try:
+            ok, message = registry.add_account(name, url, modules, group_id=gids)
+        except Exception:
+            self._toast("账号添加未完成，请刷新核对后重试", "warning")
+            return
         self._toast(message, "success" if ok else "warning")
         if ok:
             self.name_edit.clear()
             self.url_edit.clear()
             self.reload()
-            self.changed.emit()
+            self.changed.emit("")
 
     def _toggle_module(self, account_id, module, checked):
         if self._building:
             return
-        account = registry.get_account(account_id)
-        if account is None:
-            self.reload()
+        try:
+            account = registry.get_account(account_id)
+        except Exception:
+            previous = next((a for a in self._accounts if a["id"] == account_id), None)
+            if previous is not None:
+                self._refresh_account_row(account_id, previous)
+            self._toast("账号读取未完成，请刷新核对后重试", "warning")
             return
-        if not checked and len(account["modules"]) <= 1:
+        if account is None:
+            self._refresh_account_row(account_id, None)
+            return
+        if (module in account["modules"]) == bool(checked):
+            self._refresh_account_row(account_id, account)
+            return
+        if (not checked and module != "info" and not account.get("info_profile")
+                and len(account["modules"]) <= 1):
             # 取消最后一个功能 = 从账号列表移除，先确认（历史采集数据不受影响）
             answer = QMessageBox.question(
                 self, "移出账号列表",
@@ -676,13 +725,70 @@ class AccountCenterWidget(QWidget):
                 "取消勾选后该账号会从账号列表移除（已采集的历史数据保留）。是否继续？",
                 QMessageBox.Yes | QMessageBox.No)
             if answer != QMessageBox.Yes:
-                self.reload()  # 恢复复选框状态
+                self._refresh_account_row(account_id, account)
                 return
-        ok = registry.set_module(account_id, module, bool(checked))
+        try:
+            ok = registry.set_module(account_id, module, bool(checked))
+        except Exception:
+            ok = False
         if not ok:
-            self._toast("修改失败：账号可能已被删除", "warning")
-        self.reload()
-        self.changed.emit()
+            self._toast("用途保存未完成，请刷新核对后重试", "warning")
+        try:
+            updated = registry.get_account(account_id)
+        except Exception:
+            updated = account
+            self._toast("账号刷新未完成，请刷新核对保存结果", "warning")
+        self._refresh_account_row(account_id, updated)
+        if ok:
+            self.changed.emit(module)
+
+    def _refresh_account_row(self, account_id, account):
+        """勾选用途后只更新这一行，保留其余控件、草稿与滚动位置。"""
+        refs = self._row_refs.get(account_id)
+        self._accounts = [account if row["id"] == account_id else row
+                          for row in self._accounts
+                          if account is not None or row["id"] != account_id]
+        if refs is None:
+            return
+        if account is None:
+            self._row_refs.pop(account_id, None)
+            self._live_edits.pop(account_id, None)
+            self._live_boxes.pop(account_id, None)
+            row = refs["row"]
+            row_layout = refs.get("layout")
+            if row_layout is not None:
+                row_layout.removeWidget(row)
+            row.setParent(None)
+            row.deleteLater()
+            group = refs.get("group")
+            tab_layout = refs.get("tab_layout")
+            if (group is not None and group.layout() is not None
+                    and group.layout().count() == 0):
+                if tab_layout is not None:
+                    tab_layout.removeWidget(group)
+                group.setParent(None)
+                group.deleteLater()
+            video = sum(a["platform"] in registry.MEDIA_PLATFORMS for a in self._accounts)
+            music = sum(a["platform"] in registry.MUSIC_PLATFORMS for a in self._accounts)
+            self.count_label.setText(
+                f"共 {len(self._accounts)} 个（视频账号 {video} / 音乐账号 {music}）")
+            self.acc_tabs.setTabText(0, f"视频账号 {video}")
+            self.acc_tabs.setTabText(1, f"音乐账号 {music}")
+            return
+        for module, box in refs["modules"].items():
+            blocked = box.blockSignals(True)
+            box.setChecked(module in account["modules"])
+            box.blockSignals(blocked)
+        refs["groups"].setEnabled(bool(account.get("info_profile")) or any(
+            module in account["modules"] for module in ("tracker", "music")))
+        combo = refs["kind"]
+        if combo is not None:
+            kind = account["modules"].get("info", account.get("info_profile", {})).get("kind", "")
+            blocked = combo.blockSignals(True)
+            combo.setCurrentIndex(max(0, combo.findData(kind)))
+            combo.setEnabled("info" in account["modules"])
+            combo.blockSignals(blocked)
+        self._paint_row(account_id, account)
 
     def _bind_live_anchor(self, account_id, account, room):
         """把直播间号写进「直播录制」主播列表（录制窗口没开时直接落配置）。"""
@@ -723,7 +829,7 @@ class AccountCenterWidget(QWidget):
                 registry.clear_live_room(account_id)
             self._toast("已从直播录制移除（录制文件保留）", "info")
             self.reload()
-            self.changed.emit()
+            self.changed.emit("live")
             return
         edit = self._live_edits.get(account_id)
         raw = edit.text().strip() if edit is not None else ""
@@ -750,7 +856,7 @@ class AccountCenterWidget(QWidget):
         if ok and not room:
             # 绕过缓存节流：刚勾选就立刻补号，不让输入框停在占位文案上
             self._auto_resolve_rooms(force=True, only_ids=[account_id])
-        self.changed.emit()
+        self.changed.emit("live")
 
     def _live_room_edited(self, account_id):
         """已勾选的情况下改了直播间号/链接：立即更新绑定（未勾选就先不保存）。"""
@@ -779,7 +885,7 @@ class AccountCenterWidget(QWidget):
             self._toast("分组保存失败", "error")
             return
         # 分组按钮已经显示新选择；这里不重建列表，避免销毁正在弹菜单的控件
-        self.changed.emit()
+        self.changed.emit("")
 
     def _change_kind(self, account_id, combo):
         kind = combo.currentData() or ""
@@ -791,7 +897,7 @@ class AccountCenterWidget(QWidget):
             account = registry.get_account(account_id)
             if account is not None:
                 self._paint_row(account_id, account)
-        self.changed.emit()
+        self.changed.emit("info")
 
     def _edit_account(self, account_id):
         account = registry.get_account(account_id)
@@ -844,7 +950,7 @@ class AccountCenterWidget(QWidget):
             updated = next((a for a in self._accounts if a["id"] == account_id), None)
             if updated is not None:
                 self._paint_row(account_id, updated)
-        self.changed.emit()
+        self.changed.emit("")
 
     def _paint_row(self, account_id, account):
         """原地更新一行里会变的文字（名字 / 链接 / B站动态标记）。"""
@@ -857,7 +963,7 @@ class AccountCenterWidget(QWidget):
         refs["url"].setToolTip(url)
         tag = refs.get("tag")
         if tag is not None:
-            kind = account["modules"].get("info", {}).get("kind", "")
+            kind = account["modules"].get("info", account.get("info_profile", {})).get("kind", "")
             tag.setVisible(account["platform"] == "bilibili" and kind == "dynamic")
 
     def _replace_row(self, old_id, account):
@@ -866,19 +972,24 @@ class AccountCenterWidget(QWidget):
         if refs is None:
             self.reload()
             return
+        if refs.get("platform") != account["platform"]:
+            # 链接换了平台：原平台分组不再适用，整表重排。
+            self.reload()
+            return
         layout = refs.get("layout")
         old_row = refs["row"]
         if layout is None:
             self.reload()
             return
         index = layout.indexOf(old_row)
-        music = account["platform"] in registry.MUSIC_PLATFORMS
-        bucket = [a for a in self._accounts
-                  if (a["platform"] in registry.MUSIC_PLATFORMS) == music]
-        pos = next((i for i, a in enumerate(bucket) if a["id"] == account["id"]), 0)
-        new_row = self._build_account_row(account, pos, len(bucket))
+        platform_rows = [a for a in self._accounts if a["platform"] == account["platform"]]
+        pos = next((i for i, a in enumerate(platform_rows) if a["id"] == account["id"]), 0)
+        new_row = self._build_account_row(account, pos, len(platform_rows))
         layout.insertWidget(index if index >= 0 else layout.count(), new_row)
-        self._row_refs[account["id"]]["layout"] = layout
+        new_refs = self._row_refs[account["id"]]
+        new_refs["layout"] = layout
+        new_refs["tab_layout"] = refs.get("tab_layout")
+        new_refs["group"] = refs.get("group")
         self._live_edits.pop(old_id, None)
         self._live_boxes.pop(old_id, None)
         old_row.setParent(None)
@@ -900,12 +1011,33 @@ class AccountCenterWidget(QWidget):
         if registry.remove_account(account_id):
             self._toast("已删除该账号", "info")
             self.reload()
-            self.changed.emit()
+            self.changed.emit("")
 
     def _move_account(self, account_id, delta):
-        if registry.move_account(account_id, delta):
-            self.reload()
-            self.changed.emit()
+        """只在同平台分组内移动；跨平台不交换位置。"""
+        account = next((a for a in self._accounts if a["id"] == account_id), None)
+        if account is None:
+            return
+        scope = [a["id"] for a in self._accounts if a["platform"] == account["platform"]]
+        try:
+            index = scope.index(account_id)
+        except ValueError:
+            return
+        target = index + delta
+        if not 0 <= target < len(scope):
+            return
+        all_ids = [a["id"] for a in self._accounts]
+        current_pos = all_ids.index(account_id)
+        target_pos = all_ids.index(scope[target])
+        if current_pos == target_pos:
+            return
+        step = -1 if target_pos < current_pos else 1
+        # 底层一次只移动一位；按当前视图同平台相邻目标逐位挪过去。
+        for _ in range(abs(target_pos - current_pos)):
+            if not registry.move_account(account_id, step):
+                break
+        self.reload()
+        self.changed.emit("")
 
     # ---------- 分组 ----------
 
@@ -916,7 +1048,7 @@ class AccountCenterWidget(QWidget):
             self.gid_edit.clear()
             self.gname_edit.clear()
             self.reload()
-            self.changed.emit()
+            self.changed.emit("")
 
     def _delete_group(self, gid):
         name = self._groups.get(gid, "")
@@ -929,12 +1061,12 @@ class AccountCenterWidget(QWidget):
         registry.delete_group(gid)
         self._toast(f"已删除分组 {gid}", "info")
         self.reload()
-        self.changed.emit()
+        self.changed.emit("")
 
     def _move_group(self, gid, delta):
         if registry.move_group(gid, delta):
             self.reload()
-            self.changed.emit()
+            self.changed.emit("")
 
     # ---------- 搜索（音乐平台） ----------
 

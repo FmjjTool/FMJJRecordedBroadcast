@@ -19,7 +19,7 @@ from PySide6.QtCore import QDate, QEvent, QSize, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QBoxLayout, QCalendarWidget, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout,
-    QLabel, QLayout, QLineEdit, QListView, QListWidgetItem, QMessageBox, QPushButton, QProgressBar,
+    QLabel, QLayout, QLineEdit, QListView, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QProgressBar,
     QSizePolicy, QTextEdit, QVBoxLayout, QWidget,
 )
 
@@ -29,7 +29,7 @@ from gui_qt import theme
 from gui_qt.common import FlowLayout, _collect, icon_button, post_to_main, refresh_results_count, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
-from gui_qt.row_widgets import ElidedLabel, RowCheckList
+from gui_qt.row_widgets import ElidedLabel
 from gui_qt.table_sort import sort_key
 
 
@@ -77,8 +77,8 @@ def _is_account_url(url: str) -> bool:
 
 
 
-class _AccountCheckList(RowCheckList):
-    """复用整行勾选交互，按视口宽度排成最多三列，模型顺序保持不变。"""
+class _AccountCheckList(QListWidget):
+    """原生勾选列表，最多三列五行，超出部分在列表内滚动。"""
 
     def __init__(self):
         super().__init__()
@@ -113,7 +113,7 @@ class _AccountCheckList(RowCheckList):
             item = self.item(row)
             if item.sizeHint() != size:
                 item.setSizeHint(size)
-        rows = min(6, max(1, (self.count() + columns - 1) // columns))
+        rows = min(5, max(1, (self.count() + columns - 1) // columns))
         self.setMaximumHeight(rows * row_height + 12)
 
 
@@ -236,7 +236,7 @@ class InfoAccountsPage(BasePage):
         self._fetch()
 
     def refresh_accounts(self):
-        """账号配置在「Cookie 管理 → 账号配置」里改动后刷新列表与分组下拉。"""
+        """账号配置改动后刷新列表与分组下拉。"""
         self._reload_account_list()
         self._refresh_gid_menus()
 
@@ -250,10 +250,14 @@ class InfoAccountsPage(BasePage):
 
     def _refresh_gid_menus(self):
         opts = self._group_options()
-        self.fetch_group.blockSignals(True)
-        self.fetch_group.clear()
-        self.fetch_group.addItems(opts)
-        self.fetch_group.blockSignals(False)
+        current = self.fetch_group.currentText()
+        if opts != [self.fetch_group.itemText(i) for i in range(self.fetch_group.count())]:
+            blocked = self.fetch_group.blockSignals(True)
+            self.fetch_group.clear()
+            self.fetch_group.addItems(opts)
+            if current in opts:
+                self.fetch_group.setCurrentText(current)
+            self.fetch_group.blockSignals(blocked)
         if hasattr(self, "set_group_sel"):
             self.set_group_sel.set_groups(self._groups())
 
@@ -553,7 +557,7 @@ class InfoAccountsPage(BasePage):
                 if self.acc_list.item(row).checkState() == Qt.Checked}
 
     def _reload_account_list(self):
-        from accounts_manager import load_accounts
+        from accounts_manager import account_key, load_accounts, unique_accounts
         from platforms import URLRecognizer
 
         def platform_order(row):
@@ -562,18 +566,40 @@ class InfoAccountsPage(BasePage):
                 return 0, self._PLATFORM_PRIORITY[platform]
             return 1, sort_key(MEDIA_PLATFORM_NAMES.get(platform, platform))
 
-        checked = self._checked_account_urls()
         # 只排展示行，同平台沿用配置顺序，B站采集类型不参与排序。
-        rows = [(URLRecognizer.recognize(a.url) or "", a) for a in load_accounts() if a.url]
+        rows = [(URLRecognizer.recognize(a.url) or "", a)
+                for a in unique_accounts(load_accounts()) if a.url]
         rows.sort(key=platform_order)
-        self.acc_list.clear()
-        self.acc_accounts = [account for _, account in rows]
+        desired = {account_key(account.url) for _, account in rows}
+        existing = {}
+        obsolete = []
+        placeholder = None
+        for index in range(self.acc_list.count()):
+            item = self.acc_list.item(index)
+            key = item.data(Qt.UserRole)
+            if key is not None:
+                key = tuple(key)
+            if key in desired and key not in existing:
+                existing[key] = item
+            elif not rows and key is None and placeholder is None:
+                placeholder = item
+            else:
+                obsolete.append(index)
+        scroll = self.acc_list.verticalScrollBar()
+        scroll_value = scroll.value()
+        current_item = self.acc_list.currentItem()
+        for index in reversed(obsolete):
+            self.acc_list.takeItem(index)
         if hasattr(self, "acc_count_label"):
-            self.acc_count_label.setText(f"{len(rows)} 个账号")
+            count_text = f"{len(rows)} 个账号"
+            if self.acc_count_label.text() != count_text:
+                self.acc_count_label.setText(count_text)
         if not rows:
-            item = QListWidgetItem("（暂无账号，请在上方添加）")
-            item.setFlags(Qt.NoItemFlags)
-            self.acc_list.addItem(item)
+            if placeholder is None:
+                placeholder = QListWidgetItem("（暂无账号，请在上方添加）")
+                placeholder.setFlags(Qt.NoItemFlags)
+                self.acc_list.addItem(placeholder)
+            self.acc_accounts = []
             self.acc_list._update_grid()
             return
         groups = self._groups()
@@ -593,14 +619,30 @@ class InfoAccountsPage(BasePage):
                     group_name = (a.group_name or "").strip()
                 group_names.append(group_name or "未命名分组")
             group_text = "、".join(group_names) or "无分组"
-            item = QListWidgetItem(f"{name}[{plat}][{group_text}]")
-            item.setToolTip(
-                f"账号 {i}：{name}\n平台：{plat}\n链接：{a.url}\n"
+            text = f"{name}[{plat}][{group_text}]"
+            tooltip = (
+                f"账号：{name}\n平台：{plat}\n链接：{a.url}\n"
                 f"分组：{group_text}" + (f"（{','.join(a.group_ids)}）" if a.group_ids else ""))
-            item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-            item.setCheckState(Qt.Checked if a.url in checked else Qt.Unchecked)
-            self.acc_list.addItem(item)
+            key = account_key(a.url)
+            item = existing.get(key)
+            if item is None:
+                item = QListWidgetItem()
+                item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                item.setCheckState(Qt.Unchecked)
+                item.setData(Qt.UserRole, key)
+                self.acc_list.insertItem(i - 1, item)
+            elif self.acc_list.row(item) != i - 1:
+                self.acc_list.takeItem(self.acc_list.row(item))
+                self.acc_list.insertItem(i - 1, item)
+            if item.text() != text:
+                item.setText(text)
+            if item.toolTip() != tooltip:
+                item.setToolTip(tooltip)
+        self.acc_accounts = [account for _, account in rows]
         self.acc_list._update_grid()
+        if current_item is not None and self.acc_list.row(current_item) >= 0:
+            self.acc_list.setCurrentItem(current_item)
+        scroll.setValue(scroll_value)
 
     def _acc_select(self, mode):
         for row in range(self.acc_list.count()):
@@ -681,12 +723,12 @@ class InfoAccountsPage(BasePage):
         self._set_batch_progress(0, len(lines), "准备中...")
 
         def work():
-            from accounts_manager import add_account, load_accounts
+            from accounts_manager import account_key, add_account, load_accounts
             from platforms.account_names import fetch_display_name
             from toolbox.account_collection import persist_collection_batch, collection_save_error
             ok_acc = dup_acc = ok_post = parse_fail = save_fail = 0
             cancelled = False
-            existing = {a.url for a in load_accounts()}
+            existing = {account_key(a.url) for a in load_accounts() if a.url}
             for idx, raw in enumerate(lines, 1):
                 # 暂停门闩：clear 时在行边界停住
                 self._batch_pause_evt.wait()
@@ -698,7 +740,7 @@ class InfoAccountsPage(BasePage):
                              f"{prefix} 处理中...")
                 url = download_ops.extract_share_url(raw)
                 if _is_account_url(url):
-                    if url in existing:
+                    if account_key(url) in existing:
                         dup_acc += 1
                         self._log(f"{prefix} 账号已存在，跳过：{url[:60]}")
                         continue
@@ -707,7 +749,7 @@ class InfoAccountsPage(BasePage):
                     except Exception:
                         name = ""
                     if add_account(url, name=name):
-                        existing.add(url)
+                        existing.add(account_key(url))
                         ok_acc += 1
                         self._log(f"{prefix} 已添加账号：{name or url[:60]}")
                     else:
@@ -1387,7 +1429,7 @@ class InfoAccountsPage(BasePage):
     def _edit_account_row(self, url):
         """编辑账号名/链接（改链接=替换账号主键，去重校验；平台变化时采集类型按新链接重推）。"""
         from PySide6.QtWidgets import QFormLayout
-        from accounts_manager import load_accounts, update_account
+        from accounts_manager import account_key, load_accounts, update_account
         acc = next((a for a in load_accounts() if a.url == url), None)
         if not acc:
             self.app.toast("账号不存在（可能已被删除）", "warning")
@@ -1430,22 +1472,27 @@ class InfoAccountsPage(BasePage):
         if not new_url:
             self.app.toast("链接不能为空", "warning")
             return
-        if new_url != url and any(a.url == new_url for a in load_accounts()):
-            self.app.toast("该链接已存在于账号列表（链接是账号唯一标识）", "error")
+        if account_key(new_url) != account_key(url) and any(
+                account_key(a.url) == account_key(new_url) for a in load_accounts()):
+            self.app.toast("该账号已存在于列表，请编辑已有账号", "error")
             return
         if new_url == url and new_name == (acc.name or ""):
             self.app.toast("没有修改", "info")
             return
-        if update_account(url, name=new_name, new_url=new_url):
+        try:
+            updated = update_account(url, name=new_name, new_url=new_url)
+        except Exception:
+            updated = False
+        if updated:
             suffix = f"（链接：{new_url[:40]}）" if new_url != url else ""
             self.app.toast(f"已修改账号{suffix}", "success")
         else:
-            self.app.toast("修改失败（账号不存在）", "error")
+            self.app.toast("账号修改未完成，请检查链接并刷新核对后重试", "error")
             return
         QTimer.singleShot(150, self._reload_account_list)
 
     def _acc_list_context_menu(self, pos):
-        """功能页账号列表右键：打开链接（浏览器）/ 复制链接 / 修改账号 / 删除账号。"""
+        """功能页右键只取消信息获取用途；整账号删除由统一账号配置提供。"""
         from PySide6.QtWidgets import QApplication, QMenu
         item = self.acc_list.itemAt(pos)
         if item is None:
@@ -1460,7 +1507,7 @@ class InfoAccountsPage(BasePage):
         act_copy = menu.addAction("复制链接")
         menu.addSeparator()
         act_edit = menu.addAction("修改账号")
-        act_del = menu.addAction("删除账号…")
+        act_del = menu.addAction("取消信息获取…")
         act = menu.exec(self.acc_list.viewport().mapToGlobal(pos))
         if act == act_open:
             if url:
@@ -1474,15 +1521,33 @@ class InfoAccountsPage(BasePage):
             self._edit_account_row(url)
         elif act == act_del:
             label = acc.name or url[:40]
-            if QMessageBox.question(self, "删除账号", f"确定删除「{label}」？",
-                                    QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
+            confirm = QMessageBox(self)
+            confirm.setWindowTitle("取消信息获取")
+            confirm.setIcon(QMessageBox.Question)
+            confirm.setText(
+                f"取消「{label}」的“信息获取”用途？\n\n"
+                "账号配置中的“信息获取”将取消勾选，账号行和其他用途保留。\n"
+                "已采集的历史数据和登录信息保留。")
+            cancel = confirm.addButton("取消", QMessageBox.RejectRole)
+            remove = confirm.addButton("取消信息获取", QMessageBox.DestructiveRole)
+            confirm.setDefaultButton(cancel)
+            confirm.setEscapeButton(cancel)
+            confirm.exec()
+            if confirm.clickedButton() is remove:
                 self._delete_account_row(url)
 
     def _delete_account_row(self, url):
         from accounts_manager import remove_account
-        if remove_account(url):
-            self.app.toast("已删除该账号", "info")
-            QTimer.singleShot(150, self._reload_account_list)
+        try:
+            removed = remove_account(url)
+        except Exception:
+            self.app.toast("取消信息获取未完成，请刷新核对后重试", "warning")
+            return
+        if removed:
+            self.app.toast("已取消该账号的信息获取用途", "info")
+        else:
+            self.app.toast("该账号已不在采集列表，已刷新", "info")
+        self.refresh_accounts()
 
     def _move_account_row(self, url, delta):
         """上移/下移已配置账号（顺序即采集顺序，保存后立即生效）。"""

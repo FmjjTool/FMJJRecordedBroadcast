@@ -5,6 +5,7 @@
 - 「自适应 / 重置」两个按钮放在每张表格自己的底部操作行右端（表格所在的
   卡片内），无其它右侧内容时贴到最右；找不到操作行时退化为表格右下角浮层
 - 按钮只作用于所属表格，不再占用主窗口状态栏
+- 默认在显示、窗口尺寸与数据变化后自适应；手动拖宽暂停，点击自适应恢复
 - 列宽自适应按内容宽度分配并尽量填满视口；重置恢复表格首次显示时的宽度
 - 页面不自写列宽菜单或第二套列宽逻辑
 
@@ -15,8 +16,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtWidgets import (
-    QAbstractButton, QApplication, QHBoxLayout, QHeaderView, QMenu, QSizePolicy,
-    QTableView, QTableWidget, QToolButton, QTreeWidget, QWidget,
+    QAbstractButton, QApplication, QCalendarWidget, QHBoxLayout, QHeaderView, QMenu,
+    QSizePolicy, QTableView, QTableWidget, QToolButton, QTreeWidget, QWidget,
 )
 
 from gui_qt import theme
@@ -86,6 +87,21 @@ def _cell_text(view, row: int, col: int) -> str:
     return ""
 
 
+def _cell_widget_width(view, row: int, col: int) -> int:
+    """单元格内嵌控件（按钮组 / 下拉框 / 复选框）所需的宽度。"""
+    if not isinstance(view, QTableWidget):
+        return 0
+    widget = view.cellWidget(row, col)
+    if widget is None:
+        return 0
+    try:
+        return max(int(widget.sizeHint().width()),
+                   int(widget.minimumSizeHint().width()),
+                   int(widget.minimumWidth()), 0)
+    except Exception:  # noqa: BLE001 - 控件已销毁时按文本计宽
+        return 0
+
+
 def _capture_defaults(view):
     if getattr(view, "_table_column_defaults", None):
         return
@@ -112,6 +128,9 @@ def _desired_widths(view) -> list[int]:
             text = _cell_text(view, row, col)
             if text:
                 width = max(width, cell_fm.horizontalAdvance(text) + 24)
+            widget_width = _cell_widget_width(view, row, col)
+            if widget_width:
+                width = max(width, widget_width + 12)
         desired.append(min(max(width, _MIN_WIDTH), _MAX_WIDTH))
     return desired
 
@@ -182,14 +201,17 @@ def _apply_configured_widths(view, desired=None):
                 else QHeaderView.Interactive)
         for col, width in widths.items():
             view.setColumnWidth(col, int(width))
-        _capture_defaults(view)
+        if (not getattr(view, "_table_column_defaults", None)
+                or len(view._table_column_defaults) != header.count()):
+            view._table_column_defaults = [int(header.sectionSize(i))
+                                           for i in range(header.count())]
         controller.initialized = True
     finally:
         controller.applying = False
 
 
 class _ConfiguredColumnSizing(QObject):
-    """只服务于主动接入的表格；用户调宽后暂停随窗口自动调整。"""
+    """合并显示、尺寸与模型变化；只有用户拖动表头才暂停自动调整。"""
 
     def __init__(self, view):
         super().__init__(view)
@@ -197,12 +219,53 @@ class _ConfiguredColumnSizing(QObject):
         self.applying = False
         self.initialized = False
         self.automatic = False
+        self._dragging_header = False
+        self._model = None
+        self._model_signals = []
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self._fit)
         view.installEventFilter(self)
         view.viewport().installEventFilter(self)
-        _header_of(view).sectionResized.connect(self._resized)
+        header = _header_of(view)
+        header.installEventFilter(self)
+        header.viewport().installEventFilter(self)
+        header.sectionResized.connect(self._resized)
+        header.sectionCountChanged.connect(self._structure_changed)
+        header.geometriesChanged.connect(self._changed)
+        if isinstance(view, QTreeWidget):
+            view.expanded.connect(self._changed)
+            view.collapsed.connect(self._changed)
+        self._bind_model()
+
+    def _bind_model(self):
+        model = self.view.model()
+        if model is self._model:
+            return
+        for signal, callback in self._model_signals:
+            try:
+                signal.disconnect(callback)
+            except (RuntimeError, TypeError):
+                pass
+        self._model, self._model_signals = model, []
+        if model is not None:
+            for name in ("dataChanged", "headerDataChanged", "rowsInserted", "rowsRemoved",
+                         "columnsInserted", "columnsRemoved", "modelReset", "layoutChanged"):
+                signal = getattr(model, name)
+                callback = self._changed
+                signal.connect(callback)
+                self._model_signals.append((signal, callback))
+
+    def _changed(self, *_args):
+        try:
+            if self.automatic and not self.applying and not self.timer.isActive():
+                self.timer.start(20)
+        except RuntimeError:
+            pass  # 模型可能晚于已经销毁的视图发送收尾信号。
+
+    def _structure_changed(self, *_args):
+        self._bind_model()
+        self._changed()
 
     def resume(self):
         self.automatic = self.view._table_column_policy["auto_fit"]
@@ -210,27 +273,40 @@ class _ConfiguredColumnSizing(QObject):
     def _resized(self, _column, old_size, new_size):
         if not self.initialized or self.applying:
             return
-        if old_size == 0 or new_size == 0:
-            # 隐藏/重新显示列不算手动拖宽，重新分配剩余可见列。
-            if self.automatic:
-                self.timer.start(0)
-            return
-        self.automatic = False
-        self.timer.stop()
+        if self._dragging_header and old_size and new_size:
+            self.automatic = False
+            self.timer.stop()
+        else:
+            self._changed()
 
     def _fit(self):
+        self._bind_model()
         if self.automatic and self.view.isVisible():
             _apply_configured_widths(self.view)
 
     def eventFilter(self, obj, event):
-        if event.type() in (QEvent.Show, QEvent.Resize) and self.automatic:
-            self.timer.start(0)
+        etype = event.type()
+        header = _header_of(self.view)
+        if header is None:
+            return False
+        if obj is header or obj is header.viewport():
+            if etype == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                self._dragging_header = True
+            elif etype in (QEvent.MouseButtonRelease, QEvent.UngrabMouse, QEvent.Hide):
+                self._dragging_header = False
+        if etype in (QEvent.Show, QEvent.Resize, QEvent.LayoutRequest,
+                     QEvent.Paint, QEvent.FontChange, QEvent.StyleChange):
+            changed_model = self.view.model() is not self._model
+            if changed_model:
+                self._bind_model()
+            if etype != QEvent.Paint or changed_model:
+                self._changed()
         return False
 
 
 def configure_table_columns(view, *, minimums=None, fixed=None, stretch=None,
-                            auto_fit=False, allow_horizontal_scroll=False):
-    """显式接入列宽策略；未调用的表格保持原行为。
+                            auto_fit=True, allow_horizontal_scroll=False):
+    """配置列宽策略；默认自动调整，显式固定列与宽表滚动策略优先。
 
     minimums/fixed 为「列编号: 像素宽度」，stretch 为吸收剩余空间的主文本列。
     auto_fit 随显示与窗口尺寸调整；手动调宽后暂停，点「自适应」恢复。
@@ -262,8 +338,31 @@ def configure_table_columns(view, *, minimums=None, fixed=None, stretch=None,
     return controller
 
 
+def _ensure_default_sizing(view):
+    if not isinstance(view, _TABLE_TYPES):
+        return
+    ancestor = view.parentWidget()
+    while ancestor is not None:
+        if isinstance(ancestor, QCalendarWidget):
+            return  # Qt 日期选择器的内部网格仍由原生控件管理。
+        ancestor = ancestor.parentWidget()
+    if getattr(view, "_table_column_policy", None) is None:
+        header = _header_of(view)
+        if header is None:
+            return
+        fixed = {i: header.sectionSize(i) for i in range(header.count())
+                 if header.sectionResizeMode(i) == QHeaderView.Fixed}
+        stretch = [i for i in range(header.count())
+                   if header.sectionResizeMode(i) == QHeaderView.Stretch]
+        configure_table_columns(view, fixed=fixed, stretch=stretch)
+    else:
+        view._table_column_sizing._bind_model()
+        view._table_column_sizing._changed()
+
+
 def fit_table_columns(view):
     """按内容宽度分配列宽，并尽量填满视口；不改变表格数据与排序。"""
+    _ensure_default_sizing(view)
     if getattr(view, "_table_column_policy", None) is not None:
         view._table_column_sizing.resume()
         _apply_configured_widths(view)
@@ -352,7 +451,7 @@ class _TableColumnController(QObject):
     def eventFilter(self, obj, event):
         etype = event.type()
         if etype == QEvent.Show and isinstance(obj, _TABLE_TYPES):
-            _queue_for_view(obj, 300, _capture_defaults)
+            _ensure_default_sizing(obj)
             # 页面可能先建表格、后建底部操作行，显示后补挂几次（重复调用幂等）
             for delay in (0, 120, 400):
                 _queue_for_view(obj, delay, _sync_actions)
@@ -380,6 +479,9 @@ def install():
         return
     _controller = _TableColumnController(app)
     app.installEventFilter(_controller)
+    for widget in app.allWidgets():
+        if isinstance(widget, _TABLE_TYPES) and widget.isVisible():
+            _ensure_default_sizing(widget)
 
 
 def current_table():

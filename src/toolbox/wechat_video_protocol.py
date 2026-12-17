@@ -14,6 +14,7 @@ from itertools import islice
 from urllib.parse import unquote, urlsplit
 
 VIDEO_HOST = "channels.weixin.qq.com"
+LITEAPP_HOST = "liteapp.weixin.qq.com"
 MEDIA_HOSTS = ("finder.video.qq.com",)
 MAX_PAYLOAD = 262144
 MAX_ITEMS = 200
@@ -227,7 +228,9 @@ def bridge_script(path: str, capability: str = '') -> bytes:
     """
     code = r"""(()=>{'use strict';
 const endpoint=__ENDPOINT__,capability=__CAPABILITY__,key='__fmjjVideoObserverState';
-if(!window.location||window.location.host!=='channels.weixin.qq.com')return;
+if(!window.location||!window.location.host)return;
+const pageHost=window.location.host,liteapp=pageHost==='liteapp.weixin.qq.com';
+if(pageHost!=='channels.weixin.qq.com'&&!liteapp)return;
 const previous=window[key];
 if(previous&&previous.version===2&&!previous.stopped&&typeof previous.update==='function'){
 previous.update(endpoint,capability);return}
@@ -237,7 +240,8 @@ if(previous.timer!==null)clearInterval(previous.timer);try{if(previous.socket)pr
 const state={version:2,endpoint,capability,stopped:false,deadline:0,timer:null,events:{},epoch:0,
 socket:null,connected:false,pending:[],restorers:[],listeners:new Set(),readers:new Set(),
 xhrs:new Set(),bridges:new WeakMap(),seen:new Map(),messages:0,networkReads:0,
-work:{bridge:60000,page:30000,network:60000},lastPageScan:-1000};
+work:{bridge:60000,page:30000,network:60000},lastPageScan:-1000,
+liteApi:null,webpackRequire:null,harvesting:false,liteScan:0};
 window[key]=state;
 function releaseXhr(record){state.xhrs.delete(record);for(const name of ['load','error','abort','timeout']){
 try{record.xhr.removeEventListener(name,record.done)}catch(_){}}}
@@ -361,6 +365,85 @@ for(const current of Array.from(state.listeners)){if(current.context===context&&
 &&(typeof callback!=='function'||current.callback===callback)){state.listeners.delete(current);const values=context.callbacks.get(current.callback);
 if(values)values.delete(name)}}return result}replace(bridge,method,original,off)}
 }
+function installIlinkBridge(){const bridge=window.IlinkJSBridge;
+if(!bridge||typeof bridge!=='object'||typeof bridge.invoke!=='function'||bridge.invoke.__fmjjObserver===state)return;
+const original=bridge.invoke;function invoke(){
+if(!active())return original.apply(this,arguments);
+const args=Array.from(arguments),epoch=state.epoch,relevant=typeof args[0]==='string'&&args[0].length<=128&&args[0].includes('finderH5ExtTransfer');
+if(relevant){stage('bridge_invoke');observe(args[1],'bridge',epoch);
+if(typeof args[2]==='function'){const callback=args[2];args[2]=function(){observe(Array.from(arguments),'bridge',epoch);
+const result=callback.apply(this,arguments);observe(result,'bridge',epoch);return result}}}
+const result=original.apply(this,args);if(relevant)observe(result,'bridge',epoch);return result}
+replace(bridge,'invoke',original,invoke);stage('bridge_ready')}
+function liteappApi(){if(!liteapp)return null;if(state.liteApi)return state.liteApi;
+const now=Date.now();if(now-state.liteScan<1000)return null;state.liteScan=now;
+const chunks=window.webpackChunk,root=document.querySelector('#app');
+if(!chunks||!root||!root.__vue_app__)return null;
+if(!state.webpackRequire){try{chunks.push([['fmjj_liteapp_'+now],{},function(require){state.webpackRequire=require}])}catch(_){return null}}
+if(!state.webpackRequire||!state.webpackRequire.m)return null;
+let fallback=null;
+for(const id of Object.keys(state.webpackRequire.m)){
+try{const factory=state.webpackRequire.m[id],source=typeof factory==='function'?factory.toString():'';
+if(!source.includes('async finderGetCommentDetail(')||source.includes('new class'))continue;
+const exports=state.webpackRequire(id);
+const found=Object.values(exports||{}).find(v=>v&&typeof v==='function'&&v.prototype&&v.prototype.finderGetCommentDetail);
+if(!found)continue;
+if(typeof found.prototype.finderGetFollowList==='function'&&typeof found.prototype.finderUserPage==='function'){
+state.liteApi=found.prototype;return state.liteApi}
+fallback=fallback||found.prototype}catch(_){}}
+return fallback}
+function installLiteApp(){const api=liteappApi();if(!api||api.__fmjjHooked)return;api.__fmjjHooked=true;
+const names=['finderInit','finderGetCommentDetail','finderGetCommentList','finderPcFlow','finderGetRecommend',
+'finderGetInteractionedFeedList','finderGetPlayHistory','finderGetFollowList','finderUserPage','finderGetFeedH5Url'];
+for(const name of names){try{const desc=Object.getOwnPropertyDescriptor(api,name);
+if(!desc||!desc.configurable||typeof desc.value!=='function'||desc.value.__fmjjObserver===state)continue;
+const original=desc.value;async function wrapped(){const result=await Reflect.apply(original,this,arguments);
+try{send(result,'bridge')}catch(_){}return result}
+Object.defineProperty(wrapped,'__fmjjObserver',{value:state});Object.defineProperty(wrapped,'__fmjjOriginal',{value:original});
+Object.defineProperty(api,name,Object.assign({},desc,{value:wrapped}))}catch(_){}}}
+function installPinia(){if(!liteapp)return;const root=document.querySelector('#app'),app=root&&root.__vue_app__;
+const props=app&&app.config&&app.config.globalProperties,pinia=props&&props.$pinia;
+if(!pinia||!pinia._s)return;
+for(const id of ['feed','home']){const store=pinia._s.get(id);
+if(!store||store.__fmjjBound)continue;store.__fmjjBound=true;
+const emit=function(){try{const feed=id==='feed'?store.feed:store.flowCurrentFeed;if(feed)send(feed,'page')}catch(_){}};
+try{if(typeof store.$subscribe==='function')store.$subscribe(emit)}catch(_){}
+try{if(typeof store.$onAction==='function')store.$onAction(function(ctx){ctx.after(emit)})}catch(_){}}}
+function updateHarvest(button,text){if(button)button.textContent=text}
+function mountHarvestButton(){if(!liteapp||!document.body)return null;
+let button=document.getElementById('__fmjj_harvest__');
+if(button)return button;button=document.createElement('button');button.id='__fmjj_harvest__';button.type='button';
+button.textContent='采集关注';button.style.cssText='position:fixed;right:18px;bottom:18px;z-index:2147483647;padding:8px 14px;border-radius:16px;border:none;background:#07c160;color:#fff;font-size:13px;cursor:pointer;opacity:.92';
+button.onclick=function(){void harvestFollows(button)};document.body.appendChild(button);return button}
+async function harvestFollows(button){if(!liteapp||state.harvesting)return;
+const api=liteappApi();if(!api||typeof api.finderGetFollowList!=='function'||typeof api.finderUserPage!=='function'){
+updateHarvest(button,'接口未就绪');setTimeout(function(){updateHarvest(button,'采集关注')},2000);return}
+state.harvesting=true;updateHarvest(button,'采集准备中…');
+let calls=0,failures=0,circuit=false;const started=Date.now();
+async function gate(){if(calls>=40)throw new Error('limit');
+if(Date.now()-started<60000&&calls>=20)await new Promise(r=>setTimeout(r,1600));calls++}
+async function call(fn,args){for(let attempt=0;attempt<3;attempt++){
+try{await gate();const result=await fn.call(api,args);
+if(result&&result.errCode===0)return result;failures+=1;if(failures>=3)circuit=true}
+catch(_){failures+=1;if(failures>=3)circuit=true}
+if(circuit)throw new Error('circuit');await new Promise(r=>setTimeout(r,1500+attempt*1500))}
+throw new Error('retry')}
+try{let lastBuffer='',authors=[],seen={};
+for(let page=0;page<10;page++){const result=await call(api.finderGetFollowList,{lastBuffer:lastBuffer});
+const data=result.data||{},list=data.contactList||[];
+for(const contact of list){if(contact&&contact.username&&!seen[contact.username]){seen[contact.username]=1;authors.push(contact)}}
+lastBuffer=data.lastBuffer||'';if(!data.continueFlag||!lastBuffer||!list.length)break;
+updateHarvest(button,'已发现 '+authors.length+' 个关注');await new Promise(r=>setTimeout(r,1600))}
+authors=authors.slice(0,12);let total=0;
+for(const author of authors){if(circuit)break;updateHarvest(button,'采集 '+(author.nickname||author.username)+'…');let marker='';
+for(let page=0;page<3;page++){const result=await call(api.finderUserPage,{username:author.username,finderUsername:author.username,lastBuffer:marker,needFansCount:0,objectId:'0'});
+const data=result.data||{},feeds=data.object||[];
+for(const feed of feeds){send(feed,'bridge');total+=1}
+marker=data.lastBuffer||'';if(!marker||!feeds.length)break;await new Promise(r=>setTimeout(r,1600))}
+await new Promise(r=>setTimeout(r,1200))}
+updateHarvest(button,'完成 '+total+' 条');setTimeout(function(){updateHarvest(button,'再次采集')},3000)}
+catch(_){updateHarvest(button,'已停止');setTimeout(function(){updateHarvest(button,'再次采集')},3000)}
+finally{state.harvesting=false}}
 async function inspectResponse(response,epoch){if(epoch!==state.epoch||!active()||state.networkReads>=80||state.readers.size>=16
 ||!response||!allowedResponse(response.url)||!response.headers||typeof response.headers.get!=='function')return;
 let reader;try{const type=(response.headers.get('content-type')||'').split(';')[0].trim().toLowerCase();
@@ -396,7 +479,14 @@ for(const name of ['__INITIAL_STATE__','__NEXT_DATA__','__NUXT__','__PRELOADED_S
 try{send(window[name],'page')}catch(_){}}
 try{const element=document.getElementById('__NEXT_DATA__');if(element&&typeof element.textContent==='string'
 &&element.textContent.length<=262144)send(element.textContent,'page')}catch(_){}}
-function tick(){if(!active())return;try{installBridge()}catch(_){}try{installNetwork()}catch(_){}try{pageState()}catch(_){}}
+function tick(){if(!active())return;
+try{installBridge()}catch(_){}
+try{installIlinkBridge()}catch(_){}
+try{installLiteApp()}catch(_){}
+try{installPinia()}catch(_){}
+try{installNetwork()}catch(_){}
+try{pageState()}catch(_){}
+try{if(liteapp&&!state.harvesting)mountHarvestButton()}catch(_){}}
 state.update=function(path,proof){if(state.stopped)return;state.epoch++;
 for(const record of Array.from(state.xhrs))releaseXhr(record);
 for(const reader of state.readers){try{Promise.resolve(reader.cancel()).catch(()=>{})}catch(_){}}

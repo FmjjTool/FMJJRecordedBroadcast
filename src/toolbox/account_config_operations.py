@@ -327,9 +327,26 @@ def _records(documents):
             if gids is None:
                 gids = [gid for gid in str(row.get('group_id') or '').split(',') if gid]
             kind = row.get('kind') or ''
+            if module == 'info':
+                enabled = row.get('info_enabled', True)
+                if type(enabled) is not bool:
+                    raise ValueError('信息获取用途状态无效')
+                if platform == 'bilibili':
+                    from accounts_manager import infer_kind_from_url
+                    kind = kind or infer_kind_from_url(value) or 'all'
+                retained = record.setdefault('info_profile', {
+                    'url': value, 'name': row.get('name') or '', 'group_ids': [], 'kind': kind})
+                if not retained['name']:
+                    retained['name'] = row.get('name') or ''
+                retained['kind'] = registry._merge_kind(retained['kind'], kind)
+                retained['group_ids'].extend(gid for gid in gids if gid not in retained['group_ids'])
+            else:
+                enabled = True
             previous = record['modules'].get(module, {})
-            record['modules'][module] = {'name': row.get('name') or '', 'url': value,
-                'group_ids': list(gids), 'kind': registry._merge_kind(previous.get('kind', ''), kind)}
+            if enabled:
+                record['modules'][module] = {'name': row.get('name') or '', 'url': value,
+                    'group_ids': list(dict.fromkeys([*previous.get('group_ids', []), *gids])),
+                    'kind': registry._merge_kind(previous.get('kind', ''), kind)}
             if not record['name']:
                 record['name'] = row.get('name') or ''
             for gid in gids:
@@ -353,7 +370,7 @@ def _records(documents):
         record['allowed_modules'] = list(registry.allowed_modules(record['platform']))
         record['platform_name'] = registry.platform_name(record['platform'])
         record['profile_editable'] = not record['ambiguous']
-        record['collection_kind'] = record['modules'].get('info', {}).get('kind', '')
+        record['collection_kind'] = record.get('info_profile', {}).get('kind', '')
     return list(merged.values())
 
 
@@ -641,7 +658,7 @@ class AccountConfigOperations:
         if operation in ('update', 'kind'):
             if operation == 'kind':
                 if not matches['info']:
-                    raise ValueError('该账号尚未用于信息获取')
+                    raise ValueError('该账号尚无信息获取配置')
                 data = dict(data, kind=data.get('kind'))
             if not set(data) & {'name', 'url', 'kind'}:
                 raise ValueError('没有需要保存的修改')
@@ -742,6 +759,9 @@ class AccountConfigOperations:
                 if enabled:
                     raise ValueError('请单独设置直播房间绑定')
                 self._remove_live(documents, aid)
+            elif module == 'info' and matches['info']:
+                for row in matches['info']:
+                    row['info_enabled'] = enabled
             elif enabled and not matches[module]:
                 self._append(documents, module, account['platform'], account['name'], account['url'],
                              account['group_ids'], groups, account['collection_kind'])
@@ -759,7 +779,8 @@ class AccountConfigOperations:
     def _append(documents, module, platform, name, url, gids, groups, kind=''):
         row = {'url': url, 'name': name}
         if module == 'info':
-            row.update(group_ids=list(gids), group_name=groups.get(gids[0], '') if gids else '', note='', kind=kind)
+            row.update(group_ids=list(gids), group_name=groups.get(gids[0], '') if gids else '',
+                       note='', kind=kind, info_enabled=True)
         elif module == 'tracker':
             row.update(platform=platform, group_ids=list(gids))
         elif module == 'music':

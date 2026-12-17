@@ -1,12 +1,15 @@
 """Existing statistics DB owner, native pins and bounded in-memory SQLite.
 
 SQLite never opens a source pathname. Nonempty WAL/journal is an explicit busy
-result. Writes publish one checked DB image and retain the original recovery
-file through the existing native owner; a seven-day run is not atomic.
+result. Writes publish one checked DB image through the existing native owner;
+up to 16 recent recovery copies stay beside the database, and before a write
+needs room the oldest app-owned copies are removed by identity inside the
+locked folder. This is not an atomic swap.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack, closing
+import ctypes
 from datetime import date
 import hashlib
 import json
@@ -23,6 +26,8 @@ from toolbox.recording_file_store import recording_directory, RecordingPartialEr
 DB_NAME = '访问统计.db'
 MAX_DB = 16 * 1024**2
 MAX_ROWS = 20000
+MAX_RECOVERIES = 16
+_RECOVERY_NAME = re.compile(re.escape(DB_NAME) + r'\.fmjj-recovery-[0-9a-f]{32}\.bak\Z')
 
 
 class AnalyticsStoreError(ValueError):
@@ -111,9 +116,32 @@ def _validate(connection, schema):
             raise AnalyticsStoreError('统计历史内容不受支持，已有数据保留', code='schema') from None
 
 
+def _recovery_mtime(guard, name):
+    with guard.native.opened(name, guard.handle, directory=False) as (_, info, _path):
+        return (int(info.modified.dwHighDateTime) << 32) | int(info.modified.dwLowDateTime)
+
+
+def _delete_recovery(guard, name):
+    native = guard.native
+    value = ctypes.c_ubyte(1)
+    with native.opened(name, guard.handle, directory=False, delete=True, links=1) as (handle, _, _path):
+        if not native.k.SetFileInformationByHandle(handle, 4, ctypes.byref(value), ctypes.sizeof(value)):
+            raise OSError('恢复副本无法清理')
+
+
+def _prune_recoveries(guard, names):
+    recoveries = [name for name in names if _RECOVERY_NAME.fullmatch(name)]
+    excess = len(recoveries) - (MAX_RECOVERIES - 1)
+    if excess <= 0:
+        return
+    ordered = sorted(recoveries, key=lambda name: (_recovery_mtime(guard, name), name))
+    for name in ordered[:excess]:
+        _delete_recovery(guard, name)
+
+
 class Database:
-    def __init__(self, connection, owner, snapshot, checks, schema, write):
-        self.connection, self.owner, self.snapshot = connection, owner, snapshot
+    def __init__(self, connection, owner, guard, snapshot, checks, schema, write):
+        self.connection, self.owner, self.guard, self.snapshot = connection, owner, guard, snapshot
         self.checks, self.schema, self.write = checks, schema, write
         self.receipt = None
 
@@ -126,6 +154,10 @@ class Database:
         for name, snapshot in self.checks:
             self.owner.snapshot(name, missing_ok=True, expected=snapshot)
         try:
+            try:
+                _prune_recoveries(self.guard, self.owner.names(128))
+            except Exception:
+                raise AnalyticsStoreError('统计恢复副本已达保留上限，请先核对已有历史',code='limited') from None
             self.receipt = self.owner.backup_replace(DB_NAME, data, self.snapshot)
             if (self.owner.read(DB_NAME,MAX_DB) != data
                     or self.owner.hash(DB_NAME,MAX_DB) != hashlib.sha256(data).hexdigest()):
@@ -147,11 +179,9 @@ def database(schema, *, context=None, write=False):
             context = context or stack.enter_context(configuration())
             stack.enter_context(locked_directory(context['export'], create=write))
             folder = context['export']/'站点监控数据'
-            stack.enter_context(locked_directory(folder, create=write))
+            folder_guard = stack.enter_context(locked_directory(folder, create=write))
             owner = stack.enter_context(recording_directory(folder, write=write))
-            names = owner.names(128)
-            if write and len([name for name in names if name.startswith(DB_NAME+'.fmjj-recovery-')]) >= 16:
-                raise AnalyticsStoreError('统计恢复副本已达保留上限，请先核对已有历史',code='limited')
+            owner.names(128)
             snapshot = owner.snapshot(DB_NAME, missing_ok=True)
             checks = []
             for suffix in ('-wal','-shm','-journal'):
@@ -193,7 +223,7 @@ def database(schema, *, context=None, write=False):
             _validate(connection,schema)
             if not write: connection.execute('PRAGMA query_only=ON')
             yielded = True
-            yield Database(connection,owner,snapshot,checks,schema,write)
+            yield Database(connection,owner,folder_guard,snapshot,checks,schema,write)
     except AnalyticsStoreError: raise
     except FileNotFoundError:
         if yielded: raise

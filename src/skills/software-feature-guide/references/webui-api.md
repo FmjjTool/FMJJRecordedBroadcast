@@ -266,7 +266,7 @@ copy/move/delete计划可额外接受next_ref（空串表示本轮无指定下�
 
 settings 只读返回三项公开设置、revision、默认／实际目录、当前自有服务端口及待生效状态，不创建目录或探测健康。POST /api/tools/localwiki/settings 严格接受 {values,revision,confirmed:true}，values 仅为 webwiki_dir / webwiki_backend_port / webwiki_site_port；由原配置 owner 执行 CAS 合并及读回，不迁移目录。POST /api/tools/localwiki/build 严格接受 {revision,confirmed:true}。当前可信启动／构建材料未齐：网站、小程序及全部启动范围、独立构建和依赖构建的部署／重建均在副作用前拒绝；启动拒绝不创建任务，已捕获自有服务仍可停止。设置保存通过不等于执行链开放或整页验收。
 
-analytics 是独立严格只读查询，只接受可选单个非空 scope=human/qualified/all；重复或未知字段拒绝，不调用旧 overview、不读取访问凭据、不建库。POST /api/tools/localwiki/collect 严格接受 {scope,mode,confirmed:true}，mode=today/date/recent7；date模式还须且仅可增加ISO date（北京时间今天至向前90天），recent7为昨天起七日。返回任务绑定口径、模式、日期顺序与逐日 saved/failed/needs_review/cancelled/not_started及verified，不把部分保存说成整批完成。全局互斥覆盖真实worker生命周期，未知提交不重放。响应必须包含实际整数code=0及相同scope/date；固定公网HTTPS、IP/TLS绑定和有界响应，存储原生持锁/CAS/读回、16MiB/2万快照/300日志/16恢复副本与非空WAL拒绝。页面/服务/Windows隔离链通过，真实公网、完整build_app及frozen未验。
+analytics 是独立严格只读查询，只接受可选单个非空 scope=human/qualified/all；重复或未知字段拒绝，不调用旧 overview、不读取访问凭据、不建库。POST /api/tools/localwiki/collect 严格接受 {scope,mode,confirmed:true}，mode=today/date/recent7；date模式还须且仅可增加ISO date（北京时间今天至向前90天），recent7为昨天起七日。返回任务绑定口径、模式、日期顺序与逐日 saved/failed/needs_review/cancelled/not_started及verified，不把部分保存说成整批完成。全局互斥覆盖真实worker生命周期，未知提交不重放。响应必须包含实际整数code=0及相同scope/date；固定公网HTTPS、IP/TLS绑定和有界响应，存储原生持锁/CAS/读回、16MiB/2万快照/300日志/最多16份恢复副本（写入前清理最旧）与非空WAL拒绝。页面/服务/Windows隔离链通过，真实公网、完整build_app及frozen未验。
 
 ### 模块（modules）
 
@@ -658,6 +658,7 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 | POST | /api/wechat/export |
 | POST | /api/wechat/index |
 | POST | /api/wechat/retry |
+| GET | /api/wechat/rss |
 | GET | /api/wechat/schema |
 | POST | /api/wechat/sync |
 
@@ -710,7 +711,7 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 - GET /api/trackers/{music|media}/history 的 kind 由路由确定。允许 id / 兼容 name、revision、history_revision、limit（1–200，默认 50）、offset（0–20000）、sort、direction；拒绝重复 / 未知字段（包括空字段）及显式 kind。排序键为返回 columns 的 key，direction 为 asc / desc / 空；默认采集时间倒序。新页面使用 id、revision、200/页。
 - 响应包含 columns、完整当前页 rows、total、分页 / 排序、complete、revision 与 history_revision。每行包含 source_index、原始 values、display、deltas、changes 与 error；changes 给 previous / current / delta / direction / text。相邻失败或粉丝口径改变时明确说明，不生成误导增减。先计算源记录相邻关系，再全库排序，最后只展开当前页详情。继续翻页绑定 history_revision；缓存变化时拒绝并要求刷新第一页。页面长普通值及 previous/current 只折叠预览，展开时才创建完整纯文本节点，收起即移除；不通过标题属性复制长值。
 - 保存回执区分 collected / saved / verified、失败 / 取消 / needs_review；发布或回读不确定时不自动重放。已知 job 仅 GET 重接，单采没有可用于自动重发的幂等令牌。相同 kind 的单采 / 批量 / 直播采集互斥，取消保留已核对部分。
-- 规范 XLSX owner 复用桌面原文件，限定 8 MiB 压缩 / 32 MiB 展开、128 个 ZIP 条目、8 表、每表 20,000 记录 / 64 列及全书 250,000 单元格；拒绝链接、公式、外部引用、损坏及超限，原生持锁 / 固定来源 / CAS 恢复发布后核对。同一文件最多 16 份恢复副本，达到后拒绝继续写，不自动删旧数据。5 秒扫描为合作式检查，openpyxl 包解析不具可抢占硬超时。
+- 账号历史主存储为每个分类的 `账号历史.db`（SQLite，schema 2；指标按字段拆列），经原生目录持锁、固定来源、事务、完整性检查与发布后读回核对；指标按账号追加、直播按房间号或开播时间+标题去重，损坏、结构不符或超限拒绝读取/写入。旧版 XLSX 仅在回退模式使用，限定 8 MiB 压缩 / 32 MiB 展开、128 个 ZIP 条目、8 表、每表 20,000 记录 / 64 列及全书 250,000 单元格；拒绝链接、公式、外部引用、损坏及超限。旧 XLSX 同一文件最多 16 份恢复副本，写前轮换最旧一份，清理失败停止写入并保留原文件。5 秒扫描为合作式检查，openpyxl 包解析不具可抢占硬超时。
 - 实际验收为虚构平台边界的 L3 / owner、生产 AST 路由真实 TCP、隔离浏览器与跨进程测试；未运行完整 build_app、真实平台 / 账户、frozen 或公网验收，不代表全软件网络与硬资源边界已完成。
 
 ### 抖音会员表情结果与下载

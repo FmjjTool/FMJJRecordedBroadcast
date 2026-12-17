@@ -1,7 +1,7 @@
-"""账号追踪：单账号单平台配置 + 采集 + xlsx 长期缓存。
+"""账号追踪：单账号单平台配置 + 采集 + SQLite 历史。
 
 每个账号：{name: 昵称, url: 链接, platform: bilibili/douyin/weibo(可空，采集时自动识别)}。
-采集结果追加保存到 tracker/data/<昵称>.xlsx，并支持读取长期缓存。
+采集结果写入账号历史数据库；旧版 <昵称>.xlsx 仅作迁移来源与回退读取。
 
 归属：accounts.json 是「网媒账号追踪」的主数据，唯一写入方为本模块；
 与「信息获取」accounts.txt 的同步只通过显式 plan/apply 接口执行。
@@ -273,7 +273,7 @@ def collect_account(account):
     return asyncio.run(fn(pid))
 
 
-# ==================== xlsx 长期缓存 ====================
+# ==================== 历史存储（SQLite；旧 xlsx 回退） ====================
 
 def _xlsx_path(name):
     from toolbox.utils import sanitize_filename
@@ -364,21 +364,17 @@ def apply_sync_from_fm(new_items: list) -> int:
 def plan_sync_to_fm() -> tuple:
     """计算追踪 → 「账号获取」的同步计划（不写盘）。
 
-    按平台+ID 去重（识别失败时按整条 URL 去重），返回 (新增条目列表, 跳过数)。
+    复用信息账号身份规则去重，返回 (新增条目列表, 跳过数)。
     条目结构：{name, url, group_ids}。
     """
-    from accounts_manager import load_accounts as load_fm_accounts
+    from accounts_manager import account_key, load_accounts as load_fm_accounts
     src_accounts = [a for a in load_accounts() if (a.get("url") or "").strip()]
 
-    def _key(url):
-        plat, pid = parse_url(url)
-        return (plat, pid) if plat and pid else ("__url__", (url or "").strip())
-
     dst_accounts = [a for a in load_fm_accounts() if getattr(a, "url", "")]
-    existing = {_key(a.url) for a in dst_accounts}
+    existing = {account_key(a.url) for a in dst_accounts}
     new_items, skipped = [], 0
     for acc in src_accounts:
-        key = _key(acc.get("url", ""))
+        key = account_key(acc.get("url", ""))
         if key in existing:
             skipped += 1
             continue
@@ -391,33 +387,28 @@ def plan_sync_to_fm() -> tuple:
 
 def apply_sync_to_fm(new_items: list) -> int:
     """写入反向同步计划（plan_sync_to_fm 的结果）：
-    追加到 accounts.txt（B站链接自动带 video/dynamic 采集类型）+ 缺失分组补建。"""
+    经信息账号 owner 新增或恢复用途（B站采集类型按链接推断）+ 缺失分组补建。"""
     if not new_items:
         return 0
-    from accounts_manager import (Account, infer_kind_from_url,
-                                  load_accounts as load_fm_accounts,
-                                  save_accounts as save_fm_accounts,
+    from accounts_manager import (add_account as add_fm_account,
                                   get_groups as fm_groups,
                                   save_group as fm_save_group)
-    dst_accounts = load_fm_accounts()
     src_groups = get_groups()  # 追踪侧分组 {组号: 组名}
     dst_groups = fm_groups()
     new_gids = set()
+    added = 0
     for item in new_items:
         gids = [g for g in item.get("group_ids", []) if GROUP_ID_PATTERN.match(g)]
         gname = src_groups.get(gids[0], "") if gids else ""
-        dst_accounts.append(Account(
-            url=item["url"], name=item.get("name", ""),
-            group_ids=gids, group_name=gname,
-            kind=infer_kind_from_url(item["url"]),
-        ))
+        if add_fm_account(item["url"], name=item.get("name", ""),
+                          group_id=",".join(gids), group_name=gname):
+            added += 1
         new_gids.update(gids)
-    save_fm_accounts(dst_accounts)
     # 分组带过去：账号获取侧缺的组按同组号+组名补建
     for gid in new_gids:
         if gid not in dst_groups and src_groups.get(gid):
             fm_save_group(gid, src_groups[gid])
-    return len(new_items)
+    return added
 
 
 def open_history_session(name, *, write=False):
@@ -436,3 +427,14 @@ def load_history_snapshot(name):
 def save_history_verified(name, record):
     with open_history_session(name, write=True) as session:
         return session.append(record)
+
+def history_storage_status():
+    """Read-only migration report for the desktop history-storage dialog."""
+    from toolbox.tracker_history_store import history_migration_status
+    return history_migration_status('tracker')
+
+
+def migrate_history_storage():
+    """Explicit confirmed migration from legacy workbooks to SQLite."""
+    from toolbox.tracker_history_store import migrate_history
+    return migrate_history('tracker', confirmed=True)

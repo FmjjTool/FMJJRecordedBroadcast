@@ -1,8 +1,39 @@
 (function () {
   'use strict';
   var state = { data: null, room: '', busy: false, stale: false, generation: 0,
-    message: '', request: null, view: null };
+    message: '', request: null, view: null, accountId: '', roomVersion: 0 };
   var base = '/api/tools/douyin-emoji/';
+
+  function accountRoom(value) {
+    return typeof value === 'string' && /^[1-9][0-9]{7,21}$/.test(value);
+  }
+
+  function accountSnapshot(data) {
+    if (!data || data.complete !== true || !Array.isArray(data.accounts)
+        || data.accounts.length > 2000 || typeof data.revision !== 'string'
+        || !/^[0-9a-f]{64}$/.test(data.revision)) throw new Error('invalid account snapshot');
+    var seen = new Set(), rows = [];
+    data.accounts.forEach(function (account) {
+      if (!account || typeof account !== 'object' || typeof account.platform !== 'string') {
+        throw new Error('invalid account row');
+      }
+      if (account.platform !== 'douyin') return;
+      if (typeof account.id !== 'string' || !/^acc_[0-9a-f]{12}$/.test(account.id)
+          || seen.has(account.id) || (account.ambiguous !== undefined && account.ambiguous !== false)
+          || typeof account.name !== 'string' || account.name.length > 300
+          || /[\u0000-\u001f\u007f\u0085\u2028\u2029\ud800-\udfff]/u.test(account.name)) {
+        throw new Error('invalid account identity');
+      }
+      seen.add(account.id);
+      var room = account.live_room;
+      var direct = room === '' && typeof account.url === 'string'
+        && /^https?:\/\/live\.douyin\.com\/[1-9][0-9]{7,21}\/?(?:\?[^#\s]*)?$/.test(account.url);
+      rows.push({ id: account.id, name: account.name || '未命名账号',
+        room: accountRoom(room) ? room : '', direct: direct,
+        error: room === '' ? '尚未配置直播间' : '直播间信息无效' });
+    });
+    return { revision: data.revision, rows: rows };
+  }
 
   function requestId() {
     if (!window.crypto || !window.crypto.getRandomValues) {
@@ -25,6 +56,13 @@
     var room = h('input', { class: 'input grow', value: state.room, maxlength: '128',
       'aria-label': '直播间号或 HTTPS 直播间链接',
       placeholder: '直播间号或 https://live.douyin.com/数字房间号' });
+    var accountSelect = h('select', { class: 'select grow', 'aria-label': '已存抖音账号',
+      style: 'min-width:0;max-width:100%' });
+    var accountRefresh = h('button', { class: 'btn', type: 'button' }, '刷新账号');
+    var accountInfo = h('div', { class: 'muted small', role: 'status', 'aria-live': 'polite' });
+    var accounts = null, accountLoading = false, accountParsing = false;
+    var accountSequence = 0, accountLoadSequence = 0;
+    var accountMessage = '选择已存账号可填入直播间，也可手动填写。';
     var fetchBtn = h('button', { class: 'btn', type: 'button' }, '拉取并追加');
     var downloadBtn = h('button', { class: 'btn primary', type: 'button' }, '下载已选');
     var refreshBtn = h('button', { class: 'btn', type: 'button' }, '刷新结果');
@@ -42,6 +80,10 @@
     var jobHost = h('div');
     var card = h('div', { class: 'card', style: 'margin-bottom:12px' },
       h('div', { class: 'row-title' }, '抖音会员表情'),
+      h('div', { class: 'toolbar', style: 'margin-top:8px' },
+        h('label', { class: 'small', style: 'display:flex;align-items:center;gap:8px;flex:1;min-width:0' },
+          '已存账号', accountSelect), accountRefresh),
+      accountInfo,
       h('div', { class: 'toolbar', style: 'margin-top:8px' }, room, fetchBtn, downloadBtn),
       h('div', { class: 'toolbar', style: 'margin-top:8px' },
         allBtn, pageBtn, noneBtn, refreshBtn, clearBtn, reconnectBtn),
@@ -59,6 +101,95 @@
     function notice(error, fallback) {
       state.message = fallback + (error && error.message ? '：' + error.message : '');
       redraw();
+    }
+
+    function accountOptions() {
+      accountSelect.replaceChildren(h('option', { value: '' }, '手动填写直播间'));
+      if (!accounts) return;
+      accounts.rows.forEach(function (account) {
+        accountSelect.appendChild(h('option', { value: account.id }, account.name + ' · '
+          + (account.room || (account.direct ? '从直播链接读取' : account.error))));
+      });
+      accountSelect.value = accounts.rows.some(function (account) { return account.id === state.accountId; })
+        ? state.accountId : '';
+    }
+
+    function chooseAccount(id) {
+      if (!current() || locked() || accountLoading) return;
+      var account = accounts && accounts.rows.find(function (row) { return row.id === id; });
+      var sequence = ++accountSequence, version = ++state.roomVersion;
+      var generation = state.generation;
+      state.accountId = account ? account.id : '';
+      state.room = room.value = account ? account.room : '';
+      accountSelect.value = state.accountId;
+      accountParsing = false;
+      accountMessage = account ? (account.room ? '已填入所选账号的直播间。'
+        : '此账号' + account.error + '，可手动填写直播间。')
+        : '可手动填写直播间号或 HTTPS 直播间链接。';
+      if (!account || !account.direct) { redraw(); return; }
+      var revision = accounts.revision;
+      accountParsing = true;
+      accountMessage = '直播间读取中…';
+      redraw();
+      function ownsSelection() {
+        return current() && card.isConnected && sequence === accountSequence
+          && state.roomVersion === version && state.accountId === account.id
+          && state.generation === generation && !locked();
+      }
+      Promise.resolve().then(function () {
+        if (!ownsSelection()) return null;
+        return post('/api/account-config/parse-room', { id: account.id, revision: revision, text: '' });
+      }).then(function (result) {
+        if (!ownsSelection()) return;
+        if (!result || result.ok !== true || result.status !== 'complete'
+            || result.source !== 'account' || result.id !== account.id || result.revision !== revision
+            || !accountRoom(result.room)) throw new Error('invalid room result');
+        state.room = room.value = result.room;
+        accountMessage = '已填入所选账号的直播间。';
+      }).catch(function () {
+        if (ownsSelection()) accountMessage = '直播间无法读取，请刷新账号后重选，或手动填写。';
+      }).finally(function () {
+        if (!current() || sequence !== accountSequence) return;
+        if (!ownsSelection()) accountMessage = '直播间读取已中止，请重新选择账号。';
+        accountParsing = false;
+        redraw();
+      });
+    }
+
+    function loadAccounts() {
+      if (!current() || accountLoading || accountParsing) return;
+      var sequence = ++accountLoadSequence, version = state.roomVersion;
+      var generation = state.generation, selectedId = state.accountId;
+      accountLoading = true;
+      accountMessage = '账号读取中…';
+      redraw();
+      function ownsRead() { return current() && card.isConnected && sequence === accountLoadSequence; }
+      function canFill() {
+        return version === state.roomVersion && selectedId === state.accountId
+          && generation === state.generation && !locked();
+      }
+      Promise.resolve().then(function () { return api('/api/account-config/overview'); })
+        .then(function (data) {
+          if (!ownsRead()) return;
+          accounts = accountSnapshot(data);
+          accountOptions();
+          accountLoading = false;
+          accountMessage = accounts.rows.length ? '已读取 ' + accounts.rows.length + ' 个抖音账号，可选择填入直播间。'
+            : '尚未保存抖音账号，可手动填写直播间。';
+          if (selectedId && canFill()) chooseAccount(selectedId);
+        }).catch(function () {
+          if (!ownsRead()) return;
+          accounts = null;
+          accountOptions();
+          if (selectedId && canFill()) {
+            state.accountId = ''; state.room = room.value = ''; ++state.roomVersion;
+          }
+          accountMessage = '账号配置无法完整读取，请刷新账号；也可手动填写直播间。';
+        }).finally(function () {
+          if (!ownsRead()) return;
+          accountLoading = false;
+          redraw();
+        });
     }
 
     function run(operation, fallback, changed) {
@@ -151,9 +282,17 @@
       redraw();
     }
 
-    room.addEventListener('input', function () { state.room = room.value; });
+    room.addEventListener('input', function () {
+      state.room = room.value; state.accountId = ''; ++state.roomVersion; ++accountSequence;
+      accountSelect.value = ''; accountParsing = false;
+      accountMessage = '当前使用手动填写的直播间。';
+      redraw();
+    });
+    accountSelect.addEventListener('change', function () { chooseAccount(accountSelect.value); });
+    accountSelect.addEventListener('wheel', function () { accountSelect.blur(); }, { passive: true });
+    accountRefresh.addEventListener('click', function () { if (!locked()) loadAccounts(); });
     fetchBtn.addEventListener('click', function () {
-      if (locked() || state.stale) return;
+      if (locked() || state.stale || accountParsing) return;
       if (!room.value.trim()) { room.focus(); options.toast('请填写直播间号或链接', 'warning'); return; }
       state.room = room.value;
       var payload = state.data ? binding() : {};
@@ -224,8 +363,17 @@
       if (!current()) return;
       var data = state.data, disabled = locked();
       if (!state.request) { watchedJob = ''; jobHost.replaceChildren(); }
+      if (disabled && accountParsing) {
+        ++accountSequence;
+        accountParsing = false;
+        accountMessage = '直播间读取已中止，请重新选择账号。';
+      }
+      accountSelect.disabled = disabled || accountLoading || accountParsing || !accounts || !accounts.rows.length;
+      accountRefresh.disabled = disabled || accountLoading || accountParsing;
+      accountRefresh.textContent = accountLoading ? '读取中…' : '刷新账号';
+      accountInfo.textContent = accountMessage;
       room.disabled = disabled;
-      fetchBtn.disabled = disabled || state.stale;
+      fetchBtn.disabled = disabled || state.stale || accountParsing;
       fetchBtn.textContent = state.busy ? '处理中…' : '拉取并追加';
       downloadBtn.disabled = disabled || state.stale || !data || !data.selected_count
         || data.selected_count > (data.download_limit || 300)
@@ -280,7 +428,9 @@
       }
       watch();
     }
+    accountOptions();
     render();
+    Promise.resolve().then(loadAccounts);
     Promise.resolve().then(watch);
     return card;
   };

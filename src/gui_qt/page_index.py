@@ -110,6 +110,7 @@ PAGE_INDEX = {
     "toolbox_migrate": PageMeta(
         "文件迁移", "录播工具箱", module="gui_qt.pages.migrate", cls="MigratePage", preload=True),
 
+
     # ---- 账户追踪 ----
     "music_tracker": PageMeta(
         "音乐账号", "账户追踪", module="gui_qt.pages.music_tracker", cls="MusicTrackerPage",
@@ -219,6 +220,7 @@ NAV_LAYOUT = [
     ("录播工具箱", [
         "toolbox_organize", "toolbox_editor", "toolbox_rename", "toolbox_audio",
         "toolbox_subtitle", "toolbox_calendar", "toolbox_migrate", "toolbox_launcher",
+
     ]),
     ("账户追踪", [
         "music_tracker", "tracker", "douyin_index", "weibo_chaohua", "fan_groups",

@@ -5,7 +5,7 @@
 `webcast/privilege/subscribe/info` 的 emoji_list 里一次性返回（需登录态）。
 本模块只负责：确定主播 ID → 拉全表情栏 → 按「CDN 归一后的路径」去重
 （同一张图会在 lf3/lf5/lf6、p3/p11 之间换域名下发，域名不同也算同一张）
-→ 导出成图片文件（保留原格式 webp/gif/png），文件名取表情名，同名加序号。
+→ 委托桌面本地服务安全导出图片（保留原格式），相同内容跳过、重名另存。
 
 不依赖 Qt：GUI 只负责展示和调 fetch_vip_emojis() / download_items()。
 """
@@ -78,44 +78,14 @@ def _unique_path(out_dir: Path, stem: str, ext: str, used: dict):
 
 
 def download_items(items, out_dir, *, on_progress=None, stop=None):
-    """下载表情图到 out_dir。
+    """安全导出表情图到 out_dir，已有内容跳过、重名加序号且不覆盖。
 
     on_progress(done, total, name, ok) 在每个条目结束时回调；
-    stop() 返回 True 时提前停止。返回 {"saved": [...], "failed": [...]}。
+    stop() 返回 True 时停止，已完成文件保留。返回 saved / failed /
+    skipped 列表、cancelled 及按 key 返回的 results；失败不回传签名 URL。
     """
-    import httpx
-
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    saved, failed, used = [], [], {}
-    total = len(items or [])
-    with httpx.Client(timeout=20, follow_redirects=True, trust_env=False,
-                      headers={"User-Agent": _UA, "Referer": _REFERER}) as c:
-        for i, it in enumerate(items or [], 1):
-            if stop and stop():
-                break
-            url, name = it.get("url"), it.get("name") or "表情"
-            try:
-                r = c.get(url)
-                if r.status_code != 200 or not r.content:
-                    raise RuntimeError(f"HTTP {r.status_code}")
-                ext = _sniff_ext(r.content)
-                if ext == ".bin":
-                    raise RuntimeError("不是图片")
-                fp = _unique_path(out, _clean_name(name), ext, used)
-                fp.write_bytes(r.content)
-                saved.append(str(fp))
-                ok = True
-            except Exception as e:  # noqa: BLE001 - 单条失败不影响其余
-                failed.append({"url": url, "name": name,
-                               "error": f"{type(e).__name__}: {e}"[:120]})
-                ok = False
-            if on_progress:
-                try:
-                    on_progress(i, total, name, ok)
-                except Exception:
-                    pass
-    return {"saved": saved, "failed": failed}
+    from .douyin_emoji_local import export_items
+    return export_items(items, out_dir, on_progress=on_progress, stop=stop)
 
 def _page_room_ids(room_num, timeout=20):
     """直播间页面兜底：SSR 里拿 room_id + 主播 ID。

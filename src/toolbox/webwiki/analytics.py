@@ -1,6 +1,6 @@
-"""本地资料站 · 站点后台访问统计（mandisa.wiki 内部 analytics API）。
+"""本地资料站 · 站点后台访问统计（mandisa.cn 内部 analytics API）。
 
-数据源：``POST https://mandisa.wiki/api/internal/analytics``
+数据源：``POST https://mandisa.cn/api/internal/analytics``
 - 正文只传当前后台密码（+ 可选 date / scope），不需要用户名、Cookie 或 Origin；
   网页里改密后这里要跟着改，旧密码立即失效。
 - 与 /admin 共用「15 分钟内最多 5 次失败」的密码配额，密码错不要反复重试；
@@ -35,8 +35,8 @@ from toolbox.task_file_log import append_line, clean_message
 
 from . import analytics_store as store, analytics_http as http
 
-API_URL = "https://mandisa.wiki/api/internal/analytics"
-ADMIN_URL = "https://mandisa.wiki/admin"
+API_URL = "https://mandisa.cn/api/internal/analytics"
+ADMIN_URL = "https://mandisa.cn/admin"
 
 # 北京时间：站点按北京时间切日，本地也用它算「今天」
 BEIJING = timezone(timedelta(hours=8))
@@ -151,12 +151,13 @@ def api_url(context=None) -> str:
     candidate = (value or '').strip() or API_URL
     try:
         parts = urlsplit(candidate)
-        if (parts.scheme != 'https' or parts.hostname != 'mandisa.wiki'
+        if (parts.scheme != 'https' or parts.hostname not in ('mandisa.cn', 'mandisa.wiki')
                 or parts.username is not None or parts.password is not None
                 or parts.port not in (None,443) or parts.path != '/api/internal/analytics'
                 or parts.query or parts.fragment): raise ValueError
     except (TypeError,ValueError):
         raise _public_error('统计接口地址未通过安全校验') from None
+    # Normalize legacy official settings in memory; only the new host is requested.
     return API_URL
 
 

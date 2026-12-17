@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import os
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".heic"}
@@ -59,14 +60,26 @@ def collect_asset_files(item: dict) -> dict:
     stem = os.path.splitext(file_path)[0]
 
     docs = [file_path] if file_path.lower().endswith((".json", ".md", ".xlsx")) else []
-    for ext in (".md", ".xlsx", "_raw.json", "_comments.json", "_comments.txt"):
+    for ext in (".md", ".xlsx", "_raw.json"):
         candidate = stem + ext
         if os.path.exists(candidate):
             docs.append(candidate)
+    for pattern in ("_comments*.json", "_comments*.txt", "_comments*.png"):
+        docs.extend(sorted(glob.glob(stem + pattern)))
 
     media = item.get("media_files") or []
     images = [m.get("path") for m in media if m.get("type") == "image"]
     videos = [m.get("path") for m in media if m.get("type") == "video"]
+    for comment_images in sorted(glob.glob(stem + "_comments*_images")):
+        if not os.path.isdir(comment_images):
+            continue
+        try:
+            with os.scandir(comment_images) as entries:
+                images.extend(item.path for item in entries
+                              if item.is_file(follow_symlinks=False)
+                              and os.path.splitext(item.name)[1].lower() in _IMAGE_EXTS)
+        except OSError:
+            pass
 
     def existing(paths):
         return [p for p in paths if p and os.path.exists(p)]

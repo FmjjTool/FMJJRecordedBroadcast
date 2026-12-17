@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from toolbox import webui_fangroups
+from toolbox import fan_groups_history, webui_fangroups
 from toolbox.webui.jobs import JobCancelled
 
 
@@ -15,6 +15,17 @@ class FanGroupService:
 
     def history(self, group_no: str, limit: int = 200) -> dict:
         return webui_fangroups.history(group_no, limit)
+
+    def public_history(self, platform: str, text: str, limit: int = 200) -> dict:
+        owner_id = fan_groups_history.resolve_owner(platform, text)
+        result = fan_groups_history.load_history(platform, owner_id, limit=limit)
+        return webui_fangroups._output_success(result, {
+            "groups": [{"group_id": (str,)}],
+            "records": [{"group_id": (str,), "fetched_at": (str,),
+                         "member_count": (int, type(None)),
+                         "member_limit": (int, type(None)), "change": (int, type(None))}],
+            "snapshot_count": (int,), "truncated": (bool,),
+        })
 
     def avatar(self, group_no: str):
         return webui_fangroups.avatar_file(group_no)

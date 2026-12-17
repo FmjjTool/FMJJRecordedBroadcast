@@ -1,11 +1,12 @@
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                              QLineEdit, QTextEdit, QComboBox, QPushButton,
                              QGroupBox, QMessageBox, QGridLayout, QDoubleSpinBox,
-                             QSpinBox)
+                             QSpinBox, QScrollArea, QWidget, QFrame, QDialogButtonBox)
 from PySide6.QtCore import Qt
 from toolbox.quiz.models import (Question, QuestionType,
                       FILL_MATCH_EXACT, FILL_MATCH_FUZZY,
                       DEFAULT_FILL_MATCH_MODE, DEFAULT_FUZZY_THRESHOLD)
+from toolbox.quiz.practice import MAX_ANSWER
 from .style import apply_style
 
 
@@ -24,11 +25,23 @@ class QuestionEditorDialog(QDialog):
     
     def init_ui(self):
         self.setWindowTitle("编辑题目" if self.is_edit_mode else "添加题目")
-        self.setMinimumWidth(700)
-        self.setMinimumHeight(600)
+        self.setMinimumSize(420, 300)
+        available = self.screen().availableGeometry()
+        self.resize(min(720, available.width()), min(640, available.height()))
         
-        layout = QVBoxLayout()
-        self.setLayout(layout)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(12)
+        self.form_scroll = QScrollArea()
+        self.form_scroll.setWidgetResizable(True)
+        self.form_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.form_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        form = QWidget()
+        layout = QVBoxLayout(form)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        self.form_scroll.setWidget(form)
+        root.addWidget(self.form_scroll, 1)
         
         # 题型选择
         type_layout = QHBoxLayout()
@@ -63,12 +76,36 @@ class QuestionEditorDialog(QDialog):
         layout.addWidget(self.options_group)
         
         # 答案
-        answer_layout = QHBoxLayout()
+        self.answer_widget = QWidget()
+        answer_layout = QHBoxLayout(self.answer_widget)
+        answer_layout.setContentsMargins(0, 0, 0, 0)
         answer_layout.addWidget(QLabel("答案:"))
         self.answer_edit = QLineEdit()
-        self.answer_edit.setPlaceholderText("单选:A 多选:ABC 判断:对/错 填空:答案文本")
+        self.answer_edit.setPlaceholderText("单选:A 多选:ABC 判断:对/错")
         answer_layout.addWidget(self.answer_edit)
-        layout.addLayout(answer_layout)
+        layout.addWidget(self.answer_widget)
+
+        self.fill_answers_group = QGroupBox("填空答案")
+        fill_layout = QVBoxLayout(self.fill_answers_group)
+        fill_layout.setSpacing(8)
+        count_layout = QHBoxLayout()
+        count_label = QLabel("填空数:")
+        self.blank_count_spin = QSpinBox()
+        self.blank_count_spin.setRange(1, 32)
+        self.blank_count_spin.setMinimumWidth(100)
+        self.blank_count_spin.setAccessibleName("填空数")
+        count_label.setBuddy(self.blank_count_spin)
+        count_layout.addWidget(count_label)
+        count_layout.addWidget(self.blank_count_spin)
+        count_layout.addStretch()
+        fill_layout.addLayout(count_layout)
+        self.fill_answers_layout = QVBoxLayout()
+        self.fill_answers_layout.setSpacing(8)
+        fill_layout.addLayout(self.fill_answers_layout)
+        self._fill_answer_rows = []
+        self.blank_count_spin.valueChanged.connect(self._update_fill_answer_fields)
+        self._update_fill_answer_fields(1)
+        layout.addWidget(self.fill_answers_group)
         
         # 解析
         layout.addWidget(QLabel("解析:"))
@@ -117,24 +154,68 @@ class QuestionEditorDialog(QDialog):
         score_layout.addStretch()
         layout.addLayout(score_layout)
 
-        # 按钮
-        button_layout = QHBoxLayout()
-        button_layout.addStretch()
-        self.save_btn = QPushButton("保存")
-        self.cancel_btn = QPushButton("取消")
-        self.save_btn.clicked.connect(self.accept)
-        self.cancel_btn.clicked.connect(self.reject)
-        button_layout.addWidget(self.save_btn)
-        button_layout.addWidget(self.cancel_btn)
-        layout.addLayout(button_layout)
+        layout.addStretch()
+        self.validation_label = QLabel()
+        self.validation_label.setProperty("role", "error")
+        self.validation_label.setWordWrap(True)
+        self.validation_label.hide()
+        root.addWidget(self.validation_label)
+
+        buttons = QDialogButtonBox()
+        self.cancel_btn = buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
+        self.save_btn = buttons.addButton("保存", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.save_btn.setProperty("variant", "primary")
+        self.save_btn.setDefault(True)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+        self.on_type_changed(self.type_combo.currentIndex())
     
     def on_type_changed(self, index):
         """题型改变时更新UI"""
         # 判断题和填空题不需要选项
         is_choice = index in [0, 1]  # 单选或多选
         self.options_group.setVisible(is_choice)
+        self.answer_widget.setVisible(index != 3)
+        self.fill_answers_group.setVisible(index == 3)
         # 填空匹配设置仅填空题可见
         self.match_group.setVisible(index == 3)  # 填空题
+        self.validation_label.hide()
+
+    @property
+    def fill_answer_edits(self):
+        return [edit for _, edit in self._fill_answer_rows[:self.blank_count_spin.value()]]
+
+    def _update_fill_answer_fields(self, count):
+        # 缩减时只隐藏，用户加回空数后仍能继续编辑原答案。
+        while len(self._fill_answer_rows) < count:
+            number = len(self._fill_answer_rows) + 1
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(8)
+            label = QLabel(f"第 {number} 空:")
+            label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            label.setMinimumWidth(64)
+            edit = QLineEdit()
+            edit.setAccessibleName(f"第 {number} 空答案")
+            label.setBuddy(edit)
+            row_layout.addWidget(label)
+            row_layout.addWidget(edit, 1)
+            self.fill_answers_layout.addWidget(row)
+            self._fill_answer_rows.append((row, edit))
+        for index, (row, _) in enumerate(self._fill_answer_rows):
+            row.setVisible(index < count)
+
+    def _show_validation_error(self, message, field):
+        self.validation_label.setText(message)
+        self.validation_label.show()
+        self.form_scroll.ensureWidgetVisible(field)
+        field.setFocus()
+
+    def accept(self):
+        if self.get_question_data() is not None:
+            super().accept()
 
     def _on_match_mode_changed(self, text):
         self.match_threshold_spin.setEnabled(text == "模糊匹配")
@@ -169,6 +250,11 @@ class QuestionEditorDialog(QDialog):
         
         # 设置答案
         self.answer_edit.setText(self.question.answer)
+        if self.question.question_type == QuestionType.FILL_BLANK:
+            answers = self.question.answer.split('|')
+            self.blank_count_spin.setValue(len(answers))
+            for edit, answer in zip(self.fill_answer_edits, answers):
+                edit.setText(answer)
         
         # 设置解析
         self.explanation_edit.setPlainText(self.question.explanation)
@@ -189,6 +275,7 @@ class QuestionEditorDialog(QDialog):
     
     def get_question_data(self):
         """从表单获取题目数据"""
+        self.validation_label.hide()
         # 题型
         type_map = {
             0: QuestionType.SINGLE_CHOICE,
@@ -201,7 +288,7 @@ class QuestionEditorDialog(QDialog):
         # 题目内容
         content = self.content_edit.toPlainText().strip()
         if not content:
-            QMessageBox.warning(self, "提示", "请输入题目内容")
+            self._show_validation_error("请输入题目内容", self.content_edit)
             return None
         
         # 选项
@@ -213,13 +300,32 @@ class QuestionEditorDialog(QDialog):
                     options.append(f"{key}. {value}")
             
             if len(options) < 2:
-                QMessageBox.warning(self, "提示", "选择题至少需要2个选项")
+                self._show_validation_error("选择题至少需要2个选项", self.option_edits['A'])
                 return None
         
         # 答案
-        answer = self.answer_edit.text().strip()
+        if q_type == QuestionType.FILL_BLANK:
+            answers = []
+            for index, edit in enumerate(self.fill_answer_edits, 1):
+                value = edit.text().strip()
+                if not value:
+                    self._show_validation_error(f"请填写第 {index} 空的答案", edit)
+                    return None
+                if '|' in value:
+                    self._show_validation_error(
+                        f"第 {index} 空不能包含 |，请增加填空数后分别填写", edit)
+                    return None
+                answers.append(value)
+            answer = '|'.join(answers)
+            if len(answer) > MAX_ANSWER:
+                self._show_validation_error(
+                    f"各空答案合计不能超过 {MAX_ANSWER} 字（含分隔符），请缩短答案或拆分题目",
+                    self.fill_answer_edits[-1])
+                return None
+        else:
+            answer = self.answer_edit.text().strip()
         if not answer:
-            QMessageBox.warning(self, "提示", "请输入答案")
+            self._show_validation_error("请输入答案", self.answer_edit)
             return None
         
         # 解析
