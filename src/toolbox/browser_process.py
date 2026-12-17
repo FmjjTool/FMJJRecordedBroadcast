@@ -34,6 +34,7 @@ from .windows_input_pin import WindowsInputPin
 from .windows_application_environment import application_process_environment
 
 _VERSION = '1.66.0'
+_SUPPORTED_VERSIONS = frozenset({_VERSION, '1.62.0'})
 _MAX_FRAME = 8 * 1024 * 1024
 _MAX_PROTOCOL = 128 * 1024 * 1024
 _MAX_STDERR = 256 * 1024
@@ -157,8 +158,9 @@ class _DriverFiles:
         self.failed = False
         try:
             distribution = importlib.metadata.distribution('playwright')
-            if distribution.version != _VERSION:
+            if distribution.version not in _SUPPORTED_VERSIONS:
                 raise _error('version')
+            self.version = distribution.version
             expected_package = Path(distribution.locate_file('playwright/__init__.py')).absolute()
             if (playwright.__file__ is None or
                     Path(playwright.__file__).absolute() != expected_package):
@@ -276,7 +278,7 @@ class _DriverOwner:
             environment = application_process_environment()
             environment.update({'PW_LANG_NAME': 'python',
                 'PW_LANG_NAME_VERSION': f'{sys.version_info.major}.{sys.version_info.minor}',
-                'PW_CLI_DISPLAY_VERSION': _VERSION})
+                'PW_CLI_DISPLAY_VERSION': self.files.version})
             self.environment = dict(environment)
             self.job = create_kill_job()
             if self.job is None:
@@ -605,7 +607,7 @@ class _Context:
         except BaseException:
             self._close_loop()
             raise
-        if version != _VERSION:
+        if version not in _SUPPORTED_VERSIONS:
             self._close_loop()
             raise _error('version')
         current = greenlet.getcurrent()
