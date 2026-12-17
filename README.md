@@ -219,7 +219,7 @@ PySide6/
 ├── check_deps.py                # 依赖自检 / 自动安装
 ├── requirements.txt
 ├── FengMingToolbox.spec         # PyInstaller spec（未被 git 跟踪，*.spec 已忽略）
-├── 启动工具箱(无窗口).vbs        # 开发模式无黑窗启动
+
 │
 ├── src/                         # 源码主目录
 │   ├── version.py               # 版本号唯一来源（APP_NAME / APP_VERSION / APP_PUBLISHER）
@@ -479,7 +479,6 @@ https://example.com                            # 纯 URL（兼容旧格式）
 python main.py
 ```
 
-**无 CMD 黑窗**：双击 `启动工具箱(无窗口).vbs`（优先用 `pythonw` 启动）。
 
 打包后的 exe 本身已 `--windowed`，无黑窗。
 
