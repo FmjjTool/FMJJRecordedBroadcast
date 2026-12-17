@@ -26,8 +26,8 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 | pycryptodomex（pyzipper 加密后端，`Cryptodome` 命名空间） | == 3.24.2 | BSD-2-Clause（部分为公有领域） | <https://github.com/Legrandin/pycryptodome> |
 | openpyxl | >= 3.1.0 | MIT | <https://foss.heptapod.net/openpyxl/openpyxl> |
 | Pillow | >= 10.0.0 | MIT-CMU (HPND) | <https://github.com/python-pillow/Pillow> |
-| pillow-heif | 源码 >= 0.13.0；本次固定 wheel 1.7.0 | 源码 BSD-3-Clause；固定 wheel 的 LICENSES_bundled.txt 声明 binary wheels 为 GPLv2，另列 LGPLv3 / MinGW 等；不能以源码许可概括二进制 | <https://github.com/bigcat88/pillow_heif> |
-| numpy | 源码 >= 1.24.0；本次固定 2.5.4 | wheel 元数据：BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0；内嵌声明另核 | <https://github.com/numpy/numpy> |
+| pillow-heif | 源码 >= 0.13.0；本次固定 wheel 1.9.0 | 源码 BSD-3-Clause；固定 wheel 的 LICENSES_bundled.txt 声明 binary wheels 为 GPLv2，另列 LGPLv3 / MinGW 等；不能以源码许可概括二进制 | <https://github.com/bigcat88/pillow_heif> |
+| numpy | 源码 >= 1.24.0；本次固定 2.5.5 | wheel 元数据：BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0；内嵌声明另核 | <https://github.com/numpy/numpy> |
 | qrcode | >= 8.0 | BSD-3-Clause | <https://github.com/lincolnloop/python-qrcode> |
 | rich | >= 13.0.0 | MIT | <https://github.com/Textualize/rich> |
 | beautifulsoup4 | 最新 | MIT | <https://code.launchpad.net/beautifulsoup> |
@@ -36,11 +36,13 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 | onnxruntime | >= 1.17.0（可选） | MIT | <https://github.com/microsoft/onnxruntime> |
 | 7-Zip（内置 `7z.exe` / `7z.dll`） | 26.06 | LGPL-2.1-or-later（含 unRAR 限制条款） | <https://www.7-zip.org/> |
 | PyYAML | >= 6.0 | MIT | <https://github.com/yaml/pyyaml> |
-| PyMuPDF | 本次固定 2.0 | 精确tag完整AGPLv3已取得；AGPLv3 §13允许与GPLv3组合。按开源路径核对应源码、保留与实际网络义务，不以缺商业购买证明为必然阻塞 | 见2026-12-02许可复核L-02 |
-| pymupdf4llm | 本次固定 2.0 | 占位wheel仅含元数据；精确tag2.0完整AGPLv3已取得，代码已迁入PyMuPDF2.x；生成映射与实际随包材料待验 | 见2026-12-02许可复核L-05 |
-| pymupdf-layout | 本次固定 2.0 | 占位wheel仅含元数据，明确授权/生成映射未取得；仓库重定向后的Layout-Demos MIT不能套用 | 见2026-12-02许可复核L-05 |
+| PyMuPDF | 本次固定 2.2 | wheel 元数据：Dual Licensed - GNU AFFERO GPL 3.0 or Artifex Commercial License；2.0 的精确tag AGPLv3证据见2026-12-02复核L-02，2.2精确tag/源码对应待复核 | 见2026-12-02许可复核L-02 与 2026-12-17依赖升级记录 |
+| pymupdf4llm | 本次固定 2.2 | 占位wheel仅含元数据；2.0 的精确tag AGPLv3证据见L-05，代码已迁入PyMuPDF2.x；2.2生成映射与实际随包材料待验 | 见2026-12-02许可复核L-05 与 2026-12-17依赖升级记录 |
+| pymupdf-layout | 本次固定 2.2 | 占位wheel仅含元数据；2.2明确授权/生成映射待核；仓库重定向后的Layout-Demos MIT不能套用 | 见2026-12-02许可复核L-05 与 2026-12-17依赖升级记录 |
 
 固定 57 包的逐项声明、wheel 与 METADATA 摘要、114 个声明关联文件路径/长度/SHA-256，见 [固定生产 wheel 许可证据清单](Progress/security/2026-11-30_locked-wheel-license-inventory.md)。本批重新验证全部固定 wheel；54 包内发现候选文件（53 包在 .dist-info 内），88 条 License-File 均有对应文件。候选数量不等于完整许可覆盖，包级 MIT/BSD 不概括原生/内嵌组件。pillow-heif、PyMuPDF、Qt、flatbuffers、占位包和内嵌第三方声明共六组未决项详见清单；本文件不是发布放行或已履行全部义务的证明。
+
+2026-12-17 低风险升级更新了 qrcode 8.3.1、PyYAML 6.0.5、lxml 6.2.1、pillow-heif 1.9.0、numpy 2.5.5、PyMuPDF/pymupdf4llm/pymupdf-layout 2.2、onnxruntime 1.32.0 共 9 个固定 wheel。新 wheel 的官方 PyPI JSON、实际字节 SHA-256、METADATA 许可字段与 OSV 查询记录见 [依赖锁升级记录](Progress/security/2026-12-17_dependency-lock-upgrade.md)；新版本完整许可材料复核与最终分发验收尚未重做，本文不据此证明发行条件已全部落实。
 
 2026-11-30 后续 SEC-14 修复已将 certifi 固定为 2026.11.20（MPL-2.0）、soupsieve 固定为 4.1.3（MIT）、urllib3 固定为 2.8.0（MIT），三份官方 wheel 的许可文件内容摘要与旧固定版相同；当前 57 包声明及更新证据见 [SEC-14 复查](Progress/security/2026-11-30_sec14-review.md)。同版本 Qt 的 LGPL3/GPL3 以及 flatbuffers 的 Apache2 全文已从可信上游取得，实际产物保留仍待验收。pillow-heif 随包汇总列 x265 4.2 / libde265 1.1.2，但本次实际加载为 4.3+1-e9b8812 / 1.1.1，源码与二进制对应仍未闭环；不据此宣称整体许可兼容或可发布。
 
@@ -166,4 +168,4 @@ SOFTWARE.
 
 ---
 
-最后更新：2026-12-04
+最后更新：2026-12-17
