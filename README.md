@@ -340,15 +340,15 @@ PySide6/
 | **Python** | 3.9+（推荐 **3.10 ~ 3.12**，实测 3.12） | 用到了 `zoneinfo`、内置泛型 `list[]`/`dict[]` |
 | **PySide6** | ≥ 6.5.0 | GUI 框架（Essentials 即可，浏览器登录走系统 Edge/Chrome，无需 Addons 的 WebEngine） |
 
-Python 依赖见 `requirements.txt`：
+Python 依赖见 `requirements.txt`（版本下限已对齐 CPython 3.12 Windows AMD64 已验证的运行时锁）：
 
 ```
-PySide6>=6.5.0
-httpx>=0.27.0      rich>=13.0.0      openpyxl>=3.1.0
-pydantic>=2.0.0    pydantic-core>=2.0.0,<2.47
-requests>=2.28.0   cryptography>=40.0.0
-pycryptodome       qrcode>=8.0       mutagen>=1.46.0
-playwright>=1.40.0          # 可选，缺失时相关功能自动降级
+PySide6>=6.11.2
+httpx>=0.28.1      rich>=15.0.0      openpyxl>=3.1.5
+pydantic>=2.13.5    pydantic-core>=2.46.5,<2.47
+requests>=2.34.2   cryptography>=50.0.1
+pycryptodome>=3.23.0  qrcode>=8.2    mutagen>=1.48.1
+playwright>=1.62.0          # 可选，缺失时相关功能自动降级
 ```
 
 > `pydantic-core` 锁 `<2.47`：pydantic 2.13.x 要求 `pydantic-core==2.46.x`，装高了会 `SystemError`。
