@@ -292,10 +292,14 @@ def _taobao_mtop(api: str, v: str, data: dict, cookie_dict: dict, tk: str) -> di
     # 更新 cookie（mtop 可能返回新 cookie）
     for ck in r.cookies.jar:
         cookie_dict[ck.name] = ck.value
+    blocked = r.headers.get("bxpunish") == "1"
     try:
-        return r.json()
+        data = r.json()
     except Exception:
-        return {}
+        data = {}
+    if blocked and isinstance(data, dict):
+        data["__fmjj_bxpunish"] = True
+    return data
 
 
 # 登录态远程验证（whoami）用的卖家 userId：优先用最近一次采集成功持久化的，
@@ -366,12 +370,20 @@ def _try_mtop_shop_items(shop_id: str, seller_id: str, cookie: str,
             resp = _taobao_mtop(api, "1.0", data, ck, tk)
         return resp
 
+    blocked = False
+
     def _one_page(cur_page, pre_item_id):
         """单页请求，返回 (page_items, hasNext, ok)；风控/空页 ok=False。"""
+        nonlocal blocked
         data = {"direction": 1, "userId": sid, "pageSize": 20,
                 "needPreNew": True, "id": 0, "curPage": cur_page,
                 "preItemId": pre_item_id}
         resp = _call(data)
+        if resp.get("__fmjj_bxpunish"):
+            blocked = True
+            if log:
+                log("  mtop 触发淘宝风控（bxpunish），转浏览器兜底")
+            return [], "", False
         ret = str(resp.get("ret") or "")
         if "SUCCESS" not in ret:
             if log:
@@ -403,10 +415,12 @@ def _try_mtop_shop_items(shop_id: str, seller_id: str, cookie: str,
         if not ok or not page_items:
             if raw:
                 break        # 已有数据，翻页失败就停（够用）
+            if blocked:
+                break        # 已确认风控，交给 Playwright 兜底，不再空等
             page_fail += 1   # 首页空——可能被风控，等待重试
             if page_fail > 3:
                 break
-            wait = (6, 10, 15)[min(page_fail - 1, 2)]
+            wait = (2, 3, 4)[min(page_fail - 1, 2)]
             if log:
                 log(f"  首页为空/失败，等待 {wait} 秒重试（{page_fail}/3）...")
             time.sleep(wait)
@@ -515,7 +529,8 @@ def _try_click_tabs(page, log=None):
 
 
 def _playwright_fetch_products(shop_info: ShopInfo, cookie: str,
-                               count: int = 60, log=None) -> list:
+                               count: int = 60, log=None,
+                               deadline_seconds: float = 40.0) -> list:
     """注入 Cookie 多 URL 多 UA 渲染店铺页 → [ShopProduct]（兜底策略）。
 
     淘宝商品列表页需要登录且会触发反爬验证，按以下顺序尝试（命中即返回）：
@@ -556,10 +571,17 @@ def _playwright_fetch_products(shop_info: ShopInfo, cookie: str,
 
     DEBUG_DIR.mkdir(exist_ok=True)
     last_err = ""
+    deadline = time.monotonic() + max(10.0, float(deadline_seconds))
     for url, ua, tag in candidates:
+        remaining = deadline - time.monotonic()
+        if remaining <= 3:
+            last_err = "淘宝浏览器兜底超时"
+            _log("  浏览器兜底超时，停止继续尝试")
+            break
         try:
             _log(f"尝试: {tag} → {url}")
-            products, diag = _playwright_one(url, ua, cookie, count, _log)
+            products, diag = _playwright_one(
+                url, ua, cookie, count, _log, timeout=min(20.0, remaining))
             if products:
                 return products
             last_err = diag or f"{tag} 未拿到商品"
@@ -574,7 +596,8 @@ def _playwright_fetch_products(shop_info: ShopInfo, cookie: str,
         "再从 Cookie 管理刷新 Cookie 后重试")
 
 
-def _playwright_one(url: str, ua: str, cookie: str, count: int, log) -> tuple:
+def _playwright_one(url: str, ua: str, cookie: str, count: int, log,
+                    timeout: float = 20.0) -> tuple:
     """单次 Playwright 渲染尝试。返回 (products, diag)。"""
     items = {}
 
@@ -692,20 +715,21 @@ def _playwright_one(url: str, ua: str, cookie: str, count: int, log) -> tuple:
         page = ctx.new_page()
         page.on("response", on_response)
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            page.goto(url, wait_until="domcontentloaded",
+                      timeout=max(1000, int(min(20.0, timeout) * 1000)))
         except Exception as e:
             browser.close()
             raise RuntimeError(f"页面加载失败：{str(e)[:80]}")
 
         try:
             # 等页面"看似"稳定后再操作
-            page.wait_for_timeout(3000)
-            # 商品卡片异步渲染：先等首个商品锚点出现（最多 8s），
+            page.wait_for_timeout(1200)
+            # 商品卡片异步渲染：先等首个商品锚点出现（最多 4s），
             # 拿不到再走 tab 点击 + 滚动兜底（首页被风控时这里会超时但无害）
             try:
                 page.wait_for_selector(
                     "a[href*='item.htm?id='], a[href*='item.taobao.com/item.htm']",
-                    timeout=8000)
+                    timeout=4000)
                 if log:
                     log("  商品卡片已出现")
             except Exception:
@@ -714,11 +738,11 @@ def _playwright_one(url: str, ua: str, cookie: str, count: int, log) -> tuple:
             # 尝试点击 "全部宝贝" 等 tab 触发商品列表
             _try_click_tabs(page, log)
             # 滚动触发懒加载
-            for y in (600, 1200, 1800, 2400, 3000, 3600, 4200):
+            for y in (600, 1400, 2200, 3000):
                 page.evaluate(f"window.scrollTo(0, {y})")
-                page.wait_for_timeout(900)
+                page.wait_for_timeout(600)
             page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(1000)
 
             current_url = page.url
             log(f"  最终 URL: {current_url[:80]}")

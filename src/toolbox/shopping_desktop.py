@@ -56,11 +56,11 @@ def taobao_directory():
     return export_named_category_path("淘宝商品", configured_export_root())
 
 
-def fetch_taobao(url, *, single):
+def fetch_taobao(url, *, single, log=None):
     import auth
     import shopping
     fetch = shopping.parse_taobao_item_url if single else shopping.parse_shopping_url
-    return fetch(url, cookie=auth.get_cookie("taobao") or "")
+    return fetch(url, cookie=auth.get_cookie("taobao") or "", log=log)
 
 
 def save_taobao(products, *, detail=None, cached=None, log, cancelled, latest=None):

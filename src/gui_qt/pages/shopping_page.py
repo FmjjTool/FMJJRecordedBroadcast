@@ -231,7 +231,7 @@ class ShoppingPage(BasePage):
                 self.status_label.setText("已获取店铺信息，暂无商品可显示")
             self.export_btn.setEnabled(bool(self._products))
 
-        run_bg(lambda: shopping_desktop.fetch_taobao(url, single=False), done, owner=self)
+        run_bg(lambda: shopping_desktop.fetch_taobao(url, single=False, log=self._log), done, owner=self)
 
     def _parse_item(self, url):
         self.parse_btn.setEnabled(False)
@@ -251,7 +251,7 @@ class ShoppingPage(BasePage):
             self.status_label.setText("已获取商品详情，入库时保存全部规格和图片")
             self.export_btn.setEnabled(False)
 
-        run_bg(lambda: shopping_desktop.fetch_taobao(url, single=True), done, owner=self)
+        run_bg(lambda: shopping_desktop.fetch_taobao(url, single=True, log=self._log), done, owner=self)
 
     # ==================== 表格 ====================
 
