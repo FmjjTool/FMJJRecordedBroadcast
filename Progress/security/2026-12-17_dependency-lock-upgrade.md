@@ -2,7 +2,7 @@
 
 ## 范围与结论
 
-本记录包含同日两批升级：第一批为 9 个低风险条目；第二批为 3 个中风险条目（httpx 0.29.0、cryptography 51.0.1、playwright 1.66.0）。PySide6、pydantic/pydantic-core、pycryptodome 等高风险项仍保持不动，留待单独批次。锁文件 `src/toolbox/dependency_lock.py` 仍为 57 包，依赖闭包无新增包。
+本记录包含同日三批升级：第一批 9 个低风险条目；第二批 3 个中风险条目（httpx 0.29.0、cryptography 51.0.1、playwright 1.66.0）；第三批 2 个 pydantic 条目（pydantic 2.14.4、pydantic-core 2.50.5）。PySide6、pycryptodome 等高风险项仍保持不动，留待单独批次。锁文件 `src/toolbox/dependency_lock.py` 仍为 57 包，依赖闭包无新增包。
 
 ## 第一批：低风险（9 个）
 
@@ -26,20 +26,31 @@
 | cryptography | 50.0.1 | 51.0.1 | cryptography-51.0.1-cp311-abi3-win_amd64.whl | 3968981 | 4cff43c6fde29acf0466adca952a9be5832e08fc4486d2e2bc500578b15c4854 |
 | playwright | 1.62.0 | 1.66.0 | playwright-1.66.0-py3-none-win_amd64.whl | 42725282 | 7e5dc3ecbe73242f85dc0379dcb18f39938a9ab2463cc960662bd7cd3becaf7d |
 
-同步文件：`requirements.txt` 对应顶层包下限；README 依赖示例；`THIRD_PARTY_NOTICES.md` 版本说明；`src/toolbox/dependency_lock.py` 12 条记录。playwright 1.66.0 的 wheel METADATA 仅声明 `greenlet`，wheel 内未再引用 `pyee`；为保持 57 包固定集合不变，`pyee` 条目暂保留但不再作为 playwright 的依赖边。
+playwright 1.66.0 的 wheel METADATA 仅声明 `greenlet`，wheel 内未再引用 `pyee`；为保持 57 包固定集合不变，`pyee` 条目暂保留但不再作为 playwright 的依赖边。
+
+## 第三批：pydantic（2 个）
+
+| 包 | 旧版本 | 新版本 | wheel 文件 | 字节数 | SHA-256 |
+|---|---|---|---|---|---|
+| pydantic | 2.13.5 | 2.14.4 | pydantic-2.14.4-py3-none-any.whl | 494865 | 653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc |
+| pydantic-core | 2.46.5 | 2.50.5 | pydantic_core-2.50.5-cp312-cp312-win_amd64.whl | 2269672 | baa107902f8e38011a5f79836d905eb6bfaac1d4b0bd09fc86509b711d0b09c8 |
+
+pydantic 2.14.4 要求 `pydantic-core==2.50.5`、`typing-extensions>=4.16.0`、`typing-inspection>=0.4.4`，现有锁版本均满足。
+
+同步文件：`requirements.txt` 对应顶层包下限（pydantic-core 上界调整为 `<2.51`）；README 依赖示例；`THIRD_PARTY_NOTICES.md` 版本说明；`src/toolbox/dependency_lock.py` 共 14 条记录。
 
 ## 来源与完整性
 
 - 全部来自官方 PyPI JSON（`https://pypi.org/pypi/<name>/<version>/json`）指向的 files.pythonhosted.org wheel。
-- 两批共 12/12 wheel 实际下载后重新计算字节数与 SHA-256，与 PyPI 记录一致；证据见 `_smoking/dependency_upgrade_20261217/manifest.json` 与 `medium/manifest.json`。
+- 三批共 14/14 wheel 实际下载后重新计算字节数与 SHA-256，与 PyPI 记录一致；证据见 `_smoking/dependency_upgrade_20261217/manifest.json`、`medium/manifest.json`、`high/manifest.json`。
 - 实际读取 wheel 内 `*.dist-info/METADATA` 的 License/License-Expression 与 Requires-Dist；依赖闭包仍为 57 包。
-- OSV API 2026-12-17 对 12 个新版本查询：0 条命中（`osv.json` 与 `medium/osv.json`）。
+- OSV API 2026-12-17 对 14 个新版本查询：0 条命中（对应 `osv.json`、`medium/osv.json`、`high/osv.json`）。
 - PyMuPDF 2.2：SEC-14 此前记录 2.0 使用 MuPDF 1.28.5、2.1 起使用 1.28.6 并含 CVE-2026-112036 公告；2.2 已跨过该版本范围。本轮未执行 PoC，不把包级 OSV 0 命中当作原生公告闭环。
 
 ## 验证
 
 - `python -m py_compile src/toolbox/dependency_lock.py` 通过；`closure(LOCKED_PACKAGES)` 为 57 包，依赖闭包完整。
 - `requirements.txt` 26 项逐项用 `SpecifierSet` 校验，全部包含新锁版本。
-- 隔离 venv（`--system-site-packages`，仅复用宿主中本次未升级的包；12 个新 wheel 安装在该 venv 自身 site-packages）中：两批版本读取正确；qrcode 生成二维码 330×330、YAML 解析、lxml XML 解析、pillow-heif 1.9.0 导入、numpy 数组计算、PyMuPDF 写入并读回 PDF 文本、onnxruntime 导入及 CPU provider、httpx URL、cryptography Fernet 加解密、playwright sync/async API 导入均通过。
+- 隔离 venv（`--system-site-packages`，仅复用宿主中本次未升级的包；14 个新 wheel 安装在该 venv 自身 site-packages）中：三批版本读取正确；qrcode 生成二维码 330×330、YAML 解析、lxml XML 解析、pillow-heif 1.9.0 导入、numpy 数组计算、PyMuPDF 写入并读回 PDF 文本、onnxruntime 导入及 CPU provider、httpx URL、cryptography Fernet 加解密、playwright sync/async API 导入、pydantic `SongInfo` 构造与 `model_dump` 均通过。
 - 同一 venv 中实际业务模块 `toolbox.certificate_engine`、`toolbox.tcdoc.proofreading.reader_documents`、`toolbox.image_sorter_media` 导入通过；`verify_runtime_lock()` 返回 True。
-- 未覆盖：未重跑全部 57 包离线安装；PySide6、pydantic/pydantic-core、pycryptodome 高风险项未升级；新版本完整许可材料与原生闭包复核未重做；未构建、未打包、未发布。
+- 未覆盖：未重跑全部 57 包离线安装；PySide6、pycryptodome 高风险项未升级；新版本完整许可材料与原生闭包复核未重做；未构建、未打包、未发布。

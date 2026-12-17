@@ -42,7 +42,7 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 
 固定 57 包的逐项声明、wheel 与 METADATA 摘要、114 个声明关联文件路径/长度/SHA-256，见 [固定生产 wheel 许可证据清单](Progress/security/2026-11-30_locked-wheel-license-inventory.md)。本批重新验证全部固定 wheel；54 包内发现候选文件（53 包在 .dist-info 内），88 条 License-File 均有对应文件。候选数量不等于完整许可覆盖，包级 MIT/BSD 不概括原生/内嵌组件。pillow-heif、PyMuPDF、Qt、flatbuffers、占位包和内嵌第三方声明共六组未决项详见清单；本文件不是发布放行或已履行全部义务的证明。
 
-2026-12-17 低风险升级更新了 qrcode 8.3.1、PyYAML 6.0.5、lxml 6.2.1、pillow-heif 1.9.0、numpy 2.5.5、PyMuPDF/pymupdf4llm/pymupdf-layout 2.2、onnxruntime 1.32.0 共 9 个固定 wheel；同日第二批中风险升级更新 httpx 0.29.0、cryptography 51.0.1、playwright 1.66.0。新 wheel 的官方 PyPI JSON、实际字节 SHA-256、METADATA 许可字段与 OSV 查询记录见 [依赖锁升级记录](Progress/security/2026-12-17_dependency-lock-upgrade.md)；新版本完整许可材料复核与最终分发验收尚未重做，本文不据此证明发行条件已全部落实。
+2026-12-17 低风险升级更新了 qrcode 8.3.1、PyYAML 6.0.5、lxml 6.2.1、pillow-heif 1.9.0、numpy 2.5.5、PyMuPDF/pymupdf4llm/pymupdf-layout 2.2、onnxruntime 1.32.0 共 9 个固定 wheel；同日第二批中风险升级更新 httpx 0.29.0、cryptography 51.0.1、playwright 1.66.0；pydantic 批次升级 pydantic 2.14.4 / pydantic-core 2.50.5。新 wheel 的官方 PyPI JSON、实际字节 SHA-256、METADATA 许可字段与 OSV 查询记录见 [依赖锁升级记录](Progress/security/2026-12-17_dependency-lock-upgrade.md)；新版本完整许可材料复核与最终分发验收尚未重做，本文不据此证明发行条件已全部落实。
 
 2026-11-30 后续 SEC-14 修复已将 certifi 固定为 2026.11.20（MPL-2.0）、soupsieve 固定为 4.1.3（MIT）、urllib3 固定为 2.8.0（MIT），三份官方 wheel 的许可文件内容摘要与旧固定版相同；当前 57 包声明及更新证据见 [SEC-14 复查](Progress/security/2026-11-30_sec14-review.md)。同版本 Qt 的 LGPL3/GPL3 以及 flatbuffers 的 Apache2 全文已从可信上游取得，实际产物保留仍待验收。pillow-heif 随包汇总列 x265 4.2 / libde265 1.1.2，但本次实际加载为 4.3+1-e9b8812 / 1.1.1，源码与二进制对应仍未闭环；不据此宣称整体许可兼容或可发布。
 
