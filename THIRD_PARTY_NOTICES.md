@@ -11,11 +11,11 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 
 ## 一、运行时依赖（随发布包分发）
 
-下表保留源码兼容范围。2026-11-30 新增 requirements.lock.cp312-win_amd64.txt，固定 CPython 3.12 / Windows AMD64 的运行时版本及官方 wheel SHA-256（包括 Pillow 13.0.0）；自动依赖安装与标准构建消费该锁。同日后续已在独立 venv 中真实离线安装全部57包并通过基础导入/最小运行验证，宿主环境未安装或升级，未生成发行包；其它平台、全部原生功能及构建工具链仍未完成审查。固定 wheel 中有53个的.dist-info包含LICENSE/NOTICE类文件，此清单不等于完整许可审查；分发前仍须逐包核对并保留对应版本的许可证与 NOTICE。
+下表保留源码兼容范围。2026-11-30 新增 requirements.lock.cp312-win_amd64.txt，固定 CPython 3.12 / Windows AMD64 的运行时版本及官方 wheel SHA-256（包括 Pillow 13.0.0）；自动依赖安装与标准构建消费该锁。同日后续已在独立 venv 中真实离线安装全部57包并通过基础导入/最小运行验证，宿主环境未安装或升级，未生成发行包；2026-12-17 升级后固定集合为59包（新增 pyside6-webengine/pyside6-pdf）；其它平台、全部原生功能及构建工具链仍未完成审查。固定 wheel 中有53个的.dist-info包含LICENSE/NOTICE类文件，此清单不等于完整许可审查；分发前仍须逐包核对并保留对应版本的许可证与 NOTICE。
 
 | 组件 | 版本要求 | 许可证 | 项目地址 |
 |---|---|---|---|
-| PySide6 / Essentials / Addons / shiboken6（含 Qt 6 运行库） | 源码 >= 6.5.0；本次固定 6.11.2 | wheel 元数据：LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only；实际 Qt 模块及内嵌组件另核，分发审查未完成 | <https://code.qt.io/cgit/pyside/pyside-setup.git> |
+| PySide6 / Essentials / Addons / shiboken6 / WebEngine / Pdf（含 Qt 6 运行库） | 源码 >= 6.5.0；本次固定 6.12.1（WebEngine/Pdf 6.12.1.140） | wheel 元数据：LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only；实际 Qt 模块及内嵌组件另核，分发审查未完成 | <https://code.qt.io/cgit/pyside/pyside-setup.git> |
 | mutagen | >= 1.46.0 | **GPL-2.0-or-later** | <https://github.com/quodlibet/mutagen> |
 | httpx | >= 0.27.0 | BSD-3-Clause | <https://github.com/encode/httpx> |
 | requests | >= 2.28.0 | Apache-2.0 | <https://github.com/psf/requests> |
@@ -40,11 +40,11 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 | pymupdf4llm | 本次固定 2.2 | 占位wheel仅含元数据；2.0 的精确tag AGPLv3证据见L-05，代码已迁入PyMuPDF2.x；2.2生成映射与实际随包材料待验 | 见2026-12-02许可复核L-05 与 2026-12-17依赖升级记录 |
 | pymupdf-layout | 本次固定 2.2 | 占位wheel仅含元数据；2.2明确授权/生成映射待核；仓库重定向后的Layout-Demos MIT不能套用 | 见2026-12-02许可复核L-05 与 2026-12-17依赖升级记录 |
 
-固定 57 包的逐项声明、wheel 与 METADATA 摘要、114 个声明关联文件路径/长度/SHA-256，见 [固定生产 wheel 许可证据清单](Progress/security/2026-11-30_locked-wheel-license-inventory.md)。本批重新验证全部固定 wheel；54 包内发现候选文件（53 包在 .dist-info 内），88 条 License-File 均有对应文件。候选数量不等于完整许可覆盖，包级 MIT/BSD 不概括原生/内嵌组件。pillow-heif、PyMuPDF、Qt、flatbuffers、占位包和内嵌第三方声明共六组未决项详见清单；本文件不是发布放行或已履行全部义务的证明。
+2026-11-30 时点固定 57 包的逐项声明、wheel 与 METADATA 摘要、114 个声明关联文件路径/长度/SHA-256，见 [固定生产 wheel 许可证据清单](Progress/security/2026-11-30_locked-wheel-license-inventory.md)；2026-12-17 升级后为59包（新增 pyside6-webengine/pyside6-pdf）。本批重新验证全部固定 wheel；54 包内发现候选文件（53 包在 .dist-info 内），88 条 License-File 均有对应文件。候选数量不等于完整许可覆盖，包级 MIT/BSD 不概括原生/内嵌组件。pillow-heif、PyMuPDF、Qt、flatbuffers、占位包和内嵌第三方声明共六组未决项详见清单；本文件不是发布放行或已履行全部义务的证明。
 
-2026-12-17 低风险升级更新了 qrcode 8.3.1、PyYAML 6.0.5、lxml 6.2.1、pillow-heif 1.9.0、numpy 2.5.5、PyMuPDF/pymupdf4llm/pymupdf-layout 2.2、onnxruntime 1.32.0 共 9 个固定 wheel；同日第二批中风险升级更新 httpx 0.29.0、cryptography 51.0.1、playwright 1.66.0；pydantic 批次升级 pydantic 2.14.4 / pydantic-core 2.50.5。新 wheel 的官方 PyPI JSON、实际字节 SHA-256、METADATA 许可字段与 OSV 查询记录见 [依赖锁升级记录](Progress/security/2026-12-17_dependency-lock-upgrade.md)；新版本完整许可材料复核与最终分发验收尚未重做，本文不据此证明发行条件已全部落实。
+2026-12-17 低风险升级更新了 qrcode 8.3.1、PyYAML 6.0.5、lxml 6.2.1、pillow-heif 1.9.0、numpy 2.5.5、PyMuPDF/pymupdf4llm/pymupdf-layout 2.2、onnxruntime 1.32.0 共 9 个固定 wheel；同日第二批中风险升级更新 httpx 0.29.0、cryptography 51.0.1、playwright 1.66.0；pydantic 批次升级 pydantic 2.14.4 / pydantic-core 2.50.5；PySide6 批次升级 PySide6/Essentials/Addons/shiboken6 6.12.1，并新增 WebEngine/Pdf 6.12.1.140，固定集合由 57 包变为 59 包。新 wheel 的官方 PyPI JSON、实际字节 SHA-256、METADATA 许可字段与 OSV 查询记录见 [依赖锁升级记录](Progress/security/2026-12-17_dependency-lock-upgrade.md)；新版本完整许可材料复核与最终分发验收尚未重做，本文不据此证明发行条件已全部落实。
 
-2026-11-30 后续 SEC-14 修复已将 certifi 固定为 2026.11.20（MPL-2.0）、soupsieve 固定为 4.1.3（MIT）、urllib3 固定为 2.8.0（MIT），三份官方 wheel 的许可文件内容摘要与旧固定版相同；当前 57 包声明及更新证据见 [SEC-14 复查](Progress/security/2026-11-30_sec14-review.md)。同版本 Qt 的 LGPL3/GPL3 以及 flatbuffers 的 Apache2 全文已从可信上游取得，实际产物保留仍待验收。pillow-heif 随包汇总列 x265 4.2 / libde265 1.1.2，但本次实际加载为 4.3+1-e9b8812 / 1.1.1，源码与二进制对应仍未闭环；不据此宣称整体许可兼容或可发布。
+2026-11-30 后续 SEC-14 修复已将 certifi 固定为 2026.11.20（MPL-2.0）、soupsieve 固定为 4.1.3（MIT）、urllib3 固定为 2.8.0（MIT），三份官方 wheel 的许可文件内容摘要与旧固定版相同；2026-11-30 时点的 57 包声明及更新证据见 [SEC-14 复查](Progress/security/2026-11-30_sec14-review.md)。同版本 Qt 的 LGPL3/GPL3 以及 flatbuffers 的 Apache2 全文已从可信上游取得，实际产物保留仍待验收。pillow-heif 随包汇总列 x265 4.2 / libde265 1.1.2，但本次实际加载为 4.3+1-e9b8812 / 1.1.1，源码与二进制对应仍未闭环；不据此宣称整体许可兼容或可发布。
 
 ### 关于 mutagen 与 GPL-3.0
 
@@ -53,7 +53,7 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 
 ### 关于 PySide6 与 LGPL-3.0
 
-本次四个 6.11.2 wheel 的许可表达式见上表；各包只找到 LicenseRef-Qt-Commercial.txt
+本次六个 6.12.1 / 6.12.1.140 wheel 的许可表达式见上表；各包只找到 LicenseRef-Qt-Commercial.txt
 这一单独许可文件候选，文件内容为商业许可说明，不能替代开源许可全文与实际模块的第三方声明。
 同版本LGPL3/GPL3全文及Core/Multimedia/Svg/SpatialAudio源码头已取得，这些样本支持项目既有GPL3路径；不把备选LGPL路径的重链接要求同时作为GPL3路径的必然义务。最终模块/插件/native闭包、对应源码及适用安装信息与声明保留尚未验，未构建或检查实际发行包，不能声称全部义务已履行。
 

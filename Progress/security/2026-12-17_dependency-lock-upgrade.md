@@ -2,7 +2,7 @@
 
 ## 范围与结论
 
-本记录包含同日四批升级：第一批 9 个低风险条目；第二批 3 个中风险条目（httpx 0.29.0、cryptography 51.0.1、playwright 1.66.0）；第三批 2 个 pydantic 条目（pydantic 2.14.4、pydantic-core 2.50.5）；第四批 1 个 pycryptodome 条目（4.8.0）。PySide6 高风险项仍保持不动，留待单独批次。锁文件 `src/toolbox/dependency_lock.py` 仍为 57 包，依赖闭包无新增包。
+本记录包含同日五批升级：第一批 9 个低风险条目；第二批 3 个中风险条目（httpx 0.29.0、cryptography 51.0.1、playwright 1.66.0）；第三批 2 个 pydantic 条目（pydantic 2.14.4、pydantic-core 2.50.5）；第四批 1 个 pycryptodome 条目（4.8.0）；第五批 PySide6 6.12.1（更新 pyside6/essentials/addons/shiboken6，新增 pyside6-webengine/pyside6-pdf 6.12.1.140）。固定集合由 57 包变为 59 包，依赖闭包完整。
 
 ## 第一批：低风险（9 个）
 
@@ -26,7 +26,7 @@
 | cryptography | 50.0.1 | 51.0.1 | cryptography-51.0.1-cp311-abi3-win_amd64.whl | 3968981 | 4cff43c6fde29acf0466adca952a9be5832e08fc4486d2e2bc500578b15c4854 |
 | playwright | 1.62.0 | 1.66.0 | playwright-1.66.0-py3-none-win_amd64.whl | 42725282 | 7e5dc3ecbe73242f85dc0379dcb18f39938a9ab2463cc960662bd7cd3becaf7d |
 
-playwright 1.66.0 的 wheel METADATA 仅声明 `greenlet`，wheel 内未再引用 `pyee`；为保持 57 包固定集合不变，`pyee` 条目暂保留但不再作为 playwright 的依赖边。
+playwright 1.66.0 的 wheel METADATA 仅声明 `greenlet`，wheel 内未再引用 `pyee`；`pyee` 条目暂保留在固定集合中但不再作为 playwright 的依赖边。
 
 ## 第三批：pydantic（2 个）
 
@@ -43,20 +43,32 @@ pydantic 2.14.4 要求 `pydantic-core==2.50.5`、`typing-extensions>=4.16.0`、`
 |---|---|---|---|---|---|
 | pycryptodome | 3.23.0 | 4.8.0 | pycryptodome-4.8.0-cp39-abi3-win_amd64.whl | 2030413 | c8898b32d09d64b8101f02092f398e4754436a979c3d2a7897cfa8af2bccf008 |
 
-同步文件：`requirements.txt` 对应顶层包下限（pydantic-core 上界调整为 `<2.51`）；README 依赖示例；`THIRD_PARTY_NOTICES.md` 版本说明；`src/toolbox/dependency_lock.py` 共 15 条记录。
+## 第五批：PySide6（4 个升级 + 2 个新增）
+
+| 包 | 旧版本 | 新版本 | wheel 文件 | 字节数 | SHA-256 |
+|---|---|---|---|---|---|
+| pyside6 | 6.11.2 | 6.12.1 | pyside6-6.12.1-cp310-abi3-win_amd64.whl | 3641 | 16e83d63c1d859e028c0073459119afeed041fd37d6d3bd04915460e1bdfedc6 |
+| pyside6-essentials | 6.11.2 | 6.12.1 | pyside6_essentials-6.12.1-cp310-abi3-win_amd64.whl | 81906382 | b5b31abbf2d5c64e8b756d81b198744ef62b0a3c47f0e33ca87523fdd369a9ea |
+| pyside6-addons | 6.11.2 | 6.12.1 | pyside6_addons-6.12.1-cp310-abi3-win_amd64.whl | 40544147 | 14c5264550e47d0a0647cee989bb1568021c37c8cec976c39a492a14e9ca2bb7 |
+| shiboken6 | 6.11.2 | 6.12.1 | shiboken6-6.12.1-cp310-abi3-win_amd64.whl | 1284082 | 2f1946526681a6b18c5cb9bc3dd40c30d1eb1e074d5ae092ab05ecdd9b50b8ff |
+| pyside6-pdf | 新增 | 6.12.1.140 | pyside6_pdf-6.12.1.140-cp310-abi3-win_amd64.whl | 2988697 | e52e2bdac52639e09ad5067ef7b1e91f3a1dc992107658e1f500ff2b35bd4f75 |
+| pyside6-webengine | 新增 | 6.12.1.140 | pyside6_webengine-6.12.1.140-cp310-abi3-win_amd64.whl | 131976157 | 53e48784eb270d75e2f6551bcb7285a9774f2a645c75d9be1f001d45caea65b6 |
+
+同步文件：`requirements.txt` 对应顶层包下限（pydantic-core 上界调整为 `<2.51`，PySide6 下限提升到 6.12.1）；README 依赖示例；`THIRD_PARTY_NOTICES.md` 版本说明；`src/toolbox/dependency_lock.py` 共 21 条记录，固定集合 59 包。
 
 ## 来源与完整性
 
 - 全部来自官方 PyPI JSON（`https://pypi.org/pypi/<name>/<version>/json`）指向的 files.pythonhosted.org wheel。
-- 四批共 15/15 wheel 实际下载后重新计算字节数与 SHA-256，与 PyPI 记录一致；证据见 `_smoking/dependency_upgrade_20261217/manifest.json`、`medium/manifest.json`、`high/manifest.json`。
-- 实际读取 wheel 内 `*.dist-info/METADATA` 的 License/License-Expression 与 Requires-Dist；依赖闭包仍为 57 包。
-- OSV API 2026-12-17 对 15 个新版本查询：0 条命中（对应 `osv.json`、`medium/osv.json`、`high/osv.json`）。
+- 五批共 21/21 wheel 实际下载后重新计算字节数与 SHA-256，与 PyPI 记录一致；证据见 `_smoking/dependency_upgrade_20261217/manifest.json`、`medium/manifest.json`、`high/manifest.json`、`pyside6/manifest.json`。
+- 实际读取 wheel 内 `*.dist-info/METADATA` 的 License/License-Expression 与 Requires-Dist；固定集合扩为 59 包后依赖闭包完整。
+- OSV API 2026-12-17 对 21 个新版本查询：0 条命中（对应 `osv.json`、`medium/osv.json`、`high/osv.json`、`pyside6/osv.json`）。
 - PyMuPDF 2.2：SEC-14 此前记录 2.0 使用 MuPDF 1.28.5、2.1 起使用 1.28.6 并含 CVE-2026-112036 公告；2.2 已跨过该版本范围。本轮未执行 PoC，不把包级 OSV 0 命中当作原生公告闭环。
+- PySide6 6.12.1 元包要求 `PySide6_WebEngine==6.12.1.140` 与 `PySide6_Pdf==6.12.1.140`；项目未使用 WebEngine，但为保持元包依赖完整，锁新增这两个包。
 
 ## 验证
 
-- `python -m py_compile src/toolbox/dependency_lock.py` 通过；`closure(LOCKED_PACKAGES)` 为 57 包，依赖闭包完整。
+- `python -m py_compile src/toolbox/dependency_lock.py` 通过；`closure(LOCKED_PACKAGES)` 为 59 包，依赖闭包完整。
 - `requirements.txt` 26 项逐项用 `SpecifierSet` 校验，全部包含新锁版本。
-- 隔离 venv（`--system-site-packages`，仅复用宿主中本次未升级的包；15 个新 wheel 安装在该 venv 自身 site-packages）中：四批版本读取正确；qrcode 生成二维码 330×330、YAML 解析、lxml XML 解析、pillow-heif 1.9.0 导入、numpy 数组计算、PyMuPDF 写入并读回 PDF 文本、onnxruntime 导入及 CPU provider、httpx URL、cryptography Fernet 加解密、playwright sync/async API 导入、pydantic `SongInfo` 构造与 `model_dump`、pycryptodome AES/Padding 加解密均通过。
+- 隔离 venv（`--system-site-packages`，仅复用宿主中本次未升级的包；21 个新 wheel 安装在该 venv 自身 site-packages）中：五批版本读取正确；qrcode 生成二维码 330×330、YAML 解析、lxml XML 解析、pillow-heif 1.9.0 导入、numpy 数组计算、PyMuPDF 写入并读回 PDF 文本、onnxruntime 导入及 CPU provider、httpx URL、cryptography Fernet 加解密、playwright sync/async API 导入、pydantic `SongInfo` 构造与 `model_dump`、pycryptodome AES/Padding 加解密、PySide6 6.12.1 QApplication 离屏构造、QtWebEngineWidgets/QtPdf 导入均通过。
 - 同一 venv 中实际业务模块 `toolbox.certificate_engine`、`toolbox.tcdoc.proofreading.reader_documents`、`toolbox.image_sorter_media` 导入通过；`verify_runtime_lock()` 返回 True。
-- 未覆盖：未重跑全部 57 包离线安装；PySide6 高风险项未升级；新版本完整许可材料与原生闭包复核未重做；未构建、未打包、未发布。
+- 未覆盖：未重跑全部 59 包离线安装；新版本完整许可材料、WebEngine/Pdf 原生闭包与最终分发验收未重做；未构建、未打包、未发布。

@@ -338,12 +338,12 @@ PySide6/
 |---|---|---|
 | **操作系统** | Windows 10/11（x64） | 部分功能用了 Win32 API（Job Object、创建时间、注册表 MachineGuid） |
 | **Python** | 3.9+（推荐 **3.10 ~ 3.12**，实测 3.12） | 用到了 `zoneinfo`、内置泛型 `list[]`/`dict[]` |
-| **PySide6** | ≥ 6.5.0 | GUI 框架（Essentials 即可，浏览器登录走系统 Edge/Chrome，无需 Addons 的 WebEngine） |
+| **PySide6** | ≥ 6.12.1 | GUI 框架；当前锁使用 PySide6 元包，会带入 WebEngine/Pdf，但登录仍走系统 Edge/Chrome，不使用 WebEngine |
 
 Python 依赖见 `requirements.txt`（版本下限已对齐 CPython 3.12 Windows AMD64 已验证的运行时锁）：
 
 ```
-PySide6>=6.11.2
+PySide6>=6.12.1
 httpx>=0.29.0      rich>=15.0.0      openpyxl>=3.1.5
 pydantic>=2.14.4    pydantic-core>=2.50.5,<2.51
 requests>=2.34.2   cryptography>=51.0.1
@@ -351,7 +351,7 @@ pycryptodome>=4.8.0  qrcode>=8.3.1    mutagen>=1.48.1
 playwright>=1.66.0          # 可选，缺失时相关功能自动降级
 ```
 
-> `pydantic-core` 锁 `<2.47`：pydantic 2.13.x 要求 `pydantic-core==2.46.x`，装高了会 `SystemError`。
+> `pydantic-core` 锁 `<2.51`：pydantic 2.14.x 要求 `pydantic-core==2.50.x`，装高了会 `SystemError`。
 
 ### 可选（缺失时相关功能降级或不可用）
 
