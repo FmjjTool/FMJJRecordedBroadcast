@@ -30,22 +30,22 @@ LOCK_NAME = "requirements-build.lock.cp312-win_amd64.txt"
 TARGET = "CPython 3.12 Windows AMD64 (build packages only)"
 # name: version, wheel filename, bytes, independently pinned PyPI SHA-256
 PINS = {
-    "pip": ("26.2.1", "pip-26.2.1-py3-none-any.whl", 1816632,
-            "71138adf1f4ca900cdb7d289c21b7494329f2332b6d85f0e1c42108c0384ed3e"),
-    "setuptools": ("84.1.0", "setuptools-84.1.0-py3-none-any.whl", 819380,
-                   "5231689c6ac8156cd155cfb98c3fd6fb252c3e7e9bd3d78b64d3c55f132624c9"),
+    "pip": ("26.3.1", "pip-26.3.1-py3-none-any.whl", 1951159,
+            "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb"),
+    "setuptools": ("84.2.1", "setuptools-84.2.1-py3-none-any.whl", 876263,
+                   "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2"),
     "pyinstaller": ("6.22.3", "pyinstaller-6.22.3-py3-none-win_amd64.whl", 1454907,
                     "500bd58c7bf7e584a8435adccbd763a0b918d5c12b08d74ff50fd79b2915458b"),
-    "pyinstaller-hooks-contrib": ("2026.7", "pyinstaller_hooks_contrib-2026.7-py3-none-any.whl", 459445,
-                                  "24257a04c7a5a7a034cf28e39dcee20fbeeb9f043076729480f2e1b69904408a"),
+    "pyinstaller-hooks-contrib": ("2026.11", "pyinstaller_hooks_contrib-2026.11-py3-none-any.whl", 469359,
+                                  "20709535dc4e30d19b1767097ce622f40e12c3112b88d084a1289d01f1183f1b"),
     "altgraph": ("0.17.5", "altgraph-0.17.5-py2.py3-none-any.whl", 21228,
                  "f3a22400bce1b0c701683820ac4f3b159cd301acab067c51c653e06961600597"),
     "pefile": ("2024.8.26", "pefile-2024.8.26-py3-none-any.whl", 74766,
                "76f8b485dcd3b1bb8166f1128d395fa3d87af26360c2358fb75b80019b957c6f"),
     "pywin32-ctypes": ("0.2.3", "pywin32_ctypes-0.2.3-py3-none-any.whl", 30756,
                        "8a1513379d709975552d202d942d9837758905c8d01eb82b8bcc30918929e7b8"),
-    "packaging": ("26.3", "packaging-26.3-py3-none-any.whl", 129956,
-                  "d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c"),
+    "packaging": ("26.4", "packaging-26.4-py3-none-any.whl", 140049,
+                  "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"),
 }
 _OPTIONS = ("--index-url https://pypi.org/simple", "--only-binary=:all:", "--require-hashes")
 _RESERVED = re.compile(r"^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|$)", re.I)
