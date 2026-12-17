@@ -19,7 +19,7 @@ import shutil
 import subprocess
 import threading
 
-from toolbox.config_manager import load_convert_config, save_convert_config
+from toolbox.config_manager import get_app_root, load_convert_config, save_convert_config
 from toolbox.subprocess_guard import ProcessError, run as run_guarded
 
 TUNNELS = {
