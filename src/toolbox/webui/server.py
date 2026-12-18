@@ -203,12 +203,14 @@ class RangeResponse:
 
 class WebUIServer:
     def __init__(self, token: str, host: str = "127.0.0.1", port: int = 0,
-                 on_stop=None, *, ssl_context: ssl.SSLContext | None = None):
+                 on_stop=None, *, ssl_context: ssl.SSLContext | None = None,
+                 allow_insecure_lan: bool = False):
         self._token = str(token or "")
         self._host = host or "127.0.0.1"
         self._port = int(port or 0)
         self._on_stop = on_stop
         self._ssl_context = ssl_context
+        self._allow_insecure_lan = bool(allow_insecure_lan and ssl_context is None)
         if self._token:
             register_secret(self._token)
         self._static_dir = Path(__file__).resolve().parent / "static"
@@ -263,7 +265,7 @@ class WebUIServer:
                     self._ssl_context.protocol != ssl.PROTOCOL_TLS_SERVER or
                     self._ssl_context.minimum_version < ssl.TLSVersion.TLSv1_2):
                 raise ValueError("远程访问需要 TLS 1.2 或更高版本的服务端配置")
-        elif not _loopback_host(self._host):
+        elif not _loopback_host(self._host) and not self._allow_insecure_lan:
             raise ValueError("非回环监听需要 HTTPS；请先配置可信 TLS 证书")
         handler = _make_handler(self)
         httpd = _ThreadingServer((self._host, self._port), handler)
@@ -423,16 +425,19 @@ class WebUIServer:
         if self._ssl_context is not None:
             return True
         # No forwarding header can attest a remote TLS connection. Only native
-        # TLS authorizes remote Host names; plain HTTP is local-loopback only.
+        # TLS authorizes public remote Host names; the explicit insecure
+        # private-LAN exception still rejects public/link-local destinations.
         if any(key in headers for key in ("forwarded", "x-forwarded-proto",
                                            "x-forwarded-host", "x-forwarded-for")):
             return False
         host = headers.get("host", "")
         try:
             authority = urlsplit("//" + host)
+            allowed_host = (_loopback_host(authority.hostname) or
+                            (self._allow_insecure_lan and _private_lan_host(authority.hostname)))
             return (bool(host) and not authority.username and not authority.password and
                     not authority.path and not authority.query and not authority.fragment and
-                    authority.port in (None, self._port) and _loopback_host(authority.hostname))
+                    authority.port in (None, self._port) and allowed_host)
         except ValueError:
             return False
 
@@ -442,6 +447,18 @@ def _loopback_host(host) -> bool:
         return True
     try:
         return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _private_lan_host(host) -> bool:
+    """Only RFC1918/private IPv4 addresses may use the explicit plaintext LAN exception."""
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+        return (address.version == 4 and
+                (address.is_private or address.is_loopback))
     except ValueError:
         return False
 

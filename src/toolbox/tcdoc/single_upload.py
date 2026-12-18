@@ -6,7 +6,7 @@ import re
 import threading
 from pathlib import Path
 
-from toolbox import sync_refresh
+
 from toolbox.output_privacy import clean_text
 from toolbox.tcdoc import bridge, data_protection, field_maps
 from toolbox.tcdoc import import_pending as pending
@@ -34,7 +34,9 @@ def _item_from_entry(entry: dict) -> dict:
         kind = "dynamic" if (video_id.startswith("dyn_") or "t.bilibili.com" in url) else "video"
     elif platform == "weibo":
         kind = "dynamic"
-    elif entry.get("duration"):
+    elif entry.get("duration") or "[视频]" in str(entry.get("file_path") or ""):
+        # 小红书视频条目的 duration 常为 0，文件名中的 [视频] 是可靠标记；
+        # 只看 duration 会把它误判为图文。
         kind = "video"
     else:
         kind = "image"
@@ -75,17 +77,35 @@ def _local_media_path(value) -> Path:
     return path
 
 
+def _looks_like_video(path: Path) -> bool:
+    """识别扩展名写成 .jpg 的视频容器（小红书等平台下载常见缓存错位）。"""
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(16)
+    except OSError:
+        return False
+    return ((len(head) >= 8 and head[4:8] == b"ftyp")
+            or (head[:4] == b"RIFF" and head[8:12] == b"AVI ")
+            or head[:4] == b"\x1a\x45\xdf\xa3")
+
+
 def _selected_images(paths) -> list[Path]:
     picked, seen = [], set()
+    candidates = 0
     for value in paths:
         path = _local_media_path(value)
         if path.suffix.lower() not in IMAGE_SUFFIXES or not path.is_file():
             raise ImportErrorDetail("本地图片缺失或格式无效，请重新获取资源后重试")
+        candidates += 1
+        if _looks_like_video(path):
+            continue  # 视频文件误混进图片清单时跳过，不能当图片上传
         if path not in seen:
             seen.add(path)
             picked.append(path)
             if len(picked) > MAX_IMAGES:
                 raise ImportErrorDetail(f"单条作品最多上传 {MAX_IMAGES} 张图片，请先减少图片数量")
+    if candidates and not picked:
+        raise ImportErrorDetail("本地图片缺失或格式无效，请重新获取资源后重试")
     return picked
 
 
@@ -99,8 +119,19 @@ def pick_local_images(entry: dict) -> list[Path]:
         for media in media_files:
             if not isinstance(media, dict) or not isinstance(media.get("type"), str):
                 raise ImportErrorDetail("作品媒体清单无效，请刷新资产列表后重试")
-            if media["type"] == "image":
-                paths.append(media.get("path"))
+            if media["type"] != "image":
+                continue
+            raw = media.get("path")
+            try:
+                path = _local_media_path(raw)
+            except ImportErrorDetail:
+                paths.append(raw)
+                continue
+            # 重下后缓存可能仍记着旧的 .jpg；同 stem 已有视频文件时按视频处理跳过。
+            if not path.is_file() and any(
+                    path.with_suffix(ext).is_file() for ext in (".mp4", ".mov", ".webm")):
+                continue
+            paths.append(raw)
         return _selected_images(paths)
 
     source = entry.get("file_path")
@@ -129,7 +160,10 @@ def pick_local_images(entry: dict) -> list[Path]:
 def _fill_type_defaults(row: dict, item: dict, has_images: bool) -> None:
     """表里投票算不出「动态类型 / 发布位置」时按内容兜底，避免整条被卡住。"""
     platform, kind = item["platform"], item["kind"]
-    if not row.get("动态类型"):
+    if kind == "video" and platform != "weibo":
+        # 视频条目不能被同平台历史「图文」投票带偏；云端选项就是「视频投稿」。
+        row["动态类型"] = "视频投稿"
+    elif not row.get("动态类型"):
         if platform == "weibo":
             row["动态类型"] = "图文" if has_images else "文字"
         elif kind == "video":
@@ -301,21 +335,41 @@ def _client():
 class UploadReview:
     """把预览范围固定到本次操作，只能提交已核验的新增项一次。"""
 
-    def __init__(self, *, single, bypass, cancel):
+    def __init__(self, *, single, cancel):
         self.rows = []
         self.new_options = {}
-        self.bypass = bypass
+        self.bypass = False
         self._single = single
         self._cancel = cancel
         self._records = []
         self._keys = {}
         self._columns = []
+        self._record_row_indexes = []
+        self._fields = None
+        self._live_checked = False
         self._mapping = field_maps.signature(OFFICIAL_DOC, OFFICIAL_POSTS_TAB)
         self._submitted = threading.Lock()
 
     @property
     def count(self):
         return len(self._records)
+
+    def set_selection(self, row_indexes) -> None:
+        """只保留用户勾选的待上传行；必须至少保留一条。"""
+        selected = {int(index) for index in row_indexes}
+        pairs = [(record, column, row_index)
+                 for record, column, row_index in zip(
+                     self._records, self._columns, self._record_row_indexes)
+                 if row_index in selected]
+        if not pairs:
+            raise ValueError("请至少勾选一条待上传作品")
+        self._records = [record for record, _column, _row_index in pairs]
+        self._columns = [column for _record, column, _row_index in pairs]
+        self._record_row_indexes = [row_index for _record, _column, row_index in pairs]
+        self._keys = {record["key"]: self._keys[record["key"]] for record in self._records}
+        if self._fields is not None:
+            self.new_options = pending.new_choice_options(
+                self._records, self._fields, OFFICIAL_DOC, OFFICIAL_POSTS_TAB)
 
     def check_cancelled(self):
         if self._cancel is not None and self._cancel():
@@ -354,13 +408,12 @@ class UploadReview:
                     raise ImportErrorDetail("下拉选项未唯一匹配，请检查官方动态表的选项")
 
     def begin_write(self):
-        """在公共写入锁内、字段和数量校验后消费刷新状态，失败或未知结果也不复用。"""
+        """在公共写入锁内复核本次预览确实来自实时云端读取，失败或未知结果也不复用。"""
         self.check_cancelled()
-        if self.bypass:
-            if not self._single or self.count != 1 or not sync_refresh.bypass_enabled():
-                raise ImportErrorDetail("免校对状态已变化，请重新核验")
-        elif not sync_refresh.is_fresh()[0]:
-            raise ImportErrorDetail("同步前刷新已失效，请重新核验后上传")
+        if not self._live_checked:
+            raise ImportErrorDetail("尚未核对云端记录，请重新核验后上传")
+        from toolbox import sync_refresh
+        # 资产上传也会改变云端数据，作废可能残留的中间层刷新凭证。
         sync_refresh.invalidate("资产上传即将提交")
         if sync_refresh.is_fresh()[0]:
             raise ImportErrorDetail("刷新状态未能作废，本次未上传")
@@ -391,37 +444,25 @@ class UploadReview:
 
 def review_entries(entries, *, check_only=False, single=False, cancel=None,
                    emit=lambda _event: None) -> UploadReview:
-    """核验只查实时云端。上传另外执行同步前刷新、准备附件和检查新增选项。"""
+    """点击时实时读取目标表字段与记录做对比；上传只在同一批实时核验结果上提交。"""
     if (not isinstance(entries, list) or not 1 <= len(entries) <= MAX_SELECTION
             or not all(isinstance(item, dict) for item in entries) or (single and len(entries) != 1)):
         raise ImportErrorDetail(f"请一次选择 1 至 {MAX_SELECTION} 条作品核验")
-    bypass = bool(not check_only and single and sync_refresh.bypass_enabled())
-    review = UploadReview(single=single, bypass=bypass, cancel=cancel)
+    review = UploadReview(single=single, cancel=cancel)
     review.check_cancelled()
     target = OFFICIAL_DOC, OFFICIAL_POSTS_TAB
-    if not check_only and not bypass:
-        emit({"phase": "refresh"})
-
-        def refresh_status(text):
-            review.check_cancelled()
-            for label in sync_refresh.STEP_LABELS.values():
-                if text == f"刷新：{label}…":
-                    emit({"phase": "refresh", "step": label})
-
-        state = sync_refresh.run(on_status=refresh_status)
-        review.check_cancelled()
-        if not state.get("ok"):
-            raise ImportErrorDetail(state.get("message") or "同步前刷新失败，请检查刷新结果")
-        if not sync_refresh.is_fresh()[0]:
-            raise ImportErrorDetail("刷新状态不可用，请检查同步前刷新结果")
     emit({"phase": "checking"})
     client = _client()
     review.check_cancelled()
     fields = client.get_fields()
+    review._fields = fields
     review.check_cancelled()
-    cloud = _cloud_links(fields, client.get_records())
+    records = client.get_records()
     review.check_cancelled()
-    index = bridge._index_of([] if check_only else bridge.load_remote(*target), *target)
+    cloud = _cloud_links(fields, records)
+    review.check_cancelled()
+    review._live_checked = True
+    index = bridge._index_of(records, *target)
     seen = {}
     candidates = []
     for number, entry in enumerate(entries, 1):
@@ -432,7 +473,8 @@ def review_entries(entries, *, check_only=False, single=False, cancel=None,
         try:
             row, keys = _entry_row(entry, index)
         except (ImportErrorDetail, ValueError, TypeError):
-            result.update(status="无法核验", detail="请核对平台、原帖链接和作品 ID")
+            result.update(status="无法核验",
+                          detail="请核对平台、原帖链接或作品 ID（发布者名称不参与核验）")
             continue
         result["key"] = clean_text(keys[0])
         matches = {rid for key in keys for rid in cloud.get(key, ())}
@@ -444,13 +486,13 @@ def review_entries(entries, *, check_only=False, single=False, cancel=None,
         else:
             result.update(status="未查到")
             if not check_only:
-                candidates.append((entry, row, keys, result))
+                candidates.append((entry, row, keys, result, len(review.rows) - 1))
         for key in keys:
             seen.setdefault(key, number)
     if not candidates:
         return review
     data_protection.validate_batch_count(len(candidates))
-    for number, (entry, row, keys, result) in enumerate(candidates, 1):
+    for number, (entry, row, keys, result, row_index) in enumerate(candidates, 1):
         review.check_cancelled()
         emit({"phase": "preparing", "current": number, "total": len(candidates)})
         try:
@@ -469,6 +511,7 @@ def review_entries(entries, *, check_only=False, single=False, cancel=None,
         pending.prepare_comment_images(record)
         review._records.append(record)
         review._columns.append(record["columns"].copy())
+        review._record_row_indexes.append(row_index)
         review._keys[keys[0]] = keys
         result.update(status="待上传", detail=f"图片 {len(record['_images'])} 张，评论区图片 "
                       f"{len(record.get('_comment_images') or [])} 张")

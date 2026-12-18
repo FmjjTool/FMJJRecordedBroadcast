@@ -45,6 +45,7 @@ def main(argv=None, *, token=None) -> int:
     parser.add_argument("--webui-host", default="127.0.0.1")
     parser.add_argument("--webui-tls-cert", default="")
     parser.add_argument("--webui-tls-key", default="")
+    parser.add_argument("--webui-allow-insecure-lan", action="store_true")
     try:
         args, _unknown = parser.parse_known_args(arguments)
     except ValueError:
@@ -56,6 +57,8 @@ def main(argv=None, *, token=None) -> int:
         register_secret(token)
         install_logging_filter()
         tls = None
+        if args.webui_allow_insecure_lan and (args.webui_tls_cert or args.webui_tls_key):
+            raise ValueError("insecure LAN HTTP cannot be combined with TLS files")
         if args.webui_tls_cert or args.webui_tls_key:
             if not args.webui_tls_cert or not args.webui_tls_key:
                 raise ValueError("both TLS files are required")
@@ -65,7 +68,8 @@ def main(argv=None, *, token=None) -> int:
                 raise ValueError("interactive TLS key prompts are not supported")
             tls.load_cert_chain(args.webui_tls_cert, args.webui_tls_key, password=no_prompt)
         from toolbox.webui.app import build_app
-        app = build_app(token, host=args.webui_host, port=args.webui_port, ssl_context=tls)
+        app = build_app(token, host=args.webui_host, port=args.webui_port, ssl_context=tls,
+                        allow_insecure_lan=args.webui_allow_insecure_lan)
         app.start()
     except Exception:
         if app is not None:

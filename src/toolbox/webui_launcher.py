@@ -333,6 +333,7 @@ class WebUILauncher:
         self._last_error = ""
         self._ready = False
         self._tls_name = ""
+        self._lan_http = False
 
     def config(self) -> dict:
         cfg = load_convert_config()
@@ -345,12 +346,14 @@ class WebUILauncher:
         return {"port": port,
                 "auto_start": bool(cfg.get("webui_auto_start", False)),
                 "lan": bool(cfg.get("webui_lan", False)),
+                "lan_insecure": bool(cfg.get("webui_lan_insecure", False)),
                 **{key: value if type(value := cfg.get("webui_" + key, "")) is str else ""
                    for key in ("tls_cert", "tls_key", "tls_name")}}
 
     def save_config(self, port: int | None = None,
                     auto_start: bool | None = None,
-                    lan: bool | None = None, *,
+                    lan: bool | None = None,
+                    lan_insecure: bool | None = None, *,
                     tls_cert: str | None = None, tls_key: str | None = None,
                     tls_name: str | None = None) -> dict:
         cfg = load_convert_config()
@@ -360,6 +363,8 @@ class WebUILauncher:
             cfg["webui_auto_start"] = bool(auto_start)
         if lan is not None:
             cfg["webui_lan"] = bool(lan)
+        if lan_insecure is not None:
+            cfg["webui_lan_insecure"] = bool(lan_insecure)
         for key, value in (("tls_cert", tls_cert), ("tls_key", tls_key),
                            ("tls_name", tls_name)):
             if value is not None:
@@ -414,6 +419,7 @@ class WebUILauncher:
         self._port = 0
         self._host = ""
         self._tls_name = ""
+        self._lan_http = False
 
     def _process_exited(self, proc) -> bool:
         try:
@@ -428,8 +434,11 @@ class WebUILauncher:
         return self._url_for(self._tls_name or "127.0.0.1")
 
     def lan_url(self) -> str:
-        if self._host == "0.0.0.0" and self._tls_name:
-            return self._url_for(self._tls_name)
+        if self._host == "0.0.0.0":
+            if self._tls_name:
+                return self._url_for(self._tls_name)
+            if self._lan_http:
+                return self._url_for(_lan_ip())
         return ""
 
     def phone_url(self) -> str:
@@ -439,7 +448,13 @@ class WebUILauncher:
         if not self._lock.acquire(blocking=False):
             return ""
         try:
-            if host != (self._tls_name or "127.0.0.1"):
+            if self._tls_name:
+                if host != self._tls_name:
+                    return ""
+            elif self._lan_http:
+                if not _private_lan_ip(host):
+                    return ""
+            elif host != "127.0.0.1":
                 return ""
             if self._proc is not None and self._process_exited(self._proc):
                 self._clear_process()
@@ -452,7 +467,8 @@ class WebUILauncher:
             self._lock.release()
 
     def start(self, port: int | None = None,
-              lan: bool | None = None, *,
+              lan: bool | None = None,
+              lan_insecure: bool | None = None, *,
               tls_cert: str | None = None, tls_key: str | None = None,
               tls_name: str | None = None) -> dict:
         with self._lock:
@@ -477,9 +493,12 @@ class WebUILauncher:
                 raise ValueError(f"端口 {target} 已被其他程序占用")
             if lan is None:
                 lan = cfg["lan"]
+            if lan_insecure is None:
+                lan_insecure = cfg["lan_insecure"]
+            insecure = bool(lan and lan_insecure)
             client_tls = None
             cert = key = name = ""
-            if lan:
+            if lan and not insecure:
                 try:
                     cert, key, name, client_tls = _tls_configuration(
                         cfg["tls_cert"] if tls_cert is None else tls_cert,
@@ -495,14 +514,15 @@ class WebUILauncher:
             token = secrets.token_urlsafe(24)
             self._ready = False
             try:
-                proc = (self._spawn(target, token, host, tls_cert=cert, tls_key=key)
-                        if client_tls is not None else self._spawn(target, token, host))
+                proc = self._spawn(target, token, host, tls_cert=cert, tls_key=key,
+                                   allow_insecure_lan=insecure)
             except Exception:
                 self._last_error = "WebUI 进程无法启动，请检查运行环境后重试"
                 raise RuntimeError(self._last_error) from None
             self._proc, self._port, self._token = proc, target, token
             self._host = host
             self._tls_name = name
+            self._lan_http = insecure
             self._last_error = ""
             while time.monotonic() < deadline:
                 if self._process_exited(proc):
@@ -600,7 +620,8 @@ class WebUILauncher:
         return url
 
     def _spawn(self, port: int, token: str, host: str, *,
-               tls_cert: str = "", tls_key: str = "") -> subprocess.Popen:
+               tls_cert: str = "", tls_key: str = "",
+               allow_insecure_lan: bool = False) -> subprocess.Popen:
         if _WEBUI_BLOCKED.is_set():
             raise RuntimeError("WebUI 上次子进程收尾未确认，已停止再次启动")
         if (type(port) is not int or not 1024 <= port <= 65535
@@ -614,6 +635,8 @@ class WebUILauncher:
                 raise ValueError("WebUI 证书路径无效")
         if bool(tls_cert) != bool(tls_key):
             raise ValueError("WebUI 证书配置不完整")
+        if allow_insecure_lan and (host != "0.0.0.0" or tls_cert or tls_key):
+            raise ValueError("WebUI 不安全局域网参数无效")
         if tls_cert:
             for value in (tls_cert, tls_key):
                 path = Path(value)
@@ -634,6 +657,8 @@ class WebUILauncher:
                     f"--webui-host={host}"]
         if tls_cert or tls_key:
             command += ["--webui-tls-cert", tls_cert, "--webui-tls-key", tls_key]
+        if allow_insecure_lan:
+            command.append("--webui-allow-insecure-lan")
         owner = _OwnedWebUIProcess(None, None, None, token, start=False)
         try:
             # These pins fix the selected interpreter and entry identity, not
@@ -722,6 +747,17 @@ def _lan_ip() -> str:
             return "" if ip.startswith("127.") else ip
         except OSError:
             return ""
+
+
+def _private_lan_ip(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+        return (address.version == 4 and
+                (address.is_private or address.is_loopback))
+    except ValueError:
+        return False
 
 
 def _port_in_use(port: int, *, timeout: float = 0.5) -> bool:

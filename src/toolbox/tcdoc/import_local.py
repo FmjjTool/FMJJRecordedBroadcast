@@ -57,6 +57,8 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 脚本的内存限额，不代表服务端
 MAX_CONVERTED_IMAGE_BYTES = 64 * 1024 * 1024
 _converted_image_bytes = 0
 _CONVERTED_IMAGE_LOCK = threading.Lock()
+# 只对只读请求重试服务端瞬时错误；写请求不自动重试，避免重复新增。
+_READ_RETRY_CODES = frozenset({400002, 10003, 10004, 10013, 10018, 10022, 10023, 10024, 608657})
 ALIASES = {
     "作品标题": ("作品标题",), "作品内容": ("作品内容",),
     "发布账号": ("发布账号",), "封面图": ("封面图",),
@@ -69,6 +71,14 @@ CHOICE_COLUMNS = frozenset({"发布账号", "动态类型", "发布平台", "发
 
 class ImportErrorDetail(RuntimeError):
     """可安全显示的错误；不包含请求头、票据或服务端原始响应。"""
+
+
+def _transient_read_error(text: str) -> bool:
+    """腾讯文档服务端瞬时错误才自动重试；授权/权限/参数错误不重试。"""
+    match = re.search(r"官方接口 ret=(\d+)", text)
+    if match:
+        return int(match.group(1)) in _READ_RETRY_CODES
+    return bool(re.search(r"官方接口 HTTP 5\d\d", text))
 
 
 class UnknownWriteResult(ImportErrorDetail):
@@ -353,7 +363,19 @@ class LocalImportClient:
                     raise UnknownWriteResult("歌单回填后读回未确认；请人工核对，未自动重试") from None
                 self._playlist_blocked = False
                 return data
-        return send()
+        if record_write or row_write or image is not None or self._playlist_event is not None:
+            return send()
+        for attempt in range(3):
+            try:
+                return send()
+            except ImportErrorDetail as exc:
+                transient = _transient_read_error(str(exc))
+                if attempt == 2 or not transient:
+                    if transient:
+                        raise ImportErrorDetail(f"{exc}（已自动重试 2 次）") from None
+                    raise
+                time.sleep(0.8 * (attempt + 1))
+        raise ImportErrorDetail("腾讯文档接口读取失败")
 
     def connect(self) -> None:
         self._verified_target = None

@@ -513,7 +513,10 @@ class _DriverOwner:
 
 
 def _transport_type():
-    from playwright._impl._transport import Transport
+    try:
+        from playwright._impl._transport import Transport
+    except ImportError:
+        from playwright._impl.transport import Transport
 
     class OwnedTransport(Transport):
         def __init__(self, loop, timeout):
@@ -586,10 +589,15 @@ class _Context:
         self.own_loop = False
         self.exited = False
         self._loop_cleanup_failed = False
+        self._upstream_context = None
 
     def __enter__(self):
         if self._loop_cleanup_failed:
             raise _error('cleanup')
+        try:
+            from playwright._impl._connection import Connection  # noqa: F401
+        except ImportError:
+            return self._enter_upstream()
         from greenlet import greenlet
         from playwright._impl._connection import Connection
         from playwright._impl._greenlets import MainGreenlet
@@ -639,6 +647,48 @@ class _Context:
                 raise _error('cleanup') from None
             raise _error('cleanup' if _cleanup_error(failure) else 'driver') from None
 
+    def _enter_upstream(self):
+        """Use upstream's 1.65+ dispatcher while keeping the owned transport.
+
+        Playwright 1.65 renamed the private connection/transport modules and
+        changed Connection's constructor. Its public sync context manager has
+        the same greenlet dispatch contract; temporarily supplying our owned
+        Transport is enough to keep the driver under this process's lifecycle.
+        """
+        from playwright._impl import out_of_process
+        from playwright.sync_api._context_manager import PlaywrightContextManager
+
+        try:
+            version = importlib.metadata.version('playwright')
+        except BaseException:
+            raise _error('driver') from None
+        if version not in _SUPPORTED_VERSIONS:
+            raise _error('version')
+        transport_type = _transport_type()
+        original = out_of_process.PipeTransport
+
+        def owned_transport(loop):
+            self.transport = transport_type(loop, self.timeout)
+            return self.transport
+
+        out_of_process.PipeTransport = owned_transport
+        try:
+            context = PlaywrightContextManager()
+            playwright = context.__enter__()
+        except BaseException as failure:
+            if self.transport is not None and self.transport.owner is not None:
+                try:
+                    self.transport.request_stop()
+                except Exception:
+                    pass
+            raise _error('cleanup' if _cleanup_error(failure) else 'driver') from None
+        finally:
+            out_of_process.PipeTransport = original
+        self._upstream_context = context
+        self.playwright = playwright
+        playwright._fmjj_driver_transport = self.transport
+        return playwright
+
     def start(self):
         return self.__enter__()
 
@@ -673,6 +723,12 @@ class _Context:
                 raise _error('cleanup')
             return
         self.exited = True
+        if self._upstream_context is not None:
+            try:
+                self._upstream_context.__exit__(*args)
+            finally:
+                self._upstream_context = None
+            return
         try:
             if self.connection is not None and self.transport.owner is not None:
                 self.connection.stop_sync()

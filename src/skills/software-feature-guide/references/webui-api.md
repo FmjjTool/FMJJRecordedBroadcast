@@ -67,7 +67,7 @@
 下表由当前 app.py 的路由注册静态整理，并补充了服务端直接处理的认证路由和循环注册的动态路由。app.py 后续增删接口时，应在同一提交中更新本节。
 
 <!-- ROUTE_INDEX_START -->
-当前索引包含 375 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。2026-12-04 的独立静态清单展开为 430 个唯一 method/path；展示记录数与展开接口数采用不同口径，均不代表业务验收通过数。
+当前索引包含 376 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。2026-12-04 的独立静态清单展开为 430 个唯一 method/path；展示记录数与展开接口数采用不同口径，均不代表业务验收通过数。
 
 ### 账号配置（account-config）
 
@@ -433,6 +433,9 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 | POST | /api/tasks/install |
 | GET | /api/tasks/schedule |
 | POST | /api/tasks/uninstall |
+| POST | /api/tasks/run |
+
+任务结果读取随 `GET /api/tasks` 的每行 `last_result` 返回：状态（success / partial / failed / skipped / cancelled / busy / running / stale）、摘要、成功 / 失败计数、失败对象与原因、开始 / 结束时间；只保留每类最新一条。运行中记录在启动进程已退出或旧版无 PID 记录超过宽限期时返回 stale（未完成），不继续冒充执行中。`POST /api/tasks/run` 只接受 `{"id":"<十类任务之一>","confirmed":true}`，缺少确认或未知任务在提交前拒绝；返回 `{"job":"..."}`，通过既有任务接口查询进度与结果。执行入口与 Windows 计划任务相同（不是 schtasks /Run），执行期间由任务锁防重入，不修改已安装计划。结果文件损坏时只显示无有效记录，不覆盖。
 
 ### 腾讯文档（tcdoc）
 

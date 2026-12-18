@@ -2025,6 +2025,11 @@ def _page_url(item) -> str:
     if plat == "weibo":
         if vid:
             uid = _author_id(item)
+            if not uid:
+                # 资产索引缓存会省略 raw_data；从原始微博链接补出作者 UID，
+                # 否则短 mid 会被拼成无法反解的身份链接。
+                match = re.search(r"weibo\.com/(\d+)/", str(item.get("raw_url") or ""))
+                uid = match.group(1) if match else ""
             return (f"https://weibo.com/{uid}/{vid}" if uid
                     else f"https://m.weibo.cn/status/{vid}")
         return _norm_url(url) if "weibo" in url else ""

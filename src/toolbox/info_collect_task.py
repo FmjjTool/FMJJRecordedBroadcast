@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from toolbox import task_run_store
 from toolbox import task_scheduler as _scheduler
 from toolbox.task_file_log import append_line, clean_message
 
@@ -43,7 +44,8 @@ def log(message: str) -> None:
 
 # ==================== 采集 ====================
 
-def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None) -> tuple[int, int]:
+def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None, stats=None,
+                failures=None) -> tuple[int, int]:
     """抓取全部信息获取账号的最新作品，返回 (账号数, 入库条数)。"""
     from accounts_manager import Account, open_registry_session, unique_accounts
     from toolbox.account_collection import collect_accounts, validate_collection_limits
@@ -80,6 +82,13 @@ def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None) -> tuple[int, int
         if (event.get("type") == "limited" or
                 (event.get("type") == "account" and event.get("status") != "done")):
             failed = True
+        if event.get("type") == "account" and stats is not None:
+            if event.get("status") == "done":
+                stats["done"] = stats.get("done", 0) + 1
+            else:
+                stats["failed_accounts"] = stats.get("failed_accounts", 0) + 1
+        if event.get("type") == "limited" and failures is not None:
+            failures.append({"name": "信息获取", "reason": "达到安全预算，结果可能不完整"})
         if event.get("type") == "progress":
             parts = []
             for value in (event.get("done", 0), event.get("total", 0),
@@ -92,6 +101,10 @@ def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None) -> tuple[int, int
             text = clean_message(event.get("text", "")).strip()
             if text:
                 emit(text)
+                if failures is not None and any(
+                        word in text for word in ("失败", "错误", "取消", "不支持",
+                                                  "无法识别", "达到安全预算")):
+                    failures.append({"name": "信息获取", "reason": text})
 
     # Keep the native registry read handle until every worker and persistence
     # callback has finished; validate the complete batch before any submission.
@@ -112,30 +125,59 @@ def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None) -> tuple[int, int
                 raise ValueError("信息获取账号链接无效，请先在账号页核对") from None
             accounts.append(account)
         accounts = unique_accounts([account for account in accounts if account.info_enabled])
+        if stats is not None:
+            stats["accounts"] = len(accounts)
         if not accounts:
             return 0, 0
         collect_accounts(
             accounts, count, incremental=True, on_event=on_event, persist_batch=persist,
             max_items=MAX_TASK_ITEMS, max_seconds=MAX_TASK_SECONDS)
+        if stats is not None:
+            stats["added"] = added
         if failed:
             raise RuntimeError("信息获取未全部完成，已入库的完整记录保留")
         return len(accounts), added
 
 
+def run_once() -> dict:
+    """定时任务真实执行一次并记录结果（与 Windows 计划任务同一采集链路）。"""
+    def work():
+        log("===== 信息获取增量定时任务开始 =====")
+        stats = {"accounts": 0, "added": 0, "done": 0, "failed_accounts": 0}
+        failures = []
+        try:
+            from toolbox.config_manager import init_all_configs
+            init_all_configs()
+            n, total = collect_all(progress=None, stats=stats, failures=failures)
+            if n == 0:
+                log("信息获取里没有可用账号，跳过")
+                return {"status": "skipped", "ok": True,
+                        "summary": "信息获取里没有可用账号，本次跳过",
+                        "total": 0, "succeeded": 0, "failed": 0, "failures": []}
+            log(f"===== 信息获取增量定时任务结束：{n} 个账号 / 本次入库 {total} 条 =====")
+            return {"status": "success", "ok": True,
+                    "summary": f"作品增量：{n} 个账号 / 本次入库 {total} 条",
+                    "total": n, "succeeded": n, "failed": 0, "failures": []}
+        except RuntimeError:
+            accounts = int(stats.get("accounts") or 0)
+            done = int(stats.get("done") or 0)
+            status = "partial" if done > 0 else "failed"
+            if not failures:
+                failures.append({"name": "信息获取", "reason": "部分账号未完成，请查看任务日志"})
+            log(f"定时任务失败：信息获取未全部完成，已入库 {stats.get('added', 0)} 条")
+            return {"status": status, "ok": False,
+                    "summary": f"信息获取未全部完成，已入库 {stats.get('added', 0)} 条",
+                    "total": accounts, "succeeded": done,
+                    "failed": max(1, accounts - done), "failures": failures}
+        except Exception as exc:  # noqa: BLE001 - 计划任务不能把异常抛到控制台
+            log(f"定时任务失败：{type(exc).__name__}: {exc}")
+            raise task_run_store.RunFailure("定时任务执行失败，请查看任务日志") from None
+
+    return task_run_store.run_guarded("info", work)
+
+
 def main() -> int:
-    log("===== 信息获取增量定时任务开始 =====")
-    try:
-        from toolbox.config_manager import init_all_configs
-        init_all_configs()
-        n, total = collect_all(progress=None)
-        if n == 0:
-            log("信息获取里没有可用账号，跳过")
-            return 0
-        log(f"===== 信息获取增量定时任务结束：{n} 个账号 / 本次入库 {total} 条 =====")
-        return 0
-    except Exception as exc:  # noqa: BLE001 - 计划任务不能把异常抛到控制台
-        log(f"定时任务失败：{type(exc).__name__}: {exc}")
-        return 1
+    return 0 if run_once().get("ok") else 1
 
 
 # ==================== 计划任务（统一适配） ====================

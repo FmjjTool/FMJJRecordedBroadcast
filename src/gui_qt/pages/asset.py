@@ -252,6 +252,15 @@ def _upload_error(error):
         return text
     if "原帖链接查回" in text or "写入结果" in text:
         return "写入结果未知，已停止。"
+    if "ret=400002" in text:
+        return "腾讯文档服务端请求超时（ret=400002），已自动重试仍失败，请稍后重新核验。"
+    if "ret=608657" in text:
+        return "腾讯文档服务返回内部异常（ret=608657），已自动重试仍失败，请稍后重新核验。"
+    if any(code in text for code in ("ret=37019", "ret=10302", "ret=10303", "ret=10313")):
+        return ("腾讯文档 OpenAPI 授权或凭据失效，请在账号管理更新 "
+                "Client-Id / Access-Token / Open-Id 后重新核验。")
+    if any(code in text for code in ("ret=10007", "ret=10011")):
+        return "当前腾讯文档 OpenAPI 应用没有该文档或子表的访问权限，请核对授权范围。"
     if "字段" in text or "发布时间" in text:
         return "请检查作品的发布时间、必填内容和官方动态表的字段映射。"
     return "请检查腾讯文档服务状态和官方动态表的访问权限。"
@@ -260,6 +269,8 @@ def _upload_error(error):
 class _UploadReviewDialog(QDialog):
     def __init__(self, parent, review):
         super().__init__(parent)
+        self._review = review
+        self._upload_btn = None
         self.setWindowTitle("确认上传选中作品" if review.count else "作品核验结果")
         self.setMinimumSize(420, 300)
         area = self.screen().availableGeometry()
@@ -274,6 +285,7 @@ class _UploadReviewDialog(QDialog):
                             ("待上传", "未查到", "已上传", "本批重复", "无法核验", "无法上传") if counts[name])
         layout.addWidget(_asset_label(summary, "assetRowTitle", wrap=True))
         listing = QListWidget()
+        self._listing = listing
         listing.setWordWrap(True)
         listing.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         listing.setSpacing(4)
@@ -281,7 +293,14 @@ class _UploadReviewDialog(QDialog):
             title = " ".join(row["title"].split())[:120]
             identity = "ID " + row["key"].rsplit(":", 1)[-1] if row["key"] else ""
             label = "  ·  ".join(filter(None, (platform_cn(row["platform"]), identity, row["detail"])))
-            listing.addItem(f"{number}.  {row['status']}    {title}\n      {label}")
+            item = QListWidgetItem(f"{number}.  {row['status']}    {title}\n      {label}")
+            item.setData(Qt.UserRole, number - 1)
+            if row["status"] == "待上传" and review.count:
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+                item.setCheckState(Qt.Checked)
+            else:
+                item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
+            listing.addItem(item)
         layout.addWidget(listing, 1)
         self.allow_options = None
         if review.new_options:
@@ -293,7 +312,7 @@ class _UploadReviewDialog(QDialog):
             layout.addWidget(values)
             self.allow_options = QCheckBox("允许新建以上下拉选项（仅本次）")
             layout.addWidget(self.allow_options)
-        note = ("仅新增标为「待上传」的作品，已有记录保持不变。" if review.count else
+        note = ("仅新增勾选且标为「待上传」的作品，已有记录保持不变。" if review.count else
                 "按平台和作品 ID 核验。未查到表示云端没有匹配的记录，本次未上传作品。")
         if review.bypass:
             note += "本次使用已有快照，请核对云端记录。"
@@ -304,14 +323,40 @@ class _UploadReviewDialog(QDialog):
         cancel.setDefault(True)
         cancel.setFocus()
         if review.count:
-            upload = buttons.addButton(f"上传 {review.count} 条", QDialogButtonBox.ActionRole)
-            upload.setProperty("variant", "primary")
-            upload.setAutoDefault(False)
-            upload.clicked.connect(self.accept)
+            self._upload_btn = buttons.addButton(f"上传 {review.count} 条",
+                                                 QDialogButtonBox.ActionRole)
+            self._upload_btn.setProperty("variant", "primary")
+            self._upload_btn.setAutoDefault(False)
+            self._upload_btn.clicked.connect(self.accept)
             if self.allow_options is not None:
-                upload.setEnabled(False)
-                self.allow_options.toggled.connect(upload.setEnabled)
+                self.allow_options.toggled.connect(self._update_upload_button)
+            listing.itemChanged.connect(self._update_upload_button)
+            self._update_upload_button()
         layout.addWidget(buttons)
+
+    def selected_row_indexes(self) -> list[int]:
+        selected = []
+        for index in range(self._listing.count()):
+            item = self._listing.item(index)
+            if item.checkState() == Qt.Checked and item.flags() & Qt.ItemIsUserCheckable:
+                selected.append(int(item.data(Qt.UserRole)))
+        return selected
+
+    def _update_upload_button(self, _item=None) -> None:
+        if self._upload_btn is None:
+            return
+        count = len(self.selected_row_indexes())
+        options_ok = self.allow_options is None or self.allow_options.isChecked()
+        self._upload_btn.setText(f"上传 {count} 条" if count else "请选择待上传作品")
+        self._upload_btn.setEnabled(count > 0 and options_ok)
+
+    def accept(self):
+        try:
+            self._review.set_selection(self.selected_row_indexes())
+        except ValueError as exc:
+            QMessageBox.information(self, "请选择作品", str(exc))
+            return
+        super().accept()
 
 
 def _no_dl_store_path() -> Path:
@@ -2680,7 +2725,12 @@ class AssetPage(BasePage):
                                                    self._loaded_view_metadata, True)
                     else:
                         self._apply_collected_view(scope, [], {}, keep_page)
-                    self.app.toast("资产清单更新失败，请点击刷新重试", "error")
+                    if str(err) == "asset_scan_directory_modified":
+                        self.app.toast(
+                            "资产目录正在下载写入，列表稍后再刷新；已下载文件不受影响",
+                            "info")
+                    else:
+                        self.app.toast("资产清单更新失败，请点击刷新重试", "error")
                     return
                 items, metadata, from_cache = result
                 self._apply_collected_view(scope, items, metadata, keep_page)
@@ -3436,7 +3486,14 @@ class AssetPage(BasePage):
         thumb.setAlignment(Qt.AlignCenter)
         thumb.setObjectName("assetThumbnail")
         thumb.setToolTip("双击播放视频")
-        local_img = next((m["path"] for m in it.get("media_files", []) if m["type"] == "image"), None)
+        local_imgs = [m["path"] for m in it.get("media_files", [])
+                      if m["type"] == "image" and os.path.exists(m["path"])]
+        local_img = next(
+            (path for path in local_imgs
+             if os.path.splitext(os.path.basename(path))[0].endswith("_封面")),
+            None)
+        if local_img is None and local_imgs:
+            local_img = local_imgs[0]
         if local_img:
             self._fill_local_thumb(thumb, local_img, 96, 64)
         elif it["cover_url"]:
@@ -3466,8 +3523,10 @@ class AssetPage(BasePage):
             flag.setProperty("assetTone", "danger")
             author_line.addWidget(flag)
         info.addLayout(author_line)
-        imgs = sum(1 for media in it.get("media_files", []) if media["type"] == "image")
-        vids = sum(1 for media in it.get("media_files", []) if media["type"] == "video")
+        existing_media = [m for m in it.get("media_files", [])
+                          if isinstance(m, dict) and m.get("path") and os.path.isfile(m["path"])]
+        imgs = sum(1 for media in existing_media if media["type"] == "image")
+        vids = sum(1 for media in existing_media if media["type"] == "video")
         media_parts = []
         if imgs:
             media_parts.append(f"图片 {imgs}")
@@ -3483,7 +3542,7 @@ class AssetPage(BasePage):
 
         actions = QVBoxLayout()
         actions.setSpacing(6)
-        has_media = bool(it.get("media_files"))
+        has_media = bool(existing_media)
         dl_btn = _asset_action("重新下载" if has_media else "下载资源",
                                lambda _=False, e=it: self._download_for_item(e, force=True),
                                tip="重新下载（忽略已下载状态）" if has_media
@@ -3591,7 +3650,7 @@ class AssetPage(BasePage):
             self._apply_search()
         if getattr(self, "_collected_loading", False) and (
                 self._collected_pending or self._loaded_view_scope != self._collected_request_scope):
-            self.app.toast("正在更新筛选结果，请等列表刷新后再操作", "info")
+            self.app.toast("资产列表正在后台刷新，请等刷新完成后再操作；已下载文件不受影响", "info")
             return
         items = [it for it in self._collected_all_items if self._selection_key(it) in self._checked_keys]
         if not items:
@@ -4382,6 +4441,20 @@ class AssetPage(BasePage):
 
         run_bg(work, done)
 
+    def _remove_asset_record(self, it):
+        """关联文件都不存在时，移除仅剩的列表记录（不触碰任何真实文件）。"""
+        self._checked_keys.discard(self._selection_key(it))
+        self._disk_items = [item for item in self._disk_items if item is not it]
+        scope = self._loaded_view_scope
+        if scope and scope[1].startswith("entries:"):
+            asset_index.save_view(scope[0], self._disk_items, scope[1],
+                                  self._loaded_view_metadata or {})
+            self._loaded_view_items = self._disk_items
+            self._apply_collected_view(scope, self._disk_items,
+                                       self._loaded_view_metadata or {}, True,
+                                       refresh_options=True)
+        self.app.toast("已从资产列表移除记录（关联文件不存在）", "success")
+
     def _delete_item(self, it):
         """删除当前资产：按类别选择（图片/视频/文本/全部）。"""
         files = collect_asset_files(it)
@@ -4390,7 +4463,11 @@ class AssetPage(BasePage):
         vid_files = files["videos"]
         total = len(doc_files) + len(img_files) + len(vid_files)
         if total == 0:
-            self.app.toast("无文件可删除", "info")
+            if QMessageBox.question(
+                    self, "移除记录",
+                    "该条目关联的文件都已不存在，是否从资产列表移除这条记录？",
+                    QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
+                self._remove_asset_record(it)
             return
 
         # 四类选择对话框（各列数量，无该类时禁用）
@@ -5464,7 +5541,9 @@ class AssetPage(BasePage):
             v.addWidget(dl)
             self._attach_copy_menu(dl, desc, "正文")
         # 媒体文件（实际下载的图片/视频，双击图片看大图、双击视频缩略图播放）
-        mfs = item.get("media_files") or []
+        # 缓存里可能残留下载前的旧路径；详情只展示真实存在的文件。
+        mfs = [m for m in (item.get("media_files") or [])
+               if isinstance(m, dict) and m.get("path") and os.path.isfile(m["path"])]
         if mfs:
             imgs = [m for m in mfs if m["type"] == "image"]
             vids = [m for m in mfs if m["type"] == "video"]
@@ -5552,9 +5631,15 @@ class AssetPage(BasePage):
         if vids:  # 与视频同名的图片 = 官方封面（B站下载时同步保存）
             vstems = {Path(v["path"]).stem for v in vids}
             for im in imgs:
-                if Path(im["path"]).stem in vstems:
+                stem = Path(im["path"]).stem
+                if stem in vstems and stem.endswith("_封面"):
                     local = im["path"]
                     break
+            if not local:
+                for im in imgs:
+                    if Path(im["path"]).stem in vstems:
+                        local = im["path"]
+                        break
         if not local and cu and not cu.startswith(("http://", "https://", "//")) \
                 and os.path.exists(cu):
             local = cu

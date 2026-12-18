@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from toolbox import task_run_store
 from toolbox import task_scheduler as _scheduler
 from toolbox.task_file_log import append_line, clean_message
 
@@ -234,7 +235,7 @@ def log(message: str) -> None:
 
 # ==================== 采集 ====================
 
-def snapshot_all(progress=None) -> tuple[int, int]:
+def snapshot_all(progress=None, failures=None) -> tuple[int, int]:
     """逐个订阅账号重新查询并写快照，返回 (成功, 总数)。"""
     from platforms import fan_groups as fg
     from toolbox import qq_groups_store as store
@@ -269,10 +270,10 @@ def snapshot_all(progress=None) -> tuple[int, int]:
             elif re.fullmatch(r'[A-Za-z0-9_-]{20,256}' if platform == "douyin"
                               else r'[0-9]{1,20}', value) is None:
                 raise ValueError("粉丝群订阅须为完整官方链接或有效账号标识")
-        return _snapshot_targets(targets, fg, store, progress)
+        return _snapshot_targets(targets, fg, store, progress, failures)
 
 
-def _snapshot_targets(targets, fg, store, progress):
+def _snapshot_targets(targets, fg, store, progress, failures=None):
     """Run only the prevalidated, natively pinned scheduled target list."""
     ok = 0
     for index, target in enumerate(targets, 1):
@@ -308,23 +309,41 @@ def _snapshot_targets(targets, fg, store, progress):
             ok += 1
         except Exception as exc:  # noqa: BLE001 - 单个账号失败不影响其它账号
             log(f"{label} {safe} 失败：{type(exc).__name__}: {exc}")
+            if failures is not None:
+                failures.append({"name": f"{label} {safe}",
+                                 "reason": f"{type(exc).__name__}: {exc}"})
     return ok, len(targets)
 
 
+def run_once() -> dict:
+    """定时任务真实执行一次并记录结果（与 Windows 计划任务同一采集链路）。"""
+    def work():
+        log("===== 粉丝群快照定时任务开始 =====")
+        failures = []
+        try:
+            from toolbox.config_manager import init_all_configs
+            init_all_configs()
+            ok, total = snapshot_all(progress=log, failures=failures)
+            if total == 0:
+                log("尚未订阅任何粉丝群账号或 QQ 群，跳过")
+                return {"status": "skipped", "ok": False,
+                        "summary": "尚未订阅任何粉丝群账号或 QQ 群，本次跳过",
+                        "total": 0, "succeeded": 0, "failed": 0, "failures": []}
+            status = "success" if ok == total else ("partial" if ok else "failed")
+            log(f"===== 粉丝群快照定时任务结束：成功 {ok}/{total} =====")
+            return {"status": status, "ok": status == "success",
+                    "summary": f"粉丝群快照：成功 {ok}/{total}",
+                    "total": total, "succeeded": ok, "failed": total - ok,
+                    "skipped": 0, "failures": failures}
+        except Exception as exc:  # noqa: BLE001
+            log(f"定时任务失败：{type(exc).__name__}: {exc}")
+            raise task_run_store.RunFailure("定时任务执行失败，请查看任务日志") from None
+
+    return task_run_store.run_guarded("fangroups", work)
+
+
 def main() -> int:
-    log("===== 粉丝群快照定时任务开始 =====")
-    try:
-        from toolbox.config_manager import init_all_configs
-        init_all_configs()
-        ok, total = snapshot_all(progress=log)
-        if total == 0:
-            log("尚未订阅任何粉丝群账号或 QQ 群，跳过")
-            return 1
-        log(f"===== 粉丝群快照定时任务结束：成功 {ok}/{total} =====")
-        return 0 if ok == total else 1
-    except Exception as exc:  # noqa: BLE001
-        log(f"定时任务失败：{type(exc).__name__}: {exc}")
-        return 1
+    return 0 if run_once().get("ok") else 1
 
 
 # ==================== 计划任务（统一适配） ====================

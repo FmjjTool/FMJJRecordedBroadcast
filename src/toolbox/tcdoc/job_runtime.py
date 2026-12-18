@@ -255,7 +255,12 @@ def _request(value):
             or not 0 < value["timeout"] <= MAX_SECONDS):
         raise JobRuntimeError("input")
     operation, options = value["operation"], value["kwargs"]
-    allowed = {"docs"} if operation in {"collect_all", "sync_tables", "metrics_rebuild"} else set()
+    if operation == "sync_tables":
+        allowed = {"docs", "tab_ids", "light"}
+    elif operation in {"collect_all", "metrics_rebuild"}:
+        allowed = {"docs"}
+    else:
+        allowed = set()
     required = {"docs"} if operation in {"collect_all", "metrics_rebuild"} else set()
     if operation in _BODY_OPERATIONS:
         from toolbox.tcdoc import body_preview
@@ -282,6 +287,16 @@ def _request(value):
         allowed = required = set(options)
     if not required.issubset(options) or not set(options).issubset(allowed):
         raise JobRuntimeError("input")
+    if operation == "sync_tables":
+        tabs = options.get("tab_ids")
+        if tabs is not None and (type(tabs) is not list or not tabs or len(tabs) > 1000
+                or any(type(tab) is not str
+                       or re.fullmatch(r"[A-Za-z0-9_-]{1,256}", tab) is None
+                       for tab in tabs)
+                or tabs != sorted(set(tabs))):
+            raise JobRuntimeError("input")
+        if "light" in options and type(options["light"]) is not bool:
+            raise JobRuntimeError("input")
     if operation in _HISTORY_OPERATIONS | _PROBE_OPERATIONS | _READ_OPERATIONS:
         doc = options["doc"]
         if (type(doc) is not dict or set(doc) != {"key", "name", "url", "kind"}

@@ -32,6 +32,28 @@ class ModuleService:
         return webui_modules.uninstall_task(
             payload.get("id"), payload.get("confirmed"))
 
+    def start_task_run(self, payload: dict) -> dict:
+        """真实执行一次定时任务（L2 薄适配，业务入口为 task_center.run_task）。"""
+        if self._jobs is None:
+            raise ValueError("任务服务不可用")
+        if set(payload) - {"id", "confirmed"}:
+            raise ValueError("任务测试请求包含未知字段")
+        if payload.get("confirmed") is not True:
+            raise ValueError("缺少操作确认")
+        from toolbox import task_center
+        task_id = payload.get("id")
+        if type(task_id) is not str or task_id not in task_center.TASK_IDS:
+            raise ValueError("未知的定时任务")
+        job = self._jobs.submit("task_run", lambda task: self._run_task(task, task_id))
+        return {"job": job.id}
+
+    def _run_task(self, job, task_id):
+        from toolbox import task_center
+        job.update("正在执行定时任务", None)
+        result = task_center.run_task(task_id)
+        job.result = result
+        return result
+
     def plan_task_deletion(self, payload) -> dict:
         return webui_modules.plan_task_deletion(payload)
 

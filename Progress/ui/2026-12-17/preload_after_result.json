@@ -1,0 +1,188 @@
+{
+  "environment": "Qt offscreen; real MainWindow; empty isolated config/media",
+  "python": "3.12.0 (tags/v3.12.0:0fb18b0, Oct  2 2023, 13:03:39) [MSC v.1935 64 bit (AMD64)]",
+  "preload_total_s": 4.688,
+  "pages_created": [
+    "home",
+    "toolbox_audio",
+    "toolbox_calendar",
+    "toolbox_editor",
+    "toolbox_launcher",
+    "toolbox_migrate",
+    "toolbox_organize",
+    "toolbox_rename",
+    "toolbox_subtitle"
+  ],
+  "preload_errors": [],
+  "preload_status": "页面预载完成",
+  "heartbeat_samples": 404,
+  "max_heartbeat_gap_ms": 732.33,
+  "p95_heartbeat_gap_ms": 16.63,
+  "gaps_over_100ms": 3,
+  "gaps_over_250ms": 1,
+  "gaps_over_500ms": 1,
+  "slow_samples": [
+    {
+      "at_s": 0.0,
+      "gap_ms": 732.33,
+      "completed": 0,
+      "total": 8,
+      "queue": 8,
+      "pages": 1,
+      "preparing": null,
+      "stepping": false,
+      "status": "页面预载：准备中"
+    },
+    {
+      "at_s": 2.9,
+      "gap_ms": 103.66,
+      "completed": 9,
+      "total": 19,
+      "queue": 10,
+      "pages": 9,
+      "preparing": null,
+      "stepping": false,
+      "status": "页面预载 9/19"
+    },
+    {
+      "at_s": 4.22,
+      "gap_ms": 113.8,
+      "completed": 17,
+      "total": 19,
+      "queue": 2,
+      "pages": 9,
+      "preparing": null,
+      "stepping": false,
+      "status": "页面预载 17/19"
+    }
+  ],
+  "ensure_times": [
+    [
+      "home",
+      320.21
+    ],
+    [
+      "toolbox_organize",
+      22.26
+    ],
+    [
+      "toolbox_editor",
+      58.01
+    ],
+    [
+      "toolbox_rename",
+      75.97
+    ],
+    [
+      "toolbox_audio",
+      42.35
+    ],
+    [
+      "toolbox_subtitle",
+      65.3
+    ],
+    [
+      "toolbox_launcher",
+      15.61
+    ],
+    [
+      "toolbox_calendar",
+      6.74
+    ],
+    [
+      "toolbox_migrate",
+      28.95
+    ]
+  ],
+  "prepare_times": [
+    [
+      "toolbox_organize",
+      99.85
+    ],
+    [
+      "toolbox_editor",
+      85.9
+    ],
+    [
+      "toolbox_rename",
+      13.59
+    ],
+    [
+      "toolbox_audio",
+      4.64
+    ],
+    [
+      "toolbox_subtitle",
+      7.31
+    ],
+    [
+      "toolbox_launcher",
+      3.37
+    ],
+    [
+      "toolbox_calendar",
+      0.79
+    ],
+    [
+      "toolbox_migrate",
+      3.05
+    ]
+  ],
+  "task_times": [
+    [
+      "toolbox_editor",
+      0,
+      101.52
+    ],
+    [
+      "toolbox_editor",
+      1,
+      38.85
+    ],
+    [
+      "toolbox_editor",
+      2,
+      39.05
+    ],
+    [
+      "toolbox_editor",
+      3,
+      65.81
+    ],
+    [
+      "toolbox_editor",
+      4,
+      31.74
+    ],
+    [
+      "toolbox_editor",
+      5,
+      30.44
+    ],
+    [
+      "toolbox_editor",
+      6,
+      25.49
+    ],
+    [
+      "toolbox_editor",
+      7,
+      15.31
+    ],
+    [
+      "toolbox_rename",
+      0,
+      100.28
+    ],
+    [
+      "toolbox_rename",
+      1,
+      63.7
+    ],
+    [
+      "toolbox_subtitle",
+      0,
+      54.68
+    ]
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "environment": "Qt offscreen; real MainWindow; preload disabled",
+  "max_heartbeat_gap_ms": 88.54,
+  "p95_heartbeat_gap_ms": 12.11,
+  "gaps_over_100ms": 0,
+  "gaps_over_500ms": 0,
+  "current_page": "home",
+  "pages": [
+    "home",
+    "toolbox_audio",
+    "toolbox_editor",
+    "toolbox_launcher",
+    "toolbox_organize",
+    "toolbox_rename",
+    "toolbox_subtitle"
+  ]
+}

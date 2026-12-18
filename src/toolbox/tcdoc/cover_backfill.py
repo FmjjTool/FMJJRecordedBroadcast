@@ -228,7 +228,7 @@ def list_targets() -> list[dict]:
 
 
 def status() -> dict:
-    allowed, message = sync_refresh.upload_allowed()
+    allowed, message = sync_refresh.upload_allowed(DOC_KEY, TAB_ID)
     targets = list_targets()
     default = next((item for item in targets
                     if (item["doc_key"], item["tab_id"]) == (DOC_KEY, TAB_ID)),
@@ -272,7 +272,7 @@ def apply(root: Path, rows: list[dict], *, doc_key: str = DOC_KEY,
     if not confirmed:
         raise ValueError("请先确认腾讯文档回填范围")
     spec = _target_spec(doc_key, tab_id)
-    allowed, message = sync_refresh.upload_allowed()
+    allowed, message = sync_refresh.upload_allowed(spec["doc_key"], spec["tab_id"])
     if not allowed:
         raise ValueError(f"当前数据未刷新，暂不允许回填腾讯文档：{message}。请先「同步前刷新」")
     root = _validate_root(root)

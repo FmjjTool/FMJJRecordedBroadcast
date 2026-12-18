@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import time
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime
@@ -134,9 +135,12 @@ def _scan_directory(path, expected=None):
         after = os.lstat(path)
         if (not stat.S_ISDIR(after.st_mode)
                 or getattr(after, "st_file_attributes", 0) & _REPARSE_POINT
-                or _directory_identity(before) != _directory_identity(after)
-                or before.st_mtime_ns != after.st_mtime_ns):
+                or _directory_identity(before) != _directory_identity(after)):
             raise ValueError("asset_scan_directory_changed")
+        # 下载/采集会持续往目录里写文件，mtime 变化是正常并发写入，不等于目录被替换。
+        # 调用方重试本轮扫描即可；目录身份（dev/inode）变化仍按 changed 拒绝。
+        if before.st_mtime_ns != after.st_mtime_ns:
+            raise ValueError("asset_scan_directory_modified")
 
 
 def _scan_file_info(path):
@@ -159,7 +163,30 @@ def _scan_component(name):
     return name
 
 
+_SCAN_MODIFIED_RETRY_DELAYS = (0.05, 0.15, 0.35)
+
+
+def _scan_with_modified_retry(operation):
+    """目录仅因并发写入改变 mtime 时重试整轮扫描；身份变化仍立即拒绝。"""
+    for attempt, delay in enumerate(_SCAN_MODIFIED_RETRY_DELAYS, start=1):
+        try:
+            return operation()
+        except ValueError as exc:
+            if str(exc) != "asset_scan_directory_modified":
+                raise
+            if attempt == len(_SCAN_MODIFIED_RETRY_DELAYS):
+                raise
+            time.sleep(delay)
+
+
+
 def iter_media_paths(root, extensions, *, use_index=True):
+    """带并发写入重试的媒体清单入口。"""
+    return _scan_with_modified_retry(
+        lambda: _iter_media_paths_once(root, extensions, use_index=use_index))
+
+
+def _iter_media_paths_once(root, extensions, *, use_index=True):
     """Cached breadth-first media inventory with bounded, revalidated cache names.
 
     Metadata only: downstream readers must still pin/revalidate files when opened.
@@ -262,6 +289,11 @@ def iter_media_paths(root, extensions, *, use_index=True):
 
 
 def list_collected_json_files(root):
+    """带并发写入重试的已采集 JSON 清单入口。"""
+    return _scan_with_modified_retry(lambda: _list_collected_json_files_once(root))
+
+
+def _list_collected_json_files_once(root):
     """Root + one platform level, including raw JSON; no creation or link reads."""
     from toolbox.utils import norm_platform_dir
     root = str(_check_directory_chain(root))

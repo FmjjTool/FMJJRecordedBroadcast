@@ -49,7 +49,8 @@ from toolbox.webui.services.wechat import WechatService
 from version import APP_VERSION
 
 
-def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context=None) -> WebUIServer:
+def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context=None,
+              allow_insecure_lan: bool = False) -> WebUIServer:
     jobs = JobManager()
     isolated = IsolatedCalls()
     account_config = AccountConfigService()
@@ -110,7 +111,8 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
                 jobs.close()
 
     server = WebUIServer(token, host=host, port=port, on_stop=close_workers,
-                         ssl_context=ssl_context)
+                         ssl_context=ssl_context,
+                         allow_insecure_lan=allow_insecure_lan)
 
     server.get("/api/health", lambda req: {
         "ok": True, "name": "录播工具箱 WebUI", "version": APP_VERSION})
@@ -314,6 +316,10 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     def uninstall_task(req):
         return modules.uninstall_task(dict(req.json or {}))
     server.post("/api/tasks/uninstall", uninstall_task)
+
+    def start_task_run(req):
+        return modules.start_task_run(dict(req.json or {}))
+    server.post("/api/tasks/run", start_task_run)
     server.post("/api/tasks/delete-plan", lambda req: modules.plan_task_deletion(req.json))
     server.post("/api/tasks/delete-execute", lambda req: modules.start_task_deletion(req.json))
 

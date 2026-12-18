@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
-from toolbox import task_file_log
+from toolbox import task_file_log, task_run_store
 
 from . import (browse, config as cfg_mod, http_api, images, members, report,
                job_runtime, metrics_generations as metrics_store, resource_guard, revision, schedule_settings, session, storage, storage_guard, tables)
@@ -103,13 +103,20 @@ class _TableCapture(dict):
         self.generation = generation
 
 
-def _store_tables(item: dict, info: dict, on_status=None) -> None:
+def _store_tables(item: dict, info: dict, on_status=None, *, tab_ids: set | None = None,
+                  light: bool = False) -> None:
     with storage_guard.workflow_gate(tables.db_path()):
-        _store_tables_locked(item, info, on_status)
+        _store_tables_locked(item, info, on_status, tab_ids=tab_ids, light=light)
 
 
-def _store_tables_locked(item: dict, info: dict, on_status=None) -> None:
-    """把表格同步结果落库并导出 Excel（失败只记录，不影响历史采集）。"""
+def _store_tables_locked(item: dict, info: dict, on_status=None, *, tab_ids: set | None = None,
+                         light: bool = False) -> None:
+    """把表格同步结果落库并导出 Excel（失败只记录，不影响历史采集）。
+
+    tab_ids：本次只保存这些子表；None = 按自动维护勾选范围。
+    light：按上传目标定向刷新时只更新目标子表，不导出整篇 Excel、不更新文档版本号、
+    不下载表格图片，避免一次上传顺带做完全部维护工作。
+    """
     http_api.check_job_identity()
     if not info.get("ok"):
         item["tables_error"] = info.get("error") or "表格同步失败"
@@ -119,9 +126,11 @@ def _store_tables_locked(item: dict, info: dict, on_status=None) -> None:
         raise storage_guard.StaleCaptureError("表格采集回执无效，未保存")
     generation = info.generation
     _identity_call(tables.assert_capture_ticket, item["doc_key"], generation)
-    # 子表范围（自动维护按勾选同步）；None = 全部子表
-    selected = _identity_call(cfg_mod.selected_tabs, item["doc_key"])
-    tab_ids = _identity_call(tables.tab_ids_for, item["doc_key"], selected)
+    # 子表范围：定向刷新用调用方明确给出的 tab_ids；否则按自动维护勾选范围。
+    selected = None
+    if tab_ids is None:
+        selected = _identity_call(cfg_mod.selected_tabs, item["doc_key"])
+        tab_ids = _identity_call(tables.tab_ids_for, item["doc_key"], selected)
     if selected is not None:
         pulled = [s["tab_name"] for s in info.get("sheets", [])]
         all_tabs = pulled or [s["tab_name"] for s in tables.sheets_of(item["doc_key"])]
@@ -134,8 +143,9 @@ def _store_tables_locked(item: dict, info: dict, on_status=None) -> None:
     if info.get("unchanged"):
         item["tables_unchanged"] = True
         log(f"[{item['name']}] 文档未变化（rev={info.get('rev') or '-'}），跳过拉取")
-        _download_images(item, on_status, tab_ids)
-        _capture_table_version(item, complete=selected is None)
+        if not light:
+            _download_images(item, on_status, tab_ids)
+            _capture_table_version(item, complete=selected is None)
         return
     try:
         stats = _identity_call(tables.save_doc, dict(info), tab_ids=tab_ids,
@@ -155,6 +165,9 @@ def _store_tables_locked(item: dict, info: dict, on_status=None) -> None:
         log(f"[{item['name']}] 表格同步：{len(stats['tabs'])} 张 / "
             f"新增 {added} 修改 {updated} 删除 {removed}｜{detail}")
         item["tables_rows"] = sum(t["rows"] for t in stats["tabs"])
+        if light:
+            # 定向刷新只服务当前上传目标：不导出整篇 Excel、不动版本号、不下载图片。
+            return
         excel_ok = True
         try:
             item["tables_excel"] = str(_identity_call(
@@ -214,13 +227,14 @@ def _download_images(item: dict, on_status=None, tab_ids: set | None = None) -> 
         log(f"[{item['name']}] {item['images_error']}")
 
 
-def _store_table_results(results: list[dict], on_status=None) -> list[dict]:
+def _store_table_results(results: list[dict], on_status=None, *, tab_ids: set | None = None,
+                         light: bool = False) -> list[dict]:
     """把表格同步结果逐篇落库/导出；调用方保证在主线程/单线程执行。"""
     http_api.check_job_identity()
     for item in results:
         http_api.check_job_identity()
         if item.get("ok"):
-            _store_tables(item, item, on_status)
+            _store_tables(item, item, on_status, tab_ids=tab_ids, light=light)
         else:
             log(f"[{item.get('name')}] 表格同步失败：{item.get('error')}")
     ok_n = sum(1 for item in results if item.get("ok"))
@@ -251,12 +265,22 @@ def _known_revs(docs: list[dict]) -> dict[str, str]:
 
 @http_api.job_identity
 @job_runtime.supervised("sync_tables")
-def sync_tables(docs: list[dict] | None = None, on_status=None, cancel=None) -> list[dict]:
-    """只同步表格数据（不动浏览量）。公开文档不需要登录态也能读。"""
+def sync_tables(docs: list[dict] | None = None, on_status=None, cancel=None, *,
+                tab_ids: list[str] | None = None, light: bool = False) -> list[dict]:
+    """只同步表格数据（不动浏览量）。公开文档不需要登录态也能读。
+
+    tab_ids：只拉取这些子表（上传前按当前目标定向刷新）；None = 全部可同步子表。
+    light：定向刷新模式，只保存目标子表数据，不导出 Excel / 不更新版本号 / 不下载图片。
+    """
     docs = docs or [d for d in _identity_call(cfg_mod.load_docs)
                     if (d.get("kind") or "").lower() in tables.SYNC_KINDS]
     if not docs:
         raise RuntimeError("清单里没有可同步的表格文档（需要「表格」或「智能表格」类型）")
+    wanted = None
+    if tab_ids is not None:
+        wanted = set(tab_ids)
+        if not wanted:
+            raise RuntimeError("未指定要同步的子表")
     log(f"开始同步表格，共 {len(docs)} 个文档（纯 HTTP）")
     generations = {}
     for doc in docs:
@@ -265,14 +289,15 @@ def sync_tables(docs: list[dict] | None = None, on_status=None, cancel=None) -> 
     # 手动「更新本地表格快照」一律真拉取：不按 rev 跳过（rev 相同也重读一遍），
     # 只用于人工兜底；定时任务仍按 rev 跳过未变化文档。
     results = _identity_call(http_api.collect_tables, docs, on_status=on_status,
-                            known_revs={})
+                            known_revs={}, tab_ids=wanted)
     captured = []
     for result in results:
         key = str(result.get("doc_key") or "")
         if key not in generations:
             raise storage_guard.StaleCaptureError("表格采集目标不一致，未保存")
         captured.append(_TableCapture(result, generations[key]))
-    return _store_table_results(captured, on_status=on_status)
+    return _store_table_results(captured, on_status=on_status, tab_ids=wanted,
+                                light=light)
 
 
 def tables_excel_path(doc: dict) -> Path:
@@ -388,6 +413,52 @@ def _collect_scheduled_archive(action: str, doc: dict) -> bool:
         return False
 
 
+def _failure_reason(item, fallback: str) -> str:
+    """结果明细里优先展示实际落盘 / 图片 / 版本错误，而不是笼统失败。"""
+    if not isinstance(item, dict):
+        return fallback
+    reasons = []
+    for key in ("error", "tables_error", "tables_excel_error", "images_error",
+                "version_error", "report_error"):
+        value = item.get(key)
+        if value:
+            reasons.append(str(value))
+    partial = item.get("tables_partial")
+    if partial:
+        reasons.append("部分子表未同步：" + str(partial))
+    return "；".join(dict.fromkeys(reasons)) or fallback
+
+
+def run_once() -> dict:
+    """定时任务真实执行一次并记录结果（与 Windows 计划任务同一采集链路）。"""
+    started_at = task_run_store.begin("tcdoc")
+    try:
+        with task_run_store.exclusive_run("tcdoc"):
+            code = run_scheduled()
+    except task_run_store.RunBusy:
+        return task_run_store.finish("tcdoc", {
+            "status": "busy", "ok": False,
+            "summary": "同类任务正在运行，本次未重复执行",
+        }, started_at=started_at)
+    except http_api.SessionStopped:
+        log("定时采集安全校验失败，任务已停止；可能已有部分本地结果")
+        return task_run_store.fail("tcdoc", "定时采集安全校验失败，任务已停止",
+                                   started_at=started_at)
+    except Exception as exc:  # noqa: BLE001
+        log(f"定时采集失败：{exc}")
+        return task_run_store.fail("tcdoc", "定时采集执行异常，请查看任务日志",
+                                   started_at=started_at)
+    current = task_run_store.last("tcdoc")
+    if (current and current.get("status") != "running"
+            and current.get("started_at") == started_at):
+        return current
+    ok = code == 0
+    return task_run_store.finish("tcdoc", {
+        "status": "success" if ok else "failed", "ok": ok,
+        "summary": "腾讯文档监控已完成" if ok else "腾讯文档监控未完成，请查看任务日志",
+    }, started_at=started_at)
+
+
 def run_scheduled() -> int:
     """同一系统计划按已选内容采集（纯 HTTP，不启动浏览器）。
 
@@ -399,6 +470,10 @@ def run_scheduled() -> int:
     """
     if not cfg_mod.auto_sync_enabled():
         log("自动维护已关闭（总开关），本次定时采集跳过；手动「立即采集 / 表格同步」不受影响")
+        task_run_store.finish("tcdoc", {
+            "status": "skipped", "ok": True,
+            "summary": "自动维护已关闭，本次定时采集跳过",
+        })
         return 0
     return _run_scheduled()
 
@@ -411,10 +486,17 @@ def _run_scheduled() -> int:
         actions = schedule_settings.get_actions(cfg_mod.load_cfg())
     except ValueError:
         log("定时采集内容无效，未执行；请在任务设置中至少勾选一项有效内容")
+        task_run_store.finish("tcdoc", {
+            "status": "failed", "ok": False,
+            "summary": "定时采集内容无效，未执行；请在任务设置中至少勾选一项有效内容",
+        })
         return 1
     docs = _identity_call(cfg_mod.load_docs)
     if not docs:
         log("定时采集失败：尚未配置任何腾讯文档")
+        task_run_store.finish("tcdoc", {
+            "status": "failed", "ok": False, "summary": "尚未配置任何腾讯文档",
+        })
         return 1
     history_docs = docs if "history" in actions else []
     table_docs = ([d for d in docs
@@ -531,6 +613,10 @@ def _run_scheduled() -> int:
         archive_results[action].append(_identity_call(_collect_scheduled_archive, action, doc))
     ok_r = sum(archive_results["revisions"])
     ok_m = sum(archive_results["members"])
+    summary = (f"腾讯文档监控：历史 {ok_h}/{len(history_results)}，"
+               f"表格 {ok_t}/{len(table_results)}，"
+               f"修订 {ok_r}/{len(archive_results['revisions'])}，"
+               f"成员 {ok_m}/{len(archive_results['members'])}")
     log(f"定时任务结束：历史 {ok_h}/{len(history_results)}，"
         f"表格 {ok_t}/{len(table_results)}，"
         f"修订 {ok_r}/{len(archive_results['revisions'])}，"
@@ -539,17 +625,37 @@ def _run_scheduled() -> int:
                and ok_t == len(table_results)
                and ok_r == len(archive_results["revisions"])
                and ok_m == len(archive_results["members"]))
+    failures = []
+    if failed:
+        failures.append({"name": "本机库历史", "reason": "历史采集失败，请查看任务日志"})
+    for item in history_results:
+        if not stored_ok(item):
+            failures.append({"name": str(item.get("name") or "历史文档"),
+                             "reason": _failure_reason(item, "历史采集或存档失败")})
+    for item in table_results:
+        if not stored_ok(item):
+            failures.append({"name": str(item.get("name") or "表格文档"),
+                             "reason": _failure_reason(item, "表格采集或存档失败")})
+    for action, flags in archive_results.items():
+        action_label = "修订记录" if action == "revisions" else "成员名单"
+        docs_by_action = [doc for act, doc in archive_tasks if act == action]
+        for doc, good in zip(docs_by_action, flags):
+            if not good:
+                failures.append({"name": str(doc.get("name") or action_label),
+                                 "reason": action_label + "采集未完成，请查看任务日志"})
+    total = (len(history_results) + len(table_results)
+             + len(archive_results["revisions"]) + len(archive_results["members"]))
+    succeeded = ok_h + ok_t + ok_r + ok_m
+    status = "success" if success else ("partial" if succeeded else "failed")
+    task_run_store.finish("tcdoc", {
+        "status": status, "ok": status == "success", "summary": summary,
+        "total": total, "succeeded": succeeded, "failed": max(0, total - succeeded),
+        "skipped": 0, "failures": failures,
+    })
     http_api.check_job_identity()
     return 0 if success else 1
 
 
 def main() -> int:
     """无界面采集（Windows 计划任务 / 打包 exe --tcdoc-collect 调用）。"""
-    try:
-        return run_scheduled()
-    except http_api.SessionStopped:
-        log("定时采集安全校验失败，任务已停止；可能已有部分本地结果")
-        return 1
-    except Exception as exc:  # noqa: BLE001
-        log(f"定时采集失败：{exc}")
-        return 1
+    return 0 if run_once().get("ok") else 1

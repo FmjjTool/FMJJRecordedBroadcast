@@ -16,14 +16,65 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
     QFrame, QHBoxLayout, QHeaderView, QLabel, QListWidget, QListWidgetItem,
-    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QTableWidget,
-    QTableWidgetItem, QTimeEdit, QVBoxLayout, QWidget)
+    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+    QTableWidget, QTableWidgetItem, QTimeEdit, QVBoxLayout, QWidget)
 
-from gui_qt import table_sort, theme
+from gui_qt import table_columns, table_sort, theme
 from gui_qt.common import run_bg
 from gui_qt.pages.base import BasePage
 
-_COLS = ["任务", "用途", "计划", "状态", "下次运行", "操作"]
+_COLS = ["任务", "用途", "计划", "状态", "下次运行", "上次采集", "操作"]
+_RESULT_TEXT = {
+    "success": "成功", "partial": "部分成功", "failed": "失败",
+    "skipped": "跳过", "cancelled": "已取消", "busy": "未执行",
+    "running": "执行中", "stale": "上次未完成",
+}
+_RESULT_COLOR = {
+    "success": "success", "partial": "warning", "failed": "danger",
+    "skipped": "muted", "cancelled": "warning", "busy": "warning",
+    "running": "warning", "stale": "warning",
+}
+
+
+def _result_text(result) -> str:
+    if not isinstance(result, dict):
+        return "—"
+    status = str(result.get("status") or "")
+    text = _RESULT_TEXT.get(status, "未知")
+    total = result.get("total")
+    succeeded = result.get("succeeded")
+    if status in ("success", "partial", "failed") and type(total) is int and total > 0:
+        text += f" {succeeded if type(succeeded) is int else 0}/{total}"
+    return text
+
+
+def _short_datetime(value) -> str:
+    text = str(value or "")
+    if len(text) >= 16 and text[4] in ("/", "-") and text[10] in (" ", "T"):
+        return text[5:16]
+    return text
+
+
+def _result_tooltip(result) -> str:
+    if not isinstance(result, dict):
+        return "暂无采集结果"
+    lines = [f"状态：{_RESULT_TEXT.get(str(result.get('status')), '未知')}",
+             str(result.get("summary") or "无摘要")]
+    failures = result.get("failures")
+    if isinstance(failures, list) and failures:
+        lines.append("失败原因：")
+        for item in failures[:20]:
+            if isinstance(item, dict):
+                name = str(item.get("name") or "对象")
+                reason = str(item.get("reason") or "执行失败")
+                lines.append(f"· {name}：{reason}")
+    started = result.get("started_at")
+    finished = result.get("finished_at")
+    if started:
+        lines.append(f"开始：{started}")
+    if finished:
+        lines.append(f"结束：{finished}")
+    return "\n".join(lines)
 
 
 class _ScheduleDialog(QDialog):
@@ -434,14 +485,24 @@ class TasksPage(BasePage):
         self.table.setWordWrap(False)
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
         self.table.verticalHeader().setDefaultSectionSize(34)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self.table.horizontalHeader().setStretchLastSection(False)
+        table_columns.configure_table_columns(
+            self.table,
+            minimums={0: 115, 1: 210, 2: 200, 3: 75, 4: 130, 5: 130},
+            fixed={0: 115, 2: 200, 3: 75, 4: 130, 5: 130, 6: 270},
+            stretch=[1],
+            auto_fit=True,
+            allow_horizontal_scroll=False)
         # 表头排序：数据只在单元格 / 按钮闭包里，最后一列是操作控件 → 跳过
-        self._sorter = table_sort.install(self.table, skip_columns=(5,))
+        self._sorter = table_sort.install(self.table, skip_columns=(6,))
+        self.table.cellClicked.connect(self._on_cell_clicked)
         cv.addWidget(self.table)
         v.addWidget(card, 1)
 
         self._tasks: list[dict] = []
+        self._testing: set[str] = set()
+        self._test_buttons: dict[str, QPushButton] = {}
         self.refresh()
 
     def on_show(self):
@@ -475,6 +536,7 @@ class TasksPage(BasePage):
         self.table.setRowCount(len(self._tasks))
         for i, t in enumerate(self._tasks):
             name_item = QTableWidgetItem(t["label"])
+            name_item.setData(Qt.UserRole, t["id"])
             name_item.setToolTip(f"Windows 任务名：{t['task_name']}")
             self.table.setItem(i, 0, name_item)
             usage_item = QTableWidgetItem(t["usage"])
@@ -495,16 +557,32 @@ class TasksPage(BasePage):
             if installed is not True and installed is not False:
                 status.setToolTip("系统计划任务状态无法核实，请刷新后重试；本次查询未更改任务。")
             self.table.setItem(i, 3, status)
-            next_item = QTableWidgetItem(t["next_run"])
+            next_item = QTableWidgetItem(_short_datetime(t["next_run"]))
             next_item.setToolTip(t["next_run"])
             self.table.setItem(i, 4, next_item)
-            self.table.setCellWidget(i, 5, self._ops_widget(t))
+            result = t.get("last_result")
+            result_item = QTableWidgetItem(_result_text(result))
+            result_item.setToolTip(_result_tooltip(result))
+            if isinstance(result, dict):
+                result_color = _RESULT_COLOR.get(str(result.get("status")))
+                if result_color:
+                    result_item.setForeground(QColor(theme.color(result_color)))
+            self.table.setItem(i, 5, result_item)
+            self.table.setCellWidget(i, 6, self._ops_widget(t))
 
     def _ops_widget(self, t) -> QWidget:
         w = QWidget()
         h = QHBoxLayout(w)
         h.setContentsMargins(2, 1, 2, 1)
         h.setSpacing(6)
+        task_id = t["id"]
+        testing = task_id in self._testing
+        test_btn = QPushButton("采集中…" if testing else "测试")
+        test_btn.setToolTip("使用当前设置真实执行一次该定时任务；执行期间请勿重复点击")
+        test_btn.setEnabled(not testing)
+        test_btn.clicked.connect(lambda _=False, task=t: self._test_task(task))
+        self._test_buttons[task_id] = test_btn
+        h.addWidget(test_btn)
         set_btn = QPushButton("设置")
         set_btn.setToolTip("修改该任务的每天时间点、循环间隔与采集选项，并注册 / 更新计划任务")
         set_btn.clicked.connect(lambda _=False, task=t: self._open_schedule(task))
@@ -523,6 +601,91 @@ class TasksPage(BasePage):
         h.addWidget(del_btn)
         h.addStretch(1)
         return w
+
+    def _on_cell_clicked(self, row, column):
+        if column != 5:
+            return
+        name_item = self.table.item(row, 0)
+        task_id = name_item.data(Qt.UserRole) if name_item is not None else None
+        task = next((item for item in self._tasks if item.get("id") == task_id), None)
+        result = task.get("last_result") if task else None
+        if isinstance(result, dict):
+            self._show_task_result(task, result)
+
+    def _test_task(self, task):
+        task_id = task["id"]
+        if task_id in self._testing:
+            return
+        if QMessageBox.question(
+                self, "测试定时任务",
+                f"将使用当前设置真实执行一次「{task['label']}」，"
+                "可能访问对应平台或备份目录并写入本地结果。\n\n"
+                "执行与 Windows 计划任务使用同一入口，不改动现有计划。是否继续？"
+        ) != QMessageBox.Yes:
+            return
+        self._testing.add(task_id)
+        button = self._test_buttons.get(task_id)
+        if button is not None:
+            button.setEnabled(False)
+            button.setText("采集中…")
+
+        def work():
+            from toolbox.task_center import run_task
+            return run_task(task_id)
+
+        def done(result, err):
+            self._testing.discard(task_id)
+            button_now = self._test_buttons.get(task_id)
+            if button_now is not None:
+                button_now.setEnabled(True)
+                button_now.setText("测试")
+            if err:
+                self.app.toast(f"测试执行失败：{err}", "error")
+                self.refresh()
+                return
+            self.refresh()
+            if isinstance(result, dict):
+                self._show_task_result(task, result)
+            else:
+                self.app.toast("测试已完成，但未取得执行结果", "warning")
+
+        run_bg(work, done)
+
+    def _show_task_result(self, task, result):
+        status = str(result.get("status") or "")
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"采集结果 · {task.get('label') or '定时任务'}")
+        dialog.setMinimumSize(520, 300)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+        status_label = QLabel(_RESULT_TEXT.get(status, "未知"))
+        status_color = _RESULT_COLOR.get(status)
+        if status_color:
+            status_label.setStyleSheet(f"color: {theme.color(status_color)}; font-weight: 600;")
+        layout.addWidget(status_label)
+        summary = QLabel(str(result.get("summary") or "无摘要"))
+        summary.setWordWrap(True)
+        summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(summary)
+        failures = result.get("failures")
+        if isinstance(failures, list) and failures:
+            layout.addWidget(QLabel("失败原因："))
+            detail = QPlainTextEdit()
+            detail.setReadOnly(True)
+            detail.setPlainText("\n".join(
+                f"· {str(item.get('name') or '对象')}：{str(item.get('reason') or '执行失败')}"
+                if isinstance(item, dict) else f"· {item}"
+                for item in failures[:50]))
+            detail.setMinimumHeight(120)
+            layout.addWidget(detail, 1)
+        else:
+            layout.addStretch(1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok, parent=dialog)
+        buttons.button(QDialogButtonBox.Ok).setText("知道了")
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons, 0, Qt.AlignRight | Qt.AlignAbsolute)
+        dialog.exec()
 
     # ---------- 计划设置 ----------
     def _open_schedule(self, task):

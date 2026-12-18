@@ -1079,8 +1079,12 @@ def _fetch_sheet(client: _SessionClient, doc: dict, tab: dict) -> dict:
 @_response_boundary
 def collect_tables(docs: list[dict], on_status=None,
                    known_revs: dict[str, str] | None = None,
-                   force: bool = False) -> list[dict]:
-    """纯 HTTP 采集智能表格；known_revs 用于版本未变化时跳过。"""
+                   force: bool = False,
+                   tab_ids: set[str] | None = None) -> list[dict]:
+    """纯 HTTP 采集智能表格；known_revs 用于版本未变化时跳过。
+
+    tab_ids：只拉取这些子表；None = 文档内的全部可同步子表。
+    """
     if not docs:
         raise RuntimeError("尚未配置任何腾讯文档")
     known_revs = known_revs or {}
@@ -1119,10 +1123,23 @@ def collect_tables(docs: list[dict], on_status=None,
                                          "（可能已删除 / 无权限 / 是旧版文档）",
                                 "sheets": [], "skipped": [], "rev": rev})
                 continue
+            tabs = sk["tabs"]
+            if tab_ids is not None:
+                tabs = [tab for tab in tabs if str(tab.get("id") or "") in tab_ids]
+                if not tabs:
+                    publish({"doc_key": key, "name": name, "ok": False,
+                                    "error": "目标子表不存在或已无权限访问",
+                                    "sheets": [], "skipped": [], "rev": rev})
+                    continue
+                if any(tab.get("type") not in t.SYNC_KINDS for tab in tabs):
+                    publish({"doc_key": key, "name": name, "ok": False,
+                                    "error": "目标子表不是可同步的表格类型",
+                                    "sheets": [], "skipped": [], "rev": rev})
+                    continue
 
             sheets, skipped = [], []
-            total = len(sk["tabs"])
-            for index, tab in enumerate(sk["tabs"], start=1):
+            total = len(tabs)
+            for index, tab in enumerate(tabs, start=1):
                 kind = tab.get("type")
                 if kind not in t.SYNC_KINDS:
                     skipped.append({"tab_id": tab.get("id"), "name": tab.get("name"),

@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from toolbox import task_run_store
 from toolbox.task_file_log import append_line, clean_message
 
 LOG_MAX_BYTES = 2 * 1024 * 1024
@@ -145,16 +146,17 @@ def _collect_music_one(acc: dict) -> tuple[bool, str]:
 
 # ==================== 入口 ====================
 
-def collect_tracker_all(on_message=None) -> tuple[int, int]:
+def collect_tracker_all(on_message=None, failures=None) -> tuple[int, int]:
     """采集全部网媒账号（指标 + 抖音直播历史），返回 (成功数, 账号总数)。
 
     GUI「同步前刷新」与定时任务共用同一条采集链路，避免两套实现漂移。
+    failures 可选收集失败账号与原因，供定时任务结果页展示。
     """
     with _account_session("tracker") as accounts:
-        return _collect_all(accounts, _collect_tracker_one, on_message)
+        return _collect_all(accounts, _collect_tracker_one, on_message, failures)
 
 
-def _collect_all(accounts, worker, on_message=None):
+def _collect_all(accounts, worker, on_message=None, failures=None):
     if not accounts:
         return 0, 0
     ok = 0
@@ -168,6 +170,8 @@ def _collect_all(accounts, worker, on_message=None):
             ok += 1 if good else 0
             msg = clean_message(msg)
             log(msg)
+            if not good and failures is not None:
+                failures.append({"name": "账号", "reason": msg})
             if on_message is not None:
                 try:
                     on_message(msg)
@@ -176,31 +180,45 @@ def _collect_all(accounts, worker, on_message=None):
     return ok, len(accounts)
 
 
-def run(kind: str) -> int:
+def run_once(kind: str) -> dict:
+    """定时任务真实执行一次并记录结果（与 Windows 计划任务同一采集链路）。"""
     if type(kind) is not str or kind not in ("tracker", "music"):
         log("未知账号追踪任务类型")
-        return 1
-    kind_name = "网媒账号追踪" if kind == "tracker" else "音乐账号追踪"
-    log(f"===== {kind_name}定时任务开始 =====")
-    try:
-        from toolbox.config_manager import init_all_configs
-        init_all_configs()
-        if kind == "tracker":
-            ok, total = collect_tracker_all()
+        return {"status": "failed", "ok": False, "summary": "未知账号追踪任务类型"}
+
+    def work():
+        kind_name = "网媒账号追踪" if kind == "tracker" else "音乐账号追踪"
+        log(f"===== {kind_name}定时任务开始 =====")
+        failures = []
+        try:
+            from toolbox.config_manager import init_all_configs
+            init_all_configs()
+            if kind == "tracker":
+                ok, total = collect_tracker_all(failures=failures)
+            else:
+                with _account_session("music") as accounts:
+                    ok, total = _collect_all(accounts, _collect_music_one,
+                                             failures=failures)
             if total == 0:
                 log(f"[{kind_name}] 尚未配置任何账号，跳过")
-                return 1
-        else:
-            with _account_session("music") as accounts:
-                ok, total = _collect_all(accounts, _collect_music_one)
-            if total == 0:
-                log(f"[{kind_name}] 尚未配置任何账号，跳过")
-                return 1
-        log(f"===== {kind_name}定时任务结束：成功 {ok}/{total} =====")
-        return 0 if ok == total else 1
-    except Exception as exc:  # noqa: BLE001
-        log(f"定时任务失败：{exc}")
-        return 1
+                return {"status": "skipped", "ok": False,
+                        "summary": "尚未配置任何账号，本次跳过",
+                        "total": 0, "succeeded": 0, "failed": 0, "failures": []}
+            status = "success" if ok == total else ("partial" if ok else "failed")
+            summary = f"{kind_name}：成功 {ok}/{total}"
+            log(f"===== {kind_name}定时任务结束：成功 {ok}/{total} =====")
+            return {"status": status, "ok": status == "success", "summary": summary,
+                    "total": total, "succeeded": ok, "failed": total - ok,
+                    "skipped": 0, "failures": failures}
+        except Exception as exc:  # noqa: BLE001
+            log(f"定时任务失败：{exc}")
+            raise task_run_store.RunFailure("定时任务执行失败，请查看任务日志") from None
+
+    return task_run_store.run_guarded(kind, work)
+
+
+def run(kind: str) -> int:
+    return 0 if run_once(kind).get("ok") else 1
 
 
 def main(kind: str) -> int:

@@ -346,10 +346,11 @@ class GlobalSettingsPage(BasePage):
         webui_row.addStretch(1)
         card.content_layout.addLayout(webui_row)
         webui_lan_row = QHBoxLayout()
-        self.webui_lan_cb = QCheckBox("允许局域网访问（HTTPS）")
+        self.webui_lan_cb = QCheckBox("允许局域网访问")
         self.webui_lan_cb.setToolTip(
-            "需要选择本机固定磁盘的 PEM 证书链与私钥，并填写证书匹配的域名或 IPv4；\n"
-            "手机须信任证书且能访问该名称，首次使用可能需要允许 Windows 防火墙访问。")
+            "默认需要选择本机固定磁盘的 PEM 证书链与私钥，并填写证书匹配的域名或 IPv4；\n"
+            "手机须信任证书且能访问该名称，首次使用可能需要允许 Windows 防火墙访问。\n"
+            "若选择下方的“允许局域网 HTTP（不安全，仅内网调试）”，则不再要求证书。")
         self.webui_lan_cb.toggled.connect(self._on_webui_lan_changed)
         self.webui_qr_btn = self._btn("手机二维码", self._open_webui_qr)
         self.webui_qr_btn.setEnabled(False)
@@ -357,6 +358,12 @@ class GlobalSettingsPage(BasePage):
         webui_lan_row.addWidget(self.webui_qr_btn)
         webui_lan_row.addStretch(1)
         card.content_layout.addLayout(webui_lan_row)
+        self.webui_lan_http_cb = QCheckBox("允许局域网 HTTP（不安全，仅内网调试）")
+        self.webui_lan_http_cb.setToolTip(
+            "会让访问令牌和操作数据以明文经过局域网，仅限你完全可信的家庭/内网使用。\n"
+            "默认关闭；开启后仍需勾选「允许局域网访问」。")
+        self.webui_lan_http_cb.toggled.connect(self._on_webui_lan_http_changed)
+        card.content_layout.addWidget(self.webui_lan_http_cb)
         self._add_webui_tls_controls(card)
         self.webui_auto_cb = QCheckBox("随软件启动 WebUI 服务")
         self.webui_auto_cb.setToolTip(
@@ -933,7 +940,10 @@ class GlobalSettingsPage(BasePage):
             field.setText(path)
 
     def _sync_webui_tls_controls(self):
-        enabled = not self._webui_controls_locked and self.webui_lan_cb.isChecked()
+        lan_checked = self.webui_lan_cb.isChecked()
+        insecure = self.webui_lan_http_cb.isChecked()
+        self.webui_lan_http_cb.setEnabled(not self._webui_controls_locked and lan_checked)
+        enabled = not self._webui_controls_locked and lan_checked and not insecure
         for key in ("cert", "key", "name", "cert_btn", "key_btn"):
             getattr(self, "webui_tls_" + key).setEnabled(enabled)
 
@@ -941,6 +951,7 @@ class GlobalSettingsPage(BasePage):
         self._webui_controls_locked = bool(locked)
         self.webui_port.setEnabled(not locked)
         self.webui_lan_cb.setEnabled(not locked)
+        self.webui_lan_http_cb.setEnabled(not locked and self.webui_lan_cb.isChecked())
         self._sync_webui_tls_controls()
 
     def _load_webui(self):
@@ -952,6 +963,9 @@ class GlobalSettingsPage(BasePage):
         self.webui_lan_cb.blockSignals(True)
         self.webui_lan_cb.setChecked(bool(cfg["lan"]))
         self.webui_lan_cb.blockSignals(False)
+        self.webui_lan_http_cb.blockSignals(True)
+        self.webui_lan_http_cb.setChecked(bool(cfg.get("lan_insecure")))
+        self.webui_lan_http_cb.blockSignals(False)
         for key in ("cert", "key", "name"):
             getattr(self, "webui_tls_" + key).setText(cfg.get("tls_" + key) or "")
         self._sync_webui_tls_controls()
@@ -1012,6 +1026,7 @@ class GlobalSettingsPage(BasePage):
         if port is None:
             return
         lan = self.webui_lan_cb.isChecked()
+        lan_insecure = bool(lan and self.webui_lan_http_cb.isChecked())
         tls = {"tls_" + key: getattr(self, "webui_tls_" + key).text()
                for key in ("cert", "key", "name")}
         self.webui_start_btn.setEnabled(False)
@@ -1020,9 +1035,9 @@ class GlobalSettingsPage(BasePage):
         launcher = self._webui()
 
         def work():
-            status = launcher.start(port, lan=lan, **tls)
+            status = launcher.start(port, lan=lan, lan_insecure=lan_insecure, **tls)
             try:
-                launcher.save_config(port=port, lan=lan, **tls)
+                launcher.save_config(port=port, lan=lan, lan_insecure=lan_insecure, **tls)
             except Exception:
                 status = dict(status, settings_error=True)
             return status
@@ -1116,6 +1131,28 @@ class GlobalSettingsPage(BasePage):
         self._set_status(self.webui_status,
                          "局域网设置已保存；重启 WebUI 后生效", "muted")
         self._refresh_webui_async()
+
+    def _on_webui_lan_http_changed(self, checked):
+        if checked:
+            answer = QMessageBox.warning(
+                self, "确认启用不安全的局域网 HTTP",
+                "开启后，WebUI 访问令牌和操作数据会以明文经过局域网。"
+                "不要在公共 Wi-Fi、公司网络或不可信设备上使用。\n\n继续启用？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                self.webui_lan_http_cb.blockSignals(True)
+                self.webui_lan_http_cb.setChecked(False)
+                self.webui_lan_http_cb.blockSignals(False)
+                self._sync_webui_tls_controls()
+                return
+        try:
+            self._webui().save_config(lan_insecure=bool(checked))
+        except Exception as exc:
+            self.app.toast(f"保存 WebUI 设置失败：{exc}", "error")
+            return
+        self._sync_webui_tls_controls()
+        self._set_status(self.webui_status,
+                         "已保存局域网 HTTP 例外；重启 WebUI 后生效", "muted")
 
     def _on_webui_auto_changed(self, checked):
         try:

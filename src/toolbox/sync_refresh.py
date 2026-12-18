@@ -1,14 +1,20 @@
-"""上传前的「同步前刷新」：平台资料 → 腾讯文档，全部成功才允许上传。
+"""上传前的「同步前刷新」。
 
-数据清洁度规则（用户要求）：
-1. 先采平台资料 —— 信息获取（已获取数据）+ 网媒账号追踪（指标 / 抖音直播历史）；
-2. 再拉一遍腾讯文档表格（刷新本地快照）；
-3. 两步都成功后写一条刷新记录，中间层「上传」才可用。
+两种刷新范围：
+1. `run_target(doc_key, tab_id)`：按当前上传目标定向刷新，只重新拉取目标文档的
+   目标子表，不采集信息获取 / 网媒账号，也不触碰其它文档或子表；
+2. `run()`：历史全量刷新（信息获取 + 网媒账号追踪 + 全部腾讯文档表格快照），
+   仅保留给需要全量清洁的旧调用，不再作为常规上传的前置步骤。
+
+资产页的官方动态作品上传不调用本模块：它在点击「上传选中 / 上传到腾讯文档」时
+直接实时读取目标表的字段与记录完成对比和去重，然后上传。
+
 上传成功或超过有效期后记录作废，下次上传必须重新刷新，不允许拿旧快照比对。
 例外：用户开启「免校对模式」（config.json 的 tcdoc_skip_sync_refresh）后，
 上传门禁直接放行，用当前本地数据推送；写回仍只新增，不绕过白名单。
 
-状态落在 config/sync_refresh.json：{ts, ts_epoch, steps:{info,tracker,tcdoc}}。
+状态落在 config/sync_refresh.json：
+{ts, ts_epoch, mode: "target"|"full"|"invalid", scope: {doc_key, tab_id}, steps:{...}}。
 """
 
 from __future__ import annotations
@@ -42,11 +48,11 @@ def set_bypass(enabled: bool) -> None:
     save_convert_config(cfg)
 
 
-def upload_allowed() -> tuple[bool, str]:
-    """上传门禁：免校对模式直接放行，否则要求当前数据刚刷新过。"""
+def upload_allowed(doc_key: str = "", tab_id: str = "") -> tuple[bool, str]:
+    """上传门禁：免校对模式直接放行，否则要求当前目标刚刷新过。"""
     if bypass_enabled():
         return True, "免校对模式：跳过同步前刷新"
-    return is_fresh()
+    return is_fresh(doc_key, tab_id)
 
 
 # ==================== 状态文件 ====================
@@ -79,29 +85,49 @@ def _step_ok(state: dict, key: str) -> bool:
     return bool((steps.get(key) or {}).get("ok"))
 
 
-def is_fresh() -> tuple[bool, str]:
-    """当前数据是否可以直接用于上传，返回 (是否新鲜, 给用户看的说明)。"""
+def _age_message(state: dict, prefix: str = "") -> tuple[bool, str]:
+    age_min = (time.time() - float(state.get("ts_epoch") or 0)) / 60
+    if age_min > STALE_MINUTES:
+        return False, (f"{prefix}上次刷新是 {state.get('ts') or '未知时间'}，"
+                       f"已超过 {STALE_MINUTES} 分钟，请重新刷新后再上传")
+    return True, f"{prefix}数据已于 {state.get('ts')} 刷新（{age_min:.0f} 分钟前）"
+
+
+def is_fresh(doc_key: str = "", tab_id: str = "") -> tuple[bool, str]:
+    """当前数据是否可以直接用于上传，返回 (是否新鲜, 给用户看的说明)。
+
+    传入 doc_key + tab_id 时只接受覆盖该目标的刷新记录：定向刷新必须指向同一张表，
+    历史全量刷新也可以覆盖任意表。不传目标时只接受历史全量刷新，避免一张表的定向
+    刷新顺带放行其它写入入口。
+    """
     state = load_state()
     if not state:
-        return False, "尚未执行「同步前刷新」：请先采集平台资料并拉取腾讯文档"
+        return False, "尚未执行「同步前刷新」：请先按当前目标刷新腾讯文档"
+    doc_key, tab_id = str(doc_key or ""), str(tab_id or "")
+    scope = state.get("scope") if isinstance(state.get("scope"), dict) else {}
+    targeted = bool(doc_key and tab_id and scope.get("doc_key") == doc_key
+                    and scope.get("tab_id") == tab_id)
+    mode = str(state.get("mode") or "full")
+    if mode == "target":
+        if not targeted:
+            return False, "上次只刷新了另一张表，请先对当前目标执行「同步前刷新」"
+        if not _step_ok(state, "tcdoc"):
+            return False, "上次刷新未完成（拉取腾讯文档失败），请重新刷新"
+        return _age_message(state, "当前表")
     missing = [label for key, label in STEP_LABELS.items() if not _step_ok(state, key)]
     if missing:
         return False, f"上次刷新未完成（{'、'.join(missing)}失败），请重新刷新"
-    age_min = (time.time() - float(state.get("ts_epoch") or 0)) / 60
-    if age_min > STALE_MINUTES:
-        return False, (f"上次刷新是 {state.get('ts') or '未知时间'}，已超过 {STALE_MINUTES} 分钟，"
-                       "请重新刷新后再上传")
-    return True, f"数据已于 {state.get('ts')} 刷新（{age_min:.0f} 分钟前）"
+    return _age_message(state)
 
 
 def invalidate(reason: str = "上传完成") -> None:
     """作废当前刷新记录：上传后必须重新刷新才能再次上传。"""
     _save_state({"ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                 "ts_epoch": time.time(),
+                 "ts_epoch": time.time(), "mode": "invalid",
                  "steps": {key: {"ok": False, "msg": reason} for key in STEP_LABELS}})
 
 
-# ==================== 三步刷新 ====================
+# ==================== 刷新步骤 ====================
 
 def _refresh_info(emit) -> tuple[bool, str]:
     """信息获取：采集已配置账号的最新作品并入库（增量）。"""
@@ -137,8 +163,34 @@ def _refresh_tracker(emit) -> tuple[bool, str]:
     return ok == total, f"成功 {ok}/{total} 个账号"
 
 
+def _target_doc(doc_key: str) -> dict | None:
+    from toolbox.tcdoc import config as tcdoc_cfg
+
+    key = str(doc_key or "").strip()
+    return next((dict(doc) for doc in tcdoc_cfg.load_docs()
+                 if str(doc.get("key") or "") == key), None)
+
+
+def _refresh_tcdoc_target(doc_key: str, tab_id: str, tab_name: str, emit) -> tuple[bool, str]:
+    """只拉目标文档的目标子表；不导出整篇 Excel、不更新文档版本号。"""
+    from toolbox.tcdoc import job
+
+    doc = _target_doc(doc_key)
+    if doc is None:
+        return False, "目标文档不在腾讯文档清单中"
+    label = str(tab_name or tab_id)
+    emit(f"拉取腾讯文档：{doc.get('name') or doc_key} · {label}…")
+    results = job.sync_tables([doc], tab_ids=[tab_id], light=True)
+    if not results:
+        return False, "没有返回同步结果"
+    item = results[0]
+    if not item.get("ok") or item.get("tables_error"):
+        return False, str(item.get("error") or item.get("tables_error") or "同步失败")[:120]
+    return True, f"{label} 已刷新"
+
+
 def _refresh_tcdoc(emit) -> tuple[bool, str]:
-    """拉取腾讯文档：表格快照全量刷新（不含浏览量指标）。"""
+    """历史全量刷新：全部腾讯文档表格快照（不含浏览量指标）。"""
     from toolbox.tcdoc import job
 
     emit("拉取腾讯文档：同步表格快照…")
@@ -147,8 +199,48 @@ def _refresh_tcdoc(emit) -> tuple[bool, str]:
     return ok_n == len(results), f"{ok_n}/{len(results)} 篇文档"
 
 
+# ==================== 入口 ====================
+
+def _finish(state: dict, steps: dict, *, scope_label: str = "") -> dict:
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    state.update({"ts": ts, "ts_epoch": time.time(), "steps": steps})
+    _save_state(state)
+    try:
+        from toolbox.tcdoc import job
+        job.log("同步前刷新：" + "；".join(
+            f"{STEP_LABELS.get(k, k)}={'成功' if v['ok'] else '失败'}({v['msg']})"
+            for k, v in steps.items()))
+    except Exception:  # noqa: BLE001 - 日志失败不影响刷新结果
+        pass
+    all_ok = bool(steps) and all(v["ok"] for v in steps.values())
+    if all_ok:
+        message = f"{scope_label}刷新完成，可以上传" if scope_label else "刷新完成，可以上传"
+    else:
+        failed = next((STEP_LABELS.get(k, k) for k, v in steps.items() if not v["ok"]),
+                      "未知步骤")
+        message = f"{failed}失败，上传已锁定，请重试"
+    return {"ok": all_ok, "steps": steps, "ts": ts, "message": message}
+
+
+def run_target(doc_key: str, tab_id: str, tab_name: str = "", on_status=None) -> dict:
+    """按当前上传目标刷新：只拉目标文档的目标子表，不采集信息获取 / 网媒账号。"""
+    emit = on_status or (lambda _text: None)
+    doc_key, tab_id = str(doc_key or "").strip(), str(tab_id or "").strip()
+    if not doc_key or not tab_id:
+        return {"ok": False, "steps": {}, "ts": "", "message": "未指定要刷新的表格"}
+    label = "拉取腾讯文档"
+    emit(f"刷新：{label}…")
+    try:
+        ok, msg = _refresh_tcdoc_target(doc_key, tab_id, tab_name, emit)
+    except Exception as exc:  # noqa: BLE001 - 单步失败即停，避免脏数据
+        ok, msg = False, f"{type(exc).__name__}: {str(exc)[:120]}"
+    steps = {"tcdoc": {"ok": bool(ok), "msg": msg}}
+    return _finish({"mode": "target", "scope": {"doc_key": doc_key, "tab_id": tab_id}},
+                   steps, scope_label=str(tab_name or tab_id) + " ")
+
+
 def run(on_status=None) -> dict:
-    """执行刷新（阻塞，调用方放后台线程）。返回 {ok, steps, ts, message}。"""
+    """执行历史全量刷新（阻塞，调用方放后台线程）。返回 {ok, steps, ts, message}。"""
     emit = on_status or (lambda _text: None)
     steps: dict = {}
     for key, fn in (("info", _refresh_info), ("tracker", _refresh_tracker),
@@ -162,21 +254,4 @@ def run(on_status=None) -> dict:
         steps[key] = {"ok": bool(ok), "msg": msg}
         if not ok:
             break
-
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    all_ok = len(steps) == len(STEP_LABELS) and all(v["ok"] for v in steps.values())
-    _save_state({"ts": ts, "ts_epoch": time.time(), "steps": steps})
-    try:
-        from toolbox.tcdoc import job
-        job.log("同步前刷新：" + "；".join(
-            f"{STEP_LABELS[k]}={'成功' if v['ok'] else '失败'}({v['msg']})"
-            for k, v in steps.items()))
-    except Exception:  # noqa: BLE001 - 日志失败不影响刷新结果
-        pass
-    if all_ok:
-        message = "刷新完成，可以上传"
-    else:
-        failed = next((STEP_LABELS[k] for k, v in steps.items() if not v["ok"]),
-                      "未知步骤")
-        message = f"{failed}失败，上传已锁定，请重试"
-    return {"ok": all_ok, "steps": steps, "ts": ts, "message": message}
+    return _finish({"mode": "full"}, steps)

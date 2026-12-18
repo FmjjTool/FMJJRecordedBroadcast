@@ -13,12 +13,13 @@ import re
 import threading
 from collections import deque
 from datetime import datetime
+from html import unescape
 from urllib.parse import urlparse
 
 from PySide6.QtCore import QDate, QEvent, QSize, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QBoxLayout, QCalendarWidget, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout,
+    QApplication, QBoxLayout, QCalendarWidget, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout,
     QLabel, QLayout, QLineEdit, QListView, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QProgressBar,
     QSizePolicy, QStyle, QStyleOptionViewItem, QTextEdit, QVBoxLayout, QWidget,
 )
@@ -68,6 +69,50 @@ def _is_account_url(url: str) -> bool:
     return False
 
 
+_HTML_LINK_RE = re.compile(
+    r"""<a\b[^>]*?\s+href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
+    re.IGNORECASE,
+)
+_HTTP_URL_RE = re.compile(r"https?://", re.IGNORECASE)
+
+
+def _clipboard_link_text(mime) -> str:
+    """剪贴板 → 链接文本：纯文本已含链接则保留，否则提取 HTML 中 <a href>。"""
+    if mime is None:
+        return ""
+    text = str(mime.text() or "")
+    if _HTTP_URL_RE.search(text):
+        return text
+    if mime.hasHtml():
+        links = []
+        for match in _HTML_LINK_RE.finditer(mime.html() or ""):
+            url = unescape(next(group for group in match.groups() if group is not None)).strip()
+            if not url.lower().startswith(("http://", "https://")):
+                continue
+            if url not in links:
+                links.append(url)
+        if links:
+            return "\n".join(links)
+    return text
+
+
+class _LinkPasteTextEdit(QTextEdit):
+    """批量链接输入框：Ctrl+Shift+V 强制粘贴链接文本。
+
+    浏览器复制超链接时，剪贴板通常同时带 HTML 与纯文本；普通粘贴会保留
+    「网页标题」样式的锚文本，toPlainText() 取不到真实 URL。这里优先保留
+    已含链接的纯文本，纯文本只有标题时提取 HTML 中 <a href> 的地址。
+    """
+
+    def keyPressEvent(self, event):
+        if (event.key() == Qt.Key_V
+                and event.modifiers() == (Qt.ControlModifier | Qt.ShiftModifier)):
+            text = _clipboard_link_text(QApplication.clipboard().mimeData())
+            if text:
+                self.insertPlainText(text)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 
@@ -354,10 +399,12 @@ class InfoAccountsPage(BasePage):
     def _build_batch_card(self) -> QFrame:
         card, head, body = self._new_card("批量添加 / 解析")
         head.addStretch(1)
-        head.addWidget(self._caption("Ctrl+Enter 处理"))
+        head.addWidget(self._caption("Ctrl+Shift+V 粘贴链接文本 · Ctrl+Enter 处理"))
 
         # 批量输入：账号主页 → 添加账号，其余 → 解析存入「已获取」
-        self.batch_text = QTextEdit()
+        self.batch_text = _LinkPasteTextEdit()
+        self.batch_text.setToolTip(
+            "网页复制的超链接可能只带标题：按 Ctrl+Shift+V 强制粘贴为真实链接地址")
         self.batch_text.setPlaceholderText(
             "一行一个，直接粘贴（支持整段分享文案）：\n"
             "· 账号主页链接（B站空间/抖音/微博/快手/小红书）→ 添加为账号\n"

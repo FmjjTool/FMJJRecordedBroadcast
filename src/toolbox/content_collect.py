@@ -14,6 +14,7 @@ import re
 import time
 
 from toolbox import content_collect_store as store
+from toolbox import task_run_store
 from toolbox.output_privacy import json_bytes, public_payload
 
 FIELDS = {
@@ -218,11 +219,34 @@ def _result(kind: str) -> dict:
             "results": []}
 
 
+def _task_payload(outcome: dict) -> dict:
+    """把采集结果映射为任务页的统一状态：成功 / 部分成功 / 失败。"""
+    status = outcome.get("status")
+    if status == "done":
+        status = "success"
+    elif status == "failed":
+        status = "partial" if int(outcome.get("succeeded") or 0) > 0 else "failed"
+    elif status not in ("skipped", "cancelled", "busy"):
+        status = "failed"
+    failures = []
+    for item in outcome.get("results") or []:
+        if not isinstance(item, dict) or item.get("ok"):
+            continue
+        reason = item.get("error") or ("已取消" if item.get("cancelled")
+                                       else "采集或保存失败")
+        failures.append({"name": str(item.get("id") or ""), "reason": reason})
+    return {"status": status, "ok": bool(outcome.get("ok")), "summary": outcome.get("summary"),
+            "total": outcome.get("total"), "succeeded": outcome.get("succeeded"),
+            "failed": outcome.get("failed"), "skipped": outcome.get("skipped"),
+            "failures": failures}
+
+
 def run(kind: str, on_log=None, is_cancelled=None) -> dict:
     """单类任务防重入；目标顺序执行，单目标异常不阻断其余目标。"""
     _kind(kind)
     outcome = _result(kind)
     output_rejected = False
+    started_at = task_run_store.begin(kind)
 
     def say(message):
         try:
@@ -243,6 +267,11 @@ def run(kind: str, on_log=None, is_cancelled=None) -> dict:
             output_rejected = True
             raise _OutputRejected() from None
 
+    def _finish_run():
+        final = _finalize()
+        task_run_store.finish(kind, _task_payload(final), started_at=started_at)
+        return final
+
     try:
         with store.exclusive_lock("run-" + kind):
             settings = validate_settings(kind, store.load()["collectors"].get(kind, {}), False)
@@ -251,7 +280,7 @@ def run(kind: str, on_log=None, is_cancelled=None) -> dict:
             if not targets:
                 outcome.update(ok=True, status="skipped", summary="没有已订阅对象，本次跳过")
                 say(outcome["summary"])
-                return _finalize()
+                return _finish_run()
             if kind == "chaohua":
                 collect = _collect_topic
             elif kind == "douyin_index":
@@ -287,6 +316,8 @@ def run(kind: str, on_log=None, is_cancelled=None) -> dict:
     except CollectCancelled:
         outcome.update(status="cancelled", cancelled=True)
     except _OutputRejected:
+        task_run_store.fail(kind, "执行结果无法安全展示，请查看任务日志",
+                            started_at=started_at)
         raise
     except Exception:
         if output_rejected:
@@ -299,7 +330,7 @@ def run(kind: str, on_log=None, is_cancelled=None) -> dict:
                        f"失败 {outcome['failed']} / 未完成 {outcome['skipped']}"
                        + (" · 已取消" if outcome["cancelled"] else ""))
     say(outcome["summary"])
-    return _finalize()
+    return _finish_run()
 
 
 def main(kind: str) -> int:

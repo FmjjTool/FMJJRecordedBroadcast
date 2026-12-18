@@ -859,8 +859,8 @@ class TcDocBridgePanel(QWidget):
 
         self.refresh_sync_btn = QPushButton("刷新上传校验")
         self.refresh_sync_btn.setToolTip(
-            "上传前刷新平台资料并重新读取腾讯表格快照；全部成功后开放 60 分钟写入窗口，"
-            "上传完成后需要重新刷新。")
+            "只重新读取当前选中表格的快照，不采集平台资料或其它表格；成功后开放 60 分钟"
+            "写入窗口，上传完成后需要重新刷新。")
         self.refresh_sync_btn.clicked.connect(self._refresh_before_sync)
         row2.addWidget(self.refresh_sync_btn)
 
@@ -1696,16 +1696,24 @@ class TcDocBridgePanel(QWidget):
     # ==================== 上传 ====================
 
     def _refresh_before_sync(self) -> None:
-        """上传前刷新：采平台资料 → 拉腾讯文档，成功后才允许上传。"""
+        """上传前刷新：只重新拉取当前选中表，成功后才允许上传。"""
         if self._refreshing or self._closed:
             return
         from toolbox import sync_refresh
 
+        target = self.target_combo.currentData() or {}
+        doc_key = str(target.get("doc_key") or "")
+        tab_id = str(target.get("tab_id") or "")
+        tab_name = str(target.get("tab_name") or "")
         self._refreshing = True
         self.refresh_sync_btn.setEnabled(False)
-        self.status.setText("刷新上传校验：采集平台资料 + 拉取腾讯文档…")
+        self.status.setText("刷新上传校验：重新读取当前表格快照…")
 
         def work():
+            if doc_key and tab_id:
+                return sync_refresh.run_target(
+                    doc_key, tab_id, tab_name,
+                    on_status=lambda text: common.post_to_main(self.status.setText, text))
             return sync_refresh.run(on_status=lambda text: common.post_to_main(
                 self.status.setText, text))
 
@@ -1723,10 +1731,10 @@ class TcDocBridgePanel(QWidget):
                 self._maybe_run_pending_compare()
                 return
             detail = "\n".join(
-                f"{label}：{'成功' if (result.get('steps') or {}).get(key, {}).get('ok') else '失败'}"
-                f"（{(result.get('steps') or {}).get(key, {}).get('msg') or '-'}）"
-                for key, label in (("info", "信息获取"), ("tracker", "网媒账号追踪"),
-                                   ("tcdoc", "拉取腾讯文档")))
+                f"{sync_refresh.STEP_LABELS.get(key, key)}："
+                f"{'成功' if data.get('ok') else '失败'}"
+                f"（{data.get('msg') or '-'}）"
+                for key, data in (result.get("steps") or {}).items())
             self.status.setText(result.get("message") or "刷新未完成")
             QMessageBox.warning(
                 self, "刷新未完成",
@@ -1849,7 +1857,8 @@ class TcDocBridgePanel(QWidget):
         if not target:
             return
         from toolbox import sync_refresh
-        allowed, why = sync_refresh.upload_allowed()
+        allowed, why = sync_refresh.upload_allowed(
+            str(target.get("doc_key") or ""), str(target.get("tab_id") or ""))
         if not allowed:
             QMessageBox.information(
                 self, "需要先刷新",
@@ -2443,15 +2452,20 @@ class TcDocBridgePanel(QWidget):
             self._maybe_run_pending_compare()
 
     def _refresh_archive(self, target: dict) -> None:
-        """上传后重新抓一遍该文档，否则中间层仍按旧存档判定「还没同步」。"""
+        """上传后只重新抓当前子表，否则中间层仍按旧存档判定「还没同步」。"""
+        doc_url = str(target.get("doc_url") or "")
+        kind = "sheet" if "/sheet/" in doc_url else "smartsheet"
         doc = {"key": target.get("doc_key"), "name": target.get("doc_name") or "",
-               "url": target.get("doc_url") or "", "kind": "smartsheet"}
+               "url": doc_url or f"https://docs.qq.com/{kind}/{target.get('doc_key')}",
+               "kind": kind}
         self.status.setText("上传完成，正在刷新本地存档…")
 
         def work():
+            tab_id = str(target.get("tab_id") or "")
             return tc_engine.job.sync_tables(
                 [doc], on_status=lambda text: common.post_to_main(
-                    self.status.setText, f"{text}"))
+                    self.status.setText, f"{text}"),
+                tab_ids=[tab_id] if tab_id else None, light=True)
 
         def done(result, err):
             if self._closed:
@@ -3011,7 +3025,8 @@ class TcDocBridgePanel(QWidget):
             return
         from toolbox import sync_refresh
 
-        fresh, why = sync_refresh.is_fresh()
+        fresh, why = sync_refresh.is_fresh(
+            str(target.get("doc_key") or ""), str(target.get("tab_id") or ""))
         if not fresh:
             QMessageBox.information(
                 self, "需要先刷新",
@@ -3686,7 +3701,8 @@ class TcDocBridgePanel(QWidget):
                 "请先在上方表格下拉里选好目标表。")
             return
         from toolbox import sync_refresh
-        allowed, why = sync_refresh.upload_allowed()
+        allowed, why = sync_refresh.upload_allowed(
+            str(target.get("doc_key") or ""), str(target.get("tab_id") or ""))
         if not allowed:
             QMessageBox.information(
                 self, "需要先刷新",

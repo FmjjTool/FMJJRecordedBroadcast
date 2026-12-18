@@ -44,7 +44,7 @@
     migrate: { order: '', asc: true, selected: new Set(), mode: 'copy', preflightHandle: '',
       activity: null, lastConflictJob: null, lastMigrationJob: null },
     subtitle: { order: '', asc: true, selected: new Set(), formats: new Set() },
-    tasks: { order: '', asc: true },
+    tasks: { order: '', asc: true, testing: null },
     tcdoc: { docKey: '', tab: 'sync', rowsTab: '', rowsPage: 1, rowsNewest: true,
       rowsSort: { order: '', asc: true }, writeTab: 'official', writeDays: 30, writeKey: '',
       bridge: { docKey: '', tabId: '', days: 30, accounts: 'default', dupMode: 'skip' } }
@@ -10098,7 +10098,7 @@
     var complete = data.complete === true && data.config_readable === true && data.query_state !== 'unknown';
     status.textContent = complete ? (data.query_state === 'empty' ? '已完整查询：当前没有已安装的计划任务。' : '已完整查询计划任务。')
       : (data.error || '任务状态无法完整核实') + '；未知状态不会当作未安装，删除已禁用。';
-    function busy() { return !!taskState.activity; }
+    function busy() { return !!taskState.activity || !!state.tasks.testing; }
     function sync() {
       if (!current()) { if (taskState.deletionView && taskState.deletionView.sync !== sync) taskState.deletionView.sync(); return; }
       var locked = busy();
@@ -10258,12 +10258,68 @@
         return;
       }
       var deletion = mountTaskDeletion(host, data, current);
+      function resultLabel(result) {
+        if (!result || !result.status) return '—';
+        var names = { success: '成功', partial: '部分成功', failed: '失败', skipped: '跳过',
+          cancelled: '已取消', busy: '未执行', running: '执行中', stale: '上次未完成' };
+        var text = names[result.status] || '未知';
+        if ((result.status === 'success' || result.status === 'partial' || result.status === 'failed')
+            && typeof result.total === 'number' && result.total > 0) {
+          text += ' ' + (typeof result.succeeded === 'number' ? result.succeeded : 0) + '/' + result.total;
+        }
+        var finished = String(result.finished_at || result.started_at || '');
+        if (finished.length >= 16) text += ' · ' + finished.slice(5, 16);
+        return text;
+      }
+      function resultDetail(result) {
+        if (!result) return '暂无采集结果';
+        var lines = ['状态：' + resultLabel(result), result.summary || '无摘要'];
+        (Array.isArray(result.failures) ? result.failures : []).slice(0, 20).forEach(function (item) {
+          lines.push('· ' + (item.name || '对象') + '：' + (item.reason || '执行失败'));
+        });
+        if (result.started_at) lines.push('开始：' + result.started_at);
+        if (result.finished_at) lines.push('结束：' + result.finished_at);
+        return lines.join('\n');
+      }
+      function showTaskResult(item) {
+        var result = item.last_result;
+        if (!result || !current()) return;
+        var overlay = h('div', { class: 'preview-overlay', role: 'dialog', 'aria-modal': 'true', 'aria-label': '采集结果' });
+        var box = h('div', { class: 'preview-box', style: 'width:600px;max-width:100%;min-width:0' });
+        var caption = h('div', { class: 'preview-caption' }, h('span', { class: 'ellipsis' },
+          '采集结果 · ' + (item.label || '定时任务')));
+        var close = h('button', { class: 'btn', type: 'button' }, '关闭');
+        caption.appendChild(close);
+        var body = h('div', { style: 'padding:12px;overflow:auto;min-height:0;overflow-wrap:anywhere' },
+          h('div', { class: 'row-title' }, resultLabel(result)),
+          h('div', { class: 'small', style: 'margin-top:8px' }, result.summary || '无摘要'));
+        var failures = Array.isArray(result.failures) ? result.failures : [];
+        if (failures.length) {
+          body.appendChild(h('div', { class: 'small', style: 'margin-top:10px;font-weight:600' }, '失败原因：'));
+          var list = h('ul', { style: 'padding-left:20px;margin-top:6px' });
+          failures.slice(0, 50).forEach(function (failure) {
+            list.appendChild(h('li', { style: 'margin-top:4px' },
+              (failure.name ? failure.name + '：' : '') + (failure.reason || '执行失败')));
+          });
+          body.appendChild(list);
+        }
+        if (result.started_at || result.finished_at) {
+          body.appendChild(h('div', { class: 'muted small', style: 'margin-top:10px' },
+            '开始：' + (result.started_at || '-') + ' · 结束：' + (result.finished_at || '-')));
+        }
+        box.appendChild(caption); box.appendChild(body); overlay.appendChild(box); host.appendChild(overlay);
+        function closeBox() { overlay.remove(); }
+        close.addEventListener('click', closeBox);
+        overlay.addEventListener('click', function (event) { if (event.target === overlay) closeBox(); });
+        close.focus();
+      }
       var columns = [
         { key: 'label', label: '任务' },
         { key: 'usage', label: '用途' },
         { key: 'schedule', label: '计划' },
         { key: 'installed', label: '状态', bool: true },
-        { key: 'next_run', label: '下次运行' }
+        { key: 'next_run', label: '下次运行' },
+        { key: 'last_result', label: '上次采集' }
       ];
       var rows = sortRows(items, columns, state.tasks);
       var head = h('tr', null, h('th', { style: 'width:32px;padding:4px' }, deletion.all));
@@ -10286,6 +10342,35 @@
         action.addEventListener('click', function () {
           if (!deletion.busy() && current()) openTaskForm(item);
         });
+        var testBtn = h('button', { class: 'btn mini', type: 'button' }, '测试');
+        if (state.tasks.testing && state.tasks.testing.id === item.id) testBtn.textContent = '采集中…';
+        testBtn.disabled = !!state.tasks.testing;
+        testBtn.title = '使用当前设置真实执行一次该定时任务';
+        testBtn.addEventListener('click', function () {
+          if (deletion.busy() || state.tasks.testing || !current()) return;
+          if (!window.confirm('将使用当前设置真实执行一次「' + (item.label || '') +
+            '」，可能访问对应平台或备份目录并写入本地结果。\n\n'
+            + '执行与 Windows 计划任务使用同一入口，不改动现有计划。是否继续？')) return;
+          state.tasks.testing = { id: item.id, job: '', label: item.label || '' };
+          testBtn.disabled = true; testBtn.textContent = '采集中…';
+          post('/api/tasks/run', { id: item.id, confirmed: true }).then(function (result) {
+            if (!result || !result.job) throw new Error('未取得任务标识');
+            state.tasks.testing.job = result.job;
+            renderTasks(host);
+          }).catch(function (error) {
+            state.tasks.testing = null;
+            toast('测试启动失败：' + error.message, 'error');
+            renderTasks(host);
+          });
+        });
+        deletion.register(testBtn);
+        var result = item.last_result || null;
+        var resultCell = h('td', { 'data-label': '上次采集', class: 'small',
+          style: 'overflow-wrap:anywhere' + (result ? ';cursor:pointer' : ''),
+          title: resultDetail(result) }, resultLabel(result));
+        if (result) resultCell.addEventListener('click', function () {
+          if (current()) showTaskResult(item);
+        });
         body.appendChild(h('tr', null,
           h('td', { 'data-label': '选择', style: 'padding:4px' }, deletion.checkbox(item)),
           h('td', { 'data-label': '任务', style: 'overflow-wrap:anywhere' }, item.label || '-'),
@@ -10293,15 +10378,35 @@
           h('td', { 'data-label': '计划', style: 'overflow-wrap:anywhere' }, item.schedule || '-'),
           h('td', { 'data-label': '状态' }, item.installed === null || item.query_state === 'unknown' ? '未知' : item.installed ? '已安装' : '未安装'),
           h('td', { 'data-label': '下次运行', style: 'overflow-wrap:anywhere' }, item.next_run || '-'),
-          h('td', { 'data-label': '操作' }, action)));
+          resultCell,
+          h('td', { 'data-label': '操作', style: 'white-space:nowrap' }, h('span', { style: 'display:inline-flex;gap:6px' }, action, testBtn))));
       });
       var taskTable = h('table', { class: 'db-table task-overview-table task-readable-table', style: 'min-width:0;table-layout:fixed;width:100%' }, h('thead', null, head), body);
       var taskWidths = h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' });
       host.appendChild(h('div', { class: 'table-wrap' }, taskTable)); host.appendChild(taskWidths);
       columnTools(taskTable, taskWidths, [{ key: 'row_no', label: '' }].concat(columns, [{ key: 'action', label: '操作' }]), rows, []);
+      if (state.tasks.testing && state.tasks.testing.job) {
+        var runCard = h('div', { class: 'card', style: 'margin-top:12px;min-width:0' });
+        runCard.appendChild(h('div', { class: 'row-title' },
+          '测试采集 · ' + (state.tasks.testing.label || '')));
+        var runHost = h('div', { style: 'margin-top:8px' });
+        runCard.appendChild(runHost); host.appendChild(runCard);
+        watchJob(runHost, state.tasks.testing.job, null, {
+          indeterminate: true,
+          onSettled: function (job) {
+            if (!current()) { state.tasks.testing = null; return; }
+            var result = job && job.result;
+            state.tasks.testing = null;
+            var status = result && result.status;
+            toast((result && result.summary) || (job && job.error) || '测试已结束',
+              status === 'failed' ? 'error' : status === 'partial' ? 'warning' : 'success');
+            renderTasks(host);
+          }
+        });
+      }
       host.appendChild(h('div', { class: 'muted small', style: 'margin-top:8px' },
         '安装 / 更新 / 删除会操作运行 WebUI 电脑上的 Windows 计划任务；'
-        + '计划设置与桌面端「任务」页共用。'));
+        + '「测试」使用当前设置真实执行一次，与桌面端「任务」页共用结果记录。'));
 
       function openTaskForm(item) {
         var overlay = h('div', {

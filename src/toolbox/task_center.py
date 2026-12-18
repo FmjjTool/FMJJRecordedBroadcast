@@ -23,6 +23,7 @@ import time
 from functools import wraps
 
 from toolbox import content_collect_task as _content
+from toolbox import task_run_store
 from toolbox import task_scheduler as _scheduler
 from toolbox.config_manager import load_convert_config, load_convert_config_readonly, save_convert_config
 
@@ -197,6 +198,10 @@ def task_state() -> dict:
         native.extend({"id": task_id, "name": name, "state": "unknown", "next_run": "-",
                        "error": "系统计划任务状态无法核实"}
                       for task_id in _CFG_KEYS for name in target_map[task_id] if name not in known)
+    try:
+        last_results = task_run_store.load_all()
+    except Exception:
+        last_results = {}
     out = []
     for tid, (label, usage) in _LABELS.items():
         if not config_ok:
@@ -222,6 +227,7 @@ def task_state() -> dict:
             "query_state": "unknown" if unknown else "present" if present else "empty",
             "next_run": min(next_values, key=lambda item: item[0])[1] if next_values else "-",
             "native_tasks": [item["name"] for item in items],
+            "last_result": last_results.get(tid),
         })
     unknown = any(item["state"] == "unknown" for item in native)
     state = "unknown" if unknown else "present" if any(item["state"] == "present" for item in native) else "empty"
@@ -396,6 +402,53 @@ def install(task_id: str, mode: str, time_text: str, interval: int,
         return False, ("原生计划任务已注册，但计划设置保存失败；状态为 partial/unknown，"
                        "请重新查询并核对设置。" + _native_install_receipt(task_id))
     return True, registration[1]
+
+
+def run_task(task_id: str) -> dict:
+    """真实执行一次定时任务的同一业务入口，并返回结构化结果。
+
+    不调用 schtasks /Run，也不修改 Windows 计划任务；与计划任务进程执行同一
+    main / run 函数，执行期间由 task_run_store 的任务锁防重入。
+    """
+    if type(task_id) is not str or task_id not in TASK_IDS:
+        raise ValueError("未知的定时任务")
+    if task_id in _content.TASK_NAMES:
+        from toolbox.content_collect import run
+        try:
+            return run(task_id)
+        except Exception:
+            return task_run_store.fail(task_id, "任务执行异常，请查看任务日志")
+    try:
+        if task_id == "tcdoc":
+            from toolbox.tcdoc import job
+            return job.run_once()
+        if task_id in ("tracker", "music"):
+            from toolbox import account_tracker_job
+            return account_tracker_job.run_once(task_id)
+        if task_id == "quark":
+            from toolbox.quark import job
+            return job.run_once()
+        if task_id == "webwiki":
+            from toolbox.webwiki import analytics_job
+            return analytics_job.run_once()
+        if task_id == "fangroups":
+            from toolbox import fan_groups_task
+            return fan_groups_task.run_once()
+        if task_id == "info":
+            from toolbox import info_collect_task
+            return info_collect_task.run_once()
+    except Exception:
+        return task_run_store.fail(task_id, "任务执行异常，请查看任务日志")
+    raise ValueError("未知的定时任务")
+
+
+def last_result(task_id: str) -> dict | None:
+    if type(task_id) is not str or task_id not in TASK_IDS:
+        raise ValueError("未知的定时任务")
+    try:
+        return task_run_store.last(task_id)
+    except Exception:
+        return None
 
 
 def uninstall(task_id: str) -> tuple[bool, str]:

@@ -20,7 +20,12 @@ _GROUPS = {
               "content_collect_log-chaohua.lock", "content_collect_log-douyin_index.lock",
               "content_collect_log-netease_fans.lock",
               "content_collect_run-chaohua.lock", "content_collect_run-douyin_index.lock",
-              "content_collect_run-netease_fans.lock"),
+              "content_collect_run-netease_fans.lock",
+              "task_results.json", "task_results.lock",
+              "task_run_tcdoc.lock", "task_run_tracker.lock", "task_run_music.lock",
+              "task_run_quark.lock", "task_run_webwiki.lock", "task_run_fangroups.lock",
+              "task_run_info.lock", "task_run_chaohua.lock",
+              "task_run_douyin_index.lock", "task_run_netease_fans.lock"),
 }
 
 

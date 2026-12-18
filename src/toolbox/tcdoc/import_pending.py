@@ -2224,11 +2224,12 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                 if profile == "merch":
                     if not receipt["added"]:
                         from toolbox import sync_refresh
-                        allowed, why = sync_refresh.upload_allowed()
+                        allowed, why = sync_refresh.upload_allowed(
+                            client.doc_key, client.tab_id)
                         if not allowed:
                             raise ImportErrorDetail(str(why))
                         sync_refresh.invalidate("周边图鉴即将提交")
-                        if sync_refresh.is_fresh()[0]:
+                        if sync_refresh.is_fresh(client.doc_key, client.tab_id)[0]:
                             raise ImportErrorDetail("刷新凭证无法作废，未提交商品图片或记录")
                     merch_entries, merch_count = _merch_upload(
                         client, image_groups, receipt, emit, record["key"])
