@@ -10313,6 +10313,24 @@
         overlay.addEventListener('click', function (event) { if (event.target === overlay) closeBox(); });
         close.focus();
       }
+      function startTaskTest(item, mode, button) {
+        if (deletion.busy() || state.tasks.testing || !current()) return;
+        var description = mode === 'quick'
+          ? '执行一次快速测试：只同步表格，不补图片、不生成采集版本，通常 1～2 分钟。'
+          : '使用当前设置真实执行一次，可能访问对应平台或备份目录并写入本地结果。';
+        if (!window.confirm(description + '\n\n不会改动已安装的 Windows 计划任务。是否继续？')) return;
+        state.tasks.testing = { id: item.id, job: '', label: item.label || '', mode: mode };
+        if (button) { button.disabled = true; button.textContent = '采集中…'; }
+        post('/api/tasks/run', { id: item.id, confirmed: true, mode: mode }).then(function (result) {
+          if (!result || !result.job) throw new Error('未取得任务标识');
+          state.tasks.testing.job = result.job;
+          renderTasks(host);
+        }).catch(function (error) {
+          state.tasks.testing = null;
+          toast('测试启动失败：' + error.message, 'error');
+          renderTasks(host);
+        });
+      }
       var columns = [
         { key: 'label', label: '任务' },
         { key: 'usage', label: '用途' },
@@ -10347,23 +10365,23 @@
         testBtn.disabled = !!state.tasks.testing;
         testBtn.title = '使用当前设置真实执行一次该定时任务';
         testBtn.addEventListener('click', function () {
-          if (deletion.busy() || state.tasks.testing || !current()) return;
-          if (!window.confirm('将使用当前设置真实执行一次「' + (item.label || '') +
-            '」，可能访问对应平台或备份目录并写入本地结果。\n\n'
-            + '执行与 Windows 计划任务使用同一入口，不改动现有计划。是否继续？')) return;
-          state.tasks.testing = { id: item.id, job: '', label: item.label || '' };
-          testBtn.disabled = true; testBtn.textContent = '采集中…';
-          post('/api/tasks/run', { id: item.id, confirmed: true }).then(function (result) {
-            if (!result || !result.job) throw new Error('未取得任务标识');
-            state.tasks.testing.job = result.job;
-            renderTasks(host);
-          }).catch(function (error) {
-            state.tasks.testing = null;
-            toast('测试启动失败：' + error.message, 'error');
-            renderTasks(host);
-          });
+          startTaskTest(item, 'full', testBtn);
         });
         deletion.register(testBtn);
+        var quickBtn = null;
+        if (item.id === 'tcdoc') {
+          quickBtn = h('button', { class: 'btn mini', type: 'button' }, '快速测试');
+          quickBtn.title = '只同步腾讯文档表格，不补图片、不生成采集版本；通常 1～2 分钟';
+          quickBtn.disabled = !!state.tasks.testing;
+          quickBtn.addEventListener('click', function () {
+            startTaskTest(item, 'quick', quickBtn);
+          });
+          deletion.register(quickBtn);
+        }
+        var actionBar = h('span', { style: 'display:inline-flex;gap:6px' });
+        [quickBtn, testBtn, action].forEach(function (button) {
+          if (button) actionBar.appendChild(button);
+        });
         var result = item.last_result || null;
         var resultCell = h('td', { 'data-label': '上次采集', class: 'small',
           style: 'overflow-wrap:anywhere' + (result ? ';cursor:pointer' : ''),
@@ -10379,7 +10397,7 @@
           h('td', { 'data-label': '状态' }, item.installed === null || item.query_state === 'unknown' ? '未知' : item.installed ? '已安装' : '未安装'),
           h('td', { 'data-label': '下次运行', style: 'overflow-wrap:anywhere' }, item.next_run || '-'),
           resultCell,
-          h('td', { 'data-label': '操作', style: 'white-space:nowrap' }, h('span', { style: 'display:inline-flex;gap:6px' }, action, testBtn))));
+          h('td', { 'data-label': '操作', style: 'white-space:nowrap' }, actionBar)));
       });
       var taskTable = h('table', { class: 'db-table task-overview-table task-readable-table', style: 'min-width:0;table-layout:fixed;width:100%' }, h('thead', null, head), body);
       var taskWidths = h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' });
@@ -10388,7 +10406,8 @@
       if (state.tasks.testing && state.tasks.testing.job) {
         var runCard = h('div', { class: 'card', style: 'margin-top:12px;min-width:0' });
         runCard.appendChild(h('div', { class: 'row-title' },
-          '测试采集 · ' + (state.tasks.testing.label || '')));
+          (state.tasks.testing.mode === 'quick' ? '快速测试 · ' : '测试采集 · ')
+          + (state.tasks.testing.label || '')));
         var runHost = h('div', { style: 'margin-top:8px' });
         runCard.appendChild(runHost); host.appendChild(runCard);
         watchJob(runHost, state.tasks.testing.job, null, {

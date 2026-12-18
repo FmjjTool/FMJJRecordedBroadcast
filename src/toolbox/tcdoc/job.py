@@ -413,6 +413,12 @@ def _collect_scheduled_archive(action: str, doc: dict) -> bool:
         return False
 
 
+def _stored_ok(item) -> bool:
+    return bool(item.get("ok")) and not any(item.get(key) for key in (
+        "report_error", "tables_error", "tables_excel_error",
+        "tables_partial", "images_error", "version_error"))
+
+
 def _failure_reason(item, fallback: str) -> str:
     """结果明细里优先展示实际落盘 / 图片 / 版本错误，而不是笼统失败。"""
     if not isinstance(item, dict):
@@ -427,6 +433,35 @@ def _failure_reason(item, fallback: str) -> str:
     if partial:
         reasons.append("部分子表未同步：" + str(partial))
     return "；".join(dict.fromkeys(reasons)) or fallback
+
+
+def run_quick_once() -> dict:
+    """只同步腾讯文档表格（不补图片、不生成采集版本），用于快速验证。"""
+    started_at = task_run_store.begin("tcdoc")
+    try:
+        with task_run_store.exclusive_run("tcdoc"):
+            results = sync_tables(light=True)
+    except task_run_store.RunBusy:
+        return task_run_store.finish("tcdoc", {
+            "status": "busy", "ok": False,
+            "summary": "同类任务正在运行，本次未重复执行",
+        }, started_at=started_at)
+    except Exception as exc:  # noqa: BLE001
+        log(f"快速测试失败：{type(exc).__name__}: {exc}")
+        return task_run_store.fail("tcdoc", "腾讯文档快速测试失败，请查看任务日志",
+                                   started_at=started_at)
+    failures = [{"name": str(item.get("name") or "表格文档"),
+                 "reason": _failure_reason(item, "表格采集或存档失败")}
+                for item in results if not _stored_ok(item)]
+    ok = len(results) - len(failures)
+    status = "success" if not failures else ("partial" if ok else "failed")
+    summary = f"腾讯文档快速测试：表格 {ok}/{len(results)}"
+    log(summary)
+    return task_run_store.finish("tcdoc", {
+        "status": status, "ok": status == "success", "summary": summary,
+        "total": len(results), "succeeded": ok, "failed": len(failures),
+        "skipped": 0, "failures": failures,
+    }, started_at=started_at)
 
 
 def run_once() -> dict:
@@ -596,10 +631,7 @@ def _run_scheduled() -> int:
                 log(f"[{item.get('name')}] {label}存档失败（{type(exc).__name__}），"
                     "保留已保存结果并继续其余任务")
 
-    def stored_ok(item):
-        return bool(item.get("ok")) and not any(item.get(key) for key in (
-            "report_error", "tables_error", "tables_excel_error",
-            "tables_partial", "images_error", "version_error"))
+    stored_ok = _stored_ok
 
     ok_h = sum(1 for item in history_results if stored_ok(item))
     ok_t = sum(1 for item in table_results if stored_ok(item))

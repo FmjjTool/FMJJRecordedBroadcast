@@ -490,7 +490,7 @@ class TasksPage(BasePage):
         table_columns.configure_table_columns(
             self.table,
             minimums={0: 115, 1: 210, 2: 200, 3: 75, 4: 130, 5: 130},
-            fixed={0: 115, 2: 200, 3: 75, 4: 130, 5: 130, 6: 270},
+            fixed={0: 115, 2: 200, 3: 75, 4: 130, 5: 130, 6: 350},
             stretch=[1],
             auto_fit=True,
             allow_horizontal_scroll=False)
@@ -503,6 +503,7 @@ class TasksPage(BasePage):
         self._tasks: list[dict] = []
         self._testing: set[str] = set()
         self._test_buttons: dict[str, QPushButton] = {}
+        self._quick_buttons: dict[str, QPushButton] = {}
         self.refresh()
 
     def on_show(self):
@@ -577,6 +578,13 @@ class TasksPage(BasePage):
         h.setSpacing(6)
         task_id = t["id"]
         testing = task_id in self._testing
+        if task_id == "tcdoc":
+            quick_btn = QPushButton("采集中…" if testing else "快速测试")
+            quick_btn.setToolTip("只同步腾讯文档表格，不补图片、不生成采集版本；通常 1～2 分钟")
+            quick_btn.setEnabled(not testing)
+            quick_btn.clicked.connect(lambda _=False, task=t: self._test_task(task, quick=True))
+            self._quick_buttons[task_id] = quick_btn
+            h.addWidget(quick_btn)
         test_btn = QPushButton("采集中…" if testing else "测试")
         test_btn.setToolTip("使用当前设置真实执行一次该定时任务；执行期间请勿重复点击")
         test_btn.setEnabled(not testing)
@@ -612,29 +620,38 @@ class TasksPage(BasePage):
         if isinstance(result, dict):
             self._show_task_result(task, result)
 
-    def _test_task(self, task):
+    def _test_task(self, task, quick=False):
         task_id = task["id"]
         if task_id in self._testing:
             return
-        if QMessageBox.question(
-                self, "测试定时任务",
-                f"将使用当前设置真实执行一次「{task['label']}」，"
-                "可能访问对应平台或备份目录并写入本地结果。\n\n"
-                "执行与 Windows 计划任务使用同一入口，不改动现有计划。是否继续？"
-        ) != QMessageBox.Yes:
+        if quick:
+            message = (f"将执行一次「{task['label']}」快速测试：只同步表格，"
+                       "不补图片、不生成采集版本，通常 1～2 分钟。\n\n"
+                       "不会改动已安装的 Windows 计划任务。是否继续？")
+        else:
+            message = (f"将使用当前设置真实执行一次「{task['label']}」，"
+                       "可能访问对应平台或备份目录并写入本地结果。\n\n"
+                       "执行与 Windows 计划任务使用同一入口，不改动现有计划。是否继续？")
+        if QMessageBox.question(self, "快速测试定时任务" if quick else "测试定时任务",
+                                message) != QMessageBox.Yes:
             return
         self._testing.add(task_id)
-        button = self._test_buttons.get(task_id)
-        if button is not None:
-            button.setEnabled(False)
-            button.setText("采集中…")
+        for button_map in (self._quick_buttons, self._test_buttons):
+            button = button_map.get(task_id)
+            if button is not None:
+                button.setEnabled(False)
+                button.setText("采集中…")
 
         def work():
-            from toolbox.task_center import run_task
-            return run_task(task_id)
+            from toolbox.task_center import run_task, run_task_quick
+            return run_task_quick(task_id) if quick else run_task(task_id)
 
         def done(result, err):
             self._testing.discard(task_id)
+            quick_now = self._quick_buttons.get(task_id)
+            if quick_now is not None:
+                quick_now.setEnabled(True)
+                quick_now.setText("快速测试")
             button_now = self._test_buttons.get(task_id)
             if button_now is not None:
                 button_now.setEnabled(True)

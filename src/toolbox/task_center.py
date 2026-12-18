@@ -442,6 +442,17 @@ def run_task(task_id: str) -> dict:
     raise ValueError("未知的定时任务")
 
 
+def run_task_quick(task_id: str) -> dict:
+    """腾讯文档专用快速测试：只同步表格，不补图片、不生成采集版本。"""
+    if task_id != "tcdoc":
+        raise ValueError("该任务不支持快速测试")
+    try:
+        from toolbox.tcdoc import job
+        return job.run_quick_once()
+    except Exception:
+        return task_run_store.fail("tcdoc", "腾讯文档快速测试失败，请查看任务日志")
+
+
 def last_result(task_id: str) -> dict | None:
     if type(task_id) is not str or task_id not in TASK_IDS:
         raise ValueError("未知的定时任务")

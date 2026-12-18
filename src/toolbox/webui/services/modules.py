@@ -36,7 +36,7 @@ class ModuleService:
         """真实执行一次定时任务（L2 薄适配，业务入口为 task_center.run_task）。"""
         if self._jobs is None:
             raise ValueError("任务服务不可用")
-        if set(payload) - {"id", "confirmed"}:
+        if set(payload) - {"id", "confirmed", "mode"}:
             raise ValueError("任务测试请求包含未知字段")
         if payload.get("confirmed") is not True:
             raise ValueError("缺少操作确认")
@@ -44,13 +44,21 @@ class ModuleService:
         task_id = payload.get("id")
         if type(task_id) is not str or task_id not in task_center.TASK_IDS:
             raise ValueError("未知的定时任务")
-        job = self._jobs.submit("task_run", lambda task: self._run_task(task, task_id))
+        mode = payload.get("mode") or "full"
+        if mode not in ("full", "quick"):
+            raise ValueError("未知的测试模式")
+        if mode == "quick" and task_id != "tcdoc":
+            raise ValueError("该任务不支持快速测试")
+        job = self._jobs.submit("task_run", lambda task: self._run_task(task, task_id, mode))
         return {"job": job.id}
 
-    def _run_task(self, job, task_id):
+    def _run_task(self, job, task_id, mode="full"):
         from toolbox import task_center
-        job.update("正在执行定时任务", None)
-        result = task_center.run_task(task_id)
+        job.update("正在执行快速测试" if mode == "quick" else "正在执行定时任务", None)
+        if mode == "quick":
+            result = task_center.run_task_quick(task_id)
+        else:
+            result = task_center.run_task(task_id)
         job.result = result
         return result
 
