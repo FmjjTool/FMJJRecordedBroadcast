@@ -208,7 +208,7 @@ class ShoppingResultsView(QWidget):
         self.preview = QLabel("选中商品后显示主图预览")
         self.preview.setAlignment(Qt.AlignCenter)
         self.preview.setWordWrap(True)
-        self.preview.setMinimumHeight(160)
+        self.preview.setMinimumHeight(180)
         self.preview.setMaximumHeight(240)
         self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.preview.setStyleSheet(
