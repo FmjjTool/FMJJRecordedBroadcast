@@ -7,7 +7,7 @@
 - 文档下拉切换（每个文档独立记录），登录态统一由管理层持有（平台：腾讯文档）
 - 立即采集（纯 HTTP 接口），每次采集追加一行并算增量，各自出 Excel
 - 校对由顶部按钮打开独立窗口；子页签顺序：中间层同步 → 表格同步 → 历史记录 → 采集明细 → 修订记录 →
-  成员名单 → 文档管理
+  成员名单；文档添加 / 编辑 / 删除等操作集中在顶部「文档维护」面板
 - 中间层同步：比对本地已获取与当前表格，列出未上传条目，一键复制 TSV（不自动写入）；
   OpenAPI 凭证由统一管理入口维护（Client-Id / Access-Token / Open-Id）
 - 校对：自动定位业务来源，核对字段、规则与目标行后交给中间层；原本地表格兼容和云端编辑保留，
@@ -53,7 +53,7 @@ DAILY_COLS = [("采集时间", 170), ("浏览量", 110), ("浏览增量", 110),
               ("成员数", 110), ("成员增量", 110), ("已查看人数", 110)]
 SNAP_COLS = [("采集时间", 170), ("状态", 90), ("浏览量", 110), ("成员数", 110),
              ("说明", 420)]
-DOC_COLS = [("名称", 260), ("类型", 100), ("记录数", 90), ("最近采集", 170), ("链接", 300)]
+
 REV_COLS = [("时间", 165), ("版本", 90), ("编辑人", 140), ("修订号", 100), ("类型", 90)]
 MEMBER_COLS = [("昵称", 220), ("权限等级", 110), ("账号来源", 100), ("UID", 210),
                ("企业", 160)]
@@ -836,7 +836,7 @@ class TcDocPage(BasePage):
     def __init__(self, app):
         super().__init__(app)
         self.docs: list[dict] = []
-        self._doc_rows: list[dict] = []   # 文档表格当前显示顺序（排序后与 docs 不同）
+
         self._busy = False
         self._cancel_event = None
         self._ready_done = False
@@ -909,9 +909,11 @@ class TcDocPage(BasePage):
         self.link_btn.setVisible(False)
         self.link_btn.clicked.connect(self._open_doc_url)
         row.addWidget(self.link_btn)
+        # 数据防护入口按用户要求临时屏蔽；L3 数据防护规则与写入前校验保持不变。
         self.protection_btn = QPushButton("数据防护…")
         self.protection_btn.setToolTip("调整写入前的必填、文本、链接及单批数量规则")
         self.protection_btn.clicked.connect(self._open_data_protection)
+        self.protection_btn.setVisible(False)
         row.addWidget(self.protection_btn)
         self.proofread_btn = QPushButton("打开校对…")
         self.proofread_btn.setToolTip("在独立窗口校对来源、字段规则和最终值；可缩放及最大化")
@@ -920,7 +922,8 @@ class TcDocPage(BasePage):
         self.maintenance_btn = QPushButton("文档维护")
         self.maintenance_btn.setCheckable(True)
         self.maintenance_btn.setToolTip(
-            "展开采集版本、本地表格快照、图片补采、采集指标与自动维护设置")
+            "展开文档添加 / 编辑 / 删除、采集版本、本地表格快照、图片补采、"
+            "采集指标与自动维护设置")
         row.addWidget(self.maintenance_btn)
         cv.addWidget(header_bar)
 
@@ -965,6 +968,29 @@ class TcDocPage(BasePage):
         actions.addWidget(self.collect_btn)
         maintenance_layout.addWidget(maintenance_actions)
 
+        # 文档维护：原「文档管理」页签的添加 / 编辑 / 删除等入口并入顶部面板。
+        doc_actions = QWidget(self.maintenance_panel)
+        doc_row = FlowLayout(doc_actions, spacing=8, center_items=True)
+        self.add_btn = QPushButton("添加文档")
+        self.add_btn.setToolTip("添加任意腾讯文档（自定义文档，数量不设上限）")
+        self.add_btn.clicked.connect(self._add_doc)
+        self.edit_btn = QPushButton("编辑文档")
+        self.edit_btn.setToolTip("修改当前所选文档的名称 / 链接")
+        self.edit_btn.clicked.connect(lambda *_: self._edit_doc())
+        self.del_btn = QPushButton("删除文档")
+        self.del_btn.setToolTip("从清单移除当前所选文档（可选同时删除其历史记录）")
+        self.del_btn.clicked.connect(lambda *_: self._delete_doc())
+        self.probe_btn = QPushButton("生成诊断包")
+        self.probe_btn.setToolTip("页面改版导致采集失败时，打开浏览器抓取入口信息存到 调试/")
+        self.probe_btn.clicked.connect(self._probe)
+        self.rebuild_btn = QPushButton("重建全部报表")
+        self.rebuild_btn.setToolTip("按数据库重新生成所有文档的 Excel（历史增量一并重算）")
+        self.rebuild_btn.clicked.connect(self._rebuild_reports)
+        for btn in (self.add_btn, self.edit_btn, self.del_btn,
+                    self.probe_btn, self.rebuild_btn):
+            doc_row.addWidget(btn)
+        maintenance_layout.addWidget(doc_actions)
+
         # 自动维护：单独一条浅色带，开关在左、作用范围在右，不再和按钮挤一行
         auto_bar = QFrame()
         auto_bar.setProperty("variant", "subtle")
@@ -1006,18 +1032,17 @@ class TcDocPage(BasePage):
             self._build_bridge_panel, self._build_content_panel,
             self._build_daily_panel, self._build_snapshot_panel,
             self._build_revision_tab, self._build_members_tab,
-            self._build_doc_tab,
         )
         for title in ("中间层同步", "表格同步", "指标历史", "采集明细",
-                      "修订记录", "成员名单", "文档管理"):
+                      "修订记录", "成员名单"):
             stack = QStackedWidget()
             skeleton = LoadingSkeleton(text="正在准备页面…")
             stack.addWidget(skeleton)
             self._skeletons[self.tabs.count()] = skeleton
             self.tabs.addTab(stack, title)
         (self.bridge_tab_index, self.content_tab_index, self.daily_tab_index,
-         self.snapshot_tab_index, self.revision_tab_index, self.members_tab_index,
-         self.doc_tab_index) = range(7)
+         self.snapshot_tab_index, self.revision_tab_index,
+         self.members_tab_index) = range(6)
         self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs, 1)
 
@@ -1489,54 +1514,6 @@ class TcDocPage(BasePage):
         v.addWidget(table)
         return box
 
-    def _build_doc_tab(self) -> QWidget:
-        box = QWidget()
-        v = QVBoxLayout(box)
-        v.setContentsMargins(6, 8, 6, 6)
-        v.setSpacing(6)
-
-        self.doc_table = QTableWidget(0, len(DOC_COLS))
-        self.doc_table.setHorizontalHeaderLabels([c[0] for c in DOC_COLS])
-        self.doc_table.verticalHeader().setVisible(False)
-        self.doc_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.doc_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.doc_table.setSelectionMode(QAbstractItemView.SingleSelection)
-        for idx, (_name, width) in enumerate(DOC_COLS):
-            self.doc_table.setColumnWidth(idx, width)
-            self.doc_table.horizontalHeader().setSectionResizeMode(
-                idx, QHeaderView.Stretch if idx == 0 else QHeaderView.Interactive)
-        self._doc_sorter = table_sort.install(self.doc_table, skip_columns=())
-        self.doc_table.itemSelectionChanged.connect(self._on_doc_row_selected)
-        self.doc_table.cellDoubleClicked.connect(lambda _r, _c: self._edit_doc())
-        v.addWidget(self.doc_table, 1)
-
-        btns = QHBoxLayout()
-        self.add_btn = QPushButton("添加文档")
-        self.add_btn.setToolTip("添加任意腾讯文档（自定义文档，数量不设上限）")
-        self.add_btn.clicked.connect(self._add_doc)
-        self.edit_btn = QPushButton("编辑")
-        self.edit_btn.setToolTip("修改文档名称 / 链接（双击行同效）")
-        self.edit_btn.clicked.connect(lambda *_: self._edit_doc())
-        self.del_btn = QPushButton("删除")
-        self.del_btn.setToolTip("从清单移除文档（可选同时删除其历史记录）")
-        self.del_btn.clicked.connect(lambda *_: self._delete_doc())
-        self.probe_btn = QPushButton("生成诊断包")
-        self.probe_btn.setToolTip("页面改版导致采集失败时，打开浏览器抓取入口信息存到 调试/")
-        self.probe_btn.clicked.connect(self._probe)
-        for btn in (self.add_btn, self.edit_btn, self.del_btn, self.probe_btn):
-            btns.addWidget(btn)
-        btns.addStretch(1)
-        self.rebuild_btn = QPushButton("重建全部报表")
-        self.rebuild_btn.setToolTip("按数据库重新生成所有文档的 Excel（历史增量一并重算）")
-        self.rebuild_btn.clicked.connect(self._rebuild_reports)
-        btns.addWidget(self.rebuild_btn)
-        v.addLayout(btns)
-
-        hint = QLabel("添加文档后可立即采集；切换文档在「指标历史」里查看各自曲线，"
-                      "每个文档一份独立 Excel。")
-        hint.setStyleSheet("color: #888;")
-        v.addWidget(hint)
-        return box
 
     def _build_sheet_tab(self) -> QWidget:
         """表格同步：工作表切换 + 数据预览 + 分页 + 本地变更入口。"""
@@ -2219,34 +2196,6 @@ class TcDocPage(BasePage):
             "已保存子表范围：全部" if len(chosen) == len(names)
             else f"已保存子表范围：{len(chosen)}/{len(names)} 张", "success")
 
-    def _fill_doc_table(self):
-        # A refused refresh must not reveal rows from an older identity when
-        # the loading placeholder gives way to the existing panel.
-        self.doc_table.setRowCount(0)
-        self._metric_doc_snapshot = None
-        docs = [dict(doc) for doc in self.docs]
-        self._doc_rows = list(docs)
-        self._doc_sorter.attach(self._doc_rows)
-
-        def work():
-            return metrics_reader.read_overview(docs)
-
-        def items(row):
-            return (QTableWidgetItem(row["name"]), _cell(tc_cfg.kind_label(row.get("kind"))),
-                    _cell(row["records"]), _cell(row["last"] or "-"),
-                    _cell(row["url"], center=False, tip=row["url"]))
-
-        def apply(receipt, done, valid):
-            data = metrics_reader.snapshot(receipt)
-            metrics_reader.check_result(receipt)
-            if not valid():
-                done()
-                return
-            self._metric_doc_snapshot = (receipt, {row["key"]: row for row in data["documents"]})
-            self._render_metric_table(self.doc_table, data["documents"], items,
-                                      [receipt], done, valid)
-
-        self._load_local(self.doc_tab_index, work, apply)
 
     def _render_metric_table(self, table, rows, make_items, receipts, finish, valid):
         """Bind every queued chunk to its original read receipts and page request."""
@@ -2351,7 +2300,7 @@ class TcDocPage(BasePage):
         doc = self.current_doc()
         if not doc:
             self.link_btn.setVisible(False)
-            self.latest_label.setText("尚未配置文档，可在「文档管理」里添加")
+            self.latest_label.setText("尚未配置文档，可在「文档维护」里添加")
             return
         url = str(doc.get("url") or "")
         self.link_btn.setVisible(bool(url))
@@ -2474,8 +2423,7 @@ class TcDocPage(BasePage):
             self._refresh_revisions()
         elif index == self.members_tab_index:
             self._refresh_members()
-        elif index == self.doc_tab_index:
-            self._fill_doc_table()
+
         elif index in (self.daily_tab_index, self.snapshot_tab_index):
             self._refresh_tables(index)
         elif index == self.content_tab_index:
@@ -3312,21 +3260,11 @@ class TcDocPage(BasePage):
         if url and not QDesktopServices.openUrl(QUrl(url)):
             self.app.toast(f"打开失败：{url}", "warning")
 
-    # ==================== 文档管理 ====================
+    # ==================== 文档维护 ====================
 
     def _selected_doc(self) -> dict | None:
-        row = self.doc_table.currentRow()
-        if 0 <= row < len(self._doc_rows):
-            return self._doc_rows[row]
-        return None
-
-    def _on_doc_row_selected(self):
-        doc = self._selected_doc()
-        if doc is None:
-            return
-        idx = next((i for i, d in enumerate(self.docs) if d["key"] == doc["key"]), None)
-        if idx is not None and idx != self.doc_combo.currentIndex():
-            self.doc_combo.setCurrentIndex(idx)
+        """文档列表页签已并入顶部文档维护，编辑 / 删除直接作用于当前下拉文档。"""
+        return self.current_doc()
 
     def _add_doc(self):
         dialog = _DocDialog(self, None, [(d["key"], d["url"]) for d in self.docs])

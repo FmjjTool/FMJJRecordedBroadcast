@@ -972,7 +972,7 @@ def _browse_metrics(client: _SessionClient, doc: dict, domain_id: str,
 def collect_metrics(docs: list[dict], on_status=None) -> list[dict]:
     """纯 HTTP 采集浏览量 / 成员数 / 已查看人数。"""
     if not docs:
-        raise RuntimeError("尚未配置任何腾讯文档，请先在「文档管理」里添加")
+        raise RuntimeError("尚未配置任何腾讯文档，请先在「文档维护」里添加")
     jar = _cookie_jar()
     xsrf = _xsrf(jar)
     if not xsrf:

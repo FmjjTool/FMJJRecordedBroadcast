@@ -187,6 +187,16 @@ class QuarkDownloadPage(BasePage):
         self.refresh_btn.setToolTip("重新读取当前云端目录")
         self.refresh_btn.clicked.connect(self._refresh)
         path_row.addWidget(self.refresh_btn)
+
+        # 全选与当前目录计数并入路径导航行，左侧列表把空间留给文件。
+        path_row.addStretch(1)
+        self.select_all = QCheckBox("全选")
+        self.select_all.setToolTip("勾选 / 取消当前目录的全部文件（文件夹不参与）")
+        self.select_all.toggled.connect(self._toggle_all)
+        path_row.addWidget(self.select_all)
+        self.count_label = QLabel("0 项")
+        self.count_label.setProperty("role", "caption")
+        path_row.addWidget(self.count_label)
         layout.addLayout(path_row)
 
         # 第 2 行：下载到哪里 + 后处理选项
@@ -208,7 +218,7 @@ class QuarkDownloadPage(BasePage):
         local_row.addWidget(self.extract_cb)
         layout.addLayout(local_row)
 
-        # 第 3 行放操作，文件统计与单文件传输各占一行。
+        # 第 3 行放下载 / 分享操作；进度与状态显示在右侧「下载进度」面板。
         action_row = QHBoxLayout()
         action_row.setSpacing(6)
         self.download_btn = QPushButton("下载选中")
@@ -241,7 +251,7 @@ class QuarkDownloadPage(BasePage):
         self.transfer_progress = NetdiskProgress()
         self.progress = self.transfer_progress.total_bar
         self.status_label = self.transfer_progress.status
-        layout.addWidget(self.transfer_progress)
+
         return bar
 
     def _build_body(self) -> QHBoxLayout:
@@ -249,13 +259,6 @@ class QuarkDownloadPage(BasePage):
         body.setSpacing(12)
 
         left = ToolSectionCard("云端文件", "双击文件夹进入；勾选文件后点「下载选中」。")
-        self.select_all = QCheckBox("全选")
-        self.select_all.setToolTip("勾选 / 取消当前目录的全部文件（文件夹不参与）")
-        self.select_all.toggled.connect(self._toggle_all)
-        left.heading_layout.addWidget(self.select_all)
-        self.count_label = QLabel("0 项")
-        self.count_label.setProperty("role", "caption")
-        left.heading_layout.addWidget(self.count_label)
 
         self.table = QTableWidget(0, len(self.COLS))
         self.table.setHorizontalHeaderLabels(list(self.COLS))
@@ -285,6 +288,7 @@ class QuarkDownloadPage(BasePage):
         body.addWidget(left, 3)
 
         right = ToolSectionCard("下载进度", "中断后重新下载同一个文件会自动从 .part 续传。")
+        right.content_layout.addWidget(self.transfer_progress)
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(2000)

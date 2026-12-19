@@ -1998,11 +1998,11 @@ class AssetPage(BasePage):
         self.status_sel.setMinimumWidth(106)
         self.status_sel.currentTextChanged.connect(lambda _: self._refresh_collected(refresh_disk=False))
         actions.addWidget(self.status_sel)
-        self.sort_sel = QComboBox()
-        self.sort_sel.addItems(["时间倒序", "时间正序"])
-        self.sort_sel.setMinimumWidth(100)
-        self.sort_sel.currentTextChanged.connect(lambda _: self._refresh_collected(refresh_disk=False))
-        actions.addWidget(self.sort_sel)
+        self._time_desc = True
+        self.sort_btn = _asset_action(
+            "时间倒序", self._toggle_time_sort,
+            tip="当前按发布时间从新到旧，点击切换为从旧到新")
+        actions.addWidget(self.sort_btn)
         actions.addWidget(_asset_action("刷新", self._refresh_collected, tip="重新核对文件变化并更新清单"))
         actions.addWidget(_asset_action(
             "图识别", self._open_image_search,
@@ -2035,6 +2035,16 @@ class AssetPage(BasePage):
         v.addWidget(self.collected_scroll, 1)
         # 初始读取由预载/首次显示触发，避免构造与 on_show 各扫描一次。
         return f
+
+    def _toggle_time_sort(self):
+        """时间排序只有正序 / 倒序两态，直接用单按钮切换。"""
+        self._time_desc = not self._time_desc
+        self.sort_btn.setText("时间倒序" if self._time_desc else "时间正序")
+        self.sort_btn.setToolTip(
+            "当前按发布时间从新到旧，点击切换为从旧到新"
+            if self._time_desc else
+            "当前按发布时间从旧到新，点击切换为从新到旧")
+        self._refresh_collected(refresh_disk=False)
 
     def _on_search_key(self):
         """搜索框输入防抖：300ms 内无新输入才触发过滤。"""
@@ -2634,7 +2644,7 @@ class AssetPage(BasePage):
         self._view_mode = "files" if is_files else "entries"
         self._set_batch_enabled(not is_files)
         kw = (self._search_var or "").strip().lower()
-        desc = self.sort_sel.currentText() == "时间倒序"
+        desc = self._time_desc
         if is_files:
             self._plain_dir = scope[0]
             self._dir_group_truncated = bool(metadata.get("truncated"))
@@ -2799,7 +2809,7 @@ class AssetPage(BasePage):
             return
         plat = _CN2EN.get(self.plat_sel.currentText(), self.plat_sel.currentText())
         status = self.status_sel.currentText()
-        desc = self.sort_sel.currentText() == "时间倒序"
+        desc = self._time_desc
         kw = (self._search_var or "").strip().lower()
         self._collected_all_items = self._apply_item_filters(
             self._disk_items, plat, status, desc, kw)
@@ -4016,7 +4026,7 @@ class AssetPage(BasePage):
             return False
         plat = _CN2EN.get(self.plat_sel.currentText(), self.plat_sel.currentText())
         status = self.status_sel.currentText()
-        desc = self.sort_sel.currentText() == "时间倒序"
+        desc = self._time_desc
         kw = (self._search_var or "").strip().lower()
         matches = bool(self._apply_item_filters([it], plat, status, desc, kw))
         idx = next((i for i, x in enumerate(self._collected_all_items) if x is it), None)
@@ -4624,7 +4634,7 @@ class AssetPage(BasePage):
         plat = _CN2EN.get(self.plat_sel.currentText(), self.plat_sel.currentText())
         self._collected_all_items = self._apply_item_filters(
             self._disk_items, plat, self.status_sel.currentText(),
-            self.sort_sel.currentText() == "时间倒序", (self._search_var or "").strip().lower())
+            self._time_desc, (self._search_var or "").strip().lower())
         self._sync_collected_rows(changed_keys=changed)
 
     def _extract_pic_urls(self, it) -> tuple:

@@ -1111,7 +1111,7 @@ def collect(docs: list[dict], headless: bool = True, on_status=None,
     单文档失败不影响其它文档。save_session 仅保留签名兼容，业务无权回写登录态。
     """
     if not docs:
-        raise RuntimeError("尚未配置任何腾讯文档，请先在「文档管理」里添加")
+        raise RuntimeError("尚未配置任何腾讯文档，请先在「文档维护」里添加")
     if type(docs) is not list or len(docs) > 2000:
         current_scope().stop()
     for doc in docs:

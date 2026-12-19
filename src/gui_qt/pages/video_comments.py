@@ -6,13 +6,14 @@
 - 筛选：关键词（评论文本）/ 昵称 / 带图 / 最低点赞 / 排序（默认·点赞·时间）
 - 导出： 评论区长图（PIL 绘制，含头像与评论图片）/  原始数据（json+txt+图片）
 - 弹幕：B站 / AcFun 公开作品弹幕；抓取中对应按钮变为停止
+- 输出：评论与弹幕共用本页输出模块，按「评论」「弹幕」两个区块展示命名与目录标准
 """
 
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QPainter, QPalette
+from PySide6.QtCore import QSize, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QPainter, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QProgressBar, QPushButton, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem,
@@ -327,7 +328,7 @@ class VideoCommentsPage(BasePage):
         layout.setSpacing(12)
         layout.addWidget(self._build_fetch_card())
         layout.addWidget(self._build_filter_bar())
-        layout.addWidget(self._build_table_card(), 1)
+        layout.addWidget(self._build_output_card(), 1)
 
     # ===================== 布局片段 =====================
     @staticmethod
@@ -532,13 +533,14 @@ class VideoCommentsPage(BasePage):
         h.addStretch(1)
         return bar
 
-    def _build_table_card(self) -> QFrame:
+    def _build_output_card(self) -> QFrame:
         card = QFrame(self)
         card.setProperty("variant", "card")
         v = QVBoxLayout(card)
         v.setContentsMargins(12, 10, 12, 12)
         v.setSpacing(10)
 
+        # 区块一：评论
         head = QHBoxLayout()
         head.setSpacing(6)
         title = QLabel("评论", card)
@@ -554,6 +556,17 @@ class VideoCommentsPage(BasePage):
         self.count_label = self._caption("0 条")
         head.addWidget(self.count_label)
         v.addLayout(head)
+
+        comment_rule = QLabel(
+            "命名与输出：保存到「评论区/<平台>/<作品ID>/」，"
+            "命中资产条目时归档到条目目录；"
+            "原始数据为 <基础名>.json / .txt 与 _images/ 原图，长图为 <基础名>.png。"
+            "基础名默认 comments，命中资产条目时为 <条目名>_comments，重名自动加序号。",
+            card)
+        comment_rule.setProperty("role", "caption")
+        comment_rule.setWordWrap(True)
+        comment_rule.setTextFormat(Qt.PlainText)
+        v.addWidget(comment_rule)
 
         self.table = QTableWidget(0, 6, card)
         self.table.setHorizontalHeaderLabels(["选择", "用户", "评论内容", "点赞", "图", "时间"])
@@ -576,6 +589,34 @@ class VideoCommentsPage(BasePage):
             lambda _col: self.table.resizeRowsToContents())
         self.table.itemChanged.connect(self._item_changed)
         v.addWidget(self.table, 1)
+
+        # 区块二：弹幕（与评论共用本页输出模块，单独成块）
+        danmaku_head = QHBoxLayout()
+        danmaku_head.setSpacing(6)
+        danmaku_title = QLabel("弹幕", card)
+        danmaku_title.setProperty("role", "sectionTitle")
+        danmaku_head.addWidget(danmaku_title)
+        danmaku_head.addWidget(self._caption("B站 / AcFun 公开作品弹幕"))
+        danmaku_head.addStretch(1)
+        self.danmaku_status = self._caption("尚未抓取当前作品弹幕")
+        danmaku_head.addWidget(self.danmaku_status)
+        self.danmaku_open_btn = self._icon_button("打开弹幕目录", "folder")
+        self.danmaku_open_btn.setToolTip(
+            "打开「作品弹幕」根目录，按平台 / 作品 ID 查看已抓取文件")
+        self.danmaku_open_btn.clicked.connect(self._open_danmaku_dir)
+        danmaku_head.addWidget(self.danmaku_open_btn)
+        v.addLayout(danmaku_head)
+
+        danmaku_rule = QLabel(
+            "命名与输出：保存到「作品弹幕/<平台>/<作品ID>/」，文件为 "
+            "弹幕_<作品ID>.json（平台、作品 ID、条数与原始记录）和 "
+            "弹幕_<作品ID>.txt（每条一行 [时:分:秒.毫秒] 弹幕文本）；"
+            "同一作品已有弹幕时提示已存在，不覆盖旧文件。",
+            card)
+        danmaku_rule.setProperty("role", "caption")
+        danmaku_rule.setWordWrap(True)
+        danmaku_rule.setTextFormat(Qt.PlainText)
+        v.addWidget(danmaku_rule)
         return card
 
     # ===================== 平台 / 模式 / 状态 =====================
@@ -730,6 +771,7 @@ class VideoCommentsPage(BasePage):
             count = int(result.get("count") or 0)
             self.status_label.setText(
                 f"弹幕已保存 {count} 条：{result.get('dir') or ''}")
+            self.danmaku_status.setText(f"已抓取 {count} 条")
             self.app.toast(f"弹幕已保存 {count} 条", "success")
             try:
                 os.startfile(str(result.get("dir") or ""))
@@ -1030,6 +1072,21 @@ class VideoCommentsPage(BasePage):
     def _export_dir(self):
         from toolbox.config_manager import get_export_subdir
         return get_export_subdir("video_comments")
+
+    def _danmaku_root_dir(self) -> Path:
+        """作品弹幕导出根目录；只解析，不创建。"""
+        from toolbox.config_manager import export_category_path, get_export_dir_readonly
+        return export_category_path("video_danmaku", get_export_dir_readonly())
+
+    def _open_danmaku_dir(self):
+        root = self._danmaku_root_dir()
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.status_label.setText(f"打开弹幕目录失败：{exc}")
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(root))):
+            self.status_label.setText(f"打开弹幕目录失败：{root}")
 
     def _layered_dir(self, video_id: str):
         """无资产条目时的兼容目录：评论区/{平台}/{视频ID}。"""
