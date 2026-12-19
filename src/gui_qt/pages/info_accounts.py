@@ -3,7 +3,7 @@
 顶部批量输入框支持直接粘贴，一行一个，
 账号主页链接 → 添加账号；作品链接/分享文案/纯 BV 号 → 解析并存入「已获取」。
 - 功能页：批量输入行 / 账号勾选列表 / 采集模式（全部/选中/按组）/ 条数 /
-  会话定时 / 增量模式 / 搜索限流 / 日志
+  定时采集 / 增量模式 / 搜索限流 / 日志
 - 账号与分组由统一账号配置维护，本页只保留采集参数与运行状态
 """
 
@@ -570,7 +570,7 @@ class InfoAccountsPage(BasePage):
         row.addWidget(self.cancel_btn)
 
         row.addWidget(self._separator(vertical=True))
-        self.timer_btn = QPushButton("会话定时")
+        self.timer_btn = QPushButton("定时采集")
         self.timer_btn.setProperty("variant", "secondary")
         self.timer_btn.setToolTip("按固定间隔自动执行一轮「获取最新」")
         self.timer_btn.clicked.connect(self._toggle_timer)
@@ -937,7 +937,7 @@ class InfoAccountsPage(BasePage):
         self.prog_label.setText("已取消")
 
     def _set_fetch_ui(self, running: bool):
-        """获取开始/结束时同步暂停/取消按钮状态（手动与会话定时共用）。"""
+        """获取开始/结束时同步暂停/取消按钮状态（手动与定时采集共用）。"""
         self.pause_btn.setEnabled(running)
         self.cancel_btn.setEnabled(running)
         if running:
@@ -1350,7 +1350,7 @@ class InfoAccountsPage(BasePage):
         clear_btn.clicked.connect(lambda *a: _clear())
         win.exec()
 
-    # ---------- 会话定时 ----------
+    # ---------- 定时采集 ----------
     def _toggle_timer(self):
         if self._timer_running:
             self._stop_timer()
@@ -1359,10 +1359,10 @@ class InfoAccountsPage(BasePage):
 
     def _show_timer_dialog(self):
         win = QDialog(self)
-        win.setWindowTitle("会话定时")
+        win.setWindowTitle("定时采集")
         win.setFixedSize(320, 210)
         v = QVBoxLayout(win)
-        t = QLabel("设置会话定时间隔")
+        t = QLabel("设置定时采集间隔")
         t.setProperty("role", "sectionTitle")
         v.addWidget(t, 0, Qt.AlignHCenter)
         sub = QLabel("按当前采集模式自动获取（仅软件运行时生效，非计划任务）")
@@ -1388,11 +1388,11 @@ class InfoAccountsPage(BasePage):
             self._timer_interval = m * 60
             self._timer_running = True
             win.accept()
-            self.timer_btn.setText("停止会话定时")
+            self.timer_btn.setText("停止定时采集")
             _set_button_variant(self.timer_btn, "danger")
             self.timer_dot.setText(f"定时中 · 每 {m} 分钟")
             self.timer_dot.setStyleSheet("color: palette(link);")
-            self.app.toast(f"会话定时已启动（每 {m} 分钟）", "success")
+            self.app.toast(f"定时采集已启动（每 {m} 分钟）", "success")
             # 启动后先执行一次，之后每隔 interval 执行一次（QTimer 替代后台 sleep 循环）
             self._run_timer_fetch()
             self._timer = QTimer(self)
@@ -1413,14 +1413,14 @@ class InfoAccountsPage(BasePage):
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
-        self.timer_btn.setText("会话定时")
+        self.timer_btn.setText("定时采集")
         _set_button_variant(self.timer_btn)
         self.timer_dot.setText("定时未开启")
         self.timer_dot.setStyleSheet("")
-        self.app.toast("会话定时已停止", "info")
+        self.app.toast("定时采集已停止", "info")
 
     def _run_timer_fetch(self):
-        """会话定时：按当前采集模式（全部/选中/按组）采集最新内容。"""
+        """定时采集：按当前采集模式（全部/选中/按组）采集最新内容。"""
         if not self._timer_running:
             return
         if self._fetching or self._batch_running:
@@ -1428,7 +1428,7 @@ class InfoAccountsPage(BasePage):
         self._flush_reveal_queue()
         accounts, err = self._resolve_target_accounts()
         if err:
-            return  # 静默跳过（定时任务不弹窗）
+            return  # 静默跳过（定时采集不弹窗）
         mode = self.fetch_mode.currentText()
         count = self._read_int(self.count_entry, 10)
         rate_count = self._read_int(self.rate_count_entry, 0)
@@ -1461,25 +1461,25 @@ class InfoAccountsPage(BasePage):
             self._fetching = False
             ts = datetime.now().strftime("%H:%M:%S")
             if err:
-                self.log_text.append(f"[{ts}] 会话定时失败: {err}")
-                self.prog_label.setText("会话定时失败")
+                self.log_text.append(f"[{ts}] 定时采集失败: {err}")
+                self.prog_label.setText("定时采集失败")
                 return
             total, _log, new_posts = result
             self._flush_reveal_queue()
             if cancel_evt.is_set():
-                self.log_text.append(f"[{ts}] 会话定时已取消（已获取 {total} 条；保存状态见逐账号日志）")
+                self.log_text.append(f"[{ts}] 定时采集已取消（已获取 {total} 条；保存状态见逐账号日志）")
                 self.prog_label.setText("已取消")
             else:
-                self.log_text.append(f"[{ts}] 会话定时[{mode}]完成：共 {total} 条（结果池已刷新；保存状态见逐账号日志）")
+                self.log_text.append(f"[{ts}] 定时采集[{mode}]完成：共 {total} 条（结果池已刷新；保存状态见逐账号日志）")
             if not self._reveal_queue:
                 refresh_results_count(self.app)
-            # 获取后自动下载（勾选后会话定时也生效：保存+下载一次性）
+            # 获取后自动下载（勾选后定时采集也生效：保存+下载一次性）
             if self.auto_dl_check.isChecked() and new_posts and not cancel_evt.is_set():
                 self._start_auto_download(new_posts)
                 return
             if not self.isVisible():
-                # 用户已切到其他页：提示会话定时仍在后台生效
-                self.app.toast(f"会话定时已在后台完成（共 {total} 条）", "info")
+                # 用户已切到其他页：提示定时采集仍在后台生效
+                self.app.toast(f"定时采集已在后台完成（共 {total} 条）", "info")
 
         self._fetching = True
         self._set_fetch_ui(True)
