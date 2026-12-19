@@ -1142,7 +1142,18 @@ class CookieManagerDialog(QDialog):
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
         GWL_STYLE, GWL_EXSTYLE = -16, -20
+        GWL_HWNDPARENT = -8
         WS_CAPTION, WS_THICKFRAME, WS_EX_TOOLWINDOW = 0x00C00000, 0x00040000, 0x00000080
+
+        def _set_window_owner(hwnd, owner):
+            """设置/清除顶层窗口 owner；64 位必须用 SetWindowLongPtrW。"""
+            try:
+                setter = user32.SetWindowLongPtrW
+                setter.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+                setter.restype = ctypes.c_ssize_t
+                setter(int(hwnd), GWL_HWNDPARENT, int(owner))
+            except Exception:
+                user32.SetWindowLongW(int(hwnd), GWL_HWNDPARENT, int(owner))
 
         def _win_proc_name(hwnd):
             """窗口所属进程名（小写）；Electron 应用（Trae/QQ 等）类名同为
@@ -1387,6 +1398,10 @@ class CookieManagerDialog(QDialog):
                 ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
                 user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
                                       int(ex) | WS_EX_TOOLWINDOW)  # 不进任务栏/Alt-Tab
+                # 设为登录对话框的 owned window：系统保证浏览器始终显示在对话框
+                # 之上，对话框重绘/激活不会把它盖住；最小化时一起隐藏。仍是顶层
+                # 窗口（不是 SetParent 子窗口），Chromium 键盘输入保持正常。
+                _set_window_owner(hwnd, int(dlg.winId()))
                 # 立即让去边框样式生效：跨进程只改 GWL_STYLE 不重算边框时，
                 # 普通 Edge 会保留系统标题栏（实测页面被标题栏压掉一截）。
                 user32.SetWindowPos(
@@ -1681,6 +1696,7 @@ class CookieManagerDialog(QDialog):
                                       int(style) | WS_CAPTION | WS_THICKFRAME)
                 ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
                 user32.SetWindowLongW(hwnd, GWL_EXSTYLE, int(ex) & ~WS_EX_TOOLWINDOW)
+                _set_window_owner(hwnd, 0)  # 脱离 owner，恢复独立窗口
                 # 尾部 0x4060 = SHOWWINDOW|FRAMECHANGED|ASYNCWINDOWPOS
                 user32.SetWindowPos(hwnd, 0, 100, 100, 1100, 760, 0x4060)
                 _activate(hwnd)
