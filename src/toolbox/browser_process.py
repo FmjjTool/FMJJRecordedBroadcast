@@ -687,6 +687,12 @@ class _Context:
         self._upstream_context = context
         self.playwright = playwright
         playwright._fmjj_driver_transport = self.transport
+        # 上游 1.65+ 路径没有旧版 ready() 回调：漏掉 initialized 会让
+        # _DriverOwner 在 30 秒启动窗口后误判超时，连带杀掉浏览器进程
+        # （实测移动云盘等登录窗口在 30 秒左右直接消失）。
+        owner = getattr(self.transport, 'owner', None)
+        if owner is not None:
+            owner.initialized.set()
         return playwright
 
     def start(self):
