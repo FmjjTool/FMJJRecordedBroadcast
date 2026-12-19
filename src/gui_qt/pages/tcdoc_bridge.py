@@ -816,8 +816,7 @@ class TcDocBridgePanel(QWidget):
         # 合作方过滤：名单之外的账号只收录提到关键词的作品（默认启用，可在弹窗改关键词）
         self.partner_filter_action = QAction("合作方过滤", self)
         self.partner_filter_action.setToolTip(
-            "配置合作方账号的收录口径：腾讯表「发布账号」名单之外的账号，"
-            "只保留标题或正文提到关键词的作品；可关闭或修改关键词。")
+            "配置合作方收录口径：名单外账号只保留标题或正文命中关键词的作品，可关闭或修改关键词")
         self.partner_filter_action.triggered.connect(
             lambda _checked=False: self._edit_partner_filter())
 
@@ -839,8 +838,7 @@ class TcDocBridgePanel(QWidget):
                            ("重复：覆盖自动字段", "overwrite")):
             self.dup_combo.addItem(label, key)
         self.dup_combo.setToolTip(
-            "表里已有同一场直播时怎么处理：只影响自动字段"
-            "（账户/标题/开始/结束/平台/链接1）；AI 摘要、截图、标签、备注等人工列不会被覆盖")
+            "已有同一场直播时只影响自动字段；AI 摘要、截图、标签、备注等人工列不覆盖")
         self.dup_combo.setVisible(False)
         self.dup_combo.currentIndexChanged.connect(self._on_dup_mode_changed)
         row1.addWidget(self.dup_combo)
@@ -856,15 +854,13 @@ class TcDocBridgePanel(QWidget):
 
         self.refresh_sync_btn = QPushButton("刷新上传校验")
         self.refresh_sync_btn.setToolTip(
-            "只重新读取当前选中表格的快照，不采集平台资料或其它表格；成功后开放 60 分钟"
-            "写入窗口，上传完成后需要重新刷新。")
+            "只重读当前选中表格快照，成功后开放 60 分钟写入窗口，上传后需重新刷新")
         self.refresh_sync_btn.clicked.connect(self._refresh_before_sync)
         row2.addWidget(self.refresh_sync_btn)
 
         self.field_map_action = QAction("用当前候选打开通用校对…", self)
         self.field_map_action.setToolTip(
-            "只带当前候选字段进入通用校对，结果交到「表格校对结果」；"
-            "业务记录及图片上传请用「选择记录并上传…」。")
+            "仅带当前候选字段进入通用校对；业务记录及图片上传请用「选择记录并上传…」")
         self.field_map_action.triggered.connect(lambda _checked=False: self._open_field_map())
 
         # 低频配置与维护入口统一收在「更多操作」，不改变各自行为。
@@ -938,8 +934,7 @@ class TcDocBridgePanel(QWidget):
         # B站没有歌曲实体，链接靠搜索匹配：自动填只认高置信，其余从这里就地选
         self.song_bili_combo = QComboBox()
         self.song_bili_combo.setToolTip(
-            "B站候选：歌名、时长、演唱者三项都对上才会自动填入 B站链接；"
-            "其余候选在这里就地选，选中即写入该行，不需要弹窗")
+            "歌名、时长、演唱者三项全匹配才自动填入 B站链接；其余候选可在右侧就选")
         self.song_bili_combo.setFixedWidth(300)
         self.song_bili_combo.setVisible(False)
         self.song_bili_combo.currentIndexChanged.connect(self._on_bili_pick)
@@ -1034,8 +1029,7 @@ class TcDocBridgePanel(QWidget):
         bottom.addWidget(self.status, 1)
         self.copy_images_btn = QPushButton("复制全部图片")
         self.copy_images_btn.setToolTip(
-            "把检测到的图片下载后复制到剪贴板，可直接粘贴到腾讯文档"
-            "（有多少张复制多少张，不参与 TSV 粘贴）")
+            "下载检测到的图片并复制到剪贴板，可直接粘贴到腾讯文档（不参与 TSV 粘贴）")
         self.copy_images_btn.setEnabled(False)
         self.copy_images_btn.clicked.connect(self._copy_all_images)
         bottom.addWidget(self.copy_images_btn)

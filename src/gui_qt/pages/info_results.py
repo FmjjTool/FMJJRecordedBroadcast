@@ -273,8 +273,7 @@ class InfoResultsPage(BasePage):
         self.thread_sel = QComboBox()
         self.thread_sel.addItems(common.THREAD_OPTIONS)
         self.thread_sel.setToolTip(
-            "下载线程数：多个文件按线程数并行下载（进度面板显示各文件槽位）；\n"
-            "单个大文件按线程数分段并行下载（与信息获取页共享设置）")
+            "多文件按线程数并行下载；单个大文件按线程数分段并行（与信息获取页共享设置）")
         self.thread_sel.setCurrentText(str(common.CURRENT_THREADS))
         self.thread_sel.setFixedWidth(64)
         self.thread_sel.currentTextChanged.connect(self._on_threads_change)
@@ -313,8 +312,8 @@ class InfoResultsPage(BasePage):
         self.comment_pages_spin.setValue(max(0, min(50, saved_comment_pages)))
         self.comment_pages_spin.setFixedWidth(56)
         self.comment_pages_spin.setToolTip(
-            "导出微博帖子时附带评论区聊天记录：每帖抓取前 N 页（约 N×20 条），0 = 不抓。\n"
-            "评论存为帖子同目录的 _comments.json / _comments.txt，并写入 JSON/XLSX/MD。")
+            "导出微博帖子时附带评论：每帖抓前 N 页（约 N×20 条，0 不抓），"
+            "存入帖子同目录 comments 文件并写入导出")
         self.comment_pages_spin.valueChanged.connect(lambda _v: self._save_comment_pages())
         options.addWidget(self.comment_pages_spin)
         options.addStretch(1)

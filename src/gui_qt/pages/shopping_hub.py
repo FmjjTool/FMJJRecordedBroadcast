@@ -57,8 +57,7 @@ class ShoppingHubPage(BasePage):
         self.input_edit.setPlaceholderText("粘贴商品链接或输入关键词，留空获取默认来源")
         self.input_edit.setAccessibleName("商品链接或关键词")
         self.input_edit.setToolTip(
-            "支持淘宝、抖音商城、B站小店、闲鱼链接或分享文案；"
-            "B站小店可填 UP主 UID，闲鱼可直接输入关键词")
+            "支持淘宝 / 抖音商城 / B站小店 / 闲鱼链接或分享文案；B站可填 UID，闲鱼可输关键词")
         self.input_edit.returnPressed.connect(self._search_or_parse)
         self.input_edit.textChanged.connect(self._update_hint)
         tv.addWidget(self.input_edit)

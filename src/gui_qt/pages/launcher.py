@@ -122,8 +122,7 @@ class LauncherPage(BasePage):
 
         # 进程树控制行（跟随与否改为每项单独勾选）
         tree_row = QHBoxLayout()
-        hint = QLabel("跟随进程树为每项单独设置：在「设置」页配置行勾选，"
-                      "勾选项启动后纳入进程树，本工具退出时一并关闭")
+        hint = QLabel("跟随进程树：在「设置」页勾选启动项，退出工具时一并关闭其进程树")
         hint.setStyleSheet(
             "color: palette(placeholder-text); font-size: 11px;")
         hint.setWordWrap(True)

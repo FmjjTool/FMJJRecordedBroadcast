@@ -481,7 +481,7 @@ class CertificateMakerPage(BasePage):
         toolbar.addWidget(self.source_label, 1)
         self.import_btn = QPushButton("导入文档")
         self.import_btn.setToolTip(
-            "支持 txt / md / docx / pdf 协议，或 xlsx 填写表（字段名称 + 填写内容）")
+            "支持 txt / md / docx / pdf 协议，或 xlsx 填写表（字段名 + 内容）")
         self.import_btn.clicked.connect(self._on_import)
         toolbar.addWidget(self.import_btn)
         self.paste_btn = QPushButton("粘贴文本")
@@ -501,13 +501,11 @@ class CertificateMakerPage(BasePage):
         self.dir_btn.triggered.connect(self._on_pick_dir)
         self.word_btn = more_menu.addAction("导出 Word")
         self.word_btn.setToolTip(
-            "导出「证书页 + 完整协议（正文 / 附件一 / 附件二）」的 .docx，"
-            "正文按软件当前字段填充，冲突以软件为准")
+            "导出「证书页 + 完整协议」的 .docx，正文按当前字段填充，冲突以软件为准")
         self.word_btn.triggered.connect(self._on_export_docx)
         self.sample_word_btn = more_menu.addAction("导出样本 Word")
         self.sample_word_btn.setToolTip(
-            "无需填写字段，直接导出一份完整授权协议样本 .docx 到输出目录，"
-            "全部为示意内容，可单独转发参考")
+            "无需填写字段，直接导出完整授权协议样本 .docx 到输出目录（均为示意内容）")
         self.sample_word_btn.triggered.connect(self._on_export_docx_sample)
         more_menu.addSeparator()
         self.clear_btn = more_menu.addAction("清空字段")
@@ -586,8 +584,7 @@ class CertificateMakerPage(BasePage):
         layout.addWidget(self._build_image_card())
         self.auto_watermark_check = QCheckBox("自动生成水印（导出时合成到作品图上）")
         self.auto_watermark_check.setToolTip(
-            "按「选项复核 → 水印内容核对」的勾选项，把署名与认证号斜向平铺到作品图，\n"
-            "并另存到输出目录的「水印件」文件夹。")
+            "按选项复核与水印内容核对，将署名和认证号斜向平铺到作品图，另存到输出目录「水印件」")
         self.auto_watermark_check.toggled.connect(self._on_field_changed)
         layout.addWidget(self.auto_watermark_check)
         layout.addWidget(_hint("图片按列表顺序排版：第 1 张放最大位，最多 6 张；"
@@ -650,8 +647,7 @@ class CertificateMakerPage(BasePage):
         self.year_combo.setEditable(True)
         self.year_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.year_combo.setToolTip(
-            "默认自动取本机当前年份；也可手动指定或直接输入年份（1900–2199），"
-            "序号按该年份顺延")
+            "默认取本机当前年份；可手动输入 1900–2199，序号按该年份顺延")
         self.year_combo.addItem(f"自动（本机 {engine.default_year()}）", 0)
         for year in range(engine.YEAR_MIN, engine.YEAR_MAX + 1):
             self.year_combo.addItem(str(year), year)
@@ -1165,7 +1161,7 @@ class CertificateMakerPage(BasePage):
                             ("150%", 1.5), ("200%", 2.0)):
             self.preview_scale.addItem(text, value)
         self.preview_scale.setToolTip(
-            "选择预设，或输入 10–200%（如 37.5%）后按 Enter；100% 对应 1700 像素宽")
+            "可输入 10–200%（如 37.5%）后按 Enter；100% 对应 1700 像素宽")
         self.preview_scale.activated.connect(self._on_preview_scale_selected)
         self.preview_scale.lineEdit().editingFinished.connect(self._commit_preview_scale)
         scale_row.addWidget(self.preview_scale)

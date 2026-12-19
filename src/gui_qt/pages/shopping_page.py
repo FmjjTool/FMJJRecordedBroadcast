@@ -78,8 +78,8 @@ class ShoppingPage(BasePage):
         self.export_btn = QPushButton("导出商品 JSON")
         self.export_btn.setEnabled(False)
         self.export_btn.setToolTip(
-            "导出勾选的商品为全量 JSON（主图/规格参数/选购参数/参数信息/图文详情/"
-            "本地图片路径）；未拉过详情的自动逐件拉取并下载图片")
+            "导出勾选商品为全量 JSON（含主图、参数、详情与本地图片路径）；"
+            "缺详情时自动拉取并下载图片")
         self.export_btn.clicked.connect(self._export)
         row.addWidget(self.export_btn)
 

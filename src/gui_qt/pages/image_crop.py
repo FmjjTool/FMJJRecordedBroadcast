@@ -1163,8 +1163,7 @@ class ImageCropPage(BasePage):
         head.addWidget(self.file_label, 1)
         cv.addLayout(head)
         self.canvas = CropCanvas(self)
-        self.canvas.setToolTip(
-            "拖动四条参考线调整裁切 · Ctrl+Z 撤销 · Ctrl+Y / Ctrl+Shift+Z 重做 · Shift 加速拖动")
+        self.canvas.setToolTip("拖动参考线裁切；Ctrl+Z 撤销，Ctrl+Y 重做，Shift 加速")
         cv.addWidget(self.canvas, 1)
         rv.addWidget(card, 1)
 
@@ -1732,8 +1731,7 @@ class ImageCropPage(BasePage):
             self.status_label.setText(
                 self._load_error or (f"原图 {slot.width}×{slot.height} · "
                 f"裁切 {slot.crop.width}×{slot.crop.height}" + (" · 正在读取原图…" if not ready else "")))
-            self.status_label.setToolTip(
-                "拖动参考线调整裁切 · Ctrl+Z 撤销 · Ctrl+Y / Ctrl+Shift+Z 重做 · Shift 加速拖动")
+            self.status_label.setToolTip("拖动参考线裁切；Ctrl+Z 撤销，Ctrl+Y 重做，Shift 加速")
             for i in range(self.list_widget.count()):
                 if self.list_widget.item(i).data(Qt.UserRole) == slot.sid:
                     self._apply_item_text(self.list_widget.item(i), slot)

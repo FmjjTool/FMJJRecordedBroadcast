@@ -80,8 +80,7 @@ class PerformancePage(BasePage):
         self.auto_start_cb = QCheckBox("启动软件后自动监控")
         self.auto_start_cb.setChecked(auto_start_enabled())
         self.auto_start_cb.setToolTip(
-            "勾选后立即开始普通采样，并在以后启动软件时自动开始；仅软件运行期间生效。"
-            "取消勾选只关闭下次自动开启，当前采样请点停止检测；不自动追踪 Python 分配")
+            "勾选后立即采样并在以后启动时自动开启；取消只关闭下次自动开启，当前采样请点停止检测")
         self.auto_start_cb._toast_bound = True  # 保存成功后反馈，失败时不显示通用成功提示。
         self.auto_start_cb.clicked.connect(self._set_auto_start)
         options.addWidget(self.auto_start_cb)

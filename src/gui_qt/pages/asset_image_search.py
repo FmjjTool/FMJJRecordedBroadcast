@@ -191,7 +191,7 @@ class ImageSearchDialog(QDialog):
         run_row.addWidget(self.progress, 1)
         layout.addLayout(run_row)
 
-        self.status = QLabel("首次识别会为已获取资源的本地图片建立特征缓存，可随时停止，下次继续。")
+        self.status = QLabel("首次识别会建立本地图片特征缓存，可随时停止，下次继续。")
         self.status.setObjectName("imageSearchStatus")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)

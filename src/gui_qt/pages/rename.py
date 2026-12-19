@@ -281,7 +281,7 @@ class RenamePage(BasePage):
         self.progress_label.setStyleSheet("color: palette(link);")
         top.addWidget(self.progress_label)
         self.post_btn = QPushButton("投稿已重命名视频")
-        self.post_btn.setToolTip("打开投稿窗口；没有视频时也可配置并保存投稿模板")
+        self.post_btn.setToolTip("打开投稿窗口；无视频时也可保存投稿模板")
         self.post_btn.clicked.connect(self._open_upload)
         top.addWidget(self.post_btn)
         v.addLayout(top)
@@ -449,8 +449,7 @@ class RenamePage(BasePage):
         fv.setSpacing(10)
         self.rename_extra_check = QCheckBox("写入版权属性")
         self.rename_extra_check.setToolTip(
-            "写入标准版权标签（cprt）；MP4 在资源管理器里不显示「版权」，"
-            "会同时写一份到「备注」，属性 → 详细信息 → 备注 可看到")
+            "写入 cprt 版权标签；MP4 会同时写入「备注」，可在属性 → 详细信息 → 备注查看")
         self.rename_extra_check.setChecked(self.rename_config.append_extra_info)
         self.rename_extra_check.toggled.connect(self._on_extra_toggle)
         fv.addWidget(self.rename_extra_check)
@@ -1261,8 +1260,7 @@ class RenamePage(BasePage):
         second.addWidget(self.extra_info_entry, 1)
         self.append_extra_check = QCheckBox("写入版权属性")
         self.append_extra_check.setToolTip(
-            "写入标准版权标签（cprt）；MP4 在资源管理器里不显示「版权」，"
-            "会同时写一份到「备注」，属性 → 详细信息 → 备注 可看到")
+            "写入 cprt 版权标签；MP4 会同时写入「备注」，可在属性 → 详细信息 → 备注查看")
         second.addWidget(self.append_extra_check)
         fv.addLayout(second)
         outer.addWidget(footer)
@@ -1307,7 +1305,7 @@ class RenamePage(BasePage):
             spin.ensurePolished()
             text_width = spin.fontMetrics().horizontalAdvance(f"{spin.prefix()}{spin.maximum()}{spin.suffix()}")
             spin.setFixedWidth(max(118 if spin.prefix() else 100, text_width + 38))
-        offsets.setToolTip("开头向后、结尾向前分别随机抽帧，中间在中点前后随机抽帧。短视频自动缩小范围。")
+        offsets.setToolTip("开头、结尾与中点附近随机抽帧；短视频自动缩小范围")
         bounds.addWidget(QLabel("首尾偏移"))
         bounds.addWidget(self.edge_min)
         bounds.addWidget(QLabel("至"))

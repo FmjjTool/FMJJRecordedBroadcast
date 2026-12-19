@@ -392,7 +392,7 @@
           + ' · 每次最多 300 个，原图累计最多 64 MiB'
           + (data.selected_count > (data.download_limit || 300) ? ' · 请减少勾选后分批下载' : '')
           + (!data.download_available ? ' · 下载输出暂不可用，已保留勾选结果' : '')
-        : '填写直播间并拉取表情，可继续追加其他房间；相同图片会自动去重。';
+        : '填写直播间并拉取表情，可追加其他房间；相同图片自动去重。';
       listHost.replaceChildren(); pagination.replaceChildren();
       if (!data || !data.total) {
         listHost.appendChild(h('div', { class: 'empty' }, data

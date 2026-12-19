@@ -1528,17 +1528,15 @@ class RecordSettingsDialog(QDialog):
         self.cb_fmt.addItems(list(LR.OUTPUT_FORMATS))
         self.cb_fmt.setCurrentText(s.get("output_format") or LR.OUTPUT_FORMAT_AUTO)
         self.cb_fmt.setToolTip(
-            "自动（默认）：抖音与快手/微博/小红书/网易云写 TS，B站写 FLV\n"
-            "抖音断流多、时间戳是服务器绝对时钟，TS 每个 PES 自带 PTS，\n"
-            "断流拼接也不会花屏；B站 FLV 直连稳定，写 FLV 最省事。\n"
-            "新增平台以 HLS 为主，需要 ffmpeg 转封装，不能走 FLV 下载流。")
+            "自动：抖音/快手等写 TS（断流拼接不花屏），B站写 FLV；"
+            "新增 HLS 平台需 ffmpeg 转封装")
         f1.addRow("输出格式", self.cb_fmt)
 
         self.cb_mode = QComboBox()
         self.cb_mode.addItems(["下载流", "录制流"])
         self.cb_mode.setCurrentText(s.get("mode") or "下载流")
-        self.cb_mode.setToolTip("下载流：直接下载 FLV，断流自动缝接（B站推荐）\n"
-                                "录制流：ffmpeg -c copy，兼容 HLS / 音频 / TS 输出")
+        self.cb_mode.setToolTip("下载流：直接下载 FLV，断流自动缝接（B站推荐）；"
+                                "录制流：ffmpeg -c copy，兼容 HLS/音频/TS")
         f1.addRow("录制方式", self.cb_mode)
 
         seg = QWidget()
@@ -1601,7 +1599,7 @@ class RecordSettingsDialog(QDialog):
         f2.addRow("", hint)
         self.ck_date = QCheckBox("按日期建 YYYYMMDD 子文件夹（与自动整理一致）")
         self.ck_date.setChecked(bool(s.get("date_folder", True)))
-        self.ck_date.setToolTip("开启后：<保存目录>/<主播名>/<YYYYMMDD>/；关闭后文件直接放在主播目录下")
+        self.ck_date.setToolTip("开启后保存到 <主播名>/<YYYYMMDD>/；关闭后直接放在主播目录")
         f2.addRow("日期文件夹", self.ck_date)
         self.sp_interval = QSpinBox()
         self.sp_interval.setRange(5, 3600)

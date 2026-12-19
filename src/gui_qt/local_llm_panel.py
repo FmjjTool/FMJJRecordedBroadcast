@@ -185,7 +185,7 @@ class LocalLlmComponentsPanel(QWidget):
         title = QLabel("本地总结组件（可选）")
         title.setProperty("role", "sectionTitle")
         layout.addWidget(title)
-        note = QLabel("CPU / GPU 模块与 GGUF 模型分开准备，标准版和 FULL 版均不内置；不安装也可使用接口或本地规则总结。")
+        note = QLabel("CPU / GPU 模块与 GGUF 模型需分开准备，均不内置；不安装可使用接口或本地规则总结。")
         note.setWordWrap(True)
         layout.addWidget(note)
 

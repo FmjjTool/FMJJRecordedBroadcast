@@ -123,8 +123,7 @@ class MappingDialog(QDialog):
         self.share_cb = QCheckBox("备份后给本次上传的文件夹生成分享链接")
         self.share_cb.setChecked(bool(self._mapping.share))
         self.share_cb.setToolTip(
-            "本次上传涉及多个子文件夹时，分享它们的共同目录（最外到上面的云端文件夹）。\n"
-            "没有新文件上传时不会重复建分享。")
+            "多个子文件夹时分享共同目录；没有新文件上传时不重复建分享")
         share_row.addWidget(self.share_cb)
         share_row.addStretch(1)
         share_row.addWidget(QLabel("有效期"))
@@ -261,8 +260,8 @@ class QuarkBackupPage(BasePage):
         self.lanes_combo.setCurrentIndex(max(0, index))
         self.lanes_combo.setFixedWidth(90)
         self.lanes_combo.setToolTip(
-            "夸克 / 百度的分片上传路数，2-4 路；移动云盘顺序上传，115 单次直传。\n"
-            "带宽低时建议选 2 路；修改后在下一次备份生效。")
+            "夸克/百度可设 2-4 路，移动云盘顺序上传，115 单次直传；"
+            "低带宽建议 2 路，下次备份生效")
         self.lanes_combo.currentIndexChanged.connect(self._save_lanes)
         top.addWidget(self.lanes_combo, 0, Qt.AlignVCenter)
         top.addStretch(1)
@@ -512,8 +511,8 @@ class QuarkBackupPage(BasePage):
         self.count_label.setText(f"{len(self._mappings)} 组")
 
         if not self._mappings:
-            empty = QLabel("还没有备份目录。点上方「新增备份目录」添加一组："
-                           "选好本地文件夹与云端目标文件夹即可。")
+            empty = QLabel("还没有备份目录；点上方「新增备份目录」添加一组："
+                           "选好本地与云端文件夹即可。")
             empty.setProperty("role", "caption")
             empty.setWordWrap(True)
             empty.setAlignment(Qt.AlignTop)

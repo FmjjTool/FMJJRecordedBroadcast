@@ -575,8 +575,7 @@ class AccountCenterWidget(QWidget):
                     live_rooms.cached_note(account["id"], account["url"]) or "获取中…")
             if auto:
                 live_edit.setToolTip(
-                    "填房间号或直播间链接都可以（会自动抽出房间号）；"
-                    "B站/快手/抖音还会自动获取，取不到时可手填更正")
+                    "填房间号或直播间链接（自动提取房间号）；B站/快手/抖音可自动获取，取不到可手填更正")
             else:
                 live_edit.setToolTip(
                     "请手动粘贴直播间地址（自动提取房间号）或填写房间号")
@@ -587,8 +586,7 @@ class AccountCenterWidget(QWidget):
             live_box = QCheckBox("用于直播录制")
             live_box.setChecked("live" in account["modules"])
             live_box.setToolTip(
-                "勾选后把该直播间加入「直播录制」主播列表（只加一条主播，"
-                "清晰度/分段等录制设置仍在录制页里调）；取消勾选即移除主播，录制文件保留")
+                "勾选后把该直播间加入「直播录制」主播列表（录制设置仍在录制页调整）；取消勾选移除主播，文件保留")
             live_box.toggled.connect(
                 lambda checked, aid=account["id"]: self._toggle_live(aid, checked))
             opts2.addWidget(live_box)

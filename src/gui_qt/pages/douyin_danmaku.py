@@ -247,9 +247,8 @@ class DouyinDanmakuPage(BasePage):
         self.mode_combo.addItem("仅弹幕模式", "danmaku_only")
         self.mode_combo.addItem("回放模式", "replay")
         self.mode_combo.setToolTip(
-            "仅弹幕模式：只抓弹幕，不拉视频流（最省资源）\n"
-            "回放模式：导入回放包，弹幕与视频按时间轴同步重演\n"
-            "（要录直播视频请切到顶部「直播录制」页签，本页不再录视频）")
+            "仅弹幕模式：只抓弹幕不拉视频流；回放模式：导入回放包同步重演；"
+            "录直播视频请到「直播录制」页")
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         top_l.addWidget(self.mode_combo)
         settings_btn = QPushButton("")
@@ -269,16 +268,14 @@ class DouyinDanmakuPage(BasePage):
         top_l.addWidget(link_btn)
         self.account_pick_btn = QPushButton("已存账号")
         self.account_pick_btn.setToolTip(
-            "从本机已存账号/录播用户里选直播间（信息获取 accounts.txt、\n"
-            "直播录制列表、抖音房间缓存、最近连接）；B站空间/抖音主页可解析")
+            "从本机账号/录播用户、直播录制列表、房间缓存与最近连接中选择；B站空间/抖音主页可解析")
         self.account_pick_btn.setStyleSheet(
             icon_btn_style(True, "font-size: 12px; padding: 3px 8px;"))
         self.account_pick_btn.clicked.connect(self._open_room_picker)
         top_l.addWidget(self.account_pick_btn)
         top_l.addStretch(1)
         clear_btn = QPushButton("")
-        clear_btn.setToolTip("清空界面临时内容（弹幕/打赏榜/统计/主播信息/封面/计时）\n"
-                             "保留房间号、WS 地址等配置")
+        clear_btn.setToolTip("清空弹幕、打赏榜、统计、主播信息、封面与计时；保留房间号、WS 地址等配置")
         clear_btn.setFixedWidth(36)
         clear_btn.setStyleSheet(icon_btn_style(False, "font-size: 14px;"))
         clear_btn.setIcon(line_icon("broom", theme_color("text"), 16))
@@ -308,14 +305,12 @@ class DouyinDanmakuPage(BasePage):
         import_btn = more_menu.addAction("导入回放包")
         import_btn.triggered.connect(self._pick_replay_zip)
         merge_btn = more_menu.addAction("合并回放包")
-        merge_btn.setToolTip("选择多个回放包 zip（分几次导出的多段），按时间排序去重后\n"
-                             "合并成一个完整回放包（弹幕/礼物/统计数据；视频文件不参与合并）")
+        merge_btn.setToolTip("选择多个回放包 zip，按时间排序去重后合并（弹幕/礼物/统计；不含视频）")
         merge_btn.triggered.connect(self._merge_replay_zips_dialog)
         danmaku_txt_btn = more_menu.addAction("转弹幕机 TXT")
         danmaku_txt_btn.setToolTip(
-            "选择 .jsonl（抖音/录播姬）或 .xml（B站）弹幕文件，可多选，\n"
-            "批量转成弹幕机可读的 TXT：每行 HH:mm:ss.SSS|[昵称]：内容，\n"
-            "最早一条对齐 00:00:00.000；输出到导出目录当前平台的弹幕目录")
+            "选择 .jsonl 或 .xml 弹幕文件，批量转为 TXT（HH:mm:ss.SSS|[昵称]：内容），"
+            "输出到当前平台弹幕目录")
         danmaku_txt_btn.triggered.connect(self._convert_danmaku_txt)
         tb.addWidget(more_btn)
         self.save_stats_var = QCheckBox("保存统计")
@@ -1393,8 +1388,7 @@ class DouyinDanmakuPage(BasePage):
         room_pick_btn = QPushButton("")
         room_pick_btn.setFixedSize(26, 26)
         room_pick_btn.setIcon(line_icon("users", theme_color("link"), 15))
-        room_pick_btn.setToolTip("从本机已存账号 / 录播用户里选直播间\n"
-                                 "（信息获取、直播录制列表、抖音房间缓存、最近连接）")
+        room_pick_btn.setToolTip("从本机账号/录播用户、直播录制列表、房间缓存与最近连接选择直播间")
         room_pick_btn.setFlat(True)
         room_pick_btn.setStyleSheet(
             icon_btn_style(False, "color: palette(link); border: none; font-size: 13px;"))
@@ -1544,7 +1538,7 @@ class DouyinDanmakuPage(BasePage):
         sw_dark = QCheckBox("深色模式")
         sw_dark.setChecked(bool(s.get("dark_mode", False)))
         v.addWidget(sw_dark)
-        sw_autosave = QCheckBox("自动导出回放包（断开连接 / 退出软件时打包 zip 到当前平台的弹幕目录）")
+        sw_autosave = QCheckBox("自动导出回放包（断开或退出时打包 zip 到弹幕目录）")
         sw_autosave.setChecked(bool(s.get("auto_save_danmaku", True)))
         v.addWidget(sw_autosave)
 

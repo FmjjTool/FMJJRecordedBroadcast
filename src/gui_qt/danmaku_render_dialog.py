@@ -81,8 +81,7 @@ class DanmakuRenderDialog(QDialog):
         self.mode = QComboBox()
         self.mode.addItems(["自动选择弹幕密集片段", "从指定时间开始", "渲染全片（分片缓存）"])
         self.mode.setToolTip(
-            "渲染全片：按每 3 分钟一片烧录到「缓存位置/录制日期」下的缓存文件夹，\n"
-            "中断或取消后再次开始会从已完成的分片续载，全部分片完成后自动合成完整成片。")
+            "渲染全片：按 3 分钟分片烧录到缓存目录，中断后可续载，完成后自动合成")
         self.mode.currentIndexChanged.connect(self._sync_mode)
         form.addRow("渲染范围", self.mode)
         self.start = QSpinBox()
@@ -97,8 +96,7 @@ class DanmakuRenderDialog(QDialog):
         form.addRow("片段时长", self.duration)
         self.align_first = QCheckBox("首条弹幕对齐片头（整场弹幕会提前）")
         self.align_first.setToolTip(
-            "以首条聊天或礼物为准，整场聊天、礼物与在线人数一起提前。"
-            "视频、音轨和北京时间保持原样。未勾选时按原时间显示。")
+            "以首条聊天或礼物为准，整场弹幕提前；视频、音轨与北京时间不变，未勾选按原时间显示")
         self.align_first.clicked.connect(self._refresh_cache_hint)
         self.video.textChanged.connect(lambda: self.align_first.setChecked(False))
         self.danmaku.textChanged.connect(lambda: self.align_first.setChecked(False))

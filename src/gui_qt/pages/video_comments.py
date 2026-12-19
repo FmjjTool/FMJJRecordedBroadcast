@@ -426,7 +426,7 @@ class VideoCommentsPage(BasePage):
         self.export_btn.clicked.connect(self.export_png)
         row1.addWidget(self.export_btn)
         self.save_btn = self._icon_button("保存原始数据", "save")
-        self.save_btn.setToolTip("勾选的评论归档为 comments.json / comments.txt / 图片原图")
+        self.save_btn.setToolTip("把勾选评论导出为 JSON / TXT 与图片原图")
         self.save_btn.clicked.connect(self.save_raw)
         row1.addWidget(self.save_btn)
         self.danmaku_btn = self._icon_button("抓取弹幕", "download")

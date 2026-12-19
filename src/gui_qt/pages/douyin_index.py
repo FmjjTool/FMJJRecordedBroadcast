@@ -253,7 +253,7 @@ class DouyinIndexPage(BasePage):
         row.addWidget(self.range_combo)
 
         self.fetch_btn = self._icon_button("抓取并回写", "download", "primary")
-        self.fetch_btn.setToolTip("保存完整指数快照，并按视频 ID 回写已有抖音资产的点赞、评论、分享、收藏与指数来源信息；不新建资产")
+        self.fetch_btn.setToolTip("保存完整指数快照，并按视频 ID 回写已有抖音资产的点赞/评论/分享/收藏与指数信息；不新建资产")
         self.fetch_btn.clicked.connect(self._do_fetch)
         row.addWidget(self.fetch_btn)
 

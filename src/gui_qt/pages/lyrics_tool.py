@@ -93,7 +93,7 @@ class LyricsToolPage(BasePage):
         iv.setSpacing(4)
         self.input_text = QPlainTextEdit()
         self.input_text.setPlaceholderText(
-            "在此粘贴歌词文本（LRC / QRC / TRC / KSC 等文本格式），然后点「转换输入内容」")
+            "粘贴歌词文本（LRC / QRC / TRC / KSC），再点「转换输入内容」")
         self.input_text.setMaximumHeight(120)
         iv.addWidget(self.input_text)
         irow = QHBoxLayout()
@@ -104,7 +104,7 @@ class LyricsToolPage(BasePage):
         clr_btn = QPushButton("清空输入")
         clr_btn.clicked.connect(self.input_text.clear)
         irow.addWidget(clr_btn)
-        ihint = QLabel("（粘贴内容按 LRC 处理，输出到工作目录）")
+        ihint = QLabel("粘贴内容按 LRC 处理，输出到工作目录")
         ihint.setStyleSheet("color: palette(placeholder-text); font-size: 10px;")
         irow.addWidget(ihint)
         irow.addStretch(1)

@@ -161,8 +161,7 @@ class MusicPlaylistPage(BasePage):
             platform_row.addWidget(box)
         self.include_uncertain = QCheckBox("同时加入待确认歌曲")
         self.include_uncertain.setToolTip(
-            "相似度不足的候选通常只是同名翻唱或伴奏，默认不写入；\n"
-            "勾上后结果表里「待确认」的行会全部打勾，仍可逐首取消")
+            "相似度不足的候选通常是翻唱/伴奏，默认不写入；勾选后「待确认」行全部打勾，仍可逐首取消")
         self.include_uncertain.toggled.connect(self._on_include_uncertain_changed)
         platform_row.addWidget(self.include_uncertain)
 

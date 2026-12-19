@@ -693,7 +693,7 @@ class NeteasePage(BasePage):
         self.download_btn.clicked.connect(self._download_selected)
         # 导出歌曲信息数据：恢复为主界面直接可见的独立按钮（原「音乐信息获取」能力）
         self.export_btn = QPushButton("导出选中")
-        self.export_btn.setToolTip("把勾选结果导出为 Excel/JSON/Markdown（原「音乐信息获取」能力）")
+        self.export_btn.setToolTip("导出勾选结果为 Excel / JSON / Markdown")
         self.export_btn.clicked.connect(self._export_selected)
         action_row = QHBoxLayout()
         # 将组间留白计入最小宽度，避免刚好放不下时挤压按钮。

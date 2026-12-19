@@ -826,8 +826,7 @@ class AssetPage(BasePage):
         self.dir_entry.setMinimumWidth(100)
         self.dir_entry.setPlaceholderText("选择要浏览的媒体文件夹")
         self.dir_entry.setToolTip(
-            "选定目录会记住并锁定，下次打开自动恢复；\n"
-            "点击锁定按钮可切换只读状态，避免误改扫描目录")
+            "选定目录会记住并锁定；点击锁定按钮切换只读状态，避免误改扫描目录")
         self.dir_entry.editingFinished.connect(self._on_dir_edited)
         row.addWidget(self.dir_entry, 1)
         self.pick_btn = _asset_action("选择文件夹", self._pick_folder)
@@ -1969,10 +1968,8 @@ class AssetPage(BasePage):
         self.folder_sel.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.folder_sel.setMinimumContentsLength(7)
         self.folder_sel.setToolTip(
-            "① 顶级：download/ 下的分类目录（公众号文章 / 淘宝商品 / 弹幕文件 / 歌曲文件 …）\n"
-            "   —— 选中后按一次导出的产物聚合（文档数 + 图片数 + 总大小）\n"
-            "② 已获取数据：按平台 / 作者目录筛选，父目录包含其下所有层级；\n"
-            "   选择「返回全部分类」回到顶级")
+            "① 顶级：download/ 分类目录，按一次导出产物聚合；"
+            "② 已获取数据：按平台/作者筛选并含子层级；「返回全部分类」回到顶级")
         self.folder_sel.currentIndexChanged.connect(self._on_folder_changed)
         filters.addWidget(self.folder_sel, 1)
         self.search_entry = QLineEdit()

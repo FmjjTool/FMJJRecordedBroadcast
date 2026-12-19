@@ -422,7 +422,7 @@ class InfoAccountsPage(BasePage):
         self.process_btn.setIcon(line_icon("play", theme.color("on_accent"), 16))
         self.process_btn.setIconSize(QSize(16, 16))
         self.process_btn.setToolTip(
-            "逐行识别：账号主页 → 添加账号；其余 → 解析作品并存入「已获取」（Ctrl+Enter）")
+            "逐行识别：主页链接添加账号，其余解析作品存入「已获取」（Ctrl+Enter）")
         self.process_btn.clicked.connect(self._process_batch)
         row.addWidget(self.process_btn)
 
@@ -521,8 +521,7 @@ class InfoAccountsPage(BasePage):
         add_group(self.inc_check)
         self.auto_dl_check = QCheckBox("获取后自动下载")
         self.auto_dl_check.setToolTip(
-            "勾选后：获取完成 → 保存（已获取/数据库）→ 自动下载本次获取的内容，"
-            "一次性完成。下载画质/线程数用「已获取」页的全局设置")
+            "勾选后：获取完成 → 保存到已获取/数据库 → 自动下载本次内容；下载设置见「已获取」页")
         self.auto_dl_check.setChecked(self._load_auto_dl_checked())
         self.auto_dl_check.toggled.connect(self._save_auto_dl_checked)
         add_group(self.auto_dl_check)

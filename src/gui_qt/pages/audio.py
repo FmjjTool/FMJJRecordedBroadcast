@@ -136,7 +136,7 @@ class AudioPage(BasePage):
         self.auto_summary_check = QCheckBox("转录后自动总结")
         self.auto_summary_check.setChecked(True)
         self.auto_summary_check.setToolTip(
-            "本批转录结束后，将可用字幕交给直播总结；仅本次会话生效")
+            "本批转录完成后将可用字幕交给直播总结；仅本次会话生效")
         asr_options.addWidget(self.auto_summary_check)
         self.skip_sub_check = QCheckBox("跳过已有字幕")
         self.skip_sub_check.setChecked(bool(cfg.get("asr_skip_existing", True)))
@@ -161,7 +161,7 @@ class AudioPage(BasePage):
 
         # 扫描后文件复选框列表（默认勾选当天 = 北京 UTC+8）
         head = QHBoxLayout()
-        self.list_head_label = QLabel("（扫描后显示文件列表，默认勾选当天）")
+        self.list_head_label = QLabel("扫描后显示文件列表，默认勾选当天")
         self.list_head_label.setStyleSheet(
             "color: palette(placeholder-text); font-size: 11px;")
         head.addWidget(self.list_head_label)
@@ -260,7 +260,7 @@ class AudioPage(BasePage):
         self.file_list.blockSignals(True)
         self.file_list.clear()
         if not videos:
-            self.list_head_label.setText("（扫描后显示文件列表，默认勾选当天）")
+            self.list_head_label.setText("扫描后显示文件列表，默认勾选当天")
         else:
             self.list_head_label.setText(
                 f"扫描到 {len(videos)} 个文件（默认勾选当天 = {self._today_bj_str()}）")

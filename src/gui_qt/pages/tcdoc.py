@@ -193,7 +193,7 @@ class _DocPreviewPanel(QWidget):
         bar.addWidget(self.fetch_btn)
         self.export_btn = QPushButton("导出")
         self.export_btn.setToolTip(
-            "导出当前预览正文（Markdown / TXT）；多篇 AI 文档可合并或每篇一个文件")
+            "导出当前正文（Markdown / TXT）；多篇可合并或分别导出")
         self.export_btn.setEnabled(False)
         self.export_btn.clicked.connect(self._export)
         bar.addWidget(self.export_btn)
@@ -922,8 +922,7 @@ class TcDocPage(BasePage):
         self.maintenance_btn = QPushButton("文档维护")
         self.maintenance_btn.setCheckable(True)
         self.maintenance_btn.setToolTip(
-            "展开文档添加 / 编辑 / 删除、采集版本、本地表格快照、图片补采、"
-            "采集指标与自动维护设置")
+            "展开文档管理、采集版本、本地快照、图片补采、指标与自动维护设置")
         row.addWidget(self.maintenance_btn)
         cv.addWidget(header_bar)
 
@@ -955,8 +954,7 @@ class TcDocPage(BasePage):
         actions.addWidget(self.images_btn)
 
         self.dir_btn = QPushButton("打开数据目录")
-        self.dir_btn.setToolTip(
-            "打开 download/腾讯文档数据/（报表/、表格数据/、正文存档/、图片/、数据库与日志）")
+        self.dir_btn.setToolTip("打开 download/腾讯文档数据/（报表、表格、正文、图片、数据库与日志）")
         self.dir_btn.clicked.connect(self._open_data_dir)
         actions.addWidget(self.dir_btn)
 
@@ -999,9 +997,7 @@ class TcDocPage(BasePage):
         auto_row.setSpacing(8)
         self.auto_cb = QCheckBox("自动维护")
         self.auto_cb.setToolTip(
-            "开启后定时任务按勾选的子表同步；关闭后定时任务不再同步任何子表。"
-            "计划任务本身保留，时间仍在「任务」页统一管理。"
-            "手动「采集指标 / 更新本地表格快照」不受影响。")
+            "开启后定时任务按勾选子表同步，关闭后不同步；计划任务保留，手动采集/更新快照不受影响")
         self.auto_cb.toggled.connect(self._on_auto_toggled)
         auto_row.addWidget(self.auto_cb)
         self.sync_tabs_label = QLabel("")
@@ -1010,8 +1006,7 @@ class TcDocPage(BasePage):
         auto_row.addWidget(self.sync_tabs_label, 1)
         self.sync_tabs_btn = QPushButton("选择同步子表…")
         self.sync_tabs_btn.setToolTip(
-            "勾选本子文档里参与自动同步的子表（官方动态 / 直播记录 / 完整歌曲…）；"
-            "未勾选的子表不拉取、不下图片，本地旧数据保留不删")
+            "勾选参与自动同步的子表；未勾选的不拉取、不下图片，本地旧数据保留")
         self.sync_tabs_btn.clicked.connect(self._choose_sync_tabs)
         auto_row.addWidget(self.sync_tabs_btn)
         maintenance_layout.addWidget(auto_bar)
@@ -1550,8 +1545,7 @@ class TcDocPage(BasePage):
         self.newest_cb = QCheckBox("最新在前")
         self.newest_cb.setChecked(True)
         self.newest_cb.setToolTip(
-            "默认按日期列倒序显示，空日期排在最后；没有日期列时按原行序倒序。"
-            "取消勾选恢复表格原顺序；只改变本地预览，不重排云端。")
+            "默认按日期倒序（空日期最后），无日期列按原行序倒序；取消勾选恢复原顺序；仅本地预览")
         self.newest_cb.toggled.connect(self._on_newest_changed)
         bar.addWidget(self.newest_cb)
         self.changes_btn = QPushButton("最近变更")
@@ -1609,8 +1603,7 @@ class TcDocPage(BasePage):
         self.rev_fetch_btn.setVisible(False)
         self.rev_fetch_btn.setStyleSheet("background: #2e7d32; color: white;")
         self.rev_fetch_btn.setToolTip(
-            "从第 1 页开始增量拉取：遇到上次已拉取且内容一致（修订号 + 编辑人 + 时间）"
-            "的记录就停止翻页；同版本/同修订号不同编辑人全部保留")
+            "增量拉取遇已拉取且内容一致的记录停止翻页；同版本不同编辑人全部保留")
         self.rev_fetch_btn.clicked.connect(lambda: self._fetch_revisions(False))
         bar.addWidget(self.rev_fetch_btn)
         self.rev_full_btn = QPushButton("全量重拉")
@@ -1679,8 +1672,7 @@ class TcDocPage(BasePage):
         self.mem_fetch_btn.setVisible(False)
         self.mem_fetch_btn.setStyleSheet("background: #2e7d32; color: white;")
         self.mem_fetch_btn.setToolTip(
-            "纯 HTTP 游标翻页拉取该文档的全部成员（每页 100 条，自动翻完）；"
-            "含昵称、权限等级、账号来源、UID，自动存 成员名单/ JSON + Excel")
+            "经 HTTP 游标翻页拉取全部成员（每页 100 条），含昵称/权限/来源/UID，存为 JSON + Excel")
         self.mem_fetch_btn.clicked.connect(self._fetch_members)
         bar.addWidget(self.mem_fetch_btn)
         self.mem_dir_btn = QPushButton("打开成员名单目录")
@@ -2503,7 +2495,7 @@ class TcDocPage(BasePage):
         elif (doc.get("kind") or "").lower() not in tables.SYNC_KINDS:
             self.sheet_hint.setText("该文档类型没有表格数据，已切换为正文预览")
         elif not sheets:
-            self.sheet_hint.setText("该文档还没有本地表格数据，可在「文档维护」中更新本地表格快照")
+            self.sheet_hint.setText("该文档还没有本地表格数据，可在「文档维护」更新本地表格快照。")
         elif skipped:
             names = "、".join(s["tab_name"] for s in skipped[:6])
             more = " 等" if len(skipped) > 6 else ""

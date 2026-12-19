@@ -85,7 +85,7 @@
     performance: { title: '性能诊断', load: renderPerformance },
     image_crop: { title: '图片裁切', load: function (host) {
       renderDesktopOnly(host, '图片裁切',
-        '图片裁切是自绘画布（选区、旋转、缩放），Web 端不提供编辑，请在桌面端使用。');
+        '图片裁切需在桌面端使用。');
     } },
     cover_maker: { title: '封面制作', load: function (host) {
       window.renderCoverAutomation(host, {
@@ -100,7 +100,7 @@
     } },
     proxy: { title: '网络代理', load: function (host) {
       renderDesktopOnly(host, '网络代理',
-        '网络代理需要在本机启动代理内核进程，Web 端不提供启停，请在桌面端或系统代理中设置。');
+        '网络代理请在桌面端或系统代理中设置。');
     } },
     tasks: { title: '定时任务', load: renderTasks },
     system: { title: '全局设置', load: renderSystem }
@@ -701,10 +701,9 @@
     });
     root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
       h('div', { class: 'muted small' },
-        '视频评论与公众号文章可直接抓取并导出到本地产物目录；'
-        + '抖音会员表情支持累积拉取、勾选后下载 ZIP；'
-        + '乐迷团统计可抓取网易云歌手的乐迷团今日听歌与成员统计。'
-        + '下方列表读取桌面端与 Web 端导出的本地产物。')));
+        '视频评论 / 公众号文章可直接抓取导出；抖音表情可累积拉取并下载 ZIP；'
+        + '乐迷团可抓取今日听歌与成员统计。'
+        + '下方列表读取本地导出产物。')));
     root.appendChild(tabs);
     root.appendChild(host);
 
@@ -774,7 +773,7 @@
       }));
       var desktopPanel = h('div');
       renderDesktopOnly(desktopPanel, '文章自动检测',
-        '自动检测依赖本机临时网络设置与独立检测进程，仅在桌面端提供。此页继续使用当前短期阅读状态。');
+        '自动检测仅在桌面端提供；此页继续使用当前短期阅读状态。');
       page.appendChild(desktopPanel);
       return page;
     }
@@ -908,7 +907,7 @@
           h('div', { class: 'toolbar' }, input, btn),
           h('div', { class: 'muted small', style: 'margin-top:6px' },
             isGarb
-              ? '读取装扮详情后按桌面端同一份清单下载（背景 / 表情包 / 皮肤 / 头像框等）。'
+              ? '按桌面端同一份清单下载（背景 / 表情包 / 皮肤 / 头像框等）。'
               : '下载头像、空间横幅、App 端背景、投稿封面、充电表情、收藏集封面等。'));
       }
 
@@ -923,7 +922,7 @@
         h('div', { class: 'toolbar', style: 'margin-top:8px' },
           h('span', { class: 'muted small' }, '类型'), modeSel,
           h('span', { class: 'muted small' },
-            '按类型抓取与下载资源；直播间资源支持勾选并生成 ZIP。')),
+            '按类型抓取与下载资源；直播间资源可勾选生成 ZIP。')),
         modeHost, jobHost);
     }
 
@@ -1025,8 +1024,8 @@
       });
       card.appendChild(h('div', { class: 'toolbar' }, input, btn));
       card.appendChild(h('div', { class: 'muted small', style: 'margin-top:8px' },
-        '输入网易云歌手 ID、歌手名或主页链接（默认填入封茗囧菌），读取乐迷团今日听歌人数、今日发布笔记人数与成员统计；'
-        + '今日两项需登录网易云，未登录时可能为 0。定时快照在「任务」页设置。'));
+        '输入网易云歌手 ID、歌手名或主页链接（默认封茗囧菌），读取今日听歌人数、今日发布笔记人数与成员统计；'
+        + '今日两项需登录，未登录可能为 0。定时快照在「任务」页设置。'));
       card.appendChild(jobHost);
       card.appendChild(listHost);
       loadList();
@@ -1910,7 +1909,7 @@
         host.appendChild(h('div', { class: 'toolbar', style: 'margin-bottom:8px' },
           addBtn, backupBtn,
           h('span', { class: 'muted small' },
-            '立即备份与桌面端同一条引擎；定时任务仍在「任务」页面管理。')));
+            '立即备份与桌面端同一引擎；定时任务在「任务」页管理。')));
         host.appendChild(jobHost);
         if (!mappings.length) {
           host.appendChild(empty(
@@ -2687,7 +2686,7 @@
             h('div', null, plan.review ? '上次提交的文件操作结果仍未核实。' : (undo ? '按服务器回执反向恢复 ' : '按服务器预览改名 ') + fmtNumber(plan.total) + ' 项。'),
             h('div', { class: 'small', style: 'margin-top:8px' }, plan.review
               ? '请先核对服务端实际文件及历史回执。本操作只重新扫描当前状态，不会重发原计划，也不会自动改名；服务端既有回执和实际文件均保留。' : undo
-              ? '只使用实际已发生的改名步骤；文件、内容、目录范围或目标变化时拒绝。撤销也可能部分完成，请核对新的回执。'
+              ? '仅使用已发生的改名步骤；文件、内容、范围或目标变化时拒绝；撤销可能部分完成，请核对回执。'
               : '范围：' + pathInput.value.trim() + '。只改文件或文件夹名称；执行中断可能留下部分结果或临时名称，请核对逐项回执。'),
             h('div', { class: 'small', role: 'status', style: 'margin-top:8px' }, plan.review ? '完成核对后才继续；默认取消。' : '计划过期或页面变化会取消确认；默认取消。'), rowsHost);
           var box = h('div', { class: 'preview-box', style: 'width:900px;max-width:100%;min-width:0' },
@@ -3747,7 +3746,7 @@
           (data.work_dir_set ? '已配置工作目录' : '未配置工作目录')
           + ' · 每次总结新建会话，并另存 TXT；同名结果自动编号。'),
         h('div', { class: 'muted small', style: 'margin-top:6px' },
-          '模型总结提交完整转录。历史会话保留原文、初次总结与后续问答，可选择后继续聊天。'),
+          '历史会话保留原文、初次总结与后续问答，可选择后继续聊天。'),
         sourceHost, jobHost, resultHost));
 
       var baseInput = h('input', {
@@ -3815,7 +3814,7 @@
         h('div', { class: 'row-title', style: 'margin-bottom:8px' }, '本地推理配置'),
         localForm.element,
         h('div', { class: 'muted small', style: 'margin-top:8px' },
-          '模块和模型请在全局设置中按需准备；CPU 线程数填 0 表示自动，GPU 层数只在 GPU 模式生效。'));
+          '模块和模型请在全局设置准备；CPU 线程填 0 为自动，GPU 层数仅在 GPU 模式生效。'));
       var cloudFields = h('div', { class: 'form-grid',
         style: 'min-width:0;grid-template-columns:repeat(auto-fill,minmax(min(210px,100%),1fr))' },
         h('label', null, h('span', { class: 'muted small' }, '接口格式'), apiFormatSelect),
@@ -4671,8 +4670,8 @@
         h('div', { class: 'toolbar', style: 'margin-top:8px' },
           h('span', { class: 'muted small' }, '更新范围'), repoSelect, pullBtn),
         h('div', { class: 'muted small', style: 'margin-bottom:8px' },
-          '运行范围：仅微信小程序会在本机开发者工具打开；仅 Wiki 网站会启动网页和 API；'
-            + '全部会执行两项。启动项目不会更新仓库，也不会上传或发布小程序。'),
+          '运行范围：仅微信小程序打开本机开发者工具；仅 Wiki 启动网页和 API；全部执行两项。'
+            + '启动项目不会更新仓库或发布小程序。'),
         h('div', { class: 'toolbar', style: 'margin-bottom:8px' },
           h('span', { class: 'muted small' }, '启动范围'), projectSelect, startProjectBtn),
         startReason,
@@ -4709,8 +4708,7 @@
         h('div', { class: 'toolbar' },
           h('span', { class: 'muted small' }, '源文档'), docSelect, openDoc),
         h('div', { class: 'muted small', style: 'margin-top:6px' },
-          '站点数据直接读取「腾讯文档」已同步的本地表格；'
-          + '独立构建前端不会重新同步资料。')));
+          '站点数据来自腾讯文档本地表格；独立构建前端不会重新同步资料。')));
     }).catch(function (error) {
       if (currentWiki()) setError(root, error, function () { renderLocalWiki(root); });
     });
@@ -7554,7 +7552,7 @@
           h('span', { class: 'muted small' }, '旋转'), rotationSel,
           h('span', { class: 'grow' }), rotateBtn));
         tabHost.appendChild(h('div', { class: 'muted small' },
-          '旋转单独导出为新文件（不转码），保留原标签；MP4 显示矩阵可生效，部分播放器可能忽略 MKV 的旋转信息。'));
+          '旋转单独导出新文件（不转码），保留原标签；MKV 旋转信息部分播放器可能忽略。'));
         var syncRotation = function () {
           rotateBtn.disabled = running || selected.size !== 1;
           rotationSel.disabled = running || selected.size !== 1;
@@ -7593,7 +7591,7 @@
           h('label', { class: 'check small' }, clean, ' 清除元数据'),
           h('span', { style: 'flex:1' }), btn));
         tabHost.appendChild(h('div', { class: 'muted small' },
-          '重新编码输出到源视频同目录（<文件名>_compressed_video），源文件不动，同名自动加序号；视频较大时耗时较长。'));
+          '输出到源视频同目录（<文件名>_compressed_video），源文件不动，同名自动加序号；大文件耗时较长。'));
         var sync = function () {
           btn.disabled = running || selected.size === 0;
           btn.textContent = running ? '处理中…' : '压缩选中视频';
@@ -11025,9 +11023,8 @@
       var windowTransitionsHost = h('div');
       host.appendChild(windowTransitionsHost);
       renderDesktopOnly(windowTransitionsHost, '窗口过渡',
-        '桌面端默认使用 Windows 原生窗口动画，打开、关闭、最大化、最小化和还原交给系统管理，效果遵循系统动画设置。'
-        + '可在桌面端「全局设置 → 窗口过渡」关闭，切换立即保存并生效，仅影响本窗口。'
-        + '此设置只作用于桌面主窗口，浏览器端仅提供说明。');
+        '桌面端默认使用系统窗口动画，可在桌面端「全局设置 → 窗口过渡」关闭；'
+        + '此设置仅影响桌面主窗口。');
 
       var deps = h('details', { class: 'card', style: 'margin-top:12px', 'data-dependency-settings': 'true' });
       deps.appendChild(h('summary', { class: 'row-title', style: 'cursor:pointer' }, '依赖与组件'));

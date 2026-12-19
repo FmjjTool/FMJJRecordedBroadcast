@@ -516,14 +516,27 @@ class HomePage(BasePage):
         layout.addLayout(head)
 
         self.drawer_stack = QStackedWidget()
-        self.account_drawer_page = self._build_account_drawer_page()
-        self.tcdoc_drawer_page = self._build_tcdoc_drawer_page()
-        self.site_drawer_page = self._build_site_drawer_page()
-        self.drawer_stack.addWidget(self.account_drawer_page)
-        self.drawer_stack.addWidget(self.tcdoc_drawer_page)
-        self.drawer_stack.addWidget(self.site_drawer_page)
+        # 三个抽屉页在首次展开时才构建；启动期只保留抽屉外壳。
+        self.account_drawer_page = None
+        self.tcdoc_drawer_page = None
+        self.site_drawer_page = None
         layout.addWidget(self.drawer_stack, 1)
         return frame
+
+    def _ensure_drawer_page(self, mode):
+        """首次展开抽屉时按类型构建对应页，避免启动期导入和创建隐藏控件。"""
+        builders = {
+            "accounts": ("account_drawer_page", self._build_account_drawer_page),
+            "tcdoc": ("tcdoc_drawer_page", self._build_tcdoc_drawer_page),
+            "site": ("site_drawer_page", self._build_site_drawer_page),
+        }
+        attr, builder = builders[mode]
+        page = getattr(self, attr)
+        if page is None:
+            page = builder()
+            setattr(self, attr, page)
+            self.drawer_stack.addWidget(page)
+        return page
 
     def _build_account_drawer_page(self):
         page = QWidget()
@@ -637,8 +650,7 @@ class HomePage(BasePage):
             "已保存（输入新密码可替换）" if analytics.has_password()
             else "后台密码（与 /admin 登录同一个）")
         self.site_password_edit.setToolTip(
-            "只加密保存在本机 config/webwiki_analytics.json；界面不回显密码。\n"
-            "密码连续错 5 次会锁定 15 分钟。")
+            "仅加密保存在本机 config/webwiki_analytics.json，不回显；连续错 5 次锁定 15 分钟")
         self.site_password_edit.returnPressed.connect(self._save_site_password)
         row.addWidget(self.site_password_edit, 1)
         save_btn = QPushButton("保存密码")
@@ -655,9 +667,7 @@ class HomePage(BasePage):
         self.site_scope_combo.setCurrentIndex(
             max(0, self.site_scope_combo.findData(wiki_cfg.analytics_scope())))
         self.site_scope_combo.setToolTip(
-            "严格验证：只算通过 Turnstile 核验的访问（默认）\n"
-            "严格验证 + 行为合格：加上有可信交互的候选\n"
-            "全部分类：含待验证与疑似自动化")
+            "严格验证：仅 Turnstile 通过；严格+行为合格：加可信交互候选；全部分类：含待验证与可疑自动化")
         self.site_scope_combo.currentIndexChanged.connect(self._on_site_scope_changed)
         row2.addWidget(self.site_scope_combo)
         self.site_collect_btn = QPushButton("采集今日")
@@ -958,23 +968,24 @@ class HomePage(BasePage):
         self._drawer_mode = mode
         self._drawer_key = key
         self._stat_previews[key].show()
+        page = self._ensure_drawer_page(mode)
         if mode == "accounts":
             self.drawer_title.setText("追踪账号")
             self.drawer_sub.setText("网媒 / 音乐账号 · 勾选观察范围查看最新数据")
-            self.drawer_stack.setCurrentWidget(self.account_drawer_page)
+            self.drawer_stack.setCurrentWidget(page)
             self._refresh_account_drawer()
         elif mode == "tcdoc":
             self.drawer_title.setText("腾讯文档 · 本地未绑定账户历史")
             self.drawer_sub.setText(
                 "浏览量 / 增量 / 成员数 / 增量 / 已查看人数 / 修订记录次数"
                 "（再次点卡片收起）")
-            self.drawer_stack.setCurrentWidget(self.tcdoc_drawer_page)
+            self.drawer_stack.setCurrentWidget(page)
             self._refreshtcdoc_docs()
         else:
             self.drawer_title.setText("站点访问 · mandisa.cn")
             self.drawer_sub.setText(
                 "后台密码、采集今日与本地历史（再次点卡片收起）")
-            self.drawer_stack.setCurrentWidget(self.site_drawer_page)
+            self.drawer_stack.setCurrentWidget(page)
             self._refresh_site_drawer()
         self._refresh_stat_preview()
         card = next(card for card in self._stat_cards if card._key == key)
@@ -1059,6 +1070,8 @@ class HomePage(BasePage):
         if self.drawer.isHidden():
             return
         page = stack.currentWidget()
+        if page is None:
+            return
         if page is self.account_drawer_page:
             table = self.account_table
         elif page is self.tcdoc_drawer_page:
@@ -1223,7 +1236,9 @@ class HomePage(BasePage):
                 and self._drawer_key in TCDOC_DRAWER_KEYS)
 
     def _set_tcdoc_read_busy(self, busy):
-        self.tcdoc_progress.setVisible(busy)
+        progress = getattr(self, "tcdoc_progress", None)
+        if progress is not None:
+            progress.setVisible(busy)
         for key, progress in self._tcdoc_preview_progress.items():
             progress.setVisible(
                 busy and self._drawer_mode == "tcdoc" and key == self._drawer_key)

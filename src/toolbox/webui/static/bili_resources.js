@@ -209,7 +209,7 @@
         || !!session.request.lookupBusy;
       info.textContent = data ? '房间 ' + data.room + ' · 共 ' + data.total + ' 个资源 · 已选 '
         + data.selected_count + ' 个 · 每次最多 ' + data.download_limit + ' 个'
-        : '公共图片可直接抓取；直播间表情使用全局账户状态。勾选后生成一个 ZIP，完成后下载到本机。';
+        : '公共图片可直接抓取；直播间表情使用全局账户状态；勾选后生成 ZIP 下载。';
       message.textContent = session.busy ? '正在处理，请稍候…' : session.message;
       if (!data) { rows.replaceChildren(); pages.replaceChildren(); return; }
       var labels = { ok: '已完成', partial: '部分完成', empty: '无资源', error: '失败', auth_required: '未抓取（无可用账户状态）' };

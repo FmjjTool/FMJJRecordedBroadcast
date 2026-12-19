@@ -68,8 +68,8 @@ class MergeSidecarsDialog(QDialog):
         form.addWidget(self.video_combo, 1)
         layout.addLayout(form)
 
-        hint = QLabel("弹幕按时间排序去重；时间轴按录制顺序换算到目标视频。"
-                      "已有同名附属文件会先备份为 .bak-时间。")
+        hint = QLabel("弹幕按时间排序去重，时间轴按录制顺序换算；"
+                      "同名附属文件先备份为 .bak-时间。")
         hint.setProperty("role", "muted")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -81,7 +81,7 @@ class MergeSidecarsDialog(QDialog):
         layout.addLayout(lists, 1)
 
         cover_row = QHBoxLayout()
-        self.cover_check = QCheckBox("同时整理封面（复制最新一张为 目标视频_封面）")
+        self.cover_check = QCheckBox("同时整理封面（最新一张复制为 目标视频_封面）")
         self.cover_check.setChecked(True)
         self.cover_check.toggled.connect(self._update_summary)
         cover_row.addWidget(self.cover_check)
@@ -462,14 +462,13 @@ class OrganizePage(BasePage):
         btn_row.addWidget(self.exec_btn)
         self.source_btn = QPushButton("从来源迁移视频（按日期）")
         self.source_btn.setToolTip(
-            "扫描全部来源，核对文件夹后再迁移。按文件名日期归组，识别不到时按修改时间归组。"
-            "工作目录里的视频不动")
+            "扫描全部来源并按日期归组（识别不到时按修改时间）；工作目录视频不动")
         self.source_btn.clicked.connect(self._migrate_sources)
         btn_row.addWidget(self.source_btn)
         self.merge_btn = QPushButton("合并弹幕 / 时间轴")
         self.merge_btn.setToolTip(
-            "把选中日期文件夹里的多个弹幕 JSONL / 时间轴合并到目标视频，"
-            "输出与目标视频同名的附属文件；原名文件保留，同名目标会先备份")
+            "合并所选日期文件夹的弹幕/时间轴到目标视频，输出同名附属文件；"
+            "原名保留，同名先备份")
         self.merge_btn.clicked.connect(self._open_merge)
         btn_row.addWidget(self.merge_btn)
         btn_row.addStretch(1)
@@ -480,7 +479,7 @@ class OrganizePage(BasePage):
         # 预览 + 日志
         self.preview_text = QTextEdit()
         self.preview_text.setReadOnly(True)
-        self.preview_text.setPlaceholderText("点击「扫描并预览」查看来源、子文件夹和工作目录中待整理的视频。")
+        self.preview_text.setPlaceholderText("点「扫描并预览」查看待整理视频")
         preview_card = self._section("迁移预览", "list")
         preview_card.content_layout.addWidget(self.preview_text)
         layout.addWidget(preview_card, 2)

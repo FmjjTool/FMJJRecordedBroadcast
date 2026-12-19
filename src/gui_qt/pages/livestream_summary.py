@@ -350,7 +350,7 @@ class LivestreamSummaryPage(BasePage):
 
         self.base_url_edit = QLineEdit()
         self.base_url_edit.setPlaceholderText(ls_config.DEFAULT_BASE_URL)
-        self.base_url_edit.setToolTip("可连接 OpenAI 兼容接口或本地 Ollama / LM Studio，本机地址可以不填 Key。")
+        self.base_url_edit.setToolTip("支持 OpenAI 兼容接口或本地 Ollama / LM Studio；本机地址可不填 Key")
         self.base_url_edit.textEdited.connect(self._clear_model_choices)
 
         self.api_format_combo = QComboBox()

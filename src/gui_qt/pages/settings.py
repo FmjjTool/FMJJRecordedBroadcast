@@ -184,13 +184,11 @@ class GlobalSettingsPage(BasePage):
         theme_options = FlowLayout(spacing=8, center_items=True)
         self.follow_sys_cb = QCheckBox("跟随系统深浅色")
         self.follow_sys_cb.setToolTip(
-            "系统在 浅色/深色 模式之间切换时，应用主题自动跟随同步；\n"
-            "与定时切换互斥（同时只能开一个）；手动点击侧栏主题方块会关闭本功能")
+            "浅色/深色切换时自动跟随系统；与定时切换互斥，手动切换会关闭本功能")
         theme_options.addWidget(self.follow_sys_cb)
         self.sched_enable = QCheckBox("启用定时切换")
         self.sched_enable.setToolTip(
-            "到达设定时间自动切换主题，改动即时生效；\n"
-            "启用期间手动切换会在数秒内被拉回目标主题，关闭后手动切换不受影响")
+            "到点自动切换主题；启用期间手动切换会被拉回，关闭后恢复手动")
         theme_options.addWidget(self.sched_enable)
         self.sched_light = QTimeEdit()
         self.sched_light.setDisplayFormat("HH:mm")
@@ -245,8 +243,7 @@ class GlobalSettingsPage(BasePage):
         card = self._section_card("窗口过渡", "expand")
         self.window_animations_cb = QCheckBox("使用 Windows 原生窗口动画")
         self.window_animations_cb.setToolTip(
-            "打开、关闭、最大化、最小化和还原交给 Windows 管理，效果遵循系统动画设置；\n"
-            "默认开启，切换后立即保存并生效。")
+            "窗口动效交给 Windows 管理，遵循系统设置；默认开启，切换即保存")
         self.window_animations_cb.toggled.connect(self._on_window_animations_changed)
         card.content_layout.addWidget(self.window_animations_cb)
         animation_note = QLabel(
@@ -314,9 +311,7 @@ class GlobalSettingsPage(BasePage):
         card = self._section_card("后台模式", "pulse")
         self.close_to_tray_cb = QCheckBox("启用后台模式（关闭主窗口时隐藏到系统托盘）")
         self.close_to_tray_cb.setToolTip(
-            "勾选后点关闭只会隐藏窗口，任务和录制继续运行，并保留托盘图标；\n"
-            "双击托盘图标恢复窗口，右键托盘图标可退出软件。\n"
-            "取消勾选即取消后台：不再保留托盘图标，点关闭会直接退出软件。")
+            "关闭窗口时隐藏到托盘，任务与录制继续；双击托盘恢复，右键可退出；取消勾选则直接退出")
         self.close_to_tray_cb.toggled.connect(self._on_close_to_tray_changed)
         card.content_layout.addWidget(self.close_to_tray_cb)
         v.addWidget(card)
@@ -342,9 +337,8 @@ class GlobalSettingsPage(BasePage):
         webui_lan_row = QHBoxLayout()
         self.webui_lan_cb = QCheckBox("允许局域网访问")
         self.webui_lan_cb.setToolTip(
-            "默认需要选择本机固定磁盘的 PEM 证书链与私钥，并填写证书匹配的域名或 IPv4；\n"
-            "手机须信任证书且能访问该名称，首次使用可能需要允许 Windows 防火墙访问。\n"
-            "若选择下方的“允许局域网 HTTP（不安全，仅内网调试）”，则不再要求证书。")
+            "需选 PEM 证书链与私钥并填写匹配的域名或 IPv4；手机须信任证书，首次可能需允许防火墙；"
+            "启用局域网 HTTP 时免证书")
         self.webui_lan_cb.toggled.connect(self._on_webui_lan_changed)
         self.webui_qr_btn = self._btn("手机二维码", self._open_webui_qr)
         self.webui_qr_btn.setEnabled(False)
@@ -354,15 +348,13 @@ class GlobalSettingsPage(BasePage):
         card.content_layout.addLayout(webui_lan_row)
         self.webui_lan_http_cb = QCheckBox("允许局域网 HTTP（不安全，仅内网调试）")
         self.webui_lan_http_cb.setToolTip(
-            "会让访问令牌和操作数据以明文经过局域网，仅限你完全可信的家庭/内网使用。\n"
-            "默认关闭；开启后仍需勾选「允许局域网访问」。")
+            "令牌与操作数据会明文经过局域网，仅限可信内网；默认关闭，开启后仍需勾选「允许局域网访问」")
         self.webui_lan_http_cb.toggled.connect(self._on_webui_lan_http_changed)
         card.content_layout.addWidget(self.webui_lan_http_cb)
         self._add_webui_tls_controls(card)
         self.webui_auto_cb = QCheckBox("随软件启动 WebUI 服务")
         self.webui_auto_cb.setToolTip(
-            "勾选后下次打开软件自动在后台启动 WebUI，关闭软件时停止由本软件启动的服务；\n"
-            "端口在点「启动」时保存。WebUI 是独立进程，不依赖桌面窗口。")
+            "下次启动软件时自动在后台启动 WebUI，退出时停止；端口在点「启动」时保存")
         self.webui_auto_cb.toggled.connect(self._on_webui_auto_changed)
         card.content_layout.addWidget(self.webui_auto_cb)
         self.webui_status = QLabel("")
@@ -380,9 +372,8 @@ class GlobalSettingsPage(BasePage):
         self.tunnel_mode.addItem("Tailscale（私有网络）", "tailscale")
         self.tunnel_mode.addItem("frp（自建服务器）", "frp")
         self.tunnel_mode.setToolTip(
-            "Cloudflare 快速隧道提供临时公网 HTTPS 地址，无需账号；\n"
-            "Tailscale 使用私有网络（需登录，WebUI 需允许局域网）；\n"
-            "frp 需要选择 frpc 配置文件，并在服务器侧配置公网域名。")
+            "Cloudflare 快速隧道提供临时公网 HTTPS（无需账号）；"
+            "Tailscale 需登录且开启局域网；frp 需 frpc 配置及服务器域名")
         self.tunnel_mode.currentIndexChanged.connect(
             self._on_tunnel_mode_changed)
         tunnel_row.addWidget(self.tunnel_mode)
@@ -622,8 +613,7 @@ class GlobalSettingsPage(BasePage):
         repo_row.addWidget(self.update_btn)
         self.update_cb = QCheckBox("启动时自动检查更新（每天最多一次）")
         self.update_cb.setToolTip(
-            "程序启动约 15 秒后在后台查询 GitHub Releases；发现新版本只弹一次托盘提示，\n"
-            "不会自动下载或安装。是否真正更新始终由你在本页点击决定。")
+            "启动约 15 秒后后台检查 GitHub Releases，发现新版本仅托盘提示一次，不会自动下载或安装")
         self.update_cb.toggled.connect(self._on_auto_update_changed)
         repo_row.addWidget(self.update_cb)
         card.content_layout.addLayout(repo_row)
@@ -928,8 +918,7 @@ class GlobalSettingsPage(BasePage):
         self.webui_tls_name = QLineEdit()
         self.webui_tls_name.setPlaceholderText("证书匹配的域名或 IPv4，不含协议与端口")
         self.webui_tls_name.setToolTip(
-            "HTTPS 地址使用此名称；证书须匹配，访问设备也须能将其解析并连接到本机 IPv4。\n"
-            "证书和私钥只从所选文件读取，设置中仅保存文件路径与访问名称。")
+            "HTTPS 使用此名称，证书须匹配且设备能解析到本机 IPv4；仅保存证书路径与名称")
         row.addWidget(self.webui_tls_name, 1)
         card.content_layout.addLayout(row)
         self._sync_webui_tls_controls()

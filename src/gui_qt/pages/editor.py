@@ -469,8 +469,7 @@ class EditorPage(BasePage):
         self.folder_list.setTextElideMode(Qt.ElideRight)
         self.folder_list.setMinimumHeight(72)
         self.folder_list.setToolTip(
-            "工作目录下的日期文件夹：进入页面自动点入最新一个并载入其中的视频，"
-            "选中其它文件夹即载入该文件夹的视频")
+            "工作目录下的日期文件夹；进入页面自动载入最新一个，选中其它即载入该文件夹视频")
         self.folder_list.currentRowChanged.connect(self._on_folder_changed)
         left.addWidget(self.folder_list, 3)
 
@@ -1403,7 +1402,7 @@ class EditorPage(BasePage):
         content = QWidget()
         v = QVBoxLayout(content)
         v.setContentsMargins(12, 12, 12, 12)
-        hint = QLabel("转换左侧整个文件队列，优先无损封装。成功后队列切换为输出文件，可继续剪辑。")
+        hint = QLabel("转换左侧整个队列，优先无损封装；成功后切换为输出文件，可继续剪辑。")
         hint.setWordWrap(True)
         v.addWidget(hint)
         self.convert_scan_btn = self._btn("扫描待转换视频", self._scan_convert)
@@ -1450,7 +1449,7 @@ class EditorPage(BasePage):
         self.rotate_btn.setToolTip("只旋转当前视频，独立导出新文件；不修改画质与已有元数据")
         v.addWidget(_OptionGrid([
             self._field("旋转:", self.meta_rotation), self.rotate_btn], compact=True))
-        rotation_hint = QLabel("旋转仅处理当前视频的显示方向，不参与批量转换；MP4 支持显示矩阵，MKV 可能忽略。")
+        rotation_hint = QLabel("旋转仅作用于当前视频显示方向，不参与批量转换；MP4 支持显示矩阵，MKV 可能忽略。")
         rotation_hint.setWordWrap(True)
         rotation_hint.setProperty("role", "caption")
         v.addWidget(rotation_hint)
@@ -1966,8 +1965,8 @@ class EditorPage(BasePage):
         row2.addWidget(self.cut_btn)
         v.addLayout(row2)
 
-        hint = QLabel("移动播放指针，用「标记开始 / 结束」或 I / O 添加片段，时间轴同步显示颜色。无损切割以关键帧为界，"
-                      "实际起止可能前后偏移；要精确请选「精确」（会转码）。")
+        hint = QLabel("移动播放指针，用「标记开始 / 结束」或 I / O 添加片段；"
+                      "无损切割以关键帧为界，可能偏移，精确切割请选「精确」（会转码）。")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         v.addWidget(hint)
@@ -2106,7 +2105,7 @@ class EditorPage(BasePage):
         sub_row.addWidget(self._btn("添加字幕", self._apply_ext_sub, small=True))
         sub_row.addStretch(1)
         v.addLayout(sub_row)
-        hint = QLabel("提取不重新编码：音轨按编码落成 m4a/mp3/flac 等，字幕转 SRT（位图字幕保留原格式）。")
+        hint = QLabel("提取不重新编码：音轨按原编码输出 m4a/mp3/flac 等，字幕转 SRT（位图字幕保留原格式）。")
         hint.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         hint.setWordWrap(True)
         v.addWidget(hint)
@@ -2189,7 +2188,7 @@ class EditorPage(BasePage):
             self._field("帧格式:", self.shot_fmt), self._field("抽帧间隔:", self.shot_interval)], compact=True))
         self.shot_copy_cb = QCheckBox("截图后自动复制")
         self.shot_copy_cb.setChecked(bool(cfg.get("editor_shot_copy", True)))
-        self.shot_copy_cb.setToolTip("截完图顺手进剪贴板，可直接粘到微信 / PS / PR")
+        self.shot_copy_cb.setToolTip("截图同时复制到剪贴板，可直接粘贴到微信 / PS / PR")
         self.shot_copy_cb.toggled.connect(lambda on: self._save(editor_shot_copy=bool(on)))
         v.addWidget(self.shot_copy_cb)
 
@@ -2211,7 +2210,7 @@ class EditorPage(BasePage):
         hint.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         hint.setWordWrap(True)
         v.addWidget(hint)
-        hint2 = QLabel("「复制当前帧」不写文件：PNG 无损进剪贴板，可直接粘贴到 PS / PR / 微信。")
+        hint2 = QLabel("「复制当前帧」不写文件：PNG 复制到剪贴板，可直接粘贴。")
         hint2.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         hint2.setWordWrap(True)
         v.addWidget(hint2)

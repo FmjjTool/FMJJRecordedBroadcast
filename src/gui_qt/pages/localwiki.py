@@ -289,8 +289,7 @@ class LocalWikiPage(BasePage):
                    "stop", "dir")[index]
             setattr(self, f"{key}_btn", btn)
         self.stop_btn.setToolTip(
-            "先请开发者工具关闭该小程序工程窗口（不结束工具进程），"
-            "再结束本页拉起的后端进程树；Wiki 网站一并停止")
+            "先关闭开发者工具里的小程序工程窗口，再结束后端进程树；Wiki 网站一并停止")
         for column in range(3):
             grid.setColumnStretch(column, 1)
         box.addLayout(grid)
@@ -316,8 +315,7 @@ class LocalWikiPage(BasePage):
         self.analytics_pwd.setEchoMode(QLineEdit.Password)
         self.analytics_pwd.setPlaceholderText("后台密码（与 /admin 登录同一个）")
         self.analytics_pwd.setToolTip(
-            "只加密保存在本机 config/webwiki_analytics.json。\n"
-            "密码连续错 5 次会锁定 15 分钟，不确定时先到 /admin 试一次。")
+            "仅加密保存在本机；连续错 5 次锁定 15 分钟，不确定可先到 /admin 试一次")
         self.analytics_pwd.returnPressed.connect(self._save_analytics_password)
         row.addWidget(self.analytics_pwd, 1)
         save_btn = QPushButton("保存密码")
@@ -339,9 +337,7 @@ class LocalWikiPage(BasePage):
         self.analytics_scope.setCurrentIndex(
             max(0, self.analytics_scope.findData(wiki_cfg.analytics_scope())))
         self.analytics_scope.setToolTip(
-            "严格验证：只算通过 Turnstile 核验的访问（默认）\n"
-            "严格验证 + 行为合格：加上有可信交互的候选\n"
-            "全部分类：含待验证与疑似自动化")
+            "严格验证：仅 Turnstile 通过；严格+行为合格：加可信交互候选；全部分类：含待验证与可疑自动化")
         self.analytics_scope.currentIndexChanged.connect(self._save_analytics_scope)
         row2.addWidget(self.analytics_scope)
         row2.addStretch(1)

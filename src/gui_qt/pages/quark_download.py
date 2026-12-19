@@ -174,8 +174,8 @@ class QuarkDownloadPage(BasePage):
         top_row.addSpacing(8)
 
         self.extract_cb = QCheckBox("下载后自动解压")
-        self.extract_cb.setToolTip("用内置 7-Zip 解开 rar / 7z / zip 等，解到压缩包同名的文件夹；"
-                                   "加密包会跳过，需手动解压")
+        self.extract_cb.setToolTip("用内置 7-Zip 解压 rar/7z/zip 到同名文件夹；"
+                                   "加密包跳过，需手动解压")
         top_row.addWidget(self.extract_cb)
         top_row.addStretch(1)
         self.select_all = QCheckBox("全选")
