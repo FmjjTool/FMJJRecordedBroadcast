@@ -8,6 +8,7 @@ are MixSongID/album_audio_id, never audio file IDs.
 """
 from __future__ import annotations
 
+from datetime import date
 import html
 import copy
 import re
@@ -18,6 +19,9 @@ DETAIL_PAGE_SIZE = 30
 MAX_DETAIL_PAGES = 10
 MAX_SECONDS = 60
 MAX_PLATFORMS = 100
+DEFAULT_SEARCH_FALLBACK = "甜妹感 封茗囧菌"
+DEFAULT_SEARCH_ARTIST = "封茗囧菌"
+_MAX_SEARCH_KEYWORD = 120
 _MESSAGES = {
     "invalid_input": "请输入有效的歌曲关键词或酷狗歌曲 ID",
     "auth_required": "需要登录",
@@ -189,6 +193,54 @@ def _call(budget, function, *args, **kwargs):
         raise MusicRankingError(getattr(error, "code", "network_error")) from None
     budget.check()
     return _response(value)
+
+
+def _default_keyword_from_rows(rows):
+    best = None
+    if not isinstance(rows, (list, tuple)):
+        return DEFAULT_SEARCH_FALLBACK
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        title = row.get("title")
+        if not isinstance(title, str):
+            continue
+        title = " ".join(title.split())
+        if (not title or len(title) > _MAX_SEARCH_KEYWORD
+                or any(ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF
+                       for char in title)):
+            continue
+        match = re.search(r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})", str(row.get("date") or ""))
+        if not match:
+            continue
+        try:
+            released = date(*(int(part) for part in match.groups()))
+        except ValueError:
+            continue
+        row_no = row.get("row_no")
+        order = row_no if type(row_no) is int else 0
+        if best is None or (released, order) > (best[0], best[1]):
+            best = (released, order, title)
+    if best is None:
+        return DEFAULT_SEARCH_FALLBACK
+    keyword = f"{best[2]} {DEFAULT_SEARCH_ARTIST}"
+    if len(keyword) > _MAX_SEARCH_KEYWORD or any(ord(char) < 32 or ord(char) == 127 for char in keyword):
+        return DEFAULT_SEARCH_FALLBACK
+    return keyword
+
+
+def default_search_keyword():
+    """默认榜单搜索词：完整歌曲快照中首发日期最新的歌曲名 + 封茗囧菌。
+
+    只读使用本地腾讯文档快照；快照缺失、不可读或没有带有效首发日期的
+    歌曲时回退到固定默认值。同一天有多首时取快照行号靠后的记录。
+    """
+    try:
+        from toolbox.music_complete_songs import load_complete_songs
+        rows = load_complete_songs()
+    except Exception:
+        return DEFAULT_SEARCH_FALLBACK
+    return _default_keyword_from_rows(rows)
 
 
 def search_songs(keyword, page=1, *, cancel=None, adapter=None):

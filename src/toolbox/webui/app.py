@@ -915,6 +915,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
 
     server.get("/api/music-download", lambda req: music_download.overview())
     server.get("/api/music-download/qualities", lambda req: music_download.qualities())
+    server.get("/api/music-ranking/default", lambda req: music_ranking.default_keyword())
     server.post("/api/music-ranking/search", lambda req: music_ranking.start_search(req.json))
     server.post("/api/music-ranking/query", lambda req: music_ranking.start_query(req.json))
     server.post("/api/music-playback/prepare", lambda req: music_playback.start_prepare(req.json))

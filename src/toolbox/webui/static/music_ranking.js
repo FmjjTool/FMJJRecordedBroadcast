@@ -2,14 +2,39 @@
   'use strict';
 
   // This page keeps presentation state only; every read uses the shared L3 use case.
-  var state = { keyword: '', search: null, selected: null, outcome: null,
+  var FALLBACK_KEYWORD = '甜妹感 封茗囧菌';
+  var state = { keyword: FALLBACK_KEYWORD, defaultKeyword: FALLBACK_KEYWORD, edited: false,
+    search: null, selected: null, outcome: null,
     task: null, retry: null, message: '', warning: false, expanded: -1 };
   var view = null;
   var watchSequence = 0;
 
+  function loadDefaultKeyword() {
+    if (!view || !view.ctx.api) return;
+    var current = view;
+    view.ctx.api('/api/music-ranking/default').then(function (data) {
+      if (!live() || view !== current) return;
+      var keyword = data && typeof data.keyword === 'string' ? data.keyword.trim() : '';
+      if (!keyword || keyword.length > 120 || /[\x00-\x1f\x7f]/.test(keyword)) return;
+      state.defaultKeyword = keyword;
+      var input = view.input;
+      if (input) {
+        input.placeholder = keyword;
+        if (!state.edited && state.keyword !== keyword) {
+          state.keyword = keyword;
+          input.value = keyword;
+        }
+      } else if (!state.edited && state.keyword !== keyword) {
+        state.keyword = keyword;
+        render();
+      }
+    }).catch(function () {});
+  }
+
   function mount(root, ctx) {
     view = { root: root, ctx: ctx };
     render();
+    loadDefaultKeyword();
   }
 
   function live() {
@@ -150,12 +175,13 @@
     var h = view.ctx.h;
     var busy = !!state.task;
     var input = h('input', { id: 'music-ranking-keyword', class: 'input grow', type: 'search',
-      value: state.keyword, maxlength: '120', placeholder: '输入歌名或歌手', disabled: busy,
-      oninput: function () { state.keyword = input.value; } });
+      value: state.keyword, maxlength: '120', placeholder: state.defaultKeyword, disabled: busy,
+      oninput: function () { state.keyword = input.value; state.edited = true; } });
+    view.input = input;
     var form = h('form', { class: 'toolbar', onsubmit: function (event) {
       event.preventDefault();
       if (state.task) return;
-      var keyword = input.value.trim();
+      var keyword = input.value.trim() || state.defaultKeyword;
       if (!keyword || keyword.length > 120 || /[\x00-\x1f\x7f]/.test(keyword)) {
         state.message = '请输入 1～120 字的歌曲关键词。';
         state.warning = true;

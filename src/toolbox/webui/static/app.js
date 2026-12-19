@@ -14426,7 +14426,7 @@
   }
 
   function renderMusicRanking(root) {
-    window.MusicRanking.mount(root, { h: h, post: post, watchJob: watchJob,
+    window.MusicRanking.mount(root, { h: h, post: post, api: api, watchJob: watchJob,
       current: function () { return state.route === 'music_ranking'; } });
   }
 

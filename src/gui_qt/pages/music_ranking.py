@@ -15,7 +15,9 @@ from gui_qt.common import run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from gui_qt.toolbox_common import ToolSectionCard
-from toolbox.music_ranking import MusicRankingError, query_rankings, search_songs
+from toolbox.music_ranking import (
+    MusicRankingError, default_search_keyword, query_rankings, search_songs,
+)
 
 
 def _label(text: str, *, role: str = "") -> QLabel:
@@ -40,6 +42,8 @@ class MusicRankingPage(BasePage):
         self._icons = []
         self._platform_cards = []
         self._expanded = None
+        self._default_keyword = default_search_keyword()
+        self._keyword_edited = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -54,7 +58,9 @@ class MusicRankingPage(BasePage):
         row.addWidget(_label("歌曲 *"))
         self.input_edit = QLineEdit()
         self.input_edit.setMaxLength(120)
-        self.input_edit.setPlaceholderText("初次约会 封茗囧菌")
+        self.input_edit.setPlaceholderText(self._default_keyword)
+        self.input_edit.setText(self._default_keyword)
+        self.input_edit.textEdited.connect(self._on_keyword_edited)
         self.input_edit.returnPressed.connect(self._search)
         row.addWidget(self.input_edit, 1)
         self.stop_btn = QPushButton("停止")
@@ -198,10 +204,26 @@ class MusicRankingPage(BasePage):
         if not self._busy and self._retry:
             self._retry()
 
+    def on_show(self):
+        self._refresh_default_keyword()
+
+    def _on_keyword_edited(self, _text):
+        self._keyword_edited = True
+
+    def _refresh_default_keyword(self):
+        keyword = default_search_keyword()
+        previous = self._default_keyword
+        self._default_keyword = keyword
+        self.input_edit.setPlaceholderText(keyword)
+        if not self._keyword_edited and self.input_edit.text() in ("", previous):
+            self.input_edit.setText(keyword)
+
     def _search(self):
         if self._busy:
             return
-        keyword = self.input_edit.text().strip()
+        keyword = self.input_edit.text().strip() or self._default_keyword
+        if keyword:
+            self.input_edit.setText(keyword)
         if not keyword:
             self.input_error.setText("请填写歌曲名称或歌手。")
             self.input_edit.setFocus()

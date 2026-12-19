@@ -38,6 +38,11 @@ class MusicRankingService:
 
         return {"job": self.jobs.submit(kind, run).id}
 
+    def default_keyword(self) -> dict:
+        from toolbox.music_ranking import default_search_keyword
+
+        return {"keyword": default_search_keyword()}
+
     def start_search(self, payload: dict) -> dict:
         from toolbox.music_ranking import search_songs
 
