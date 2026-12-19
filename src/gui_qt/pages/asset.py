@@ -153,7 +153,7 @@ _FOLDER_GROUP_ORDER = (
 )
 # 无分类前缀的独立导出目录（排在分类组之后）
 _FOLDER_STANDALONE_ORDER = (
-    "已获取数据", "性能诊断", "本地资料站", "站点监控数据", "腾讯文档数据",
+    "性能诊断", "本地资料站", "站点监控数据", "腾讯文档数据",
 )
 _FOLDER_GROUP_PREFIX = "\x00folder-group:"
 _FOLDER_INDENT = "\u3000"
@@ -673,39 +673,171 @@ def _fmt_stat_value_text(raw):
     return t
 
 
+def _build_chart_spec(times, columns, rows, total, *, unit="条记录",
+                      title="数据图表预览", truncated=False, empty_text=None):
+    """把时间序列行数据整理为图表 spec：变化指标画图，恒定/空指标写说明。"""
+    metrics, notes = [], []
+    colors = ("link", "success", "warning", "accent", "danger")
+    width = min(len(columns), 7)
+    for ci in range(1, width):
+        name = columns[ci] or f"指标{ci}"
+        raws = [r[ci] if ci < len(r) else "" for r in rows]
+        values = [_stat_number(v) for v in raws]
+        valid = [(i, v) for i, v in enumerate(values) if v is not None]
+        latest = next((v for v in reversed(raws) if v), "")
+        if not valid:
+            notes.append(f"{name}：未记录")
+            continue
+        if len({round(v, 6) for _, v in valid}) <= 1:
+            shown = _fmt_stat_value_text(latest) or _fmt_stat_axis(valid[-1][1])
+            notes.append(f"{name}：{shown}（无变化）")
+            continue
+        metrics.append({
+            "name": name,
+            "points": valid,
+            "latest": _fmt_stat_value_text(latest) or _fmt_stat_axis(valid[-1][1]),
+            "color": colors[(ci - 1) % len(colors)],
+        })
+    return {
+        "title": title,
+        "unit": unit,
+        "total": int(total or len(rows)),
+        "truncated": bool(truncated),
+        "times": [r[0] if r else "" for r in rows],
+        "metrics": metrics,
+        "notes": notes,
+        "empty_text": empty_text or "该条目暂无可绘制的数值趋势\n指标为空或全程无变化",
+    }
+
+
+def _danmaku_chart_spec(stats):
+    rows = list(stats.get("rows") or [])
+    columns = list(stats.get("columns") or [])
+    return _build_chart_spec(
+        [r[0] if r else "" for r in rows], columns, rows,
+        int(stats.get("total") or len(rows)),
+        unit="条记录", title="数据图表预览",
+        truncated=bool(stats.get("truncated")),
+        empty_text="该文件暂无可绘制的数值趋势\n在线人数 / 点赞数 / 粉丝数 / 累计观看为空或全程无变化")
+
+
+def _read_json_snapshot(path, max_bytes=8_000_000):
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(max_bytes + 1)
+    except OSError:
+        return None
+    if len(data) > max_bytes:
+        return None
+    try:
+        obj = json.loads(data.decode("utf-8-sig"))
+    except Exception:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _json_chart_spec(files):
+    """识别抖音指数 / 网易云乐迷团 JSON 快照并生成图表 spec；不匹配返回 None。"""
+    by_name = {f.get("name") or "": f for f in files if isinstance(f, dict)}
+    cand = by_name.get("latest.json")
+    if cand is None:
+        idxs = sorted((f for n, f in by_name.items()
+                       if n.startswith("抖音指数_") and n.endswith(".json")),
+                      key=lambda f: f.get("name") or "", reverse=True)
+        if idxs:
+            cand = idxs[0]
+    if cand is not None:
+        data = _read_json_snapshot(cand.get("path") or "")
+        if data and (data.get("meta") or {}).get("platform") == "douyin_index":
+            core = data.get("core_metrics") or {}
+            series = [
+                ("likelistday", "新增点赞"), ("fanslistday", "净增粉丝"),
+                ("sharelistday", "新增分享"), ("commentlistday", "新增评论"),
+                ("itemlistday", "新增作品"),
+            ]
+            by_date = {}
+            for key, _label in series:
+                for it in core.get(key) or []:
+                    if not isinstance(it, dict):
+                        continue
+                    d = str(it.get("date") or "")
+                    if len(d) != 8 or not d.isdigit():
+                        continue
+                    label = f"{d[:4]}-{d[4:6]}-{d[6:]}"
+                    val = it.get("count")
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        by_date.setdefault(label, {})[key] = str(val)
+                    elif isinstance(val, str) and val.strip():
+                        by_date.setdefault(label, {})[key] = val.strip()
+            dates = sorted(by_date)
+            if dates:
+                columns = ["日期"] + [label for _, label in series]
+                rows = [[d] + [by_date[d].get(key, "") for key, _ in series]
+                        for d in dates]
+                author = (data.get("author") or {}).get("user_name") or ""
+                title = "抖音指数 · 每日趋势" + (f"（{author}）" if author else "")
+                return _build_chart_spec(
+                    dates, columns, rows, len(dates), unit="天", title=title,
+                    empty_text="该快照暂无可绘制的每日趋势\n接口未返回每日点赞 / 粉丝 / 分享 / 评论 / 作品变化")
+    fans_files = [f for n, f in by_name.items()
+                  if n == "latest.json"
+                  or (n.startswith("乐迷团统计_") and n.endswith(".json"))]
+    if fans_files:
+        snaps = {}
+        for f in fans_files:
+            data = _read_json_snapshot(f.get("path") or "", max_bytes=1_000_000)
+            if not data:
+                continue
+            meta = data.get("meta") or {}
+            stats = data.get("stats") or {}
+            if meta.get("platform") != "netease_fans" or not isinstance(stats, dict):
+                continue
+            when = str(meta.get("fetched_at") or "")
+            if len(when) < 16:
+                continue
+            snaps[when] = (when[5:16], stats)
+            if len(snaps) >= 200:
+                break
+        if snaps:
+            keys = sorted(snaps)
+            fields = [
+                ("total_members", "成员总数"), ("active_members", "活跃成员"),
+                ("new_members_week", "本周新增"), ("played_song_uv", "今日听歌"),
+                ("fans_note_uv", "今日笔记"),
+            ]
+            times = [snaps[k][0] for k in keys]
+            columns = ["时间"] + [label for _, label in fields]
+            rows = []
+            for k in keys:
+                stats = snaps[k][1]
+                row = [snaps[k][0]]
+                for key, _ in fields:
+                    v = stats.get(key)
+                    row.append(str(v) if isinstance(v, (int, float))
+                               and not isinstance(v, bool) else "")
+                rows.append(row)
+            return _build_chart_spec(
+                times, columns, rows, len(keys), unit="次快照",
+                title="网易云乐迷团 · 历史快照",
+                empty_text="暂无可用历史快照\n快照记录为空或所有指标全程无变化")
+    return None
+
+
 class _DanmakuStatsPreview(QWidget):
-    """弹幕录制统计 CSV 的快捷图表预览（每次绘制读取当前主题色板）。"""
+    """运营数据时间序列的快捷图表预览（每次绘制读取当前主题色板）。"""
 
-    _COLORS = ("link", "success", "warning", "accent")
-
-    def __init__(self, stats, parent=None):
+    def __init__(self, spec, parent=None):
         super().__init__(parent)
-        rows = list((stats or {}).get("rows") or [])
-        columns = list((stats or {}).get("columns") or [])
-        self._total = int((stats or {}).get("total") or len(rows))
-        self._truncated = bool((stats or {}).get("truncated"))
-        self._times = [r[0] if r else "" for r in rows]
-        self._metrics = []
-        self._notes = []
-        for ci in range(1, min(len(columns), 5)):
-            name = columns[ci] or f"指标{ci}"
-            raws = [r[ci] if ci < len(r) else "" for r in rows]
-            values = [_stat_number(v) for v in raws]
-            valid = [(i, v) for i, v in enumerate(values) if v is not None]
-            latest = next((v for v in reversed(raws) if v), "")
-            if not valid:
-                self._notes.append(f"{name}：未记录")
-                continue
-            if len({round(v, 6) for _, v in valid}) <= 1:
-                shown = _fmt_stat_value_text(latest) or _fmt_stat_axis(valid[-1][1])
-                self._notes.append(f"{name}：{shown}（无变化）")
-                continue
-            self._metrics.append({
-                "name": name,
-                "points": valid,
-                "latest": _fmt_stat_value_text(latest) or _fmt_stat_axis(valid[-1][1]),
-                "color": self._COLORS[(ci - 1) % len(self._COLORS)],
-            })
+        spec = spec or {}
+        self._title = str(spec.get("title") or "数据图表预览")
+        self._unit = str(spec.get("unit") or "条记录")
+        self._total = int(spec.get("total") or 0)
+        self._truncated = bool(spec.get("truncated"))
+        self._times = [str(t or "") for t in (spec.get("times") or [])]
+        self._metrics = list(spec.get("metrics") or [])
+        self._notes = list(spec.get("notes") or [])
+        self._empty_text = str(spec.get("empty_text")
+                               or "该条目暂无可绘制的数值趋势\n指标为空或全程无变化")
         self._cols = 2 if len(self._metrics) >= 2 else 1
         rows_n = max(1, (len(self._metrics) + self._cols - 1) // self._cols)
         self._empty = not self._metrics
@@ -734,7 +866,7 @@ class _DanmakuStatsPreview(QWidget):
         start = self._times[0] if self._times else ""
         end = self._times[-1] if self._times else ""
         span = start if start == end else f"{start} – {end}"
-        head = f"数据图表预览 · 共 {self._total} 条记录"
+        head = f"{self._title} · 共 {self._total} {self._unit}"
         if span:
             head += f" · {span}"
         if self._truncated:
@@ -764,8 +896,7 @@ class _DanmakuStatsPreview(QWidget):
             empty_font.setBold(False)
             p.setFont(empty_font)
             p.setPen(muted)
-            p.drawText(rect, Qt.AlignCenter,
-                       "该文件暂无可绘制的数值趋势\n在线人数 / 点赞数 / 粉丝数 / 累计观看为空或全程无变化")
+            p.drawText(rect, Qt.AlignCenter, self._empty_text)
             return
         gap = 12
         card_w = (w - margin * 2 - gap * (self._cols - 1)) / self._cols
@@ -2228,16 +2359,20 @@ class AssetPage(BasePage):
         filters.addWidget(self.plat_sel)
         filters.addWidget(_asset_label("文件夹"))
         self.folder_sel = QComboBox()
-        self.folder_sel.addItem("全部文件夹", "")
+        self.folder_sel.addItem("已获取数据", "")
         self.folder_sel.setMinimumWidth(110)
         self.folder_sel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.folder_sel.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.folder_sel.setMinimumContentsLength(7)
         self.folder_sel.setToolTip(
-            "按归档分类分组展示 download/ 分类目录；选中分类目录后按一次导出产物聚合显示；"
-            "「全部文件夹」查看已获取条目")
+            "默认「已获取数据」；按归档分类分组展示 download/ 分类目录，"
+            "选中分类目录后按一次导出产物聚合显示")
         self.folder_sel.currentIndexChanged.connect(self._on_folder_changed)
         filters.addWidget(self.folder_sel, 1)
+        self.folder_reset_btn = _asset_action(
+            "回到默认", self._reset_folder_default,
+            tip="快速切回默认资源目录：已获取数据")
+        filters.addWidget(self.folder_reset_btn)
         self.search_entry = QLineEdit()
         self.search_entry.setPlaceholderText("搜索标题、作者或 ID")
         self.search_entry.setClearButtonEnabled(True)
@@ -2497,27 +2632,28 @@ class AssetPage(BasePage):
                     item.setData(brush, Qt.ForegroundRole)
 
     def _rebuild_folder_options(self, items, cur=None) -> str:
-        """重建「文件夹」下拉：`全部文件夹` + 按归档分类分组的目录。
+        """重建「文件夹」下拉：默认「已获取数据」+ 按归档分类分组的目录。
 
         同前缀目录归到同一分类组（图片 / 媒体 / 直播 …），组标题为不可选行，
-        子目录缩进显示；「已获取数据」等无前缀目录归入「独立目录」，固定位置
-        导出目录归入「固定位置」。选中值仍是完整分类目录名，选中后走聚合条目
-        视图；「已获取数据」不再展开子级，平台/作者维度已有独立的「平台」下拉。
+        子目录缩进显示；无前缀独立目录归入「独立目录」。选中值仍是完整分类
+        目录名，选中后走聚合条目视图；「已获取数据」不再展开子级，平台/作者
+        维度已有独立的「平台」下拉。
         """
         from toolbox.asset_query import AssetQueryService
-        from toolbox.config_manager import load_convert_config
         sel = self.folder_sel
         if cur is None:
             cur = sel.currentData() or ""
         sel.blockSignals(True)
         sel.clear()
-        sel.addItem("全部文件夹", "")
+        sel.addItem("已获取数据", "")
         try:
             folders = AssetQueryService().folder_names()
         except Exception:
             folders = []
         grouped, standalone = {}, []
         for name in folders:
+            if name == "已获取数据":
+                continue
             group, sep, leaf = name.partition("/")
             if sep and leaf:
                 grouped.setdefault(group, []).append((name, leaf))
@@ -2540,23 +2676,6 @@ class AssetPage(BasePage):
             sections.append(("独立目录", [
                 (f"{_FOLDER_INDENT}{name}", f"dir:{name}", f"download/{name}")
                 for name in standalone]))
-        # 页面里选了「固定位置」的导出目录也列出来（否则资产页完全看不到）
-        try:
-            cfg = load_convert_config()
-        except Exception:
-            cfg = {}
-        custom = (
-            ("公众号导出（固定位置）", "公众号文章",
-             cfg.get("wechat_custom_dir") if cfg.get("wechat_use_custom_dir") else ""),
-            ("歌曲下载（固定位置）", "歌曲文件",
-             cfg.get("music_download_custom_dir") if cfg.get("music_download_use_custom") else ""),
-        )
-        fixed = [(label, f"path:{cat}|{path}", path)
-                 for label, cat, path in custom if path and os.path.isdir(path)]
-        if fixed:
-            sections.append(("固定位置", [
-                (f"{_FOLDER_INDENT}{label}", data, path)
-                for label, data, path in fixed]))
         for title, entries in sections:
             if not entries:
                 continue
@@ -2573,6 +2692,12 @@ class AssetPage(BasePage):
         sel.setCurrentIndex(idx)
         sel.blockSignals(False)
         return sel.currentData() or ""
+
+    def _reset_folder_default(self):
+        """快速回到默认资源目录（已获取数据）。"""
+        if (self.folder_sel.currentData() or "") == "":
+            return
+        self.folder_sel.setCurrentIndex(0)
 
     def _on_folder_changed(self, _idx=0):
         """「文件夹」下拉切换：按新值刷新列表。"""
@@ -3294,7 +3419,7 @@ class AssetPage(BasePage):
                 tip = "（download/已获取数据/ 目录为空）"
             else:
                 tip = (f"（当前筛选无结果：共 {len(self._disk_items)} 条数据，"
-                       f"可切回「全部」平台 / 全部文件夹）")
+                       f"可切回「全部」平台 / 已获取数据）")
             lbl = QLabel(tip)
             lbl.setStyleSheet("color: palette(placeholder-text);")
             lbl.setContentsMargins(8, 10, 8, 10)
@@ -3612,7 +3737,7 @@ class AssetPage(BasePage):
         root_lbl.setWordWrap(True)
         v.addWidget(root_lbl)
 
-        stats = None
+        chart_spec = None
         for f in files:
             if os.path.splitext(f.get("name") or "")[1].lower() != ".csv":
                 continue
@@ -3622,12 +3747,18 @@ class AssetPage(BasePage):
             except Exception:
                 stats = None
             if stats is not None:
+                chart_spec = _danmaku_chart_spec(stats)
                 break
+        if chart_spec is None:
+            try:
+                chart_spec = _json_chart_spec(files)
+            except Exception:
+                chart_spec = None
         art_list = None
         content = None
         sync_content_height = lambda *a: None
-        if stats is not None:
-            v.addWidget(_DanmakuStatsPreview(stats))
+        if chart_spec is not None:
+            v.addWidget(_DanmakuStatsPreview(chart_spec))
         else:
             if len(articles) > 1:
                 art_list = QListWidget()
@@ -3786,7 +3917,7 @@ class AssetPage(BasePage):
 
             run_bg(work, done)
 
-        if stats is None:
+        if chart_spec is None:
             if art_list is not None:
                 art_list.currentRowChanged.connect(
                     lambda r: show_article(articles[r])
