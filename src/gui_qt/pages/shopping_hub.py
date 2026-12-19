@@ -75,21 +75,22 @@ class ShoppingHubPage(BasePage):
             self.platform_checks[key] = check
             platforms_row.addWidget(check)
         platforms_row.addStretch(1)
-        tv.addLayout(platforms_row)
-
-        row = QHBoxLayout()
-        row.setSpacing(8)
+        self.sort_label = QLabel("来源排序")
+        self.source_sort = QComboBox()
+        self.source_sort.setMinimumWidth(100)
+        self.source_sort.setToolTip("B站小店请求排序；其他平台沿用来源顺序")
+        platforms_row.addWidget(self.sort_label)
+        platforms_row.addWidget(self.source_sort)
         self.parse_btn = QPushButton("获取")
         self.parse_btn.setProperty("variant", "primary")
         self.parse_btn.clicked.connect(self._search_or_parse)
+        platforms_row.addWidget(self.parse_btn)
+        tv.addLayout(platforms_row)
+        layout.addWidget(top)
 
         self.hint_label = QLabel()
         self.hint_label.setTextFormat(Qt.PlainText)
         self.hint_label.setWordWrap(True)
-        row.addWidget(self.hint_label, 1)
-        row.addWidget(self.parse_btn)
-        tv.addLayout(row)
-        layout.addWidget(top)
 
         # 原页面不再加入可见布局，仅复用既有交互回调和来源模型。
         self.taobao_page = ShoppingPage(app)
@@ -116,23 +117,18 @@ class ShoppingHubPage(BasePage):
         }
         self._douyin_links = ""
         self.douyin_page.default_links_changed.connect(self._douyin_default)
-        self.sort_label = QLabel("来源排序")
-        self.source_sort = QComboBox()
-        self.source_sort.setMinimumWidth(100)
         for index in range(self.bili_page.sort_box.count()):
             self.source_sort.addItem(self.bili_page.sort_box.itemText(index),
                                      self.bili_page.sort_box.itemData(index))
         self.source_sort.currentIndexChanged.connect(self.bili_page.sort_box.setCurrentIndex)
-        self.source_sort.setToolTip("B站小店请求排序；其他平台沿用来源顺序")
-        platforms_row.addWidget(self.sort_label)
-        platforms_row.addWidget(self.source_sort)
         self.results = ShoppingResultsView(self._panels, PLATFORM_LABELS, self)
-        row.addWidget(self.results.save_btn)
-        row.addWidget(self.results.share_btn)
+        platforms_row.addWidget(self.results.save_btn)
+        platforms_row.addWidget(self.results.share_btn)
         for button in (self.parse_btn, self.results.save_btn, self.results.share_btn):
             button.setMinimumSize(84, self.parse_btn.sizeHint().height())
         self.table = self.results.table
         layout.addWidget(self.results, 1)
+        layout.addWidget(self.hint_label)
         from gui_qt.item_share_job import ItemShareJob
         self._share_job = ItemShareJob(self, self.results.share_layout, self._set_share_busy)
         self.results.share_requested.connect(self._share_products)
