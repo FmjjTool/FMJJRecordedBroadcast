@@ -264,6 +264,7 @@ class ShoppingHubPage(BasePage):
 
     def _set_hint(self, text: str, warn: bool = False):
         self.hint_label.setText(text)
+        self.hint_label.setVisible(bool(text))
         self.hint_label.setStyleSheet(
             "color: palette(placeholder-text);" if not warn else "color: palette(text);")
 

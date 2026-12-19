@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 
 from gui_qt.pages.shopping_list import ShoppingListPage
 from gui_qt.table_columns import configure_table_columns
+from gui_qt.toolbox_common import ToolSectionCard
 
 
 class _ResultLabel(QLabel):
@@ -140,14 +141,14 @@ class ShoppingResultsView(QWidget):
         splitter = QSplitter(Qt.Horizontal)
         splitter.setObjectName("shoppingResultsSplitter")
         splitter.setChildrenCollapsible(False)
-        left = QFrame()
-        left.setProperty("variant", "card")
-        body = QVBoxLayout(left)
-        body.setContentsMargins(12, 12, 12, 12)
+        left = ToolSectionCard("商品列表")
+        left.layout().setContentsMargins(12, 12, 12, 12)
+        body = left.content_layout
         body.setSpacing(8)
         self.summary = QLabel()
+        self.summary.setProperty("role", "muted")
         self.summary.setWordWrap(True)
-        body.addWidget(self.summary)
+        left.heading_layout.addWidget(self.summary)
         self.empty_label = QLabel("点击「获取」查看商品")
         self.empty_label.setWordWrap(True)
         self.empty_label.setAlignment(Qt.AlignCenter)
@@ -462,14 +463,17 @@ class ShoppingResultsView(QWidget):
             self.table.setVisible(source.rowCount() > 0)
             self.empty_label.setVisible(source.rowCount() == 0)
             count = self._source("check_count_label", "selection_label")
-            summary = f"{self.labels[self.key]} · {source.rowCount()} 行" if source.rowCount() else "商品列表"
+            if source.rowCount():
+                summary = f"{self.labels[self.key]} · {source.rowCount()} 行"
+                if self.model.sku:
+                    summary += " · 商品规格"
+                elif isinstance(page, ShoppingListPage) and (checked := page.checked_rows()):
+                    summary += f" · 已勾选 {len(checked)} 件"
+                elif count and (page._checks if self.key == "xianyu" else page._checked_rows()):
+                    summary += f" · {count.text()}"
+            else:
+                summary = ""
             self.empty_label.setText("该商品没有可展示的规格" if self.model.sku else "点击「获取」查看商品")
-            if self.model.sku:
-                summary += " · 商品规格"
-            elif isinstance(page, ShoppingListPage) and (checked := page.checked_rows()):
-                summary += f" · 已勾选 {len(checked)} 件"
-            elif count and (page._checks if self.key == "xianyu" else page._checked_rows()):
-                summary += f" · {count.text()}"
             self.summary.setText(summary)
             self.table.setColumnHidden(0, self.model.columns[0] is None)
             detail = self._source("detail_text", "detail")

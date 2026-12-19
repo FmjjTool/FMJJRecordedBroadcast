@@ -34,6 +34,14 @@ def _event_time_key(event):
 COLS = ["选", "标题", "平台", "城市", "时间", "票价", "状态"]
 
 
+class _StatusLabel(QLabel):
+    """底部状态提示：空文本时隐藏，避免留下空白占位；有内容才显示并撑高。"""
+
+    def setText(self, text):
+        super().setText(text)
+        self.setVisible(bool(text))
+
+
 class TicketsPage(BasePage):
     # 输入框留空时的默认关键词
     DEFAULT_KEYWORD = "封茗囧菌"
@@ -148,10 +156,11 @@ class TicketsPage(BasePage):
         splitter.setStretchFactor(1, 2)
         layout.addWidget(splitter, 1)
 
-        self.status_label = QLabel("")
+        self.status_label = _StatusLabel()
         self.status_label.setTextFormat(Qt.PlainText)
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet("color: palette(placeholder-text);")
+        self.status_label.setVisible(False)
         layout.addWidget(self.status_label)
         self._update_check_count()
 
