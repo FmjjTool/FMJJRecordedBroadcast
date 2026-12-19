@@ -52,6 +52,8 @@ class CoverAutomationDialog(QDialog):
         self._page_rows: list[dict] = []
         self._backfill_targets: list[dict] = []
         self._backfill_target_loading = False
+        self._backfill_loading_cloud = False
+        self._pending_cloud_refresh = False
         self._centered = False
         self._fill_timer = QTimer(self)
         self._fill_timer.setInterval(0)
@@ -115,7 +117,9 @@ class CoverAutomationDialog(QDialog):
         target_layout.addWidget(self.target_combo, 1)
         self.target_refresh_button = QPushButton("刷新表格", target_bar)
         self.target_refresh_button.setProperty("variant", "secondary")
-        self.target_refresh_button.clicked.connect(self._load_backfill_targets)
+        self.target_refresh_button.setToolTip("从云端重新读取腾讯文档表格快照后再选择目标表")
+        self.target_refresh_button.clicked.connect(
+            lambda _checked=False: self._load_backfill_targets(refresh_cloud=True))
         target_layout.addWidget(self.target_refresh_button)
         root.addWidget(target_bar)
 
@@ -231,19 +235,52 @@ class CoverAutomationDialog(QDialog):
         self.progress.hide()
         self._refresh_controls()
 
-    def _load_backfill_targets(self):
-        if self._backfill_target_loading or self._busy:
+    def _load_backfill_targets(self, refresh_cloud: bool = False):
+        if self._busy:
             return
+        if self._backfill_target_loading:
+            # 初始读取本地表格期间点击刷新表格：排队，读取完成后自动从云端刷新。
+            if refresh_cloud and not self._backfill_loading_cloud:
+                self._pending_cloud_refresh = True
+                self.status_label.setText("正在读取本地表格，读取完成后将自动从云端刷新…")
+            return
+        from shiboken6 import isValid
         from toolbox.tcdoc import cover_backfill
 
+        selected = self._selected_backfill_target() if refresh_cloud else None
+        self._pending_cloud_refresh = False
         self._backfill_target_loading = True
+        self._backfill_loading_cloud = refresh_cloud
         self.target_combo.setEnabled(False)
-        self.target_refresh_button.setEnabled(False)
+        self.target_refresh_button.setEnabled(not refresh_cloud)
         self.target_combo.clear()
-        self.target_combo.addItem("读取可回填的腾讯文档表格…")
+        self.target_combo.addItem("正在从云端刷新表格…" if refresh_cloud
+                                  else "读取可回填的腾讯文档表格…")
+        if refresh_cloud:
+            self.status_label.setText("正在从云端刷新腾讯文档表格…")
 
-        def done(result, error):
+        def progress(text):
+            if isValid(self):
+                self.status_label.setText(str(text))
+
+        def work():
+            refresh_error = ""
+            if refresh_cloud:
+                try:
+                    cover_backfill.refresh_targets(
+                        (selected or {}).get("doc_key", ""),
+                        (selected or {}).get("tab_id", ""),
+                        on_status=lambda text: post_to_main(progress, text))
+                except Exception as exc:  # noqa: BLE001 - 刷新失败保留本地清单并提示原因
+                    refresh_error = str(exc) or "云端刷新失败"
+            return {"targets": cover_backfill.list_targets(),
+                    "refresh_error": refresh_error}
+
+        def done(payload, error):
+            if not isValid(self):
+                return
             self._backfill_target_loading = False
+            self._backfill_loading_cloud = False
             self.target_refresh_button.setEnabled(not bool(self._busy))
             self.target_combo.clear()
             if error:
@@ -252,8 +289,11 @@ class CoverAutomationDialog(QDialog):
                 self.target_combo.setToolTip(str(error))
                 self.status_label.setText("腾讯文档表格读取失败：请刷新表格重试；仍可先生成本地封面")
                 self._refresh_controls()
+                self._resume_pending_backfill()
                 return
-            self._backfill_targets = [dict(item) for item in (result or [])]
+            payload = payload if isinstance(payload, dict) else {}
+            refresh_error = str(payload.get("refresh_error") or "").strip()
+            self._backfill_targets = [dict(item) for item in (payload.get("targets") or [])]
             for target in self._backfill_targets:
                 label = (f"{target.get('doc_name') or '腾讯文档'} · "
                          f"{target.get('tab_name') or target.get('tab_id')} · "
@@ -262,15 +302,40 @@ class CoverAutomationDialog(QDialog):
             if self._backfill_targets:
                 self.target_combo.setCurrentIndex(0)
                 self.target_combo.setEnabled(not bool(self._busy))
-                self.target_combo.setToolTip("选择封面生成后要追加图片的腾讯文档表格")
+                if refresh_error:
+                    self.target_combo.setToolTip("云端刷新失败，当前显示本地已同步的表格")
+                    self.status_label.setText(
+                        f"从云端刷新表格失败：{refresh_error[:180]}；当前显示本地已同步的表格")
+                elif refresh_cloud:
+                    current = self._selected_backfill_target() or self._backfill_targets[0]
+                    self.target_combo.setToolTip("选择封面生成后要追加图片的腾讯文档表格")
+                    self.status_label.setText(
+                        f"已从云端刷新「{current.get('tab_name') or '腾讯文档表格'}」；"
+                        f"封面生成后将匹配并追加「{current.get('field') or '图片字段'}」")
+                else:
+                    self.target_combo.setToolTip("选择封面生成后要追加图片的腾讯文档表格")
             else:
                 self.target_combo.addItem("没有可回填的授权图片字段")
                 self.target_combo.setEnabled(False)
-                self.target_combo.setToolTip("仅显示已同步且具备授权图片字段的表格")
-                self.status_label.setText("没有可回填的腾讯文档表格；可先生成本地封面，稍后刷新表格")
+                if refresh_error:
+                    self.target_combo.setToolTip("云端刷新失败")
+                    self.status_label.setText(f"从云端刷新表格失败：{refresh_error[:180]}")
+                else:
+                    self.target_combo.setToolTip(
+                        "仅显示已同步且具备授权图片字段的表格；点「刷新表格」从云端读取")
+                    self.status_label.setText(
+                        "没有可回填的腾讯文档表格；点「刷新表格」从云端读取，或先生成本地封面")
             self._refresh_controls()
+            self._resume_pending_backfill()
 
-        run_bg(cover_backfill.list_targets, done, owner=self.parentWidget())
+        run_bg(work, done, owner=self.parentWidget())
+
+    def _resume_pending_backfill(self):
+        """初始读取本地表格期间点过刷新表格时，读取完成后自动从云端刷新。"""
+        if (self._pending_cloud_refresh and not self._busy
+                and not self._backfill_target_loading):
+            self._pending_cloud_refresh = False
+            self._load_backfill_targets(refresh_cloud=True)
 
     def _on_backfill_target_changed(self, *_args):
         target = self.target_combo.currentData()
@@ -298,7 +363,11 @@ class CoverAutomationDialog(QDialog):
         self.progress.show()
         self.progress.setRange(0, 0)
         self._refresh_controls()
-        run_bg(lambda: scan_videos(root, recursive=recursive, is_cancelled=self._cancel.is_set), self._scan_done,
+        def scan_finished(rows, error):
+            self._scan_done(rows, error)
+            self._resume_pending_backfill()
+
+        run_bg(lambda: scan_videos(root, recursive=recursive, is_cancelled=self._cancel.is_set), scan_finished,
                owner=self.parentWidget())
 
     def _scan_done(self, rows, error):
@@ -478,7 +547,7 @@ class CoverAutomationDialog(QDialog):
         self.cancel_button.setEnabled(not self._cancel.is_set())
         self.target_combo.setEnabled(bool(self._backfill_targets) and
                                      not busy and not self._backfill_target_loading)
-        self.target_refresh_button.setEnabled(not busy and not self._backfill_target_loading)
+        self.target_refresh_button.setEnabled(not busy and not self._backfill_loading_cloud)
         self.close_button.setToolTip("关闭窗口后任务继续在后台执行" if busy else "关闭窗口")
 
     def _start(self):

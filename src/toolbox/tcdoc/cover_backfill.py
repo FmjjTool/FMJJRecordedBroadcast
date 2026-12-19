@@ -84,6 +84,11 @@ def _target_spec(doc_key: str, tab_id: str) -> dict:
     return {"doc_key": key[0], "tab_id": key[1], **spec}
 
 
+def _authorized_specs() -> list[dict]:
+    return [{"doc_key": key[0], "tab_id": key[1], **spec}
+            for key, spec in TARGET_SPECS.items()]
+
+
 def _field(fields: list[dict], semantic: str, doc_key: str, tab_id: str) -> dict:
     title = field_maps.target(doc_key, tab_id, semantic)
     if not title:
@@ -225,6 +230,30 @@ def list_targets() -> list[dict]:
                        "field": image_name, "title_field": title_name,
                        "date_field": date_name, "profile": spec["profile"]})
     return result
+
+
+def refresh_targets(doc_key: str = "", tab_id: str = "",
+                    on_status: Callable[[str], None] | None = None) -> dict:
+    """从云端重新拉取授权目标表的本地快照，并记录该目标的同步前刷新状态。
+
+    只读取云端表格页面并更新本地快照与刷新记录，不写入腾讯文档；目标缺省时
+    刷新全部已授权目标。远端失败时抛出带原因的 ValueError，不伪造成功。
+    """
+    specs = [_target_spec(doc_key, tab_id)] if (doc_key or tab_id) else _authorized_specs()
+    if not specs:
+        raise ValueError("没有可刷新到本地的授权腾讯文档表格")
+    refreshed = []
+    for spec in specs:
+        label = str(spec.get("tab_name") or spec["tab_id"])
+        result = sync_refresh.run_target(
+            spec["doc_key"], spec["tab_id"], label, on_status=on_status) or {}
+        if not result.get("ok"):
+            step = (result.get("steps") or {}).get("tcdoc") or {}
+            detail = str(step.get("msg") or result.get("message") or "读取云端失败").strip()
+            raise ValueError(f"从云端刷新「{label}」失败：{detail[:160]}")
+        refreshed.append({"doc_key": spec["doc_key"], "tab_id": spec["tab_id"],
+                          "tab_name": label, "ts": str(result.get("ts") or "")})
+    return {"targets": refreshed, "ts": refreshed[-1]["ts"] if refreshed else ""}
 
 
 def status() -> dict:
