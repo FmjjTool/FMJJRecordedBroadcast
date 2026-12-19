@@ -160,63 +160,32 @@ class QuarkDownloadPage(BasePage):
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(8)
 
-        # 第 1 行：在哪个网盘的哪一层
-        path_row = QHBoxLayout()
-        path_row.setSpacing(6)
-        path_row.addWidget(QLabel("网盘"))
+        # 第 1 行：选择网盘与解压选项
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
+        top_row.addWidget(QLabel("网盘"))
         self.provider_combo = QComboBox()
         for key, label in qconfig.PROVIDERS.items():
             self.provider_combo.addItem(label, key)
         self.provider_combo.setFixedWidth(112)
         self.provider_combo.setToolTip("切换要浏览的网盘")
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
-        path_row.addWidget(self.provider_combo)
-
-        self.up_btn = QPushButton("上一级")
-        self.up_btn.setProperty("variant", "secondary")
-        self.up_btn.setToolTip("返回上一层云端目录")
-        self.up_btn.clicked.connect(self._go_up)
-        path_row.addWidget(self.up_btn)
-
-        self.path_label = ElidedLabel("根目录")
-        self.path_label.setMinimumWidth(120)
-        path_row.addWidget(self.path_label, 1)
-
-        self.refresh_btn = QPushButton("刷新")
-        self.refresh_btn.setProperty("variant", "secondary")
-        self.refresh_btn.setToolTip("重新读取当前云端目录")
-        self.refresh_btn.clicked.connect(self._refresh)
-        path_row.addWidget(self.refresh_btn)
-
-        # 全选与当前目录计数并入路径导航行，左侧列表把空间留给文件。
-        path_row.addStretch(1)
-        self.select_all = QCheckBox("全选")
-        self.select_all.setToolTip("勾选 / 取消当前目录的全部文件（文件夹不参与）")
-        self.select_all.toggled.connect(self._toggle_all)
-        path_row.addWidget(self.select_all)
-        self.count_label = QLabel("0 项")
-        self.count_label.setProperty("role", "caption")
-        path_row.addWidget(self.count_label)
-        layout.addLayout(path_row)
-
-        # 第 2 行：下载到哪里 + 后处理选项
-        local_row = QHBoxLayout()
-        local_row.setSpacing(6)
-        local_row.addWidget(QLabel("保存到"))
-        self.local_edit = QLineEdit(self._default_local_dir())
-        self.local_edit.setPlaceholderText("选择下载保存的本地文件夹")
-        local_row.addWidget(self.local_edit, 1)
-        browse = QPushButton("选择")
-        browse.setProperty("variant", "secondary")
-        browse.setToolTip("选择下载保存的本地文件夹")
-        browse.clicked.connect(self._pick_local_dir)
-        local_row.addWidget(browse)
+        top_row.addWidget(self.provider_combo)
+        top_row.addSpacing(8)
 
         self.extract_cb = QCheckBox("下载后自动解压")
         self.extract_cb.setToolTip("用内置 7-Zip 解开 rar / 7z / zip 等，解到压缩包同名的文件夹；"
                                    "加密包会跳过，需手动解压")
-        local_row.addWidget(self.extract_cb)
-        layout.addLayout(local_row)
+        top_row.addWidget(self.extract_cb)
+        top_row.addStretch(1)
+        self.select_all = QCheckBox("全选")
+        self.select_all.setToolTip("勾选 / 取消当前目录的全部文件（文件夹不参与）")
+        self.select_all.toggled.connect(self._toggle_all)
+        top_row.addWidget(self.select_all)
+        self.count_label = QLabel("0 项")
+        self.count_label.setProperty("role", "caption")
+        top_row.addWidget(self.count_label)
+        layout.addLayout(top_row)
 
         # 第 3 行放下载 / 分享操作；进度与状态显示在右侧「下载进度」面板。
         action_row = QHBoxLayout()
@@ -259,6 +228,34 @@ class QuarkDownloadPage(BasePage):
         body.setSpacing(12)
 
         left = ToolSectionCard("云端文件", "双击文件夹进入；勾选文件后点「下载选中」。")
+
+        # 云端文件标题行：文件导航和刷新贴近列表；保存路径放在「上一级」右侧。
+        self.up_btn = QPushButton("上一级")
+        self.up_btn.setProperty("variant", "secondary")
+        self.up_btn.setToolTip("返回上一层云端目录")
+        self.up_btn.clicked.connect(self._go_up)
+        left.heading_layout.addWidget(self.up_btn)
+
+        left.heading_layout.addWidget(QLabel("保存到"))
+        self.local_edit = QLineEdit(self._default_local_dir())
+        self.local_edit.setPlaceholderText("选择下载保存的本地文件夹")
+        self.local_edit.setMinimumWidth(100)
+        left.heading_layout.addWidget(self.local_edit)
+        browse = QPushButton("选择")
+        browse.setProperty("variant", "secondary")
+        browse.setToolTip("选择下载保存的本地文件夹")
+        browse.clicked.connect(self._pick_local_dir)
+        left.heading_layout.addWidget(browse)
+
+        self.path_label = ElidedLabel("根目录")
+        self.path_label.setMinimumWidth(60)
+        left.heading_layout.addWidget(self.path_label)
+
+        self.refresh_btn = QPushButton("刷新")
+        self.refresh_btn.setProperty("variant", "secondary")
+        self.refresh_btn.setToolTip("重新读取当前云端目录")
+        self.refresh_btn.clicked.connect(self._refresh)
+        left.heading_layout.addWidget(self.refresh_btn)
 
         self.table = QTableWidget(0, len(self.COLS))
         self.table.setHorizontalHeaderLabels(list(self.COLS))
