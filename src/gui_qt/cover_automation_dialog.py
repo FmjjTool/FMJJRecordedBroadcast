@@ -388,6 +388,9 @@ class CoverAutomationDialog(QDialog):
             self._refresh_controls()
             return
         self._rows = [dict(row) for row in rows or []]
+        # 待生成排前面，需修正 / 冲突次之，已有封面（已跳过）放最后；同级保持扫描顺序。
+        priority = {"ready": 0, "invalid": 1, "conflict": 2, "exists": 3}
+        self._rows.sort(key=lambda row: priority.get(str(row.get("status") or ""), 9))
         for index, row in enumerate(self._rows):
             row["_scan_order"] = index
             row["_requires_date"] = (row.get("status") == "invalid"
