@@ -1324,7 +1324,8 @@ class CookieManagerDialog(QDialog):
                     if not state.get("overlay") or state.get("box_open"):
                         return
                     if (_overlay_should_show() or _mouse_down()
-                            or _cursor_in(state.get("hwnd") or 0)):
+                            or _cursor_in(state.get("hwnd") or 0)
+                            or _cursor_in(int(dlg.winId()))):
                         return
                     _bw_show(state.get("hwnd") or 0, False)
 
@@ -1338,8 +1339,15 @@ class CookieManagerDialog(QDialog):
             if state.get("box_open"):
                 return  # 弹窗期间不动浏览器，不与其抢 z 序
             try:
-                if not _overlay_should_show():
+                # 拖动/缩放登录框时 Windows 的移动循环会让前台判定短暂失真，
+                # 只要对话框仍可见且鼠标还在其窗口内，就强制保持贴合与显示，
+                # 否则拖完标题栏浏览器会被隐藏且不再自动贴回（实测）。
+                if not _overlay_should_show() and not (
+                        dlg.isVisible() and not dlg.isMinimized()
+                        and _cursor_in(int(dlg.winId()))):
                     return  # 已收起状态不贴合（_resync 负责显示时再贴）
+                state["hide_gen"] = int(state.get("hide_gen") or 0) + 1
+                _bw_show(hwnd, True)
                 from ctypes import wintypes
                 rc = wintypes.RECT()
                 if user32.GetWindowRect(int(host.winId()), ctypes.byref(rc)):
