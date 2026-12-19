@@ -1025,7 +1025,7 @@
       card.appendChild(h('div', { class: 'toolbar' }, input, btn));
       card.appendChild(h('div', { class: 'muted small', style: 'margin-top:8px' },
         '输入网易云歌手 ID、歌手名或主页链接（默认封茗囧菌），读取今日听歌人数、今日发布笔记人数与成员统计；'
-        + '今日两项需登录，未登录可能为 0。定时快照在「任务」页设置。'));
+        + '今日两项需登录，未登录可能为 0。'));
       card.appendChild(jobHost);
       card.appendChild(listHost);
       loadList();
@@ -1909,7 +1909,7 @@
         host.appendChild(h('div', { class: 'toolbar', style: 'margin-bottom:8px' },
           addBtn, backupBtn,
           h('span', { class: 'muted small' },
-            '立即备份与桌面端同一引擎；定时任务在「任务」页管理。')));
+            '立即备份与桌面端同一引擎。')));
         host.appendChild(jobHost);
         if (!mappings.length) {
           host.appendChild(empty(
@@ -17293,9 +17293,7 @@ function renderMusicTag(root) {
               data.auto ? h('span', { class: 'badge ok' }, '自动维护已开启')
                 : h('span', { class: 'badge' }, '自动维护已关闭')),
             h('div', { class: 'muted small', style: 'margin-top:6px' },
-              latestText),
-            h('div', { class: 'muted small', style: 'margin-top:4px' },
-              '定时采集已统一到「任务」页面，可在那里修改计划并安装 / 删除计划任务。')),
+              latestText)),
           tabs,
           tabHost,
           jobHost);
