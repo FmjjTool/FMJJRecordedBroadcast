@@ -136,7 +136,9 @@ def _offline_room(platform, raw, *, source='input'):
         elif host in ('weibo.com', 'www.weibo.com'):
             valid = re.fullmatch(r'/l/wblive/p/show/[A-Za-z0-9:_-]{1,128}', path) is not None
     elif platform == 'xiaohongshu':
-        valid = re.fullmatch(r'/livestream/[A-Za-z0-9_-]{1,128}', path) is not None
+        valid = re.fullmatch(
+            r'/livestream/(?:[A-Za-z0-9_-]{1,64}/)?[A-Za-z0-9_-]{1,128}',
+            path) is not None
     elif platform == 'netease' and path == '/live':
         for key in ('id', 'liveRoomNo', 'liveRoomId', 'roomId', 'roomNo'):
             room = query.get(key)

@@ -8,15 +8,24 @@
               owner.web_rid（真正的直播间短号，如 582775732015）：纯 httpx，
               未开播也能走；房间没有历史场次（reflow 无数据）时才退回抖音号，
               抖音号同样能被 room/enter 认，录制不受影响
-  · 微博 / 小红书  主页链接没有固定房间号，只有链接本身就是直播链接时才能解析
+  · 微博     主页 UID → 最近动态里的直播卡片（ajax/statuses/mymblog）→ 当前直播
+              live_id；需使用统一管理器里已保存的微博登录态（只读、内存中使用），
+              再用直播状态接口确认确实在直播。匿名接口会拒绝，登录态不可用时
+              提示手贴直播链接
+  · 小红书   主页 user_id → 主页 SSR 数据里的 liveStream（当前直播）→ deeplink
+              里的 flvUrl 房间号；同样只读复用已保存的小红书登录态；未开播时
+              主页没有房间号，可手贴直播链接
   · 网易云  主页链接同样没有公开的房间号映射；账号链接本身是 LOOK 直播链接
             （look.163.com/live?id=、h5.look.163.com 手机分享、h5.iplay.163.com
             等）时自动抽出直播间号，并用 LOOK 房间接口核实房间与主播（参考
             github.com/ihmily/DouyinLiveRecorder 的 Look 直播接口）
 
+微博 / 小红书的直播房间号按场次生成（每次开播可能变化），自动解析只返回当前
+正在进行的直播房间；未开播时记为暂未取到，开播后可重试。
+
 账号解析结果按账号 ID 缓存到 config/cache/live_rooms.json 的 accounts 分区。
-空结果也写缓存，默认 6 小时内不重复开浏览器（抖音未开播时不会反复重试）；
-点「刷新」会强制重试。
+空结果也写缓存，默认 6 小时内不重复开浏览器（抖音/微博/小红书等依赖当前直播
+状态的结果 10 分钟后即可重试）；点「刷新」会强制重试。
 
 未开播的抖音账号也能直接映射：抖音号（unique_id）就是 room/enter 认的 web_rid，
 两个 httpx 请求即可确认，不需要开浏览器。只有抖音号拿不到时才退回浏览器读主页。
@@ -24,10 +33,12 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import parse_qsl, quote, urljoin, urlsplit
 
 import httpx
 
@@ -35,18 +46,121 @@ from toolbox import live_config_store
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+XHS_MOBILE_UA = "ios/7.830 (ios 17.0; ; iPhone 15 (A2846/A3089/A3090/A3092))"
 
-# 没解析出房间号的结果多久后允许再试（抖音未开播时拿不到，开播后要能补上）
+# 没解析出房间号的结果多久后允许再试（B站等稳定映射）
 EMPTY_TTL = 6 * 3600
-# 抖音改走离线解析（两个 httpx 请求），失败不必压 6 小时，10 分钟后即可重试
-DOUYIN_EMPTY_TTL = 10 * 60
-# 解析算法版本：升级后旧缓存（可能是抖音号/空结果）会自动重解析一次
-CACHE_VERSION = 2
+# 抖音 / 微博 / 小红书：房间号依赖当前是否开播，10 分钟后即可重试
+LIVE_STATE_EMPTY_TTL = 10 * 60
+DOUYIN_EMPTY_TTL = LIVE_STATE_EMPTY_TTL
+# 解析算法版本：升级后旧缓存（可能是空结果/旧短号）会自动重解析一次
+CACHE_VERSION = 3
+
+# 网络边界：固定 HTTPS 域名、有限超时、不跟随重定向（短链展开单独逐跳校验）
+_HTTP_TIMEOUT = 8
+_JSON_BYTES = 256 * 1024
+_ENTER_BYTES = 1024 * 1024
+_PAGE_BYTES = 3 * 1024 * 1024
+_WEIBO_LIVE_BYTES = 512 * 1024
+_MAX_COOKIE_LEN = 32 * 1024
+
+_SHORT_HOSTS = frozenset({"v.douyin.com", "b23.tv", "bili2233.cn", "xhslink.com"})
+_SHORT_TARGET_HOSTS = frozenset({
+    "v.douyin.com", "www.iesdouyin.com", "iesdouyin.com", "www.douyin.com", "douyin.com",
+    "webcast.amemv.com", "live.douyin.com",
+    "b23.tv", "bili2233.cn", "live.bilibili.com", "space.bilibili.com",
+    "www.bilibili.com", "m.bilibili.com",
+    "xhslink.com", "www.xiaohongshu.com", "xiaohongshu.com",
+})
+
+_SEC_UID_RE = re.compile(r"MS4wLjABAAAA[A-Za-z0-9_\-]{1,300}")
+_BILI_UID_RE = re.compile(r"[1-9][0-9]{0,19}")
+_WEIBO_UID_RE = re.compile(r"[0-9]{4,20}")
+_WEIBO_ROOM_RE = re.compile(r"[0-9A-Za-z:_\-]{1,128}")
+_XHS_USER_RE = re.compile(r"[0-9A-Za-z_\-]{4,64}")
+_XHS_ROOM_RE = re.compile(r"[0-9A-Za-z_\-]{4,64}")
+_DOUYIN_ID_RE = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
+_DOUYIN_ROOM_RE = re.compile(r"[0-9]{6,32}")
 
 
 def _platform(value: str) -> str:
     value = (value or "").strip().lower()
     return "bilibili" if value == "bili" else value
+
+
+def _reject_json_constant(_value):
+    raise ValueError("invalid JSON constant")
+
+
+def _parse_json_object(raw):
+    """严格解析单个 JSON 对象；非法内容、非对象、常量一律返回 None。"""
+    if not raw:
+        return None
+    try:
+        text = (raw.decode("utf-8-sig") if isinstance(raw, (bytes, bytearray))
+                else str(raw))
+        data = json.loads(text, parse_constant=_reject_json_constant)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _read_limited(resp, max_bytes):
+    chunks = []
+    total = 0
+    try:
+        for chunk in resp.iter_bytes():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+    except Exception:
+        return None
+    return b"".join(chunks)
+
+
+def _http_get(url, *, params=None, headers=None, timeout=_HTTP_TIMEOUT,
+              max_bytes=_JSON_BYTES, follow_redirects=False):
+    """固定 HTTPS 端点 GET：限时、限重定向、限响应体；返回 (状态码, 类型, 正文)。"""
+    req_headers = {"User-Agent": UA}
+    if headers:
+        req_headers.update(headers)
+    try:
+        with httpx.Client(headers=req_headers, timeout=timeout,
+                          follow_redirects=follow_redirects) as client:
+            with client.stream("GET", url, params=params) as resp:
+                status = resp.status_code
+                ctype = str(resp.headers.get("content-type") or "").lower()
+                if status != 200:
+                    return status, ctype, None
+                return status, ctype, _read_limited(resp, max_bytes)
+    except Exception:
+        return 0, "", None
+
+
+def _clean_text(value, limit=60):
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def _managed_cookie(platform):
+    """只读复用统一管理器里已保存的登录态；失败/超限/含换行时按未登录处理。"""
+    try:
+        import auth
+        raw = auth.get_cookie(platform) or ""
+    except Exception:
+        return ""
+    try:
+        raw = str(raw)
+    except Exception:
+        return ""
+    if (not raw or len(raw) > _MAX_COOKIE_LEN
+            or any(ch in raw for ch in ("\r", "\n", "\x00"))):
+        return ""
+    return raw
 
 
 # ==================== 链接解析（纯离线） ====================
@@ -75,9 +189,20 @@ def parse_account_url(url):
          or re.search(r"live\.weibo\.com/(?:show|room)\?(?:[^#]*&)?id=([0-9A-Za-z:_\-]+)", u))
     if m:
         return "weibo", m.group(1), "", ""
-    m = re.search(r"xiaohongshu\.com/livestream/([0-9A-Za-z_\-]+)", u)
+    if "xiaohongshu.com/livestream/" in u.lower():
+        from toolbox import live_stream
+        room = live_stream.parse_room("xiaohongshu", u)
+        if room:
+            return "xiaohongshu", room, "", ""
+    m = re.search(r"xiaohongshu\.com/user/profile/([0-9A-Za-z_\-]{4,64})(?=[/?#]|$)", u)
     if m:
-        return "xiaohongshu", m.group(1), "", ""
+        return "xiaohongshu", "", m.group(1), ""
+    m = (re.search(r"weibo\.com/u/([0-9]{4,20})(?:[/?#]|$)", u)
+         or re.search(r"weibo\.com/([0-9]{4,20})(?:[/?#]|$)", u)
+         or re.search(r"(?:m\.)?weibo\.cn/u/([0-9]{4,20})(?:[/?#]|$)", u)
+         or re.search(r"(?:m\.)?weibo\.cn/profile/([0-9]{4,20})(?:[/?#]|$)", u))
+    if m:
+        return "weibo", "", m.group(1), ""
     if "163.com" in u.lower() and "/live" in u.lower():
         from toolbox import live_stream
         room = live_stream.parse_room("netease", u)
@@ -94,7 +219,7 @@ def douyin_sec_uid(value):
          or re.search(r"sec_uid=([A-Za-z0-9_\-]+)", s))
     if m:
         return m.group(1)
-    return s if re.fullmatch(r"MS4wLjABAAAA[A-Za-z0-9_\-]+", s) else ""
+    return s if _SEC_UID_RE.fullmatch(s) else ""
 
 
 def _douyin_room_from_text(s):
@@ -106,16 +231,57 @@ def _douyin_room_from_text(s):
 
 
 def expand_short_url(text):
-    """跟一次短链重定向（v.douyin.com / b23.tv 等），失败返回空串。"""
-    m = re.search(r"https?://(?:v\.douyin\.com|b23\.tv|bili2233\.cn)/[A-Za-z0-9_\-]+", text or "")
+    """跟随短链重定向（最多 5 跳，逐跳校验主机与协议），失败返回空串。
+
+    只向固定短链域名发请求；重定向目标只校验协议/主机/端口，不再抓取目标页。
+    """
+    m = re.search(
+        r"https?://(?:v\.douyin\.com|b23\.tv|bili2233\.cn|xhslink\.com)/[A-Za-z0-9_\-]+",
+        str(text or ""))
     if not m:
         return ""
+    url = m.group(0)
     try:
-        r = httpx.get(m.group(0), headers={"User-Agent": UA}, timeout=6,
-                      follow_redirects=True)
-        return str(r.url)
+        with httpx.Client(headers={"User-Agent": UA}, timeout=6,
+                          follow_redirects=False) as client:
+            for _ in range(5):
+                if len(url) > 4096 or any(ord(ch) < 32 for ch in url):
+                    return ""
+                try:
+                    parts = urlsplit(url)
+                except ValueError:
+                    return ""
+                host = (parts.hostname or "").lower()
+                if (parts.scheme not in ("http", "https") or not host
+                        or parts.username or parts.password or parts.port is not None
+                        or host not in _SHORT_HOSTS):
+                    return ""
+                with client.stream("GET", url) as resp:
+                    status = resp.status_code
+                    loc = resp.headers.get("location") or ""
+                if status in (301, 302, 303, 307, 308) and loc:
+                    target = urljoin(url, loc.strip())
+                    if len(target) > 4096 or any(ord(ch) < 32 for ch in target):
+                        return ""
+                    try:
+                        tparts = urlsplit(target)
+                    except ValueError:
+                        return ""
+                    thost = (tparts.hostname or "").lower()
+                    if (tparts.scheme not in ("http", "https") or not thost
+                            or tparts.username or tparts.password or tparts.port is not None
+                            or thost not in _SHORT_TARGET_HOSTS):
+                        return ""
+                    if thost in _SHORT_HOSTS:
+                        url = target
+                        continue
+                    return target
+                if status == 200:
+                    return url
+                return ""
     except Exception:
         return ""
+    return ""
 
 
 def parse_room_input(platform, text):
@@ -123,6 +289,7 @@ def parse_room_input(platform, text):
 
     抖音支持直播间长链、web_rid、reflow 房间 ID、v.douyin.com 短链、抖音号，
     以及整段分享文案（「复制打开抖音…」里夹着的链接）。
+    小红书支持 /livestream/<动态路径>/<房间号>、旧单段直播链接与 xhslink.com 短链。
     识别不了（比如抖音主页链接）返回空串，由调用方提示手填房间号。
     """
     s = str(text or "").strip()
@@ -152,6 +319,16 @@ def parse_room_input(platform, text):
             return s
         m = re.search(r"(\d{6,})", s)
         return m.group(1) if m else ""
+    if plat == "xiaohongshu":
+        from toolbox import live_stream
+        room = live_stream.parse_room("xiaohongshu", s)
+        if room:
+            return room
+        if "xhslink.com" in s:
+            final = expand_short_url(s)
+            if final:
+                return live_stream.parse_room("xiaohongshu", final)
+        return ""
     from toolbox import live_stream
     return live_stream.parse_room(plat, s)
 
@@ -169,18 +346,30 @@ def kuaishou_principal(url):
 
 def bili_uid_to_room(uid, timeout=8):
     """B站 UID → 直播间号（游客接口，绝大多数主播 roomid≠uid 时也能取到）。"""
-    try:
-        r = httpx.get("https://api.live.bilibili.com/room/v1/Room/getRoomInfoOld",
-                      params={"mid": str(uid)},
-                      headers={"User-Agent": UA, "Referer": "https://live.bilibili.com/"},
-                      timeout=timeout)
-        d = r.json()
-        if d.get("code") == 0:
-            rid = (d.get("data") or {}).get("roomid")
-            if rid:
-                return str(rid)
-    except Exception:
-        pass
+    s = str(uid or "").strip()
+    if not _BILI_UID_RE.fullmatch(s):
+        return ""
+    status, ctype, body = _http_get(
+        "https://api.live.bilibili.com/room/v1/Room/getRoomInfoOld",
+        params={"mid": s},
+        headers={"Referer": "https://live.bilibili.com/"},
+        timeout=timeout, max_bytes=_JSON_BYTES)
+    if status != 200 or body is None or "json" not in ctype:
+        return ""
+    data = _parse_json_object(body)
+    if not data:
+        return ""
+    code = data.get("code")
+    if type(code) is not int or code != 0:
+        return ""
+    info = data.get("data")
+    if not isinstance(info, dict):
+        return ""
+    rid = info.get("roomid")
+    if type(rid) is int and rid > 0:
+        return str(rid)
+    if isinstance(rid, str) and _BILI_UID_RE.fullmatch(rid.strip()):
+        return rid.strip()
     return ""
 
 
@@ -203,17 +392,29 @@ def _parse_douyin_profile(txt):
         d = json.loads(txt)
     except Exception:
         return "", "", False
+    if not isinstance(d, dict):
+        return "", "", False
     u = d.get("user") or {}
-    nick = u.get("nickname") or ""
-    live = bool(int(u.get("live_status") or 0))
+    if not isinstance(u, dict):
+        return "", "", False
+    nick = _clean_text(u.get("nickname"), 60)
+    try:
+        live = bool(int(u.get("live_status") or 0))
+    except (TypeError, ValueError):
+        live = False
     rd = u.get("room_data")
     if isinstance(rd, str) and rd.strip():
         try:
             rd = json.loads(rd)
         except Exception:
             rd = None
-    web_rid = ((rd or {}).get("owner") or {}).get("web_rid") or ""
-    return nick, str(web_rid), live
+    if not isinstance(rd, dict):
+        return nick, "", live
+    web_rid = ((rd.get("owner") or {}) if isinstance(rd.get("owner"), dict) else {}).get("web_rid") or ""
+    web_rid = str(web_rid)
+    if not _DOUYIN_ID_RE.fullmatch(web_rid):
+        web_rid = ""
+    return nick, web_rid, live
 
 
 def resolve_douyin_many(sec_uids, timeout_ms=30000):
@@ -224,7 +425,8 @@ def resolve_douyin_many(sec_uids, timeout_ms=30000):
     一批账号只起一次浏览器，逐个 fetch：4 个主播约 5 秒，比逐个起浏览器快一倍多。
     未开播时 room_data 为空 → web_rid 为空，只能拿到昵称。
     """
-    secs = [s for s in dict.fromkeys(sec_uids or []) if s]
+    secs = [s for s in dict.fromkeys(sec_uids or [])
+            if isinstance(s, str) and _SEC_UID_RE.fullmatch(s)]
     result = {s: ("", "", False) for s in secs}
     if not secs:
         return result
@@ -253,7 +455,8 @@ def resolve_douyin_many(sec_uids, timeout_ms=30000):
                         txt = page.evaluate(
                             """async (u) => {
                                 const r = await fetch(u, {credentials: 'include'});
-                                return await r.text();
+                                const t = await r.text();
+                                return t.slice(0, 1048576);
                             }""", _douyin_api(sec))
                     except Exception:
                         continue
@@ -270,28 +473,38 @@ def resolve_douyin_many(sec_uids, timeout_ms=30000):
 def douyin_unique_id(sec_uid, timeout=8):
     """sec_uid → 抖音号（iesdouyin 公开接口，纯 httpx，不开浏览器）。"""
     s = str(sec_uid or "").strip()
-    if not s:
+    if not _SEC_UID_RE.fullmatch(s):
         return ""
-    try:
-        r = httpx.get(
-            "https://www.iesdouyin.com/web/api/v2/user/info/?sec_uid=" + s,
-            headers={"User-Agent": UA, "Referer": "https://www.douyin.com/"},
-            timeout=timeout, follow_redirects=True)
-        info = (r.json() or {}).get("user_info") or {}
-        return str(info.get("unique_id") or "")
-    except Exception:
+    status, ctype, body = _http_get(
+        "https://www.iesdouyin.com/web/api/v2/user/info/",
+        params={"sec_uid": s},
+        headers={"Referer": "https://www.douyin.com/"},
+        timeout=timeout, max_bytes=_JSON_BYTES)
+    if status != 200 or body is None or "json" not in ctype:
         return ""
+    data = _parse_json_object(body)
+    if not data:
+        return ""
+    code = data.get("status_code")
+    if type(code) is not int or code != 0:
+        return ""
+    info = data.get("user_info")
+    if not isinstance(info, dict):
+        return ""
+    uid = str(info.get("unique_id") or "").strip()
+    return uid if _DOUYIN_ID_RE.fullmatch(uid) else ""
 
 
-def douyin_room_id(unique_id, timeout=8):
-    """抖音号当 web_rid 请求 room/enter：有房间返回 19 位 roomId（未开播也算）。
+def _douyin_enter(unique_id, expect_sec_uid="", timeout=8):
+    """抖音号当 web_rid 请求 room/enter → (19 位 roomId, 主播 sec_uid, 昵称)。
 
-    实测（2026-11）：web_rid 就是主播的抖音号，未开播时 room/enter 依然返回
-    data.data[0].id_str；乱填的抖音号返回 status_code 10011、无房间数据。
+    先访问一次 live.douyin.com/{抖音号} 拿临时游客 Cookie（只在内存里），再请求
+    room/enter；响应里的 data.user.sec_uid 用来核对房间确实属于目标账号。
+    未开播/乱填时 data.data 为空、status_code 非 0 或归属不一致，返回空。
     """
     s = str(unique_id or "").strip()
-    if not s:
-        return ""
+    if not _DOUYIN_ID_RE.fullmatch(s):
+        return "", "", ""
     import urllib.parse
     params = {
         "aid": "6383", "app_name": "douyin_web", "live_id": "1",
@@ -299,17 +512,64 @@ def douyin_room_id(unique_id, timeout=8):
         "browser_platform": "Win32", "browser_name": "Mozilla",
         "browser_version": UA, "web_rid": s,
     }
+    page_url = "https://live.douyin.com/" + urllib.parse.quote(s, safe="")
     try:
-        with httpx.Client(headers={"User-Agent": UA,
-                                   "Referer": "https://live.douyin.com/" + s},
-                          follow_redirects=True, timeout=timeout) as c:
-            c.get("https://live.douyin.com/" + s, timeout=timeout)
-            r = c.get("https://live.douyin.com/webcast/room/web/enter/?"
-                      + urllib.parse.urlencode(params), timeout=timeout)
-            rooms = ((r.json() or {}).get("data") or {}).get("data") or []
+        with httpx.Client(headers={"User-Agent": UA, "Referer": page_url},
+                          follow_redirects=False, timeout=timeout) as client:
+            try:
+                with client.stream("GET", page_url) as warm:
+                    pass
+            except Exception:
+                return "", "", ""
+            with client.stream(
+                    "GET", "https://live.douyin.com/webcast/room/web/enter/",
+                    params=params) as r:
+                if r.status_code != 200:
+                    return "", "", ""
+                ctype = str(r.headers.get("content-type") or "").lower()
+                if "json" not in ctype:
+                    return "", "", ""
+                body = _read_limited(r, _ENTER_BYTES)
     except Exception:
-        return ""
-    return str(((rooms[0] or {}).get("id_str")) or "") if rooms else ""
+        return "", "", ""
+    data = _parse_json_object(body)
+    if not data:
+        return "", "", ""
+    if type(data.get("status_code")) is not int or data.get("status_code") != 0:
+        return "", "", ""
+    payload = data.get("data")
+    if not isinstance(payload, dict):
+        return "", "", ""
+    user = payload.get("user")
+    if not isinstance(user, dict):
+        return "", "", ""
+    owner_sec = str(user.get("sec_uid") or "")
+    if expect_sec_uid and owner_sec != expect_sec_uid:
+        return "", owner_sec, ""
+    nick = _clean_text(user.get("nickname"), 60)
+    room_id = ""
+    rooms = payload.get("data")
+    if isinstance(rooms, list) and rooms and isinstance(rooms[0], dict):
+        rid = rooms[0].get("id_str") or rooms[0].get("id")
+        if isinstance(rid, (str, int)) and not isinstance(rid, bool):
+            text = str(rid).strip()
+            if _DOUYIN_ROOM_RE.fullmatch(text):
+                room_id = text
+    if not room_id:
+        enter_rid = payload.get("enter_room_id")
+        if isinstance(enter_rid, (str, int)) and not isinstance(enter_rid, bool):
+            text = str(enter_rid).strip()
+            if _DOUYIN_ROOM_RE.fullmatch(text):
+                room_id = text
+    if not room_id:
+        return "", owner_sec, nick
+    return room_id, owner_sec, nick
+
+
+def douyin_room_id(unique_id, timeout=8, expect_sec_uid=""):
+    """抖音号当 web_rid 请求 room/enter：有房间返回 19 位 roomId（未开播也算）。"""
+    return _douyin_enter(unique_id, expect_sec_uid=expect_sec_uid,
+                         timeout=timeout)[0]
 
 
 def douyin_reflow_owner(room_id, timeout=8):
@@ -319,21 +579,31 @@ def douyin_reflow_owner(room_id, timeout=8):
     直播场次」的房间会返回 owner.web_rid（例如 封茗囧菌 → 582775732015）。
     """
     s = str(room_id or "").strip()
-    if not s:
+    if not _DOUYIN_ROOM_RE.fullmatch(s):
         return "", "", ""
-    try:
-        r = httpx.get(
-            "https://webcast.amemv.com/webcast/room/reflow/info/"
-            "?type_id=0&live_id=1&app_id=1128&room_id=" + s,
-            headers={"User-Agent": UA, "Referer": "https://live.douyin.com/"},
-            timeout=timeout, follow_redirects=True)
-        d = r.json()
-    except Exception:
+    status, ctype, body = _http_get(
+        "https://webcast.amemv.com/webcast/room/reflow/info/",
+        params={"type_id": "0", "live_id": "1", "app_id": "1128", "room_id": s},
+        headers={"Referer": "https://live.douyin.com/"},
+        timeout=timeout, max_bytes=_ENTER_BYTES)
+    if status != 200 or body is None or "json" not in ctype:
         return "", "", ""
-    room = (d.get("data") or {}).get("room") or {}
-    owner = room.get("owner") or {}
-    return (str(owner.get("web_rid") or ""), str(owner.get("sec_uid") or ""),
-            str(owner.get("nickname") or ""))
+    data = _parse_json_object(body)
+    if not data:
+        return "", "", ""
+    payload = data.get("data")
+    room = payload.get("room") if isinstance(payload, dict) else None
+    owner = room.get("owner") if isinstance(room, dict) else None
+    if not isinstance(owner, dict):
+        return "", "", ""
+    web_rid = str(owner.get("web_rid") or "").strip()
+    if not _DOUYIN_ID_RE.fullmatch(web_rid):
+        web_rid = ""
+    owner_sec = str(owner.get("sec_uid") or "").strip()
+    if owner_sec and not _SEC_UID_RE.fullmatch(owner_sec):
+        owner_sec = ""
+    nick = _clean_text(owner.get("nickname"), 60)
+    return web_rid, owner_sec, nick
 
 
 def resolve_douyin_offline(sec_uid, timeout=8):
@@ -341,15 +611,20 @@ def resolve_douyin_offline(sec_uid, timeout=8):
 
     返回 (房间号, 说明)；拿不到返回 ("", 原因)。
     """
-    uid = douyin_unique_id(sec_uid, timeout=timeout)
+    sec = str(sec_uid or "").strip()
+    if not _SEC_UID_RE.fullmatch(sec):
+        return "", "抖音账号链接无效"
+    uid = douyin_unique_id(sec, timeout=timeout)
     if not uid:
         return "", "抖音主页没取到抖音号"
-    room_id = douyin_room_id(uid, timeout=timeout)
+    room_id, owner_sec, _nick = _douyin_enter(uid, expect_sec_uid=sec, timeout=timeout)
     if not room_id:
+        if owner_sec and owner_sec != sec:
+            return "", "抖音号归属与账号不一致（可能是同名账号）"
         return "", "该抖音号没有直播间（可能从未开播）"
     web_rid, owner_sec, _nick = douyin_reflow_owner(room_id, timeout=timeout)
     if web_rid:
-        if owner_sec and owner_sec != sec_uid:
+        if owner_sec and owner_sec != sec:
             return "", "直播间归属与账号不一致（可能是同名账号）"
         return web_rid, "抖音号 → 直播间短号"
     # reflow 只对有过直播场次的房间有数据；拿不到短号时抖音号同样能被 room/enter 认
@@ -360,6 +635,220 @@ def resolve_douyin_sec(sec_uid, timeout_ms=30000):
     """抖音主页 sec_uid → (昵称, web_rid, 是否直播中)。"""
     return resolve_douyin_many([sec_uid], timeout_ms=timeout_ms).get(
         sec_uid, ("", "", False))
+
+
+# ==================== 微博 / 小红书主页解析 ====================
+
+def _weibo_anchor_live(live_id, cookie, timeout=8):
+    """核实微博直播 live_id 是否正在直播：("live"/"offline"/"error", 主播昵称)。"""
+    headers = {
+        "Referer": "https://weibo.com/",
+        "Accept": "application/json, text/plain, */*",
+        "X-Requested-With": "XMLHttpRequest",
+        "Cookie": cookie,
+    }
+    status, ctype, body = _http_get(
+        "https://weibo.com/l/pc/anchor/live",
+        params={"live_id": live_id},
+        headers=headers, timeout=timeout, max_bytes=_WEIBO_LIVE_BYTES)
+    if status != 200 or body is None or "json" not in ctype:
+        return "error", ""
+    data = _parse_json_object(body)
+    if not data:
+        return "error", ""
+    payload = data.get("data")
+    if not isinstance(payload, dict):
+        return "error", ""
+    item = payload.get("item")
+    if not isinstance(item, dict):
+        return "error", ""
+    state = item.get("status")
+    if type(state) is not int:
+        return "error", ""
+    if state != 1:
+        return ("offline" if state in (0, 2, 3, 4) else "error"), ""
+    info = payload.get("user_info")
+    name = ""
+    if isinstance(info, dict):
+        name = _clean_text(info.get("name") or info.get("screen_name"), 60)
+    return "live", name
+
+
+def _resolve_weibo_home(uid, timeout=8):
+    """微博主页 UID → 当前直播 live_id（复用统一管理器只读登录态）。"""
+    s = str(uid or "").strip()
+    if not _WEIBO_UID_RE.fullmatch(s):
+        return "", "微博账号链接无效"
+    cookie = _managed_cookie("weibo")
+    if not cookie:
+        return "", "微博主页解析需要登录后重试；也可粘贴直播链接"
+    headers = {
+        "Referer": "https://weibo.com/u/" + s,
+        "Accept": "application/json, text/plain, */*",
+        "X-Requested-With": "XMLHttpRequest",
+        "Cookie": cookie,
+    }
+    status, ctype, body = _http_get(
+        "https://weibo.com/ajax/statuses/mymblog",
+        params={"uid": s, "page": 1, "feature": 0},
+        headers=headers, timeout=timeout, max_bytes=_PAGE_BYTES)
+    if status in (301, 302, 303, 307, 308, 401, 403, 432):
+        return "", "微博主页解析需要登录后重试；也可粘贴直播链接"
+    if status != 200 or body is None or "json" not in ctype:
+        return "", "微博主页读取失败，请稍后重试或粘贴直播链接"
+    data = _parse_json_object(body)
+    if not data:
+        return "", "微博主页返回异常，请稍后重试或粘贴直播链接"
+    payload = data.get("data")
+    items = payload.get("list") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return "", "微博主页解析需要登录后重试；也可粘贴直播链接"
+    cards = 0
+    verify_failed = False
+    for item in items[:40]:
+        if not isinstance(item, dict):
+            continue
+        page = item.get("page_info")
+        if not isinstance(page, dict) or page.get("object_type") != "live":
+            continue
+        oid = page.get("object_id")
+        if not isinstance(oid, str):
+            continue
+        oid = oid.strip()
+        if not _WEIBO_ROOM_RE.fullmatch(oid):
+            continue
+        cards += 1
+        state, name = _weibo_anchor_live(oid, cookie, timeout=timeout)
+        if state == "live":
+            note = "微博主页当前直播（%s）" % name if name else "微博主页当前直播"
+            return oid, note
+        if state == "error":
+            verify_failed = True
+    if verify_failed:
+        return "", "微博直播状态核实失败，请稍后重试或粘贴直播链接"
+    if cards:
+        return "", "微博主页近期直播卡片均已结束，开播后再试"
+    return "", "微博主页近期没有直播卡片，开播后再试"
+
+
+def _xhs_room_from_flv(url):
+    try:
+        parts = urlsplit(str(url or "").strip())
+    except ValueError:
+        return ""
+    if parts.scheme and parts.scheme not in ("http", "https"):
+        return ""
+    m = re.search(r"/live/([0-9A-Za-z_\-]{4,64})\.(?:flv|m3u8)$",
+                  parts.path or "", re.I)
+    if not m:
+        return ""
+    room = m.group(1)
+    return room if _XHS_ROOM_RE.fullmatch(room) else ""
+
+
+def _xhs_room_from_path(path):
+    m = re.search(r"/livestream/(?:[0-9A-Za-z_\-]+/)?([0-9A-Za-z_\-]{4,64})/?$",
+                  path or "")
+    if not m:
+        return ""
+    room = m.group(1)
+    return room if _XHS_ROOM_RE.fullmatch(room) else ""
+
+
+def _xhs_live_info(state):
+    """解析小红书主页 __INITIAL_STATE__ 里的 liveStream → 状态与当前直播房间。"""
+    live = state.get("liveStream") if isinstance(state, dict) else None
+    if not isinstance(live, dict):
+        return {"state": "missing"}
+    if live.get("liveStatus") != "success":
+        return {"state": "offline"}
+    room_data = live.get("roomData")
+    info = room_data.get("roomInfo") if isinstance(room_data, dict) else None
+    if not isinstance(info, dict):
+        return {"state": "empty"}
+    title = _clean_text(info.get("roomTitle"), 120)
+    deeplink = info.get("deeplink") if isinstance(info.get("deeplink"), str) else ""
+    if not title and not deeplink:
+        # 未开播/已结束时 liveStatus 仍可能是 success，但 roomInfo 为空壳
+        return {"state": "empty"}
+    if "回放" in title:
+        return {"state": "replay"}
+    room = ""
+    nick = ""
+    if deeplink:
+        try:
+            parts = urlsplit(deeplink)
+            for key, value in parse_qsl(parts.query, keep_blank_values=False):
+                if key == "host_nickname" and not nick:
+                    nick = _clean_text(value, 60)
+                elif key == "flvUrl" and not room:
+                    room = _xhs_room_from_flv(value)
+            if not room and parts.path:
+                room = _xhs_room_from_path(parts.path)
+        except ValueError:
+            pass
+    if not room:
+        rid = info.get("roomId")
+        if type(rid) is int and rid > 0:
+            room = str(rid)
+        elif isinstance(rid, str) and _DOUYIN_ROOM_RE.fullmatch(rid.strip()):
+            room = rid.strip()
+    if not _XHS_ROOM_RE.fullmatch(room):
+        return {"state": "empty"}
+    return {"state": "live", "room": room, "nick": nick, "title": title}
+
+
+def _resolve_xhs_home(uid, timeout=8):
+    """小红书主页 user_id → 当前直播房间号（复用统一管理器只读登录态）。"""
+    s = str(uid or "").strip()
+    if not _XHS_USER_RE.fullmatch(s):
+        return "", "小红书账号链接无效"
+    cookie = _managed_cookie("xiaohongshu")
+    if not cookie:
+        return "", "小红书主页解析需要登录后重试；也可粘贴直播链接"
+    headers = {
+        "User-Agent": XHS_MOBILE_UA,
+        "xy-common-params": "platform=iOS&sid=session.1722166379345546829388",
+        "referer": "https://app.xhs.cn/",
+        "Cookie": cookie,
+    }
+    status, ctype, body = _http_get(
+        "https://www.xiaohongshu.com/user/profile/" + quote(s, safe=""),
+        headers=headers, timeout=timeout, max_bytes=_PAGE_BYTES)
+    if status in (301, 302, 303, 307, 308):
+        return "", "小红书主页解析需要登录后重试；也可粘贴直播链接"
+    if status != 200 or body is None:
+        return "", "小红书主页读取失败，请稍后重试或粘贴直播链接"
+    if "html" not in ctype and "json" not in ctype:
+        return "", "小红书主页返回异常，请稍后重试或粘贴直播链接"
+    text = body.decode("utf-8", "replace")
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", text, re.S)
+    page_title = _clean_text(html.unescape(title_match.group(1)) if title_match else "", 120)
+    nick_match = re.search(r"<title[^>]*>@(.*?) 的个人主页</title>", text, re.S)
+    nick = _clean_text(html.unescape(nick_match.group(1)) if nick_match else "", 60)
+    state_match = re.search(
+        r"<script>window\.__INITIAL_STATE__=(.*?)</script>", text, re.S)
+    state = None
+    if state_match:
+        raw = state_match.group(1).replace("undefined", "null")
+        state = _parse_json_object(raw)
+    if not state:
+        if "登录" in page_title:
+            return "", "小红书主页解析需要登录后重试；也可粘贴直播链接"
+        return "", ("小红书主页读取异常，请稍后重试或粘贴直播链接")
+    if "liveStream" not in state and ("login" in state or "登录" in page_title):
+        return "", "小红书主页解析需要登录后重试；也可粘贴直播链接"
+    info = _xhs_live_info(state)
+    if info.get("state") == "live":
+        who = _clean_text(info.get("nick") or nick, 60)
+        note = "小红书主页当前直播（%s）" % who if who else "小红书主页当前直播"
+        return info["room"], note
+    if info.get("state") == "replay":
+        return "", "小红书主页显示直播回放，不是进行中的直播"
+    who = _clean_text(info.get("nick") or nick, 60)
+    if who:
+        return "", "小红书未开播（%s），开播后再试" % who
+    return "", "小红书主页未检测到直播，开播后再试"
 
 
 def netease_room_info(room, timeout=8):
@@ -415,7 +904,17 @@ def can_resolve(platform, url) -> bool:
         return bool(sec)
     if plat == "kuaishou":
         return bool(kuaishou_principal(url))
+    if plat in ("weibo", "xiaohongshu"):
+        return bool(uid)
     return False
+
+
+def needs_live_state(platform, url) -> bool:
+    """主页解析依赖当前直播状态和已保存登录态的账号（未勾选直播时不在后台预取）。"""
+    plat, room, uid, _sec = parse_account_url(url)
+    if room or not uid:
+        return False
+    return _platform(plat or platform) in ("weibo", "xiaohongshu")
 
 
 def _resolve_netease_room(room):
@@ -463,6 +962,10 @@ def resolve_room(platform, url, allow_browser=True):
         if nick:
             return "", f"抖音未开播（{nick}），开播后再试"
         return "", note or "抖音主页没取到数据"
+    if plat == "weibo" and uid:
+        return _resolve_weibo_home(uid)
+    if plat == "xiaohongshu" and uid:
+        return _resolve_xhs_home(uid)
     return "", "该平台主页链接推不出直播间号"
 
 
@@ -470,8 +973,8 @@ def resolve_many(items, allow_browser=True):
     """批量解析 [(platform, url)] → [(room, note)]（与 items 一一对应）。
 
     抖音先走「抖音号 → room/enter → reflow 短号」的离线链路；离线拿不到的再共用
-    一次浏览器会话兜底，其余平台各走 resolve_room。非浏览器的部分并发跑（最多 6 路），
-    9 个账号从十几秒降到 2~3 秒。
+    一次浏览器会话兜底，其余平台各走 resolve_room（微博 / 小红书主页走各自受限
+    主页请求）。非浏览器的部分并发跑（最多 6 路），9 个账号从十几秒降到 2~3 秒。
     """
     items = list(items or [])
     out = [("", "该平台主页链接推不出直播间号") for _ in items]
@@ -545,13 +1048,18 @@ def cached_note(account_id, url="") -> str:
     return str(entry.get("note") or "")
 
 
+def _empty_ttl(platform):
+    return (LIVE_STATE_EMPTY_TTL if _platform(platform) in ("douyin", "weibo", "xiaohongshu")
+            else EMPTY_TTL)
+
+
 def should_try(account_id, platform, url) -> bool:
     """是否需要（重新）解析：没记录 / 链接变了 / 上次是空结果且过了重试间隔。"""
     entry = load_cache().get(account_id)
     if not entry:
         return True
     if int(entry.get("v") or 0) != CACHE_VERSION:
-        return True  # 老版本缓存（如把抖音号当房间号）重解析一次
+        return True  # 老版本缓存重解析一次
     if url and entry.get("url") and entry.get("url") != url:
         return True
     if entry.get("room"):
@@ -560,8 +1068,7 @@ def should_try(account_id, platform, url) -> bool:
         age = time.time() - float(entry.get("ts") or 0)
     except (TypeError, ValueError):
         return True
-    ttl = DOUYIN_EMPTY_TTL if _platform(platform) == "douyin" else EMPTY_TTL
-    return age >= ttl
+    return age >= _empty_ttl(platform)
 
 
 def remember(account_id, platform, url, room, note=""):

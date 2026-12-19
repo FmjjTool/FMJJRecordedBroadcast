@@ -69,7 +69,7 @@ SPECS = {
         "referer": "https://www.xiaohongshu.com/",
         "url": "https://www.xiaohongshu.com/livestream/{room}",
         "cookie_domains": (".xiaohongshu.com",),
-        "hint": "如 5f8a1b2c / https://www.xiaohongshu.com/livestream/5f8a1b2c",
+        "hint": "房间号或 https://www.xiaohongshu.com/livestream/<动态路径>/<房间号>",
     },
     "netease": {
         "name": "网易云直播",
@@ -174,8 +174,13 @@ def parse_room(platform: str, text) -> str:
             return m.group(1)
         return _raw_id(s, r"\d{3,}(?::[0-9A-Za-z]+)?")
     if platform == "xiaohongshu":
-        m = (re.search(r"xiaohongshu\.com/livestream/([0-9A-Za-z_\-]+)", s)
-             or re.search(r"/livestream/([0-9A-Za-z_\-]+)", s))
+        # 新版分享链接为 /livestream/<动态路径>/<房间号>，旧版单段链接兼容
+        m = (re.search(
+                 r"xiaohongshu\.com/livestream/(?:[0-9A-Za-z_\-]{1,64}/)?"
+                 r"([0-9A-Za-z_\-]{4,64})(?=[/?#]|$)", s)
+             or re.search(
+                 r"/livestream/(?:[0-9A-Za-z_\-]{1,64}/)?"
+                 r"([0-9A-Za-z_\-]{4,64})(?=[/?#]|$)", s))
         if m:
             return m.group(1)
         return _raw_id(s, r"[0-9A-Za-z_\-]{4,64}")

@@ -294,6 +294,11 @@ class AccountCenterWidget(QWidget):
                     continue
             if not live_rooms.can_resolve(account["platform"], account["url"]):
                 continue
+            # 微博/小红书主页解析要读已保存登录态且只代表当前直播：
+            # 未勾选直播录制时不在打开列表时批量预取，勾选或点刷新再解析
+            if (not force and "live" not in account["modules"]
+                    and live_rooms.needs_live_state(account["platform"], account["url"])):
+                continue
             targets.append((account["id"], account["platform"], account["url"],
                             live_rooms.stale(account["id"])))
         self._resolve_round += 1
@@ -575,7 +580,7 @@ class AccountCenterWidget(QWidget):
                     live_rooms.cached_note(account["id"], account["url"]) or "获取中…")
             if auto:
                 live_edit.setToolTip(
-                    "填房间号或直播间链接（自动提取房间号）；B站/快手/抖音/网易云可自动获取，取不到可手填更正")
+                    "填房间号或直播间链接（自动提取房间号）；B站/抖音/快手/微博/小红书/网易云可尝试自动获取，取不到可手填更正")
             else:
                 live_edit.setToolTip(
                     "请手动粘贴直播间地址（自动提取房间号）或填写房间号")
