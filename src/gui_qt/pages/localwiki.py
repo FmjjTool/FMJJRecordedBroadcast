@@ -540,7 +540,7 @@ class LocalWikiPage(BasePage):
             QPlainTextEdit#wikiLog {
                 background: palette(alternate-base); color: palette(text);
                 border: 1px solid palette(shadow); border-radius: 8px;
-                font-family: Consolas, "Microsoft YaHei"; font-size: 11px;
+                font-family: Consolas; font-size: 11px;
             }
             QFrame#wikiStat {
                 background: palette(alternate-base); border: 1px solid palette(shadow);
@@ -549,7 +549,7 @@ class LocalWikiPage(BasePage):
             QLabel#wikiStatValue {
                 color: palette(window-text); background: transparent;
                 font-size: 22px; font-weight: bold;
-                font-family: "Segoe UI", "Microsoft YaHei";
+                font-family: "Segoe UI";
             }
             QLabel#wikiStatCap {
                 color: palette(placeholder-text); background: transparent; font-size: 11px;

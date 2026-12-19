@@ -234,7 +234,7 @@ class ProxyPage(BasePage):
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumHeight(132)
         self.log_view.setPlaceholderText("不记录内核原始输出")
-        self.log_view.setStyleSheet("font-family: Consolas, 'Cascadia Mono', monospace;"
+        self.log_view.setStyleSheet("font-family: Consolas;"
                                     "font-size: 11px;")
         layout.addWidget(self.log_view)
         row = QHBoxLayout()

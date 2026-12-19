@@ -75,6 +75,17 @@ NAV_GROUPS = _index_nav_groups()
 # 侧栏条目改短名后，搜索仍按旧叫法命中（只参与匹配，不显示）
 NAV_SEARCH_ALIASES = search_aliases()
 
+# 启动后的后台检查：先满足延迟，再等待界面连续空闲且无操作才执行。
+_AUTO_LOGIN_DELAY_MS = 12000
+_AUTO_UPDATE_DELAY_MS = 20000
+_BACKGROUND_IDLE_MS = 800
+_BACKGROUND_RETRY_MS = 800
+_ACTIVITY_EVENTS = frozenset((
+    QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick,
+    QEvent.MouseMove, QEvent.Wheel, QEvent.KeyPress, QEvent.KeyRelease,
+    QEvent.InputMethod, QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd,
+))
+
 # Cookie 管理平台列表取自 gui_qt.cookie_platforms.COOKIE_PLATFORMS（单一事实来源），
 # 这里不再复制一份：以前两处各写一遍，新增平台时计数口径会悄悄对不上。
 
@@ -158,6 +169,7 @@ class MainWindow(QMainWindow):
         self.pages = {}
         self._closed = False
         self._quitting = False
+        self._last_user_activity = time.monotonic()
         self._window_transitions = WindowTransitions(
             self, enabled=bool(cfg.get("window_animations_enabled", True)))
         self._tray = None
@@ -480,9 +492,38 @@ class MainWindow(QMainWindow):
             theme.adapt(self)
         self.page_preloader.start()
         # 登录态：延迟后台补测缺失/过期平台，侧栏卡片颜色才有依据（失败不打扰）
-        QTimer.singleShot(8000, self._auto_check_logins)
+        self._schedule_background(_AUTO_LOGIN_DELAY_MS, self._auto_check_logins)
         # 启动后静默检查更新：延迟避开启动高峰，默认每天最多一次，失败不打扰
-        QTimer.singleShot(15000, self._auto_check_update)
+        self._schedule_background(_AUTO_UPDATE_DELAY_MS, self._auto_check_update)
+
+    def _ui_idle_for_background(self) -> bool:
+        """仅当界面持续空闲、无弹窗/按键操作且未在构造页面时允许后台检查。"""
+        if self._closed:
+            return False
+        if (time.monotonic() - self._last_user_activity) * 1000.0 < _BACKGROUND_IDLE_MS:
+            return False
+        if (QApplication.activeModalWidget() is not None
+                or QApplication.activePopupWidget() is not None
+                or QApplication.mouseButtons() != Qt.NoButton):
+            return False
+        preloader = getattr(self, "page_preloader", None)
+        if preloader is not None and (
+                getattr(preloader, "_stepping", False)
+                or getattr(preloader, "_preparing_key", None) is not None):
+            return False
+        return True
+
+    def _schedule_background(self, delay_ms: int, callback) -> None:
+        """延迟后台检查；到点仍不空闲时继续等待，避免抢占首屏与用户操作。"""
+        def attempt():
+            if self._closed:
+                return
+            if self._ui_idle_for_background():
+                callback()
+                return
+            QTimer.singleShot(_BACKGROUND_RETRY_MS, attempt)
+
+        QTimer.singleShot(delay_ms, attempt)
 
     # ==================== 软件更新 ====================
 
@@ -1292,6 +1333,8 @@ class MainWindow(QMainWindow):
     # ==================== 回车键统一分发 ====================
 
     def eventFilter(self, obj, event):
+        if event.type() in _ACTIVITY_EVENTS:
+            self._last_user_activity = time.monotonic()
         if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape and self.nav_search.hasFocus():
             self.nav_search.clear()
             self.nav_search.clearFocus()

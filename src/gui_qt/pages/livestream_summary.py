@@ -522,7 +522,7 @@ class LivestreamSummaryPage(BasePage):
         self.log_view.setMaximumBlockCount(2000)
         self.log_view.setPlaceholderText("开始总结后，这里会显示全文提取与校验过程")
         self.log_view.setStyleSheet(
-            'QPlainTextEdit { font-family: Consolas, "Cascadia Mono", monospace;'
+            'QPlainTextEdit { font-family: Consolas;'
             " font-size: 11px; background: palette(base); color: palette(text);"
             " border: 1px solid palette(shadow); border-radius: 8px; padding: 6px; }")
         card.content_layout.addWidget(self.log_view, 1)

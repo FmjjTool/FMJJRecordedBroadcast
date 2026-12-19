@@ -487,7 +487,7 @@ class QuarkBackupPage(BasePage):
         self.log_view.setMaximumBlockCount(2000)
         self.log_view.setPlaceholderText("点「立即备份」后显示每个文件的处理结果")
         self.log_view.setStyleSheet(
-            'QPlainTextEdit { font-family: Consolas, "Cascadia Mono", monospace;'
+            'QPlainTextEdit { font-family: Consolas;'
             " font-size: 11px; background: palette(base); color: palette(text);"
             " border: 1px solid palette(shadow); border-radius: 8px; padding: 6px; }")
         card.content_layout.addWidget(self.log_view, 1)

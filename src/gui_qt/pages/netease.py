@@ -1612,7 +1612,7 @@ class NeteasePage(BasePage):
             lyric_text.setReadOnly(True)
             lyric_text.setMinimumHeight(160)
             lyric_text.setMaximumHeight(260)
-            lyric_text.setStyleSheet("font-family: Consolas, 'Cascadia Mono', monospace; font-size: 12px;")
+            lyric_text.setStyleSheet("font-family: Consolas; font-size: 12px;")
             lyric_text.setPlainText("\n\n".join(lyric_sections))
             lv.addWidget(lyric_text, 1)
             self.detail_layout.addWidget(lyric_card)

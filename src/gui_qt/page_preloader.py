@@ -10,7 +10,7 @@ from gui_qt.common import run_bg
 
 
 class PagePreloader(QObject):
-    _IDLE_MS = 350
+    _IDLE_MS = 800
     _INPUT_EVENTS = frozenset((
         QEvent.MouseButtonPress, QEvent.MouseButtonRelease,
         QEvent.MouseButtonDblClick, QEvent.MouseMove, QEvent.Wheel,
@@ -43,7 +43,7 @@ class PagePreloader(QObject):
 
     def start(self):
         if not self.closed and self.queue:
-            self.timer.start(500)
+            self.timer.start(800)
 
     def defer_for_navigation(self):
         self._last_input = time.monotonic()
