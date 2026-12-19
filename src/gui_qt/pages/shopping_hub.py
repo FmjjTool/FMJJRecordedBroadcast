@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QSignalBlocker, Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
     QVBoxLayout,
@@ -79,13 +79,6 @@ class ShoppingHubPage(BasePage):
 
         row = QHBoxLayout()
         row.setSpacing(8)
-        self.default_label = QLabel("留空获取")
-        self.default_box = QComboBox()
-        self.default_box.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-        self.default_box.setAccessibleName("留空时获取的内容")
-        self.default_box.currentIndexChanged.connect(self._default_changed)
-        row.addWidget(self.default_label)
-        row.addWidget(self.default_box)
         self.parse_btn = QPushButton("获取")
         self.parse_btn.setProperty("variant", "primary")
         self.parse_btn.clicked.connect(self._search_or_parse)
@@ -115,11 +108,13 @@ class ShoppingHubPage(BasePage):
             # 监听显式禁用状态即可同步外置筛选，不增加第二套任务状态。
             page.parse_btn.installEventFilter(self)
         from tracker.config import BILIBILI_MID
+        # 留空获取的默认来源写死在代码内，按固定优先级取首个已勾选且可用的平台。
         self._defaults = {
-            "taobao": ("淘宝 · 默认店铺", self.taobao_page.DEFAULT_SHOP_URL),
-            "bili": (f"B站小店 · {BILIBILI_MID}", BILIBILI_MID),
-            "xianyu": ("闲鱼 · 封茗囧菌 周边", "封茗囧菌 周边"),
+            "taobao": self.taobao_page.DEFAULT_SHOP_URL,
+            "bili": BILIBILI_MID,
+            "xianyu": "封茗囧菌 周边",
         }
+        self._douyin_links = ""
         self.douyin_page.default_links_changed.connect(self._douyin_default)
         self.sort_label = QLabel("来源排序")
         self.source_sort = QComboBox()
@@ -143,17 +138,28 @@ class ShoppingHubPage(BasePage):
         self.results.share_requested.connect(self._share_products)
         self._platforms_changed()
 
+    def _default_text(self, selected):
+        for key in ("douyin", "taobao", "bili", "xianyu"):
+            if key not in selected:
+                continue
+            if key == "douyin":
+                if self._douyin_links:
+                    return self._douyin_links
+                continue
+            if key in self._defaults:
+                return self._defaults[key]
+        return ""
+
     def _plan(self):
-        """预览和提交共用同一份输入，空白时才使用当前勾选范围内的默认值。"""
+        """预览和提交共用同一份输入，空白时按固定优先级取已勾选平台的默认来源。"""
         selected = self._selected_platforms()
         if not selected:
             raise ValueError("请至少勾选一个平台")
         text = self.input_edit.toPlainText().strip()
         if not text:
-            key = self.default_box.currentData()
-            if key not in selected or key not in self._defaults:
-                raise ValueError("请粘贴抖音商城商品链接或分享文案")
-            text = self._defaults[key][1]
+            text = self._default_text(selected)
+            if not text:
+                raise ValueError("请粘贴商品链接或分享文案")
         if ("xianyu" in selected and "://" not in text
                 and not any(group_shopping_input(text, selected)["groups"].values())):
             if len(text) > 100 or "\n" in text:
@@ -178,9 +184,6 @@ class ShoppingHubPage(BasePage):
 
     def _update_hint(self):
         blank = not self.input_edit.toPlainText().strip()
-        defaults = blank and self.default_box.count() > 0
-        self.default_label.setVisible(defaults)
-        self.default_box.setVisible(defaults)
         try:
             plan = self._plan()
         except ValueError as exc:
@@ -231,33 +234,12 @@ class ShoppingHubPage(BasePage):
 
     def _douyin_default(self, links):
         # 仅复用本页成功的商品分享链接，不持久化原文或展示链接参数。
-        if links:
-            self._defaults["douyin"] = ("抖音商城 · 上次商品", links)
-        else:
-            self._defaults.pop("douyin", None)
-        self._platforms_changed()
-        if links:
-            self.default_box.setCurrentIndex(self.default_box.findData("douyin"))
-
-    def _default_changed(self):
-        key = self.default_box.currentData()
-        if key and not self.input_edit.toPlainText().strip() and key != self._active_key:
-            self._activate(key)
+        self._douyin_links = links
         self._update_hint()
 
     def _platforms_changed(self):
-        current = self.default_box.currentData()
-        with QSignalBlocker(self.default_box):
-            self.default_box.clear()
-            for key in self._selected_platforms():
-                if key in self._defaults:
-                    label, value = self._defaults[key]
-                    self.default_box.addItem(label, key)
-                    if key == "taobao":
-                        self.default_box.setItemData(self.default_box.count() - 1, value, Qt.ToolTipRole)
-            self.default_box.setCurrentIndex(max(0, self.default_box.findData(current)))
         self._sync_platform_controls()
-        self._default_changed()
+        self._update_hint()
 
     def _sync_platform_controls(self):
         if self._syncing_controls:
@@ -275,7 +257,6 @@ class ShoppingHubPage(BasePage):
             if hasattr(self, "results"):
                 self.results.set_platforms(selected)
                 self.source_sort.setEnabled(not busy and "bili" in selected)
-                self.default_box.setEnabled(not busy)
         finally:
             self._syncing_controls = False
 
