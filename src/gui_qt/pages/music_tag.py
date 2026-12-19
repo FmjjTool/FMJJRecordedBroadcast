@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QToolBar, QVBoxLayout, QWidget,
 )
 
-from gui_qt import table_sort
+from gui_qt import table_columns, table_sort
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
 from gui_qt.safe_image import ImageSafetyError, image_qpixmap
@@ -321,6 +321,7 @@ class MusicTagPage(BasePage):
         self._clipboard: tuple[dict, list[tags_io.Pic]] | None = None
         self._pending_encrypted: list[str] = []
         self._cover_import_cancel = None
+        self.cover_buttons: list[QPushButton] = []
 
         v = QVBoxLayout(self)
         v.setContentsMargins(16, 16, 16, 16)
@@ -331,6 +332,7 @@ class MusicTagPage(BasePage):
         v.addWidget(self._build_toolbar())
         v.addWidget(self._build_body(), 1)
         v.addWidget(self._build_statusbar())
+        self._fill_form(None)
 
     # ==================== 菜单 / 工具栏（对齐官方 musictag） ====================
     @staticmethod
@@ -746,11 +748,13 @@ class MusicTagPage(BasePage):
         lyr_fetch.setToolTip("优先读同目录同名 .lrc；没有则联网匹配，取到后存同名 .lrc 并写入文件")
         lyr_fetch.clicked.connect(self._fetch_lyric)
         lyr_side.addWidget(lyr_fetch)
+        self.lyr_fetch = lyr_fetch
         lyr_btn = QPushButton("展开\n编辑")
         lyr_btn.setFixedWidth(52)
         lyr_btn.setToolTip("打开二级窗口查看/编辑完整歌词")
         lyr_btn.clicked.connect(self._edit_lyrics_dialog)
         lyr_side.addWidget(lyr_btn)
+        self.lyr_btn = lyr_btn
         lyr_side.addStretch(1)
         lyr_row.addLayout(lyr_side)
         form.addRow("歌词", lyr_row)
@@ -780,6 +784,7 @@ class MusicTagPage(BasePage):
             b.setToolTip(tip)
             b.clicked.connect(cb)
             cv.addWidget(b)
+            self.cover_buttons.append(b)
         cv.addStretch(1)
         cov_row.addLayout(cv, 1)
         lv.addLayout(cov_row)
@@ -813,8 +818,27 @@ class MusicTagPage(BasePage):
         header.setSectionResizeMode(QHeaderView.Interactive)
         for i, (_key, _label, width) in enumerate(COLUMNS):
             self.table.setColumnWidth(i, width)
+        # 22 列宽表按 MusicTag 保留固定默认可读列宽，窗口放不下时横向滚动，
+        # 不随目录/文件名内容自动撑宽，也不被全局自适应压成几像素；
+        # 需要按内容铺满时可点表头右键或下方操作行的「自适应」。
+        table_columns.configure_table_columns(
+            self.table,
+            minimums={i: width for i, (_key, _label, width) in enumerate(COLUMNS)},
+            stretch=[3],
+            auto_fit=False,
+            allow_horizontal_scroll=True)
         self._apply_column_visibility()
-        sp.addWidget(self.table)
+        # 右表格放独立容器，底部操作行承接全局「自适应 / 重置」按钮，不再以浮层覆盖表格
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(4)
+        right_layout.addWidget(self.table, 1)
+        table_footer = QHBoxLayout()
+        table_footer.setContentsMargins(0, 0, 0, 0)
+        table_footer.addStretch(1)
+        right_layout.addLayout(table_footer)
+        sp.addWidget(right)
         sp.setStretchFactor(0, 2)
         sp.setStretchFactor(1, 4)
         sp.setSizes([430, 900])
@@ -930,16 +954,31 @@ class MusicTagPage(BasePage):
                 self.app.toast(f"读取失败：{err}", "error")
                 return
             existing_paths = {r["path"] for r in self._rows}
+            added_paths = []
             for r in rows:
                 if r["path"] in existing_paths:
                     continue
                 existing_paths.add(r["path"])
                 self._rows.append(r)
+                added_paths.append(r["path"])
                 self._insert_table_row(len(self._rows) - 1)
             self._sorter.attach(self._rows).reapply()
             self._update_status()
+            # 添加后自动选中首个新文件，左侧标签表单立即可编辑（与 MusicTag 一致）
+            if added_paths and not self._edit_targets:
+                self._select_path(added_paths[0])
 
         run_bg(job, done)
+
+    def _select_path(self, path: str) -> bool:
+        for index, row in enumerate(self._rows):
+            if row["path"] == path:
+                self.table.selectRow(index)
+                item = self.table.item(index, 0)
+                if item is not None:
+                    self.table.scrollToItem(item)
+                return True
+        return False
 
     def _cell_value(self, r: dict, key: str) -> str:
         tags = r["tags"]
@@ -1039,9 +1078,21 @@ class MusicTagPage(BasePage):
             self._fill_form(None)
         self._update_status()
 
+    def _form_controls(self) -> list:
+        return [
+            *self.edits.values(), self.track_edit, self.track_count_edit,
+            self.disc_edit, self.disc_count_edit, self.lyr_edit,
+            self.lyr_fetch, self.lyr_btn, *self.cover_buttons,
+        ]
+
+    def _set_form_enabled(self, enabled: bool):
+        for widget in self._form_controls():
+            widget.setEnabled(enabled)
+
     def _fill_form(self, r: dict | None):
+        self._set_form_enabled(r is not None)
         if r is None:
-            self.form_title.setText("（未选择文件）")
+            self.form_title.setText("（未选择文件，请先添加音频）")
             for e in self.edits.values():
                 e.clear()
             self.track_edit.clear()
@@ -1521,9 +1572,15 @@ class MusicTagPage(BasePage):
         artist = str(tags.get("artist") or "").strip()
         album = str(tags.get("album") or "").strip()
 
+        def progress(message):
+            text = str(message or "").strip()
+            if text:
+                post_to_main(self._set_lyric_progress, text)
+
         def job():
             return tag_search.auto_match(title, artist, album, tag_search.DEFAULT_SOURCES,
-                                         used_filename=used_filename, need_cover=False)
+                                         used_filename=used_filename, need_cover=False,
+                                         progress=progress)
 
         def done(result, err):
             if err:
@@ -1535,6 +1592,9 @@ class MusicTagPage(BasePage):
             on_result(lyric, label, "")
 
         run_bg(job, done)
+
+    def _set_lyric_progress(self, text: str):
+        self.status.setText(f"{text}……")
 
     def _fetch_lyric(self):
         i = self._current_row()

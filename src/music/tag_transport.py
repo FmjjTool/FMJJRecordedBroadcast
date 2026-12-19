@@ -29,16 +29,27 @@ _CURRENT = ContextVar("music_tag_http", default=None)
 _API = {
     ("POST", "music.163.com", "/weapi/cloudsearch/pc"),
     ("POST", "u.y.qq.com", "/cgi-bin/musicu.fcg"),
-    ("GET", "mobilecdn.kugou.com", "/api/v3/search/song"),
+    ("GET", "songsearch.kugou.com", "/song_search_v2"),
     ("GET", "search.kuwo.cn", "/r.s"),
     ("GET", "music.163.com", "/api/song/lyric"),
     ("GET", "c.y.qq.com", "/lyric/fcgi-bin/fcg_query_lyric_new.fcg"),
     ("GET", "m3ws.kugou.com", "/api/v1/krc/get_krc"),
     ("GET", "m.kuwo.cn", "/newh5/singles/songinfoandlrc"),
 }
+_JSON_MEDIA = frozenset({
+    "application/json", "text/json", "text/javascript",
+    "application/javascript", "text/plain",
+})
+# 个别固定歌词接口以 text/html 返回合法 JSON；仅对这些精确目标放行，
+# 响应体仍按 JSON 严格解析和字段校验。
+_HTML_JSON_API = frozenset({
+    ("c.y.qq.com", "/lyric/fcgi-bin/fcg_query_lyric_new.fcg"),
+    ("m3ws.kugou.com", "/api/v1/krc/get_krc"),
+    ("m.kuwo.cn", "/newh5/singles/songinfoandlrc"),
+})
 _COVER_SUFFIXES = ("music.126.net", "qq.com", "gtimg.cn", "kgimg.com", "kugou.com", "kuwo.cn")
 _REFERERS = {"music.163.com": "https://music.163.com/", "u.y.qq.com": "https://y.qq.com/",
-             "c.y.qq.com": "https://y.qq.com/", "mobilecdn.kugou.com": "https://www.kugou.com/",
+             "c.y.qq.com": "https://y.qq.com/", "songsearch.kugou.com": "https://www.kugou.com/",
              "m3ws.kugou.com": "https://www.kugou.com/", "search.kuwo.cn": "https://www.kuwo.cn/",
              "m.kuwo.cn": "https://www.kuwo.cn/"}
 
@@ -139,9 +150,9 @@ def target(method, url, *, params=None, image=False):
         if not image:
             names = {key for key, _ in query}
             expected = {
-                ("mobilecdn.kugou.com", "/api/v3/search/song"): {"format", "keyword", "page", "pagesize", "showtype"},
+                ("songsearch.kugou.com", "/song_search_v2"): {"keyword", "page", "pagesize", "platform", "tag", "filter", "iscorrection", "privilege_filter"},
                 ("music.163.com", "/api/song/lyric"): {"os", "id", "lv", "kv", "tv"},
-                ("c.y.qq.com", "/lyric/fcgi-bin/fcg_query_lyric_new.fcg"): {"songmid", "g_tk", "jsonpCallback", "format"},
+                ("c.y.qq.com", "/lyric/fcgi-bin/fcg_query_lyric_new.fcg"): {"songmid", "g_tk", "format"},
                 ("m3ws.kugou.com", "/api/v1/krc/get_krc"): {"keyword", "hash", "timelength"},
                 ("m.kuwo.cn", "/newh5/singles/songinfoandlrc"): {"musicId"},
                 ("search.kuwo.cn", "/r.s"): {"all", "client", "pn", "rn", "ver", "vipver", "show_copyright_off", "newver", "correct", "ft", "cluster", "strategy", "encoding", "rformat", "vermerge", "mobi", "issubtitle"},
@@ -150,10 +161,10 @@ def target(method, url, *, params=None, image=False):
                 raise ValueError()
             values = dict(query)
             constants = {
-                "mobilecdn.kugou.com": {"format": "json", "page": "1", "showtype": "1"},
+                "songsearch.kugou.com": {"page": "1", "platform": "WebFilter", "tag": "em",
+                    "filter": "2", "iscorrection": "1", "privilege_filter": "0"},
                 "music.163.com": {"os": "pc", "lv": "-1", "kv": "-1", "tv": "-1"},
-                "c.y.qq.com": {"g_tk": "5381", "format": "jsonp",
-                    "jsonpCallback": "MusicJsonCallback34475857153687595"},
+                "c.y.qq.com": {"g_tk": "5381", "format": "json"},
                 "search.kuwo.cn": {"client": "kt", "pn": "0", "ver": "kwplayer_ar_9.2.3.2",
                     "vipver": "1", "show_copyright_off": "1", "newver": "1", "correct": "1",
                     "ft": "music", "cluster": "0", "strategy": "2012", "encoding": "utf8",
@@ -303,8 +314,10 @@ class Client:
                 raise TagHTTPError("音乐响应头无法核实")
             response = wire.DownloadResponse(connection, raw, stopped, deadline)
             media = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-            allowed = (media.startswith("image/") if image else media in {
-                "application/json", "text/json", "text/javascript", "application/javascript", "text/plain"})
+            base_path = path.split("?", 1)[0]
+            allowed = (media.startswith("image/") if image else (
+                media in _JSON_MEDIA
+                or (media == "text/html" and (host, base_path) in _HTML_JSON_API)))
             if response.status_code != 200 or not allowed:
                 raise TagHTTPError("音乐平台拒绝访问、要求跳转或响应类型无法核实")
             maximum = MAX_COVER_BYTES if image else MAX_BODY_BYTES

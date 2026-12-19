@@ -268,7 +268,6 @@ def search_netease(query: str, limit: int = 15, connector: str = DEFAULT_CONNECT
 
 # ==================== QQ 音乐 ====================
 
-_QQ_CALLBACK = "MusicJsonCallback34475857153687595"
 _QQ_EMPTY_LYRIC = ("WzAwOjAwOjAwXeatpOatjOabsuS4uuayoeacieWhq+ivjeeahOe6r+mfs+S5kO+8"
                    "jOivt+aCq+aso+i1jw==")
 _QQ_GENRES = {
@@ -364,29 +363,51 @@ def _kugou_headers() -> dict:
 def _kugou_search_raw(query: str, limit: int) -> list[dict]:
     with _client(headers=_kugou_headers()) as client:
         resp = client.get(
-            "https://mobilecdn.kugou.com/api/v3/search/song",
-            params={"format": "json", "keyword": query, "page": 1,
-                    "pagesize": limit, "showtype": 1})
+            "https://songsearch.kugou.com/song_search_v2",
+            params={"keyword": query, "page": 1, "pagesize": limit,
+                    "platform": "WebFilter", "tag": "em", "filter": 2,
+                    "iscorrection": 1, "privilege_filter": 0})
     data = _json(resp)
     if type(data.get("status")) is not int or data["status"] != 1 or type(data.get("data")) is not dict:
         raise _tag_transport.TagHTTPError("酷狗候选响应结构无法核实")
-    return _list_result(data["data"].get("info"))
+    return _list_result(data["data"].get("lists"))
+
+
+def _kugou_text(value) -> str:
+    return _decode_html(re.sub(r"</?em>", "", str(value or ""))).strip()
+
+
+def _kugou_cover(value) -> str:
+    url = str(value or "").strip()
+    if url.startswith("http://"):
+        url = "https://" + url[7:]
+    if not url.startswith("https://"):
+        return ""
+    return url.replace("{size}", "400")
 
 
 def _kugou_candidate(item: dict, connector: str) -> TagCandidate:
     return TagCandidate(
-        source="kugou", source_id=str(item.get("audio_id") or item.get("hash") or ""),
-        kugou_hash=str(item.get("hash") or ""),
-        title=str(item.get("songname") or ""),
-        artist=str(item.get("singername") or ""),
-        album=str(item.get("album_name") or ""),
-        duration=_to_int(item.get("duration") or 0) * 1000,
+        source="kugou",
+        source_id=str(item.get("Audioid") or item.get("FileHash") or ""),
+        kugou_hash=str(item.get("FileHash") or ""),
+        title=_kugou_text(item.get("SongName")),
+        artist=_kugou_text(item.get("SingerName")),
+        album=_kugou_text(item.get("AlbumName")),
+        cover_url=_kugou_cover(item.get("Image")),
+        duration=_to_int(item.get("Duration") or 0) * 1000,
     )
 
 
 def search_kugou(query: str, limit: int = 15, connector: str = DEFAULT_CONNECTOR) -> list[TagCandidate]:
-    return [_kugou_candidate(x, connector) for x in _kugou_search_raw(query, limit)
-            if isinstance(x, dict) and (x.get("audio_id") or x.get("hash"))]
+    out = []
+    for item in _kugou_search_raw(query, limit):
+        if not isinstance(item, dict):
+            continue
+        cand = _kugou_candidate(item, connector)
+        if cand.source_id:
+            out.append(cand)
+    return out
 
 
 # ==================== 酷我 ====================
@@ -484,13 +505,11 @@ def _qq_lyric(candidate: TagCandidate) -> tuple[str, str]:
     with _client(headers={"Referer": "https://y.qq.com/"}) as client:
         resp = client.get("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg",
                           params={"songmid": candidate.qq_mid, "g_tk": 5381,
-                                  "jsonpCallback": _QQ_CALLBACK, "format": "jsonp"})
-    text = resp.text or ""
-    m = re.search(re.escape(_QQ_CALLBACK) + r"\((.+)\)\s*$", text.strip(), re.S)
-    if not m:
-        raise _tag_transport.TagHTTPError("QQ 音乐歌词包装无法核实")
-    data = _tag_transport.decode_json(m.group(1).encode("utf-8"), _tag_transport.check)
-    if type(data.get("code")) is not int or data["code"] != 0 or type(data.get("lyric")) is not str:
+                                  "format": "json"})
+    data = _json(resp)
+    if (type(data.get("code")) is not int or data["code"] != 0
+            or type(data.get("retcode")) is not int or data["retcode"] != 0
+            or type(data.get("lyric")) is not str):
         raise _tag_transport.TagHTTPError("QQ 音乐歌词响应结构无法核实")
     encoded = data.get("lyric") or ""
     encoded_trans = data.get("trans") or ""
@@ -1029,18 +1048,23 @@ def auto_match(title: str, artist: str = "", album: str = "",
     result.candidate = best
 
     if need_lyric:
-        if progress:
-            progress(f"获取歌词：{best.title}")
-        best.lyric, best.lyric_trans = load_lyric(best)
-        if best.lyric and best.lyric_trans:
-            best.lyric = merge_lyrics(best.lyric, best.lyric_trans)
-        if not best.lyric and len(ranked) > 1 and _same_track(ranked[1], best):
-            ranked[1].lyric, ranked[1].lyric_trans = load_lyric(ranked[1])
-            if ranked[1].lyric:
-                if ranked[1].lyric_trans:
-                    ranked[1].lyric = merge_lyrics(ranked[1].lyric, ranked[1].lyric_trans)
-                result.candidate = ranked[1]
-                best = ranked[1]
+        # 最佳候选无歌词或歌词来源失败时，按同歌（标题 + 艺术家一致）依次尝试其它来源
+        sources_tried = set()
+        for cand in [best] + [c for c in ranked[1:] if _same_song(c, best)]:
+            if cand.source in sources_tried:
+                continue
+            sources_tried.add(cand.source)
+            if len(sources_tried) > 4:
+                break
+            if progress:
+                progress(f"获取歌词：{cand.title}")
+            cand.lyric, cand.lyric_trans = load_lyric(cand)
+            if cand.lyric and cand.lyric_trans:
+                cand.lyric = merge_lyrics(cand.lyric, cand.lyric_trans)
+            if cand.lyric:
+                result.candidate = cand
+                best = cand
+                break
 
     if need_cover:
         urls = []
@@ -1061,6 +1085,11 @@ def _same_track(a: TagCandidate, b: TagCandidate) -> bool:
     return (normalize_for_match(a.title) == normalize_for_match(b.title)
             and normalize_for_match(a.artist) == normalize_for_match(b.artist)
             and normalize_for_match(a.album) == normalize_for_match(b.album))
+
+
+def _same_song(a: TagCandidate, b: TagCandidate) -> bool:
+    return (normalize_for_match(a.title) == normalize_for_match(b.title)
+            and normalize_for_match(a.artist) == normalize_for_match(b.artist))
 
 
 # ==================== 工具 ====================
