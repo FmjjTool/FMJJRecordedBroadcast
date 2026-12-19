@@ -130,6 +130,7 @@ class MusicRankingPage(BasePage):
         self.details_layout.setContentsMargins(0, 0, 0, 0)
         self.details_layout.setSpacing(12)
         scroll.setWidget(self.details_widget)
+        self.details_scroll = scroll
         layout.addWidget(scroll, 1)
         self._show_detail_message("选择歌曲后，这里显示各平台的榜单成就。")
         self._sync_buttons()
@@ -245,6 +246,7 @@ class MusicRankingPage(BasePage):
         self._keyword = keyword
         self._page = data["page"]
         self._has_more = data["has_more"]
+        self._show_detail_message("选择歌曲后，这里显示各平台的榜单成就。")
         self.results_list.clear()
         for song in data["songs"]:
             main = f"{song['name']} · {song['artist'] or '未提供歌手'}"
@@ -291,6 +293,7 @@ class MusicRankingPage(BasePage):
         self._clear_details()
         self.details_layout.addWidget(_label(message, role="muted"))
         self.details_layout.addStretch(1)
+        self.details_scroll.verticalScrollBar().setValue(0)
 
     def _render_rankings(self, data, song):
         self._clear_details()
@@ -314,6 +317,9 @@ class MusicRankingPage(BasePage):
         if data.get("truncated") and not details_error:
             self.details_layout.addWidget(_label("榜单记录较多，本次仅显示已返回的部分记录。", role="muted"))
         self.details_layout.addStretch(1)
+        if data["platforms"]:
+            self.results_card.hide()
+        self.details_scroll.verticalScrollBar().setValue(0)
         if details_error:
             self.status_label.setText(
                 f"{details_error['message']}。已保留上榜概览和已读明细。")

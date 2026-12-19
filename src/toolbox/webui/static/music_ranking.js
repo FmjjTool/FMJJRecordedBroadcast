@@ -199,7 +199,9 @@
     var contents = [searchCard];
     view.notice = notice;
 
-    if (state.search) {
+    var hideSearchResults = !!(state.outcome && Array.isArray(state.outcome.platforms)
+      && state.outcome.platforms.length);
+    if (state.search && !hideSearchResults) {
       var data = state.search.data;
       var songs = h('div', { class: 'list' });
       data.songs.forEach(function (song) {
