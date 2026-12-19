@@ -347,7 +347,7 @@ def _read_members(page) -> int:
     _close_overlays(page)
     if not value:
         raise RuntimeError("未能读取到「文档成员」数量，页面入口可能已改版"
-                           "（可在文档管理页生成诊断包）")
+                           "（可在文档维护页生成诊断包）")
     return value
 
 
@@ -362,7 +362,7 @@ def _read_views(page) -> int:
     _close_overlays(page)
     if not value:
         raise RuntimeError("未能读取到「浏览量」，页面入口可能已改版"
-                           "（可在文档管理页生成诊断包）")
+                           "（可在文档维护页生成诊断包）")
     return value
 
 
