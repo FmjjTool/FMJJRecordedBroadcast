@@ -969,7 +969,7 @@ class MainWindow(QMainWindow):
             return netease_ok
         if plat == "kugou_lite":
             try:
-                from music.scrapers.kugou_lite import session_logged_in
+                from toolbox.kugou_lite_session import session_logged_in
                 return session_logged_in()
             except Exception:
                 return False

@@ -22,6 +22,10 @@ import uuid as uuidlib
 from pathlib import Path
 from typing import Optional
 
+from toolbox.kugou_lite_session import (
+    clear_session, load_session, save_session, session_file, session_logged_in,
+)
+
 SALT_ANDROID_LITE = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA"   # 概念版 Android 签名盐
 SALT_WEB = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"            # Web 签名盐（登录用）
 SALT_SIGNKEY_LITE = "185672dd44712f60bb1736df5a377e82"   # v5/url 的 key 盐
@@ -60,47 +64,6 @@ def _sign_key(h: str, mid: str, userid, appid=APPID) -> str:
 def _calc_mid(guid: str) -> str:
     """mid = int(md5(guid), 16) 的十进制字符串。"""
     return str(int(_md5(guid), 16))
-
-
-def session_file() -> Path:
-    from toolbox.config_manager import get_config_dir
-    return get_config_dir() / "kugou_lite_session.json"
-
-
-def load_session() -> dict:
-    """读取已存会话：{guid, mid, token, userid[, nickname]}，无/损坏返回空 dict。"""
-    f = session_file()
-    if not f.exists():
-        return {}
-    try:
-        d = json.loads(f.read_text(encoding="utf-8"))
-        return d if d.get("token") else {}
-    except Exception:
-        return {}
-
-
-def save_session(guid: str, mid: str, token: str, userid, nickname: str = "") -> None:
-    """写会话；nickname 是扫码登录时接口返回的昵称（概念版没有可用的用户信息接口，
-    不存下来状态行就只能显示用户ID）。"""
-    f = session_file()
-    f.parent.mkdir(parents=True, exist_ok=True)
-    old = load_session()
-    nick = nickname or old.get("nickname") or ""
-    f.write_text(json.dumps({
-        "guid": guid, "mid": mid, "token": token, "userid": userid,
-        "nickname": nick,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def clear_session() -> None:
-    try:
-        session_file().unlink(missing_ok=True)
-    except Exception:
-        pass
-
-
-def session_logged_in() -> bool:
-    return bool(load_session().get("token"))
 
 
 class SessionIdentityError(RuntimeError):
