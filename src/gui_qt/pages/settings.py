@@ -213,9 +213,6 @@ class GlobalSettingsPage(BasePage):
         self.sched_status = QLabel("")
         self.sched_status.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         card.content_layout.addWidget(self.sched_status)
-        theme_note = QLabel("配色由全局色板统一维护，页面不提供自定义配色。")
-        theme_note.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
-        card.content_layout.addWidget(theme_note)
         v.addWidget(card)
 
         # ---- 全局页面背景图片 ----
@@ -481,7 +478,8 @@ class GlobalSettingsPage(BasePage):
         dep_head.addStretch(1)
         self.recheck_btn = QPushButton("重新检测")
         self.recheck_btn.setCursor(Qt.PointingHandCursor)
-        self.recheck_btn.clicked.connect(self._refresh_dependencies)
+        self.recheck_btn.clicked.connect(
+            lambda _checked=False: self._refresh_dependencies(force=True))
         dep_head.addWidget(self.recheck_btn)
         card.content_layout.addLayout(dep_head)
         # 占位：_refresh_dependencies 重建 self.dependency_layout
@@ -520,12 +518,15 @@ class GlobalSettingsPage(BasePage):
         self.dep_install_feedback.hide()
         v.addWidget(card)
         # 骨架屏加载：检测在后台线程跑，页面打开即刻渲染灰色占位条（__init__ 末尾 on_show 已触发）
-        self._dep_cache = None      # [(key, name, ok, version)] 上次检测结果
+        self._dep_cache = None      # [(key, name, ok, version, extra)] 上次检测结果
+        self._dep_last_refresh = 0.0
+        self._workdir_status_generation = 0
         self._dep_loading = False
         self._dep_refresh_pending = False
         self._dependency_compact = self.scroll.viewport().width() < 760
         self.scroll.on_width_changed = self._on_dependencies_resized
         self._skel_bars = []
+        self._skel_rows = []
         self._skel_phase = 0
         self._skel_timer = QTimer(self)
         self._skel_timer.setInterval(480)
@@ -539,7 +540,7 @@ class GlobalSettingsPage(BasePage):
             app,
             busy_check=lambda: self._dep_downloading or self._ffmpeg_installing,
             busy_changed=self._set_local_llm_busy,
-            on_complete=self._refresh_dependencies,
+            on_complete=lambda: self._refresh_dependencies(force=True),
             parent=self,
         )
         card.content_layout.addWidget(self.local_llm_panel)
@@ -570,6 +571,9 @@ class GlobalSettingsPage(BasePage):
 
         # ---- 关于 ----
         card = self._section_card("关于", "question")
+        self.update_version_lbl = QLabel(f"当前版本 v{APP_VERSION}")
+        self.update_version_lbl.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
+        card.heading_layout.addWidget(self.update_version_lbl)
         maker_row = QHBoxLayout()
         maker_lbl = QLabel("制作：歆慕")
         maker_lbl.setStyleSheet("color: palette(link); font-weight: bold;")
@@ -606,6 +610,7 @@ class GlobalSettingsPage(BasePage):
                 site_row.addWidget(b, 1)
             card.content_layout.addLayout(site_row)
 
+        # 仓库 / 许可证与软件更新同排，避免下方多出一行并让更新检查紧贴仓库入口
         repo_row = QHBoxLayout()
         repo_row.addWidget(self._btn(
             "GitHub 仓库",
@@ -617,27 +622,23 @@ class GlobalSettingsPage(BasePage):
                 "GPL-3.0 许可证",
                 "https://github.com/FmjjTool/FMJJRecordedBroadcast/blob/main/LICENSE")))
         repo_row.addStretch(1)
-        card.content_layout.addLayout(repo_row)
 
         # ---- 软件更新（GitHub Releases） ----
-        up_row = QHBoxLayout()
-        self.update_version_lbl = QLabel(f"当前版本 v{APP_VERSION}")
-        self.update_version_lbl.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
-        up_row.addWidget(self.update_version_lbl)
-        up_row.addStretch(1)
         self.update_btn = self._btn("检查更新", self._check_update)
         self.update_btn.setCursor(Qt.PointingHandCursor)
-        up_row.addWidget(self.update_btn)
+        repo_row.addWidget(self.update_btn)
         self.update_cb = QCheckBox("启动时自动检查更新（每天最多一次）")
         self.update_cb.setToolTip(
             "程序启动约 15 秒后在后台查询 GitHub Releases；发现新版本只弹一次托盘提示，\n"
             "不会自动下载或安装。是否真正更新始终由你在本页点击决定。")
         self.update_cb.toggled.connect(self._on_auto_update_changed)
-        up_row.addWidget(self.update_cb)
-        card.content_layout.addLayout(up_row)
+        repo_row.addWidget(self.update_cb)
+        card.content_layout.addLayout(repo_row)
         self.update_status = QLabel("")
         self.update_status.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         self.update_status.setWordWrap(True)
+        self.update_status.setProperty("collapseWhenEmpty", True)
+        self.update_status.hide()
         card.content_layout.addWidget(self.update_status)
 
         about = QLabel(
@@ -684,6 +685,12 @@ class GlobalSettingsPage(BasePage):
         label.setText(text)
         color = self._STATUS_TONES.get(tone, "placeholder-text")
         label.setStyleSheet(f"color: palette({color}); font-size: 11px;")
+        if label.property("collapseWhenEmpty"):
+            # 空状态行不占位，避免卡片底部被空白行撑开
+            label.setVisible(bool(text))
+            scroll = getattr(self, "scroll", None)
+            if scroll is not None:
+                scroll.sync_content()
 
     def _load_memory_limit(self):
         from toolbox.config_manager import get_memory_limit_mb, get_page_lifecycle_settings
@@ -748,8 +755,8 @@ class GlobalSettingsPage(BasePage):
         self.exportdir_entry.setText(exd)
         self._refresh_exportdir_status()
         # 主题定时切换
-        self._load_theme_schedule()
-        self._load_page_background()
+        self._load_theme_schedule(cfg)
+        self._load_page_background(cfg)
         # 窗口过渡（程序加载不触发保存）
         self.window_animations_cb.blockSignals(True)
         self.window_animations_cb.setChecked(bool(cfg.get("window_animations_enabled", True)))
@@ -764,10 +771,10 @@ class GlobalSettingsPage(BasePage):
         self.update_cb.blockSignals(False)
         self._sync_update_status()
         # FFmpeg 位置
-        self.ffmpeg_entry.setText(str(load_convert_config().get("ffmpeg_path", "") or ""))
+        self.ffmpeg_entry.setText(str(cfg.get("ffmpeg_path", "") or ""))
         self._update_ffmpeg_status()
         # 信息
-        self._refresh_info(show_toast=False)
+        self._refresh_info(show_toast=False, cfg=cfg)
         # 依赖检测（每次回到本页都重检一次，不依赖外部信号）
         self._refresh_dependencies()
         self.local_llm_panel.refresh()
@@ -778,8 +785,9 @@ class GlobalSettingsPage(BasePage):
     def on_hide(self):
         self._skel_timer.stop()
 
-    def _load_page_background(self):
-        cfg = load_convert_config()
+    def _load_page_background(self, cfg=None):
+        if cfg is None:
+            cfg = load_convert_config()
         path = str(cfg.get("background_image_path", "") or "")
         enabled = bool(cfg.get("background_image_enabled", False))
         self._background_image_path = path
@@ -1287,13 +1295,34 @@ class GlobalSettingsPage(BasePage):
         if not wd:
             return
         lock = "已锁定 · " if self.workdir_lock_cb.isChecked() else ""
-        if os.path.isdir(wd):
-            ok = has_date_subfolders(wd)
-            hint = "已检测到日期子文件夹" if ok else "无日期子文件夹"
-            self._set_status(self.workdir_status, f"{lock}{hint} · {wd}",
-                             "ok" if ok else "warn")
-        else:
+        if not os.path.isdir(wd):
+            self._workdir_status_generation += 1
             self._set_status(self.workdir_status, f"{lock}目录不存在: {wd}", "warn")
+            return
+        self._workdir_status_generation += 1
+        generation = self._workdir_status_generation
+        self._set_status(
+            self.workdir_status, f"{lock}正在检测日期子文件夹… · {wd}", "muted")
+
+        def done(result, err):
+            if generation != self._workdir_status_generation:
+                return
+            if self.workdir_entry.text().strip() != wd:
+                return
+            lock_now = "已锁定 · " if self.workdir_lock_cb.isChecked() else ""
+            if err is not None:
+                self._set_status(self.workdir_status,
+                                 f"{lock_now}目录检测失败: {wd}", "warn")
+                return
+            ok = bool(result)
+            hint = "已检测到日期子文件夹" if ok else "无日期子文件夹"
+            self._set_status(self.workdir_status, f"{lock_now}{hint} · {wd}",
+                             "ok" if ok else "warn")
+
+        try:
+            run_bg(lambda: has_date_subfolders(wd), done)
+        except Exception:
+            done(False, "检测任务未能启动")
 
     def _refresh_exportdir_status(self):
         """导出目录状态行：当前路径 + 锁定标记（目录可用=绿 / 不存在=红）。"""
@@ -1330,8 +1359,9 @@ class GlobalSettingsPage(BasePage):
             pass
 
     # ---- 主题自动切换（跟随系统 / 定时） ----
-    def _load_theme_schedule(self):
-        cfg = load_convert_config()
+    def _load_theme_schedule(self, cfg=None):
+        if cfg is None:
+            cfg = load_convert_config()
         # 载入时屏蔽信号，避免触发「改动即保存」
         for w in (self.follow_sys_cb, self.sched_enable, self.sched_light, self.sched_dark):
             w.blockSignals(True)
@@ -1347,6 +1377,7 @@ class GlobalSettingsPage(BasePage):
 
     def _update_sched_status(self):
         from gui_qt import theme
+        self.sched_status.setVisible(True)
         if self.follow_sys_cb.isChecked():
             sysd = "深色" if theme.system_theme() == "dark" else "浅色"
             cur = "深色" if theme.is_dark() else "浅色"
@@ -1365,7 +1396,8 @@ class GlobalSettingsPage(BasePage):
                 self.sched_status.setText("两个时间点相同，定时无效，请修改")
                 self.sched_status.setStyleSheet("color: palette(bright-text); font-size: 11px;")
         else:
-            self.sched_status.setText("未启用：手动点击侧栏主题方块切换")
+            self.sched_status.setText("")
+            self.sched_status.setVisible(False)
             self.sched_status.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
 
     def _on_follow_system_changed(self):
@@ -1536,8 +1568,9 @@ class GlobalSettingsPage(BasePage):
         self._set_status(self.exportdir_status, f"{lock}当前: {path}", "ok")
         self.app.toast("导出目录已保存", "success")
 
-    def _info_text(self, ffmpeg_ok=None) -> str:
-        cfg = load_convert_config()
+    def _info_text(self, ffmpeg_ok=None, cfg=None) -> str:
+        if cfg is None:
+            cfg = load_convert_config()
         wd = cfg.get("work_dir", "")
         if ffmpeg_ok is None:
             ffmpeg_ok = self._ffmpeg_ok
@@ -1550,9 +1583,11 @@ class GlobalSettingsPage(BasePage):
             f"FFmpeg: {mark}"
         )
 
-    def _refresh_info(self, show_toast=True):
+    def _refresh_info(self, show_toast=True, cfg=None):
         """刷新配置信息：路径部分立即显示，FFmpeg 检测放后台（不阻塞页面）。"""
-        self.info_label.setText(self._info_text())
+        if cfg is None:
+            cfg = load_convert_config()
+        self.info_label.setText(self._info_text(cfg=cfg))
         if show_toast:
             # 按用户要求：每个按钮点击后在右下角 toast 提示
             self.app.toast("已刷新配置信息", "info")
@@ -1563,7 +1598,7 @@ class GlobalSettingsPage(BasePage):
         def done(result, err):
             if err is None and result is not None:
                 self._ffmpeg_ok = bool(result)
-                self.info_label.setText(self._info_text(self._ffmpeg_ok))
+                self.info_label.setText(self._info_text(self._ffmpeg_ok, cfg=cfg))
 
         run_bg(work, done)
 
@@ -1634,7 +1669,7 @@ class GlobalSettingsPage(BasePage):
         invalidate_ffmpeg_cache()
         self._update_ffmpeg_status()
         self._refresh_info(show_toast=False)
-        self._refresh_dependencies()
+        self._refresh_dependencies(force=True)
         self.app.toast("FFmpeg 位置已保存" if path else "已恢复默认：使用系统 PATH", "success")
 
     def _release_cache_action_focus(self, *buttons):
@@ -1795,6 +1830,7 @@ class GlobalSettingsPage(BasePage):
     # FULL 内置版随包提供、状态显示「已内置」的组件
     _FULL_BUNDLED = {"ffmpeg", "ffprobe", "pw_shell", "asr_program",
                      "asr_model", "clip_model"}
+    _DEP_AUTO_REFRESH_SECONDS = 30
 
     _DEPENDENCIES = [
         ("ffmpeg", "FFmpeg", "_check_ffmpeg_detail",
@@ -1865,21 +1901,74 @@ class GlobalSettingsPage(BasePage):
          "https://github.com/fatedier/frp/releases", True, "external"),
     ]
 
-    def _refresh_dependencies(self):
+    def _dependency_extra(self, key, ok):
+        """后台线程补充依赖行所需事实，避免回填界面时重复校验大文件。"""
+        extra = {}
+        try:
+            if key == "douyin_sign":
+                import multi_downloader as md
+                extra["node_path"] = md._find_node()
+            elif key == "asr_model":
+                from toolbox.asr_engine import LOCAL_MODELS, local_model_present
+                present = []
+                for mkey, _label, _size in LOCAL_MODELS:
+                    try:
+                        if local_model_present(mkey):
+                            present.append(mkey)
+                    except Exception:
+                        continue
+                extra["present_models"] = present
+            elif key == "asr_program":
+                extra["verified"] = bool(ok)
+            elif key == "pw_shell":
+                from toolbox.browser import headless_shell_installed, headless_shell_size
+                available = bool(ok and headless_shell_installed())
+                extra["uninstall_available"] = available
+                if available:
+                    extra["shell_size"] = int(headless_shell_size())
+            elif key == "clip_model":
+                if ok:
+                    from toolbox import image_embedding
+                    files = image_embedding.find_model_files(
+                        image_embedding.default_model_dir())
+                    size = 0
+                    for path in files:
+                        try:
+                            size += path.stat().st_size
+                        except OSError:
+                            continue
+                    extra["model_files"] = bool(files)
+                    extra["model_size"] = size
+            elif key == "proxy_core":
+                extra["verified"] = bool(ok)
+                if ok:
+                    from toolbox.proxy import core as proxy_core_module
+                    extra["running"] = bool(proxy_core_module.is_running())
+        except Exception:
+            pass
+        return extra
+
+    def _refresh_dependencies(self, *, force=False):
         """依赖检测：骨架屏占位 + 后台线程执行（打开页面不卡顿）。
 
         首次检测先渲染灰色骨架条（脉冲动画），检测完成回填结果并缓存；
-        再次进入页面先立即显示上次缓存结果，后台静默复核更新。
+        再次进入页面复用缓存，缓存过期或手动重新检测时后台静默复核，
+        结果未变化不重建界面。
         """
         if self._dep_loading:
-            self._dep_refresh_pending = True
+            if force:
+                self._dep_refresh_pending = True
+            elif self._dep_cache is None and not self._skel_timer.isActive():
+                self._skel_timer.start()
+            return
+        if (not force and self._dep_cache is not None
+                and time.monotonic() - self._dep_last_refresh
+                < self._DEP_AUTO_REFRESH_SECONDS):
             return
         self._dep_loading = True
         self.recheck_btn.setEnabled(False)
         if self._dep_cache is None:
             self._show_dep_skeleton()
-        else:
-            self._fill_dep_rows(self._dep_cache)
 
         def work():
             results = []
@@ -1889,7 +1978,8 @@ class GlobalSettingsPage(BasePage):
                     ok, version = fn()
                 except Exception:
                     ok, version = False, "异常"
-                results.append((key, name, ok, version))
+                results.append((key, name, ok, version,
+                                self._dependency_extra(key, ok)))
             return results
 
         def done(result, err):
@@ -1897,6 +1987,8 @@ class GlobalSettingsPage(BasePage):
             self.recheck_btn.setEnabled(True)
             self._stop_dep_skeleton()
             if err or result is None:
+                self._dep_last_refresh = 0.0
+                self._dep_cache = None
                 self._clear_dep_rows()
                 tip = QLabel(f"依赖检测失败: {err or '未知错误'}")
                 tip.setStyleSheet("color: palette(bright-text); font-size: 11px; padding: 2px;")
@@ -1905,14 +1997,19 @@ class GlobalSettingsPage(BasePage):
                 pending = self._dep_refresh_pending
                 self._dep_refresh_pending = False
                 if pending:
-                    QTimer.singleShot(0, self._refresh_dependencies)
+                    QTimer.singleShot(
+                        0, lambda: self._refresh_dependencies(force=True))
                 return
+            changed = result != self._dep_cache
             self._dep_cache = result
-            self._fill_dep_rows(result)
+            self._dep_last_refresh = time.monotonic()
+            if changed:
+                self._fill_dep_rows(result)
             pending = self._dep_refresh_pending
             self._dep_refresh_pending = False
             if pending:
-                QTimer.singleShot(0, self._refresh_dependencies)
+                QTimer.singleShot(
+                    0, lambda: self._refresh_dependencies(force=True))
 
         run_bg(work, done)
 
@@ -1928,12 +2025,18 @@ class GlobalSettingsPage(BasePage):
             if w:
                 w.deleteLater()
 
+    @staticmethod
+    def _skel_style(color):
+        return ("QFrame#depSkelRow { background: palette(alternate-base);"
+                " border-radius: 4px; }"
+                "QLabel#depSkelBar { background: %s; border-radius: 4px; }" % color)
+
     def _skel_bar(self, width=None):
         bar = QLabel()
+        bar.setObjectName("depSkelBar")
         bar.setFixedHeight(14)
         if width:
             bar.setFixedWidth(width)
-        bar.setStyleSheet("background: palette(midlight); border-radius: 4px;")
         self._skel_bars.append(bar)
         return bar
 
@@ -1941,18 +2044,19 @@ class GlobalSettingsPage(BasePage):
         """按依赖行布局渲染灰色骨架条占位（后台检测完成后替换）。"""
         self._clear_dep_rows()
         self._skel_bars = []
+        self._skel_rows = []
+        style = self._skel_style("palette(midlight)")
         for _spec in self._DEPENDENCIES:
             row = QFrame()
             row.setObjectName("depSkelRow")
-            row.setStyleSheet(
-                "QFrame#depSkelRow { background: palette(alternate-base);"
-                " border-radius: 4px; }")
+            row.setStyleSheet(style)
             h = QHBoxLayout(row)
             h.setContentsMargins(8, 4, 8, 4)
             h.setSpacing(8)
             for width in (70, 110, 180):
                 h.addWidget(self._skel_bar(width))
             h.addWidget(self._skel_bar(), 1)
+            self._skel_rows.append(row)
             self.dependency_layout.addWidget(row)
         tip = QLabel("正在检测依赖…")
         tip.setStyleSheet("color: palette(placeholder-text); font-size: 11px; padding: 2px;")
@@ -1964,20 +2068,24 @@ class GlobalSettingsPage(BasePage):
     def _pulse_dep_skeleton(self):
         self._skel_phase = 1 - self._skel_phase
         color = "palette(shadow)" if self._skel_phase else "palette(midlight)"
-        for bar in self._skel_bars:
-            bar.setStyleSheet(f"background: {color}; border-radius: 4px;")
+        style = self._skel_style(color)
+        for row in self._skel_rows:
+            row.setStyleSheet(style)
 
     def _stop_dep_skeleton(self):
         self._skel_timer.stop()
         self._skel_bars = []
+        self._skel_rows = []
 
     def _fill_dep_rows(self, results):
         """按检测结果重建依赖清单：每项一行 + 一键下载/安装按钮（缺失项标红）。"""
         self._clear_dep_rows()
         missing = 0
         optional_missing = 0
-        for (key, name, fn_name, usage, url, optional, action), (_rk, _rn, ok, version) in zip(
-                self._DEPENDENCIES, results):
+        for spec, item in zip(self._DEPENDENCIES, results):
+            key, name, fn_name, usage, url, optional, action = spec
+            _rk, _rn, ok, version = item[:4]
+            extra = item[4] if len(item) > 4 and isinstance(item[4], dict) else {}
             # 三种状态：已安装 / 缺失（必装，标红）/ 可选（未装，中性色）
             # FULL 版内置项显示「已内置」，与用户自行安装区分
             # 本机 FFmpeg 的来源由后台检测确认，不凭 FULL 版本误标为内置。
@@ -2023,11 +2131,9 @@ class GlobalSettingsPage(BasePage):
                 "color: palette(placeholder-text); font-size: 11px; background: transparent; border: none;")
             ver_lbl.setFixedWidth(180)
             if key == "douyin_sign":
-                try:
-                    import multi_downloader as _md
-                    ver_lbl.setToolTip(f"node 位置: {_md._find_node()}")
-                except Exception:
-                    pass
+                node_path = extra.get("node_path")
+                if node_path:
+                    ver_lbl.setToolTip(f"node 位置: {node_path}")
             h.addWidget(ver_lbl)
             usage_lbl = QLabel(usage)
             usage_lbl.setStyleSheet(
@@ -2065,15 +2171,17 @@ class GlobalSettingsPage(BasePage):
             elif action == "asr_program" and not ok:
                 h.addWidget(self._dep_btn("下载", self._download_asr_program))
             elif action == "asr_model":
-                from toolbox.asr_engine import LOCAL_MODELS, local_model_present
+                from toolbox.asr_engine import LOCAL_MODELS
                 combo = QComboBox()
                 combo.setFixedWidth(210)
-                present_models = []
                 for mkey, label, size_mb in LOCAL_MODELS:
                     combo.addItem(f"{label} · {size_mb}MB", mkey)
-                for mkey, _label, _size in LOCAL_MODELS:
-                    if local_model_present(mkey):
-                        present_models.append(mkey)
+                if "present_models" in extra:
+                    present_models = list(extra.get("present_models") or ())
+                else:
+                    from toolbox.asr_engine import local_model_present
+                    present_models = [mkey for mkey, _label, _size in LOCAL_MODELS
+                                      if local_model_present(mkey)]
                 if present_models:
                     for index in range(combo.count()):
                         if combo.itemData(index) in present_models:
@@ -2111,43 +2219,58 @@ class GlobalSettingsPage(BasePage):
                     from toolbox.browser import (headless_shell_installed,
                                                  headless_shell_size,
                                                  uninstall_headless_shell)
-                    if headless_shell_installed():
+                    available = (bool(extra.get("uninstall_available"))
+                                 if "uninstall_available" in extra
+                                 else headless_shell_installed())
+                    if available:
+                        size = (int(extra.get("shell_size") or 0)
+                                if "shell_size" in extra
+                                else headless_shell_size())
                         self._add_uninstall_btn(
                             h, "采集引擎",
                             "只删除程序下载的采集内核（当前约 %s），系统 Edge/Chrome "
                             "不受影响；删除后无系统浏览器时相关采集会不可用，可重新下载。"
-                            % format_size(headless_shell_size()),
+                            % format_size(size),
                             uninstall_headless_shell,
                             "只删除本地下载的采集内核")
                 elif key == "asr_program":
-                    from toolbox.asr_engine import (local_program_ready,
-                                                    uninstall_local_program)
-                    if local_program_ready():
+                    from toolbox.asr_engine import uninstall_local_program
+                    if extra.get("verified", ok):
                         self._add_uninstall_btn(
                             h, "本地转写程序",
                             "删除后本地离线字幕转写不可用（在线转写不受影响），可重新下载。",
                             uninstall_local_program)
                 elif key == "clip_model":
                     from toolbox import image_embedding
-                    files = image_embedding.find_model_files(
-                        image_embedding.default_model_dir())
-                    if files:
+                    if "model_files" in extra:
+                        has_files = bool(extra.get("model_files"))
+                        size = int(extra.get("model_size") or 0)
+                    else:
+                        files = image_embedding.find_model_files(
+                            image_embedding.default_model_dir())
+                        has_files = bool(files)
                         size = 0
                         for path in files:
                             try:
                                 size += path.stat().st_size
                             except OSError:
                                 continue
+                    if has_files:
                         self._add_uninstall_btn(
                             h, "图识别模型",
                             "只删除默认模型目录中的模型（当前约 %s），自定义路径与内置模型"
                             "不受影响；删除后可重新下载。" % format_size(size),
                             image_embedding.uninstall_default_model)
                 elif key == "proxy_core":
-                    from toolbox.proxy import core as proxy_core_module
                     from toolbox.proxy import install as proxy_install
-                    if proxy_install.installed() is not None:
-                        running = proxy_core_module.is_running()
+                    if "verified" in extra:
+                        verified = bool(extra.get("verified"))
+                        running = bool(extra.get("running"))
+                    else:
+                        verified = proxy_install.installed() is not None
+                        from toolbox.proxy import core as proxy_core_module
+                        running = proxy_core_module.is_running() if verified else False
+                    if verified:
                         self._add_uninstall_btn(
                             h, "代理内核",
                             "删除后内置代理不可用，外部内核与提供商配置不受影响；可重新下载。"
@@ -2498,7 +2621,7 @@ class GlobalSettingsPage(BasePage):
                     self.dep_status.setStyleSheet(
                         "color: palette(bright-text); font-size: 11px;")
                     self.app.toast("%s 卸载失败" % name, "error")
-            self._refresh_dependencies()
+            self._refresh_dependencies(force=True)
 
         run_bg(action, done)
 
@@ -2547,7 +2670,7 @@ class GlobalSettingsPage(BasePage):
             self.dep_status.setStyleSheet(
                 "color: palette(link-visited); font-size: 11px;")
             self.app.toast(f"{name} 已就绪", "success")
-            self._refresh_dependencies()
+            self._refresh_dependencies(force=True)
 
         run_bg(job, done)
 
@@ -2771,7 +2894,7 @@ class GlobalSettingsPage(BasePage):
         invalidate_ffmpeg_cache()
         self.ffmpeg_entry.setText(str(target))
         self._update_ffmpeg_status()
-        self._refresh_dependencies()
+        self._refresh_dependencies(force=True)
         self.app.toast("FFmpeg 已就绪", "success")
 
     def _show_ffmpeg_tutorial(self):
@@ -2848,7 +2971,7 @@ class GlobalSettingsPage(BasePage):
                     name + " 已安装并通过验证，已用于当前程序环境。")
                 self.dep_install_retry.hide()
             self._sync_dependency_busy()
-            self._refresh_dependencies()
+            self._refresh_dependencies(force=True)
 
         run_bg(lambda: dependency_installer.install_dependency(
             key, progress=progress, cancel=cancel), done, owner=self)
