@@ -59,7 +59,7 @@ def group_stem(fn: str) -> str:
     """文件名 → 产物主干（去掉封面/弹幕/raw/live 等附属后缀）。"""
     s = os.path.splitext(fn or "")[0]
     while True:
-        s2 = re.sub(r"_(封面|弹幕|raw)$", "", s, flags=re.I)
+        s2 = re.sub(r"_(封面|弹幕|时间轴|raw)$", "", s, flags=re.I)
         s2 = re.sub(r"_live\d*$", "", s2, flags=re.I)
         if s2 == s:
             break

@@ -159,6 +159,35 @@ _FOLDER_GROUP_PREFIX = "\x00folder-group:"
 _FOLDER_INDENT = "\u3000"
 
 
+def _folder_profile(cat: str) -> tuple[str, str, str]:
+    """当前归档目录的展示方案：(布局 grid/list, 空封面图标, 内容类型)。"""
+    cat = str(cat or "")
+    if cat in ("购物/淘宝商品", "购物/闲鱼商品", "购物/抖音商品", "购物/B站小店"):
+        return "grid", "package", "product"
+    if cat == "购物/票务演出":
+        return "grid", "ticket", "ticket"
+    if cat == "直播/录制":
+        return "grid", "video", "media"
+    if cat.startswith("图片/"):
+        return "grid", "image", "media"
+    if cat.startswith("媒体/"):
+        return "grid", "video", "media"
+    if cat in ("采集资料/公众号文章", "直播/总结", "腾讯文档数据"):
+        return "list", "document", "article"
+    if cat == "采集资料/评论区":
+        return "list", "message", "article"
+    if cat == "采集资料/作品弹幕":
+        return "list", "message", "data"
+    if cat.startswith("账号追踪/"):
+        icon = "chart" if any(k in cat for k in ("抖音指数", "网易云乐迷团", "微博超话")) else "users"
+        return "list", icon, "data"
+    if cat.startswith("音乐/"):
+        return "list", "music", "article"
+    if cat in ("站点监控数据", "性能诊断"):
+        return "list", "chart", "data"
+    return "list", "folder", "generic"
+
+
 def _asset_styles() -> str:
     """页面自己的视觉角色；颜色切换不重建资源行或再次加载缩略图。"""
     return """
@@ -171,6 +200,9 @@ def _asset_styles() -> str:
     QWidget#assetRow:hover { border-color: palette(highlight); }
     QWidget#assetRow QLabel, QWidget#assetRow QCheckBox { background: transparent; border: none; }
     QLabel#assetRowTitle { color: palette(window-text); font-size: 14px; font-weight: bold; }
+    QLabel#assetRowSummary { color: palette(link); font-size: 11px; }
+    QLabel#assetIconTile { background: palette(alternate-base); border: none; border-radius: 8px; }
+    QLabel#assetViewSummary { color: palette(placeholder-text); font-size: 11px; background: transparent; padding: 0 2px; }
     QLabel#assetBadge, QWidget#assetRow QLabel#assetBadge { color: palette(link); background: palette(alternate-base); border: none; border-radius: 5px; padding: 3px 7px; font-size: 11px; }
     QLabel#assetThumbnail, QWidget#assetRow QLabel#assetThumbnail { background: palette(alternate-base); color: palette(placeholder-text); border: none; border-radius: 8px; font-size: 12px; }
     QPushButton#assetPrimary { background: palette(highlight); color: palette(highlighted-text); border: 1px solid palette(highlight); padding: 6px 12px; border-radius: 7px; }
@@ -1175,6 +1207,14 @@ class AssetPage(BasePage):
         for browser in self.findChildren(_ContentBrowser):
             browser.refresh_theme()
         self._refresh_folder_group_style()
+        for label in self.findChildren(QLabel):
+            icon_name = label.property("assetGroupIcon")
+            if icon_name:
+                size = max(22, min(28, label.width() // 2))
+                try:
+                    label.setPixmap(line_icon(str(icon_name), theme.color("muted"), size).pixmap(size, size))
+                except RuntimeError:
+                    pass
         for button in self.findChildren(QPushButton):
             if button.property("assetPreviewPlayIcon"):
                 button.setIcon(line_icon("play", theme.color("text"), 16))
@@ -2717,11 +2757,103 @@ class AssetPage(BasePage):
         return "", "", "", ""
 
     def _load_dir_groups(self, root, limit_files: int = 20000, cat: str = "") -> list:
-        """目录分组聚合委托 toolbox.asset_groups，页面只保留展示所需结果。"""
+        """目录分组聚合委托 toolbox.asset_groups，页面再补展示所需的商品/票务摘要。"""
         from toolbox.asset_groups import load_dir_groups
         groups, self._dir_group_truncated = load_dir_groups(
             root, limit_files=limit_files, cat=cat)
+        self._attach_group_meta(groups, cat)
         return groups
+
+    @staticmethod
+    def _group_meta_source(g, kind):
+        files = g.get("files") or []
+        if kind == "ticket":
+            names = ("event.json",)
+        else:
+            names = ("item.json", "小店信息.json")
+        candidates = []
+        for f in files:
+            name = f.get("name") or ""
+            if name in names or (kind == "product" and name.startswith("商品信息_") and name.endswith(".json")):
+                path = f.get("path") or ""
+                if path and not any(part.startswith(".") or part == "_backups"
+                                    for part in Path(path).parts):
+                    candidates.append((f.get("rel_dir") or "", path))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda pair: (0 if "资料" in pair[0] else 1, pair[1]))
+        return candidates[0][1]
+
+    def _attach_group_meta(self, groups, cat: str) -> None:
+        """给商品/票务聚合条目补摘要字段，供卡片与详情页直接展示。"""
+        _, _, kind = _folder_profile(cat)
+        if kind not in ("product", "ticket"):
+            return
+        for g in groups:
+            try:
+                path = self._group_meta_source(g, kind)
+                if not path:
+                    continue
+                raw = _read_json_snapshot(path, max_bytes=512 * 1024)
+                if not raw:
+                    continue
+                data = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+                if kind == "ticket":
+                    fields = []
+                    for key in ("平台", "时间", "城市", "场馆", "票价", "状态", "地址"):
+                        value = str(data.get(key) or "").strip()
+                        if value:
+                            fields.append((key, value))
+                    desc = data.get("演出介绍") or data.get("副标题") or ""
+                    g["detail_fields"] = fields[:8]
+                    g["summary"] = [str(v) for _, v in fields[:3]]
+                    if not g.get("date"):
+                        day = re.search(r"(20\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})",
+                                        str(data.get("时间") or ""))
+                        if day:
+                            g["date"] = f"{day.group(1)}{int(day.group(2)):02d}{int(day.group(3)):02d}"
+                    if isinstance(desc, str) and desc.strip():
+                        g["description"] = desc.strip()[:1200]
+                else:
+                    title = str(data.get("标题") or data.get("title") or "").strip()
+                    price = data.get("价格") or data.get("price") or data.get("price_text") or ""
+                    if isinstance(price, (int, float)) and not isinstance(price, bool):
+                        price = f"{price:g}"
+                    price = str(price or "").strip()
+                    if price and not price.startswith("¥"):
+                        price = "¥" + price
+                    shop = str(data.get("店铺") or data.get("seller") or data.get("shop_name")
+                               or data.get("shop") or "").strip()
+                    status = str(data.get("状态") or data.get("status") or "").strip()
+                    sales = data.get("销量") or data.get("sales") or ""
+                    if isinstance(sales, dict):
+                        sales = sales.get("text") or sales.get("value") or ""
+                    fields = []
+                    if price:
+                        fields.append(("价格", price))
+                    if shop:
+                        fields.append(("店铺/卖家", shop))
+                    if status:
+                        fields.append(("状态", status))
+                    if sales not in (None, "", []):
+                        fields.append(("销量", str(sales)))
+                    g["detail_fields"] = fields[:8]
+                    g["summary"] = [val for _, val in fields[:3]]
+                    if title:
+                        g["meta_title"] = title
+                    if not g.get("date"):
+                        fetched = str(data.get("获取时间") or data.get("saved_at") or "")
+                        day = re.match(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", fetched)
+                        if day:
+                            g["date"] = f"{day.group(1)}{int(day.group(2)):02d}{int(day.group(3)):02d}"
+                    desc = (data.get("描述") or data.get("description")
+                            or data.get("商品描述") or "")
+                    if isinstance(desc, list):
+                        desc = " ".join(str(v) for v in desc[:20] if isinstance(v, (str, int, float)))
+                    if isinstance(desc, str) and desc.strip():
+                        g["description"] = desc.strip()[:1200]
+            except Exception:
+                continue
 
     def _scan_media_files(self, root, media_map):
         """递归扫描 root 下实际媒体文件，按 (date, title_key, subdir) 分组进 media_map。
@@ -3452,8 +3584,15 @@ class AssetPage(BasePage):
             return
         bar.setValue(min(pos, bar.maximum()))
 
+    def _current_folder_category(self) -> str:
+        scope = self._loaded_view_scope or ()
+        kind = scope[1] if len(scope) > 1 else ""
+        if isinstance(kind, str) and kind.startswith("files:"):
+            return kind[len("files:"):].rsplit(":", 1)[0]
+        return ""
+
     def _render_files_batch(self, lay):
-        """download 分类目录：按「一次导出的产物」聚合的条目（类 B站/抖音行）。"""
+        """download 分类目录：按目录类型采用网格或列表呈现聚合条目。"""
         groups = self._plain_groups
         if not groups:
             where = self._plain_dir
@@ -3464,6 +3603,18 @@ class AssetPage(BasePage):
             lay.addWidget(lbl)
             lay.addStretch(1)
             return
+        cat = self._current_folder_category()
+        profile = _folder_profile(cat)
+        layout_kind, _icon_name, kind = profile
+        total_files = sum(len(g.get("files") or []) for g in groups)
+        total_size = sum(int(g.get("size") or 0) for g in groups)
+        kind_label = {"product": "按商品聚合", "ticket": "按演出场次聚合",
+                      "media": "按导出产物聚合", "article": "按文章/条目聚合",
+                      "data": "按数据快照聚合"}.get(kind, "按导出产物聚合")
+        head = QLabel(f"{kind_label} · 共 {len(groups)} 个条目 · {total_files} 个文件 · {_fmt_size(total_size)}")
+        head.setObjectName("assetViewSummary")
+        head.setToolTip(f"当前目录：{cat or self._plain_dir or 'download'}")
+        lay.addWidget(head)
         total_pages = (len(groups) + BATCH - 1) // BATCH
         page = min(max(1, self._collected_page), total_pages)
         self._collected_page = page
@@ -3473,13 +3624,101 @@ class AssetPage(BasePage):
             warn.setStyleSheet("color: palette(link); padding: 2px 8px;")
             warn.setToolTip("先在文件管理器里清理/归档一部分文件，或缩小到子目录再看")
             lay.addWidget(warn)
-        for i in range(start, min(start + BATCH, len(groups))):
-            lay.addWidget(self._make_group_row(groups[i], i + 1))
+        visible = groups[start:min(start + BATCH, len(groups))]
+        if layout_kind == "grid":
+            holder = QWidget()
+            flow = _FlowLayout(holder, spacing=12)
+            for offset, group in enumerate(visible):
+                flow.addWidget(self._make_group_card(group, start + offset + 1, profile))
+            lay.addWidget(holder)
+        else:
+            for offset, group in enumerate(visible):
+                lay.addWidget(self._make_group_row(group, start + offset + 1, profile))
         lay.addWidget(self._make_pager(len(groups), page, total_pages))
         lay.addStretch(1)
 
-    def _make_group_row(self, g, index) -> QWidget:
-        """聚合条目：保留内容预览、打开目录、定位与右键操作。"""
+    def _group_icon_tile(self, icon_name: str, width: int, height: int) -> QLabel:
+        tile = QLabel()
+        tile.setObjectName("assetIconTile")
+        tile.setAlignment(Qt.AlignCenter)
+        tile.setFixedSize(width, height)
+        tile.setProperty("assetGroupIcon", icon_name)
+        icon_size = max(22, min(28, min(width, height) // 2))
+        tile.setPixmap(line_icon(icon_name, theme.color("muted"), icon_size).pixmap(icon_size, icon_size))
+        return tile
+
+    @staticmethod
+    def _group_counts_text(g) -> str:
+        parts = [f"{label} {g[key]}" for key, label in
+                 (("n_doc", "文档"), ("n_img", "图片"), ("n_vid", "视频"), ("n_aud", "音频"))
+                 if g.get(key)]
+        return " · ".join(parts) or f"{len(g.get('files') or [])} 个文件"
+
+    def _make_group_card(self, g, index, profile) -> QWidget:
+        """网格卡片：适合图片、视频、商品与演出等以视觉浏览为主的目录。"""
+        layout_kind, icon_name, kind = profile
+        files = g.get("files") or []
+        root_dir = g.get("root_dir") or ""
+        card = _RowWidget(lambda g=g: self._show_group_detail(g),
+                          lambda pos, g=g: self._group_menu(g, pos),
+                          on_double=lambda g=g: self._open_group(g))
+        card.setFixedWidth(236)
+        card.setFixedHeight(288)
+        v = QVBoxLayout(card)
+        v.setContentsMargins(12, 12, 12, 12)
+        v.setSpacing(8)
+        thumb = _ThumbLabel(lambda g=g: self._open_group(g))
+        thumb.setObjectName("assetThumbnail")
+        thumb.setFixedSize(212, 126)
+        thumb.setAlignment(Qt.AlignCenter)
+        thumb.setToolTip(f"双击打开目录（{len(files)} 个文件）")
+        if g.get("cover"):
+            self._fill_group_cover(thumb, g["cover"], 212, 126)
+        else:
+            tile = icon_name
+            if kind in ("product", "ticket") and g.get("meta_title"):
+                tile = icon_name
+            thumb.setProperty("assetGroupIcon", tile)
+            tile_icon = line_icon(tile, theme.color("muted"), 30).pixmap(30, 30)
+            thumb.setPixmap(tile_icon)
+            thumb.setToolTip("双击打开目录")
+        v.addWidget(thumb)
+        title = str(g.get("title") or "(未命名)")
+        title_disp = title if len(title) <= 30 else title[:29] + "…"
+        title_label = QLabel(_wrappable(title_disp))
+        title_label.setObjectName("assetRowTitle")
+        title_label.setProperty("role", "sectionTitle")
+        title_label.setTextFormat(Qt.PlainText)
+        title_label.setWordWrap(True)
+        title_label.setFixedHeight(38)
+        title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        title_label.setToolTip(f"{title}\n\n{root_dir}\n单击查看内容 · 双击缩略图打开目录")
+        v.addWidget(title_label)
+        summary = " · ".join(g.get("summary") or []) or self._group_counts_text(g)
+        sum_lbl = _asset_label(summary, "assetRowSummary" if g.get("summary") else "assetMeta", elide=True)
+        sum_lbl.setToolTip(summary)
+        v.addWidget(sum_lbl)
+        meta_text = (f"#{index} · {g.get('date') or '-'} · {_fmt_size(g.get('size', 0))}"
+                     f" · {len(files)} 个文件")
+        meta_lbl = _asset_label(meta_text, "assetMeta", elide=True)
+        meta_lbl.setToolTip(meta_text)
+        v.addWidget(meta_lbl)
+        actions = QHBoxLayout()
+        actions.setSpacing(4)
+        actions.addWidget(_asset_action("查看", lambda _=False, g=g: self._show_group_detail(g),
+                                        tip="查看内容（二级弹窗）"))
+        actions.addWidget(_asset_action("打开", lambda _=False, g=g: self._open_group(g),
+                                        tip="打开目录"))
+        first = files[0]["path"] if files else root_dir
+        actions.addWidget(_asset_action("定位", lambda _=False, p=first: self._reveal_media(p),
+                                        tip="在资源管理器中显示"))
+        actions.addStretch(1)
+        v.addLayout(actions)
+        return card
+
+    def _make_group_row(self, g, index, profile=None) -> QWidget:
+        """列表条目：适合文章、数据与说明类目录，按内容类型显示图标或封面。"""
+        layout_kind, icon_name, kind = profile or _folder_profile(self._current_folder_category())
         files = g.get("files") or []
         root_dir = g.get("root_dir") or ""
         row = _RowWidget(lambda g=g: self._show_group_detail(g),
@@ -3488,37 +3727,43 @@ class AssetPage(BasePage):
         h = QHBoxLayout(row)
         h.setContentsMargins(12, 12, 12, 12)
         h.setSpacing(12)
-        thumb = _ThumbLabel(lambda: self._open_group(g))
-        thumb.setFixedSize(96, 64)
-        thumb.setAlignment(Qt.AlignCenter)
-        thumb.setObjectName("assetThumbnail")
-        thumb.setToolTip(f"双击打开（{len(files)} 个文件）")
         if g.get("cover"):
-            self._fill_local_thumb(thumb, g["cover"], 96, 64)
+            thumb = _ThumbLabel(lambda g=g: self._open_group(g))
+            thumb.setFixedSize(96, 64)
+            thumb.setAlignment(Qt.AlignCenter)
+            thumb.setObjectName("assetThumbnail")
+            thumb.setToolTip(f"双击打开（{len(files)} 个文件）")
+            self._fill_group_cover(thumb, g["cover"], 96, 64)
+            h.addWidget(thumb, 0, Qt.AlignVCenter)
         else:
-            thumb.setText("无封面")
-        h.addWidget(thumb)
+            tile = self._group_icon_tile(icon_name, 48, 48)
+            tile.setToolTip(str(g.get("title") or ""))
+            h.addWidget(tile, 0, Qt.AlignVCenter)
         info = QVBoxLayout()
         info.setSpacing(5)
         title = g.get("title") or "(未命名)"
-        title_disp = title if len(title) <= 52 else title[:51] + "…"
-        title_label = _asset_label(_wrappable(title_disp), "assetRowTitle", wrap=True)
-        title_label.setToolTip(f"{title}\n\n{root_dir}\n单击查看内容 · 双击缩略图打开目录")
+        title_label = _asset_label(title, "assetRowTitle", elide=True)
+        title_label.setToolTip(f"{title}\n\n{root_dir}\n单击查看内容 · 双击打开目录")
         info.addWidget(title_label)
-        counts = [f"{label} {g[key]}" for key, label in
-                  (("n_doc", "文档"), ("n_img", "图片"), ("n_vid", "视频"), ("n_aud", "音频")) if g.get(key)]
-        info.addWidget(_asset_label(f"#{index}  ·  " + "  ·  ".join(counts) +
-                                    f"  ·  {_fmt_size(g.get('size', 0))}", wrap=True))
+        counts = self._group_counts_text(g)
+        stats = (f"#{index}  ·  {counts}  ·  日期 {g.get('date') or '-'}"
+                 f"  ·  {_fmt_size(g.get('size', 0))}")
+        stats_label = _asset_label(stats, "assetMeta", elide=True)
+        stats_label.setToolTip(f"{stats}\n更新 {g.get('mtime') or '-'}")
+        info.addWidget(stats_label)
+        summary = " · ".join(g.get("summary") or [])
         dirs = g.get("dirs") or []
         directory = ""
         if dirs and dirs[0]:
-            directory = dirs[0] if len(dirs[0]) <= 40 else "…" + dirs[0][-39:]
+            directory = dirs[0] if len(dirs[0]) <= 48 else "…" + dirs[0][-47:]
             if len(dirs) > 1:
                 directory += f" +{len(dirs) - 1}"
-        info.addWidget(_asset_label(_wrappable(
-            f"日期 {g.get('date') or '-'}  ·  更新 {g.get('mtime') or '-'}"), wrap=True))
-        if directory:
-            info.addWidget(_asset_label(_wrappable(directory), wrap=True))
+        second = summary or directory
+        if second:
+            second_label = _asset_label(
+                second, "assetRowSummary" if summary else "assetMeta", elide=True)
+            second_label.setToolTip(f"{second}\n更新 {g.get('mtime') or '-'}")
+            info.addWidget(second_label)
         h.addLayout(info, 1)
         actions = QVBoxLayout()
         actions.setSpacing(5)
@@ -3552,6 +3797,7 @@ class AssetPage(BasePage):
             m.addAction("复制目录路径", lambda: QApplication.clipboard().setText(root_dir))
         if files:
             m.addAction("打开首个文件", lambda: self._open_media(files[0]["path"]))
+            m.addAction("定位首个文件", lambda: self._reveal_media(files[0]["path"]))
             m.addAction("复制首个文件路径",
                         lambda: QApplication.clipboard().setText(files[0]["path"]))
         m.addSeparator()
@@ -3698,11 +3944,23 @@ class AssetPage(BasePage):
         return title, wrapper
 
     def _show_group_detail(self, g):
-        """目录聚合条目 → 二级内容弹窗（正文、媒体与文件单页展示，不设内部分页）。"""
+        """目录聚合条目 → 二级内容弹窗（按目录类型展示摘要、正文、画廊与文件）。"""
         files = g.get("files") or []
         if not files:
             self.app.toast("该条目没有文件", "warning")
             return
+        _, _, kind = _folder_profile(self._current_folder_category())
+        doc_like = (
+            any(os.path.splitext(f.get("name") or "")[1].lower() in self._ARTICLE_DOC_EXTS
+                for f in files)
+            or (kind in ("article", "data")
+                and any(os.path.splitext(f.get("name") or "")[1].lower() in self._TEXT_PREVIEW_EXTS
+                        for f in files))
+        )
+        if kind in ("product", "ticket", "media"):
+            doc_like = any(os.path.splitext(f.get("name") or "")[1].lower() in self._ARTICLE_DOC_EXTS
+                           for f in files)
+        articles = self._group_articles(g) if doc_like else []
         win = QDialog(self)
         win.setWindowTitle(f"详情 · {(g.get('title') or '')[:30]}")
         self._fit_dialog_to_screen(win, 1120, 760, 720, 480)
@@ -3724,11 +3982,14 @@ class AssetPage(BasePage):
         title_lbl.setStyleSheet("font-size: 16px; font-weight: bold;")
         title_lbl.setWordWrap(True)
         v.addWidget(title_lbl)
-        articles = self._group_articles(g)
-        meta = QLabel(
-            f"{g.get('date') or '-'} · {_fmt_size(g.get('size', 0))}"
-            f" · {len(articles)} 篇 / {len(files)} 个文件"
-            f" · 文档 {g.get('n_doc', 0)} 图片 {g.get('n_img', 0)} 视频 {g.get('n_vid', 0)}")
+        meta_text = (f"{g.get('date') or '-'} · {_fmt_size(g.get('size', 0))}"
+                     f" · {len(files)} 个文件"
+                     f" · 文档 {g.get('n_doc', 0)} 图片 {g.get('n_img', 0)} 视频 {g.get('n_vid', 0)}")
+        if doc_like:
+            meta_text = (f"{g.get('date') or '-'} · {_fmt_size(g.get('size', 0))}"
+                         f" · {len(articles)} 篇 / {len(files)} 个文件"
+                         f" · 文档 {g.get('n_doc', 0)} 图片 {g.get('n_img', 0)} 视频 {g.get('n_vid', 0)}")
+        meta = QLabel(meta_text)
         meta.setStyleSheet("color: palette(placeholder-text); font-size: 12px;")
         meta.setWordWrap(True)
         v.addWidget(meta)
@@ -3736,6 +3997,55 @@ class AssetPage(BasePage):
         root_lbl.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         root_lbl.setWordWrap(True)
         v.addWidget(root_lbl)
+
+        detail_fields = g.get("detail_fields") or []
+        if detail_fields:
+            card = QFrame()
+            card.setObjectName("assetDetailSummary")
+            card.setStyleSheet(
+                "QFrame#assetDetailSummary { background: palette(alternate-base);"
+                " border: 1px solid palette(shadow); border-radius: 8px; }")
+            grid = QGridLayout(card)
+            grid.setContentsMargins(12, 10, 12, 10)
+            grid.setHorizontalSpacing(16)
+            grid.setVerticalSpacing(6)
+            for idx, (key, value) in enumerate(detail_fields[:8]):
+                row_i, col_i = divmod(idx, 2)
+                box = QVBoxLayout()
+                box.setSpacing(2)
+                key_lbl = QLabel(str(key))
+                key_lbl.setStyleSheet(
+                    "color: palette(placeholder-text); font-size: 11px;"
+                    " background: transparent; border: none;")
+                val_text = str(value)
+                val_lbl = QLabel(_wrappable(val_text) if len(val_text) > 48 else val_text)
+                val_lbl.setStyleSheet(
+                    "color: palette(window-text); font-size: 12px;"
+                    " background: transparent; border: none;")
+                val_lbl.setWordWrap(True)
+                val_lbl.setTextFormat(Qt.PlainText)
+                val_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                val_lbl.setMinimumSize(1, 1)
+                self._attach_copy_menu(val_lbl, str(value), str(key))
+                box.addWidget(key_lbl)
+                box.addWidget(val_lbl)
+                grid.addLayout(box, row_i, col_i)
+            grid.setColumnStretch(0, 1)
+            grid.setColumnStretch(1, 1)
+            v.addWidget(card)
+        desc_text = str(g.get("description") or "").strip()
+        if desc_text:
+            desc_lbl = QLabel(_wrappable(desc_text))
+            desc_lbl.setStyleSheet(
+                "color: palette(window-text); font-size: 12px;"
+                " background: palette(base); border: 1px solid palette(shadow);"
+                " border-radius: 8px; padding: 10px;")
+            desc_lbl.setWordWrap(True)
+            desc_lbl.setTextFormat(Qt.PlainText)
+            desc_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            desc_lbl.setMinimumSize(1, 1)
+            self._attach_copy_menu(desc_lbl, desc_text, "简介")
+            v.addWidget(desc_lbl)
 
         chart_spec = None
         for f in files:
@@ -3759,7 +4069,7 @@ class AssetPage(BasePage):
         sync_content_height = lambda *a: None
         if chart_spec is not None:
             v.addWidget(_DanmakuStatsPreview(chart_spec))
-        else:
+        elif doc_like:
             if len(articles) > 1:
                 art_list = QListWidget()
                 art_list.setFixedWidth(240)
@@ -3772,6 +4082,7 @@ class AssetPage(BasePage):
 
             content = _ContentBrowser()
             content.setOpenExternalLinks(True)
+            content.setMaximumWidth(920)
             content.setStyleSheet(
                 "QTextBrowser { background: palette(base); border: 1px solid palette(shadow);"
                 " color: palette(text); }")
@@ -3797,14 +4108,14 @@ class AssetPage(BasePage):
 
             content.document().documentLayout().documentSizeChanged.connect(
                 sync_content_height)
+            row = QHBoxLayout()
+            row.setSpacing(8)
             if art_list is not None:
-                row = QHBoxLayout()
-                row.setSpacing(8)
                 row.addWidget(art_list, 0, Qt.AlignTop)
-                row.addWidget(content, 1, Qt.AlignTop)
-                v.addLayout(row)
-            else:
-                v.addWidget(content)
+            row.addWidget(content, 1 if art_list is not None else 0, Qt.AlignTop)
+            if art_list is None:
+                row.addStretch(1)
+            v.addLayout(row)
             sync_content_height()
 
         media_files = [f for f in files
@@ -3814,21 +4125,23 @@ class AssetPage(BasePage):
             mh.setStyleSheet("color: palette(placeholder-text); font-weight: bold;")
             v.addWidget(mh)
             holder = QWidget()
-            flow = _FlowLayout(holder, spacing=4)
-            for mf in media_files[:150]:
+            flow = _FlowLayout(holder, spacing=10)
+            cell_size = 260 if len(media_files) == 1 and kind in ("media", "product", "ticket") else 160
+            for mf in media_files[:80]:
                 if mf.get("type") == "audio":
-                    cell = QLabel("")
-                    cell.setFixedSize(128, 128)
+                    cell = QLabel()
+                    cell.setFixedSize(160, 160)
                     cell.setAlignment(Qt.AlignCenter)
                     cell.setStyleSheet(
-                        "background: palette(alternate-base); border-radius: 4px; font-size: 36px;")
+                        "background: palette(alternate-base); border-radius: 8px;")
+                    cell.setPixmap(line_icon("music", theme.color("muted"), 36).pixmap(36, 36))
                     cell.setToolTip(mf["path"])
                 else:
                     cell = self._load_local_thumb_cell(
-                        mf["path"], 128, is_video=mf.get("type") == "video")
+                        mf["path"], cell_size, is_video=mf.get("type") == "video")
                 flow.addWidget(cell)
-            if len(media_files) > 150:
-                more_lbl = QLabel(f"… 其余 {len(media_files) - 150} 个见下方文件列表")
+            if len(media_files) > 80:
+                more_lbl = QLabel(f"… 其余 {len(media_files) - 80} 个见下方文件列表")
                 more_lbl.setStyleSheet("color: palette(placeholder-text); padding: 8px;")
                 flow.addWidget(more_lbl)
             v.addWidget(holder)
@@ -3838,6 +4151,8 @@ class AssetPage(BasePage):
         v.addWidget(fh)
         fw = QTableWidget(len(files), 4)
         fw.setHorizontalHeaderLabels(["名称", "类型", "大小", "所在目录"])
+        fw.setWordWrap(False)
+        fw.setTextElideMode(Qt.ElideMiddle)
         fw.verticalHeader().setVisible(False)
         fw.verticalHeader().setDefaultSectionSize(32)
         fw.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -3888,6 +4203,8 @@ class AssetPage(BasePage):
         seq = {"n": 0}
 
         def show_article(art):
+            if content is None:
+                return
             seq["n"] += 1
             token = seq["n"]
             content.setHtml(
@@ -3917,7 +4234,7 @@ class AssetPage(BasePage):
 
             run_bg(work, done)
 
-        if chart_spec is None:
+        if chart_spec is None and doc_like:
             if art_list is not None:
                 art_list.currentRowChanged.connect(
                     lambda r: show_article(articles[r])
@@ -5335,6 +5652,40 @@ class AssetPage(BasePage):
                 on_finished()
 
         run_bg(work, done)
+
+    def _fill_group_cover(self, lbl, path, w, h):
+        """聚合条目封面：居中裁剪铺满卡片，避免竖图两侧大片留白。"""
+        lbl.setText("加载中…")
+        lbl.setToolTip(path)
+
+        def load():
+            try:
+                return _asset_thumbnail_bytes(path, max(w * 2, w), max(h * 2, h))
+            except Exception:
+                return None
+
+        def done(data, err):
+            try:
+                lbl.setText("")
+                if not data:
+                    lbl.setText("无封面")
+                    return
+                qimg = QImage.fromData(data)
+                if qimg.isNull():
+                    lbl.setText("无封面")
+                    return
+                pix = QPixmap.fromImage(qimg)
+                scale = max(w / max(1, pix.width()), h / max(1, pix.height()))
+                scaled = pix.scaled(max(w, round(pix.width() * scale)),
+                                    max(h, round(pix.height() * scale)),
+                                    Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                x = max(0, (scaled.width() - w) // 2)
+                y = max(0, (scaled.height() - h) // 2)
+                lbl.setPixmap(scaled.copy(x, y, w, h))
+            except RuntimeError:
+                pass  # 列表刷新后 label 已销毁
+
+        run_bg(load, done)
 
     def _fill_local_thumb(self, lbl, path, w, h):
         """后台加载本地图片到已有缩略图 label。"""
