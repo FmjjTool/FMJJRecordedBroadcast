@@ -261,8 +261,8 @@ def _parse_taobao(text: str, say, is_cancelled, on_models=None) -> dict:
             raise ValueError("淘宝商品解析失败，请检查登录状态与链接后重试") from None
         if is_cancelled and is_cancelled():
             raise ValueError("任务已取消（未保存图片）")
-        from toolbox.config_manager import get_export_dir
-        base = Path(get_export_dir()) / "淘宝商品"
+        from toolbox.config_manager import export_category_path, get_export_dir
+        base = export_category_path("taobao_shop", Path(get_export_dir()))
         images = {"main": 0, "sku": 0, "desc": 0}
         exported = False
         try:
@@ -296,7 +296,7 @@ def _parse_taobao(text: str, say, is_cancelled, on_models=None) -> dict:
                         f"（主图 {images['main']} / 规格 {images['sku']} / "
                         f"详情 {images['desc']}，"
                         + ("Excel 已导出）" if exported else "Excel 未导出）")),
-            "note": "图片与 Excel 写入「淘宝商品」导出目录。",
+            "note": "图片与 Excel 写入「购物/淘宝商品」导出目录。",
         }
     say("解析淘宝店铺与商品列表…")
     try:

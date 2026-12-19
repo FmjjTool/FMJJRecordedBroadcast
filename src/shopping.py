@@ -1386,9 +1386,9 @@ def save_latest_products(products, shop_name: str = "", base_dir=None) -> str:
 
     路径：`download/淘宝商品/_latest.json`；schema 1，kind=shop_latest。
     """
-    from toolbox.config_manager import get_export_dir
+    from toolbox.config_manager import export_category_path, get_export_dir
     from toolbox.durable_io import atomic_write_json
-    base = Path(base_dir) if base_dir else Path(get_export_dir()) / "淘宝商品"
+    base = Path(base_dir) if base_dir else export_category_path("taobao_shop", Path(get_export_dir()))
     base.mkdir(parents=True, exist_ok=True)
     payload = {
         "schema": 1,

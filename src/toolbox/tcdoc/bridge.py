@@ -357,8 +357,8 @@ def _song_cell_text(value) -> str:
 
 
 def _music_info_root() -> Path:
-    from toolbox.config_manager import get_export_dir
-    return Path(get_export_dir()) / "音乐信息"
+    from toolbox.config_manager import export_category_path, get_export_dir
+    return export_category_path("music_info", Path(get_export_dir()))
 
 
 def _load_song_exports(root: Path) -> list[dict]:
@@ -923,16 +923,17 @@ def read_shop_item(path: Path, root: Path) -> dict:
     return data
 
 
-def _load_sidecars(subdir: str, filename: str, kind: str, days) -> list:
-    """读取票务/购物目录下的结构化旁车 JSON，按获取时间窗口筛选。"""
-    from toolbox.config_manager import get_export_dir, get_export_dir_readonly
-    root = Path(get_export_dir_readonly() if subdir == "淘宝商品" else get_export_dir()) / subdir
+def _load_sidecars(category: str, filename: str, kind: str, days) -> list:
+    """读取票务/购物分类下的结构化旁车 JSON，按获取时间窗口筛选。"""
+    from toolbox.config_manager import export_category_path, get_export_dir, get_export_dir_readonly
+    base = Path(get_export_dir_readonly() if category == "taobao_shop" else get_export_dir())
+    root = export_category_path(category, base)
     if not root.is_dir():
         return []
     since = _since_date(days)
     records = []
     paths = list(root.glob(f"*/{filename}"))
-    if subdir == "淘宝商品" and filename == "item.json":
+    if category == "taobao_shop" and filename == "item.json":
         # Shopping archives now keep sidecars in 资料; also read the previous
         # Web batch layout without moving or rewriting any downloaded files.
         paths.extend(root.glob(f"*/资料/{filename}"))
@@ -940,7 +941,7 @@ def _load_sidecars(subdir: str, filename: str, kind: str, days) -> list:
         paths.extend(root.glob(f"网页批次_*/*/资料/{filename}"))
     for path in sorted(set(paths)):
         try:
-            if subdir == "淘宝商品":
+            if category == "taobao_shop":
                 data = read_shop_item(path, root)
             else:
                 raw = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -965,10 +966,11 @@ def _load_sidecars(subdir: str, filename: str, kind: str, days) -> list:
     return records
 
 
-def _load_latest(subdir: str, filename: str, kind: str, days) -> dict:
+def _load_latest(category: str, filename: str, kind: str, days) -> dict:
     """读取页面最近一次解析快照（派生缓存）；无文件或超窗口返回空。"""
-    from toolbox.config_manager import get_export_dir, get_export_dir_readonly
-    path = Path(get_export_dir_readonly() if subdir == "淘宝商品" else get_export_dir()) / subdir / filename
+    from toolbox.config_manager import export_category_path, get_export_dir, get_export_dir_readonly
+    base = Path(get_export_dir_readonly() if category == "taobao_shop" else get_export_dir())
+    path = export_category_path(category, base) / filename
     if not path.is_file():
         return {}
     try:
@@ -1094,11 +1096,11 @@ def _clean_shop_title(title) -> str:
 def _ticket_candidates(days) -> list:
     """票务解析 → 线下活动候选（详情旁车优先，其次最近一次解析快照）。"""
     records = {}
-    latest = _load_latest("票务演出", "_latest.json", "ticket_latest", days)
+    latest = _load_latest("tickets", "_latest.json", "ticket_latest", days)
     for data in latest.get("events") or []:
         if isinstance(data, dict) and data.get("标题"):
             records[_event_record_key(data)] = data
-    for path, data in _load_sidecars("票务演出", "event.json", "ticket_event", days):
+    for path, data in _load_sidecars("tickets", "event.json", "ticket_event", days):
         records[_event_record_key(data)] = data   # 明细旁车覆盖列表快照
     rows = []
     for data in records.values():
@@ -1169,12 +1171,12 @@ def shopping_candidate(data: dict, shop_name="") -> dict:
 def _shopping_candidates(days) -> list:
     """购物解析 → 周边图鉴候选（详情旁车优先，其次最近一次店铺列表快照）。"""
     records = {}
-    latest = _load_latest("淘宝商品", "_latest.json", "shop_latest", days)
+    latest = _load_latest("taobao_shop", "_latest.json", "shop_latest", days)
     shop_name = str(latest.get("shop_name") or "")
     for data in latest.get("products") or []:
         if isinstance(data, dict) and data.get("标题"):
             records[_product_record_key(data)] = shopping_candidate(data, shop_name)
-    for path, data in _load_sidecars("淘宝商品", "item.json", "shop_item", days):
+    for path, data in _load_sidecars("taobao_shop", "item.json", "shop_item", days):
         if str(data.get("标题") or "").strip():
             # 最近一次店铺快照未必属于这件商品，不能用于补充其店铺名。
             records[_product_record_key(data)] = dict(shopping_candidate(data), _shop_sidecar=str(path))

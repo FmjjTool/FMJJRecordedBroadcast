@@ -139,7 +139,7 @@ def archive_events(events, cache, *, platforms, cancelled, progress, json_path=N
     todo = [ev for key, ev in unique.items() if key not in cache]
     result = ArchiveResult(cached=len(unique) - len(todo))
     # 保持列表缓存、分享图与票务存储共用的「票务演出」根目录。
-    base = config_manager.export_named_category_path("票务演出", config_manager.configured_export_root())
+    base = config_manager.export_category_path("tickets", config_manager.configured_export_root())
     for index, ev in enumerate(todo, 1):
         try:
             with ticket_http.scope(cancelled=cancelled):

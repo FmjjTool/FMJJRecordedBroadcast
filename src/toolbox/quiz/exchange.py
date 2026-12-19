@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
 
-from toolbox.config_manager import get_config_dir_readonly, get_export_dir_readonly
+from toolbox.config_manager import export_category_path, get_config_dir_readonly, get_export_dir_readonly
 
 from .practice import (FILL, JUDGE, LETTERS, MAX_QUESTIONS, MULTI, SINGLE, TYPES,
                        Question, QuizError, text)
@@ -241,7 +241,7 @@ def read_questions(path, sheets=None, cancel=None):
 
 
 def export_directory():
-    root = local_path(get_export_dir_readonly() / '刷题工具')
+    root = local_path(export_category_path("quiz_tool", Path(get_export_dir_readonly())))
     root.mkdir(exist_ok=True, parents=True)
     return root
 

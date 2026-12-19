@@ -130,7 +130,7 @@ def session(*, write=False, expected=None, base=None):
             config_hash = hashlib.sha256(json.dumps(document, ensure_ascii=False, sort_keys=True,
                                                       allow_nan=False).encode()).hexdigest()
             export = stack.enter_context(locked_directory(root, create=write))
-            base = export.path / '票务演出'
+            base = config_manager.export_category_path("tickets", root)
         else:
             config_hash = ''
         guard = stack.enter_context(locked_directory(base, create=write))

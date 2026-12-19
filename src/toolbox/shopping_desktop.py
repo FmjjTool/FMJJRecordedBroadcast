@@ -52,8 +52,8 @@ def save_bili(products, *, shop, log, cancelled):
 
 def taobao_directory():
     """沿用桌面淘宝、既有列表缓存和周边资料读取方共同使用的分类路径。"""
-    from toolbox.config_manager import configured_export_root, export_named_category_path
-    return export_named_category_path("淘宝商品", configured_export_root())
+    from toolbox.config_manager import configured_export_root, export_category_path
+    return export_category_path("taobao_shop", configured_export_root())
 
 
 def fetch_taobao(url, *, single, log=None):

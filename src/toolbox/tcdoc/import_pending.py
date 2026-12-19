@@ -1151,9 +1151,9 @@ def _promo_local_images(row: dict, media_root: Path) -> list:
 
 def event_records_from_rows(rows: list[dict]) -> list[dict]:
     """线下活动候选行 → 可上传记录：新增行带本地宣传图，已存在行只追加图片。"""
-    from toolbox.config_manager import get_export_dir
+    from toolbox.config_manager import export_category_path, get_export_dir
 
-    media_root = Path(get_export_dir()) / "票务演出"
+    media_root = export_category_path("tickets", Path(get_export_dir()))
     records = []
     for row in rows:
         columns = _candidate_columns(row)
@@ -1890,12 +1890,12 @@ def _validate_merch_fields(record, fields, doc_key, tab_id):
 
 def _merch_image_groups(record: dict) -> dict:
     """只接受本商品旁车列出的本地文件，确认前和持锁提交前均核对。"""
-    from toolbox.config_manager import get_export_dir_readonly
+    from toolbox.config_manager import export_category_path, get_export_dir_readonly
     from toolbox.image_safety import read_image_bytes
     from toolbox.shopping_archive import inside, item_key, metadata_path
 
     raw = record.get("_raw") or {}
-    root = Path(get_export_dir_readonly()) / "淘宝商品"
+    root = export_category_path("taobao_shop", Path(get_export_dir_readonly()))
     if not record.get("_image_paths"):
         raise ImportErrorDetail("缺少本地商品图，请先在购物解析下载该商品的图片")
     try:

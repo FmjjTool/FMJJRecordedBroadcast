@@ -261,8 +261,8 @@ def _fallback_product(value, item_id, message):
 
 
 def _export_root():
-    from toolbox.config_manager import get_export_dir_readonly
-    return Path(get_export_dir_readonly()) / "淘宝商品"
+    from toolbox.config_manager import export_category_path, get_export_dir_readonly
+    return export_category_path("taobao_shop", Path(get_export_dir_readonly()))
 
 
 def _summary(item_ids, rows, *, cancelled=False, stopped=False, reason=""):

@@ -744,7 +744,7 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
         if probe is not None and files:
             return files, []
         if sid == "subtitles":
-            files += find_files(export / "字幕文件", 1, lambda p, _: p.suffix.lower() in _SUBTITLES | {".json", ".txt"}, cancel)
+            files += find_files(category("subtitle"), 1, lambda p, _: p.suffix.lower() in _SUBTITLES | {".json", ".txt"}, cancel)
         # 视频操作的已存片段清单默认落在工作根；只看匹配后缀，不展开其他根目录。
         if sid == "video_segments":
             files += find_files(r["work"], 0, accepted, cancel)

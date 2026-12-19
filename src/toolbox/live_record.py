@@ -1574,7 +1574,7 @@ class RecordManager:
                 path = Path(custom).expanduser().absolute()
             else:
                 root = config.configured_export_root()
-                path = root / config.LEGACY_EXPORT_CATEGORIES["live_record"] / PLATFORMS[self.platform]["name"]
+                path = config.export_category_path("live_record", root) / PLATFORMS[self.platform]["name"]
             path = config._check_directory_chain(path)
             if create:
                 with locked_directory(path, create=True):

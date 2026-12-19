@@ -13,7 +13,7 @@ import stat
 import time
 
 from toolbox import live_record
-from toolbox.config_manager import get_export_dir_readonly
+from toolbox.config_manager import export_category_path, get_export_dir_readonly
 from toolbox.recording_job_output import RecordingJobOutputs
 from toolbox.recording_repair import repair_recording
 
@@ -51,7 +51,8 @@ def _root(platform):
     settings = data.get("settings") or {}
     configured = str(settings.get("outdir") or "").strip()
     path = (Path(configured).expanduser().absolute() if configured else
-            (Path(get_export_dir_readonly()) / "直播录制" / live_record.PLATFORMS[platform]["name"]).absolute())
+            (export_category_path("live_record", Path(get_export_dir_readonly()))
+             / live_record.PLATFORMS[platform]["name"]).absolute())
     try:
         for part in (path, *path.parents):
             try:

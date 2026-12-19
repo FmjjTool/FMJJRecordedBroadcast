@@ -943,6 +943,7 @@ LEGACY_EXPORT_CATEGORIES = {
     "tickets": "票务演出", "offline_events": "线下现场视频",
     "live_record": "直播录制", "videos": "导出的视频",
     "netdisk": "网盘下载", "webwiki": "本地资料站",
+    "quiz_tool": "刷题工具",
 }
 
 # Persistent primary stores retain their established root and security contract.
@@ -968,6 +969,7 @@ EXPORT_CATEGORIES = {
     "taobao_shop": "购物/淘宝商品", "xianyu_shop": "购物/闲鱼商品",
     "tickets": "购物/票务演出", "netdisk": "网盘/下载",
     "performance": "性能诊断",
+    "quiz_tool": "本地工具/刷题工具",
 }
 
 
