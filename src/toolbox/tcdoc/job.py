@@ -194,6 +194,23 @@ def _store_tables_locked(item: dict, info: dict, on_status=None, *, tab_ids: set
         log(f"[{item['name']}] {item['tables_error']}")
 
 
+def _version_failure_detail(exc: Exception) -> str:
+    """版本存档失败的固定可读原因；不回传可能含本地路径的任意异常文本。"""
+    try:
+        from . import versions
+        version_error = versions.VersionError
+    except Exception:  # noqa: BLE001 - 导入失败时仍按异常类型反馈
+        version_error = ()
+    if version_error and isinstance(exc, version_error):
+        return str(exc).strip()[:120] or "采集版本格式校验失败"
+    if isinstance(exc, MemoryError):
+        return "内存不足"
+    if isinstance(exc, OSError):
+        reason = getattr(exc, "strerror", "") or ""
+        return "文件写入失败" + (f"（{reason}）" if reason else "")
+    return f"内部错误（{type(exc).__name__}）"
+
+
 def _capture_table_version(item: dict, *, complete: bool) -> None:
     """图片采集结束后保存不可变本地版本；失败不影响已提交的当前数据。"""
     try:
@@ -204,8 +221,9 @@ def _capture_table_version(item: dict, *, complete: bool) -> None:
         raise
     except resource_guard.ResourceLimitError:
         raise
-    except Exception:  # noqa: BLE001 - 版本存档失败必须单独反馈，不覆盖当前采集结果
-        item["version_error"] = "当前表格已保存，但采集版本保存失败，请检查磁盘空间后重试"
+    except Exception as exc:  # noqa: BLE001 - 版本存档失败必须单独反馈，不覆盖当前采集结果
+        detail = _version_failure_detail(exc)
+        item["version_error"] = f"当前表格已保存，但采集版本保存失败（{detail}），请稍后重试"
         log(f"[{item.get('name')}] {item['version_error']}")
 
 

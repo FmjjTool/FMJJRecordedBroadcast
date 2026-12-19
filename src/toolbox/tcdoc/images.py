@@ -47,7 +47,7 @@ MAX_TOTAL_BYTES = 512 * 1024 * 1024
 MAX_DOC_SECONDS = 900
 MAX_IMAGES_PER_DOC = 10_000
 MAX_URL_LENGTH = 128 * 1024
-MAX_IMAGE_PIXELS = 50_000_000
+MAX_IMAGE_PIXELS = 160_000_000  # 与 image_probe.MAX_SOURCE_PIXELS 一致，覆盖 15000×10000 原图
 
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -441,16 +441,23 @@ def _remove_part(part: Path | None, owned) -> None:
         pass
 
 
-def _validate_file(path, check, *, extension=None):
-    """Bounded actual all-frame decoding, including pre-existing cache files."""
+def _validate_file(path, check, *, extension=None, probe=None):
+    """Bounded actual all-frame decoding, including pre-existing cache files。
+
+    probe 为 probe_session() 提供的复用探测会话；为空时保持一次性 probe_image。
+    """
     from .image_probe import probe_image
     check()
     path = _safe_image_path(path)
     with path.open("rb") as stream:
         content = stream.read(MAX_BYTES + 1)
     check()
-    result = probe_image(content, max_bytes=MAX_BYTES,
-                         max_pixels=MAX_IMAGE_PIXELS, check=check)
+    if probe is not None:
+        result = probe.probe(content, max_bytes=MAX_BYTES,
+                             max_pixels=MAX_IMAGE_PIXELS, check=check)
+    else:
+        result = probe_image(content, max_bytes=MAX_BYTES,
+                             max_pixels=MAX_IMAGE_PIXELS, check=check)
     expected = str(extension if extension is not None else path.suffix).lower()
     if expected == ".jpeg":
         expected = ".jpg"
@@ -705,6 +712,28 @@ def _download_supervised(doc_key, doc_name, *, limit, tab_ids, on_status=None):
     return _download_owned(doc_key, doc_name, on_status, limit=limit, tab_ids=tab_ids)
 
 
+def _image_failure_message(exc: Exception) -> str:
+    """把底层校验异常映射为固定中文原因，不泄露本地路径或任意异常文本。"""
+    from .image_probe import ImageProbeError
+    if isinstance(exc, ImageProbeError):
+        return {
+            "dimensions": "图片校验失败：尺寸或像素超出限制",
+            "format": "图片校验失败：不支持的图片格式",
+            "decode": "图片校验失败：文件损坏或无法解码",
+            "size": "图片校验失败：文件超过大小限制",
+            "pixels": "图片校验失败：累计像素超出限制",
+            "frames": "图片校验失败：帧数超出限制",
+            "timeout": "图片校验超时，请稍后重试",
+            "busy": "图片校验繁忙，请稍后重试",
+            "resources": "图片校验资源受限，请稍后重试",
+            "cleanup": "图片校验进程回收失败，请稍后重试",
+            "start": "图片校验进程无法启动，请稍后重试",
+        }.get(getattr(exc, "reason", ""), "图片校验未通过")
+    if isinstance(exc, RuntimeError) and str(exc) in ("图片格式校验失败", "图片路径不可用"):
+        return str(exc)
+    return "图片采集失败，请稍后重试"
+
+
 @guard.serialized(lambda: cfg_mod.tables_db_path(), 3)
 def _download_owned(doc_key, doc_name, on_status=None, path=None,
                     limit=0, tab_ids=None):
@@ -716,9 +745,9 @@ def _download_owned(doc_key, doc_name, on_status=None, path=None,
                                  scope, budget)
         except http_api.SessionStopped:
             raise
-        except Exception:
+        except Exception as exc:
             budget.check()
-            raise RuntimeError("图片采集失败，请稍后重试") from None
+            raise RuntimeError(_image_failure_message(exc)) from None
 
 
 def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, budget):
@@ -754,31 +783,40 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
     total = len(rows)
     existing = 0
     pending: list[dict] = []
-    with closing(guard.connect(db)) as conn, conn:
-        guard.configure(conn)
-        conn.execute("BEGIN IMMEDIATE")
-        for rec in rows:
-            check()
-            if not _allowed(rec.get("url")):
-                scope.stop()
-            local = (_safe_image_path(_absolute(rec["local_path"]), scope)
-                     if rec.get("local_path") else None)
-            if local is not None and local.is_file() and local.stat().st_size > 0:
-                size = _validate_file(local, check)
+    with ExitStack() as stack:
+        probe = None
+        try:
+            from .image_probe import probe_session
+            probe = stack.enter_context(probe_session(check=check))
+        except Exception as exc:
+            from .image_probe import ImageProbeError
+            if not isinstance(exc, ImageProbeError) or exc.reason != "busy":
+                raise
+        with closing(guard.connect(db)) as conn, conn:
+            guard.configure(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            for rec in rows:
                 check()
-                existing += 1
-                if rec.get("status") != "done":
-                    _update(conn, rec, status="done", file_size=size, error="")
+                if not _allowed(rec.get("url")):
+                    scope.stop()
+                local = (_safe_image_path(_absolute(rec["local_path"]), scope)
+                         if rec.get("local_path") else None)
+                if local is not None and local.is_file() and local.stat().st_size > 0:
+                    size = _validate_file(local, check, probe=probe)
                     check()
-                continue
-            if rec.get("local_path"):
-                _update(conn, rec, status="pending", local_path="", file_size=0)
-                check()
-                rec["local_path"] = ""
-            pending.append(rec)
-        check()
-        guard.commit(conn)
-        check()
+                    existing += 1
+                    if rec.get("status") != "done":
+                        _update(conn, rec, status="done", file_size=size, error="")
+                        check()
+                    continue
+                if rec.get("local_path"):
+                    _update(conn, rec, status="pending", local_path="", file_size=0)
+                    check()
+                    rec["local_path"] = ""
+                pending.append(rec)
+            check()
+            guard.commit(conn)
+            check()
 
     if limit and limit > 0:
         pending = pending[:limit]

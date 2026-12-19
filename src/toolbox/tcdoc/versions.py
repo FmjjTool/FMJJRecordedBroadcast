@@ -20,7 +20,7 @@ import stat
 import tempfile
 import uuid
 import zipfile
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
@@ -32,10 +32,11 @@ SCHEMA_VERSION = 1
 MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 MAX_CONTENT_BYTES = 128 * 1024 * 1024
 MAX_ASSET_BYTES = 32 * 1024 * 1024
-MAX_TOTAL_BYTES = 512 * 1024 * 1024
+# 当前主文档约 3 千余张唯一原图合计约 1.7 GiB；保留增长余量并仍受资源预留上限约束。
+MAX_TOTAL_BYTES = 3 * 1024 * 1024 * 1024
 MAX_ENTRIES = 10002
 MAX_RECORDS = 1_000_000
-MAX_IMAGE_PIXELS = 50_000_000
+MAX_IMAGE_PIXELS = 160_000_000  # 与 image_probe.MAX_SOURCE_PIXELS 一致，覆盖 15000×10000 原图
 MAX_COMPRESSION_RATIO = 1000
 _VERSION_RE = re.compile(r"^\d{8}T\d{12}-[0-9a-f]{32}$")
 _ASSET_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -220,9 +221,12 @@ def _records(conn, statement, parameters=()):
     _check_active()
 
 
-def _image(data: bytes) -> str:
+def _image(data: bytes, probe=None) -> str:
     from .image_probe import ImageProbeError, probe_image
     try:
+        if probe is not None:
+            return probe.probe(data, max_bytes=MAX_ASSET_BYTES,
+                               max_pixels=MAX_IMAGE_PIXELS, check=_check_active)["mime"]
         return probe_image(data, max_bytes=MAX_ASSET_BYTES,
                            max_pixels=MAX_IMAGE_PIXELS, check=_check_active)["mime"]
     except ImageProbeError:
@@ -230,10 +234,12 @@ def _image(data: bytes) -> str:
 
 
 class _Assets:
-    def __init__(self):
-        self.files: dict[str, tuple[bytes, str]] = {}
+    def __init__(self, probe=None):
+        # asset_id -> (受控本地路径, 字节数, MIME, 所属受控图片根)；不驻留图片字节。
+        self.files: dict[str, tuple[Path, int, str, Path]] = {}
         self.total = 0
         self.missing = 0
+        self._probe = probe
 
     @_capture_step
     def add(self, local_path, *, source: str, status="downloaded") -> dict:
@@ -263,7 +269,7 @@ class _Assets:
                         raise VersionError("本地图片不可用")
                 data = bytes(chunks)
             _check_active()
-            mime = _image(data)
+            mime = _image(data, self._probe)
             _check_active()
             asset_id = _sha(data)
             _check_active()
@@ -272,7 +278,7 @@ class _Assets:
                     raise VersionError("采集版本图片数量超出限制")
                 if self.total + len(data) > MAX_TOTAL_BYTES - MAX_CONTENT_BYTES:
                     raise VersionError("采集版本图片总量超出限制")
-                self.files[asset_id] = (data, mime)
+                self.files[asset_id] = (path, len(data), mime, controlled)
                 self.total += len(data)
             _check_active()
             return {"asset_id": asset_id, "status": "downloaded"}
@@ -301,10 +307,10 @@ def _write(doc: dict, source: str, sheets: list, pages: list,
         raise VersionError("采集版本正文或表格超出大小限制")
     files = {"content.json": {"size": len(content), "sha256": _sha(content)}}
     asset_meta = {}
-    for asset_id, (data, mime) in assets.files.items():
+    for asset_id, (_path, size, mime, _controlled) in assets.files.items():
         _check_active()
         entry = f"assets/{asset_id}"
-        files[entry] = {"size": len(data), "sha256": asset_id}
+        files[entry] = {"size": size, "sha256": asset_id}
         asset_meta[asset_id] = {"entry": entry, "mime": mime}
     manifest = _json_bytes({"schema_version": SCHEMA_VERSION, "doc_key": key,
                             "meta": meta, "files": files, "assets": asset_meta})
@@ -328,6 +334,32 @@ def _write(doc: dict, source: str, sheets: list, pages: list,
         raise
 
 
+def _write_asset(package, entry, path, controlled, asset_id, size):
+    """流式写入一张原图并复验大小与 SHA-256，避免把全部图片常驻内存。"""
+    _check_active()
+    path = _scoped(path, controlled)
+    if not path.is_file() or path.stat().st_size != size:
+        raise VersionError("采集版本图片已变化，请重试")
+    info = zipfile.ZipInfo(entry)
+    info.compress_type = zipfile.ZIP_STORED
+    digest = hashlib.sha256()
+    written = 0
+    with _closing(path.open("rb")) as stream, _closing(package.open(info, "w")) as target:
+        while True:
+            _check_active()
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > size:
+                raise VersionError("采集版本图片已变化，请重试")
+            digest.update(chunk)
+            target.write(chunk)
+        _check_active()
+    if written != size or digest.hexdigest() != asset_id:
+        raise VersionError("采集版本图片已变化，请重试")
+
+
 def _publish_package(target, manifest, content, assets, meta):
     target.parent.mkdir(parents=True, exist_ok=True)
     _check_active()
@@ -347,8 +379,8 @@ def _publish_package(target, manifest, content, assets, meta):
                 _check_active()
                 package.writestr("content.json", content)
                 _check_active()
-                for asset_id, (data, _mime) in assets.files.items():
-                    package.writestr(f"assets/{asset_id}", data)
+                for asset_id, (path, size, _mime, controlled) in assets.files.items():
+                    _write_asset(package, f"assets/{asset_id}", path, controlled, asset_id, size)
                     _check_active()
             _check_active()
             stream.flush()
@@ -394,41 +426,56 @@ def _publish_package(target, manifest, content, assets, meta):
             raise cleanup_error
 
 
+@contextmanager
+def _probe_scope(check):
+    """复用受控探测进程；并发槽位暂满时回退到逐张一次性 probe_image。"""
+    from .image_probe import ImageProbeError, probe_session
+    with ExitStack() as stack:
+        probe = None
+        try:
+            probe = stack.enter_context(probe_session(check=check))
+        except ImageProbeError as exc:
+            if exc.reason != "busy":
+                raise
+        yield probe
+
+
 @_capture_step
 def capture_tables(doc: dict, *, path=None, complete: bool = True) -> dict:
     """从已提交的表格库一致性只读快照创建版本；不经 init_db、不改原库。"""
     key = _key(doc.get("key") or doc.get("doc_key"))
-    assets = _Assets()
     sheets = []
     count = 0
-    with _read_database(Path(path or _data_root() / "tables.db")) as conn:
-        names = {r[0] for r in _records(conn, "SELECT name FROM sqlite_master WHERE type='table'")}
-        if not {"sheets", "rows"} <= names:
-            raise VersionError("暂无可保存的本地表格")
-        for item in _records(conn, "SELECT * FROM sheets WHERE doc_key=? ORDER BY rowid", (key,)):
-            sheet = {"tab_id": item["tab_id"], "tab_name": item["tab_name"],
-                     "kind": item["kind"], "columns": _json_read(str(item["cols_json"] or "[]").encode()),
-                     "skipped": bool(item["skipped"]), "fetched_at": item["fetched_at"], "rows": []}
-            for row in _records(conn, "SELECT record_id,row_no,data_json,updated_ts,synced_at FROM rows "
-                                    "WHERE doc_key=? AND tab_id=? ORDER BY row_no,record_id", (key, item["tab_id"])):
-                count += 1
-                if count > MAX_RECORDS:
-                    raise VersionError("采集版本行数超出限制")
-                sheet["rows"].append({"record_id": row["record_id"], "row_no": row["row_no"],
-                                      "values": _json_read(str(row["data_json"] or "{}").encode()),
-                                      "updated_ts": row["updated_ts"], "synced_at": row["synced_at"], "images": []})
-            by_id = {r["record_id"]: r for r in sheet["rows"]}
-            if "images" in names:
-                for image in _records(conn, "SELECT record_id,field,idx,local_path,status FROM images "
-                                          "WHERE doc_key=? AND tab_id=? ORDER BY row_no,field,idx", (key, item["tab_id"])):
-                    row = by_id.get(image["record_id"])
-                    if row is not None:
-                        row["images"].append({"field": image["field"], "index": image["idx"],
-                                              **assets.add(image["local_path"], source="tables",
-                                                           status="downloaded" if image["status"] == "done" else image["status"])})
-            sheets.append(sheet)
-        conn.rollback()
-        _check_active()
+    with _probe_scope(_check_active) as probe:
+        assets = _Assets(probe)
+        with _read_database(Path(path or _data_root() / "tables.db")) as conn:
+            names = {r[0] for r in _records(conn, "SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"sheets", "rows"} <= names:
+                raise VersionError("暂无可保存的本地表格")
+            for item in _records(conn, "SELECT * FROM sheets WHERE doc_key=? ORDER BY rowid", (key,)):
+                sheet = {"tab_id": item["tab_id"], "tab_name": item["tab_name"],
+                         "kind": item["kind"], "columns": _json_read(str(item["cols_json"] or "[]").encode()),
+                         "skipped": bool(item["skipped"]), "fetched_at": item["fetched_at"], "rows": []}
+                for row in _records(conn, "SELECT record_id,row_no,data_json,updated_ts,synced_at FROM rows "
+                                        "WHERE doc_key=? AND tab_id=? ORDER BY row_no,record_id", (key, item["tab_id"])):
+                    count += 1
+                    if count > MAX_RECORDS:
+                        raise VersionError("采集版本行数超出限制")
+                    sheet["rows"].append({"record_id": row["record_id"], "row_no": row["row_no"],
+                                          "values": _json_read(str(row["data_json"] or "{}").encode()),
+                                          "updated_ts": row["updated_ts"], "synced_at": row["synced_at"], "images": []})
+                by_id = {r["record_id"]: r for r in sheet["rows"]}
+                if "images" in names:
+                    for image in _records(conn, "SELECT record_id,field,idx,local_path,status FROM images "
+                                              "WHERE doc_key=? AND tab_id=? ORDER BY row_no,field,idx", (key, item["tab_id"])):
+                        row = by_id.get(image["record_id"])
+                        if row is not None:
+                            row["images"].append({"field": image["field"], "index": image["idx"],
+                                                  **assets.add(image["local_path"], source="tables",
+                                                               status="downloaded" if image["status"] == "done" else image["status"])})
+                sheets.append(sheet)
+            conn.rollback()
+            _check_active()
     if not sheets:
         raise VersionError("暂无可保存的本地表格")
     return _write(doc, "tables", sheets, [], assets, complete)
@@ -438,33 +485,34 @@ def capture_tables(doc: dict, *, path=None, complete: bool = True) -> dict:
 def capture_body(doc: dict, *, path=None, complete: bool = True) -> dict:
     """保存完整已提交正文和受控本地图片；不使用截断的 page_changes。"""
     key = _key(doc.get("key") or doc.get("doc_key"))
-    assets = _Assets()
     pages = []
-    with _read_database(Path(path or _data_root() / "pages.db")) as conn:
-        names = {r[0] for r in _records(conn, "SELECT name FROM sqlite_master WHERE type='table'")}
-        if "pages" not in names:
-            raise VersionError("暂无可保存的本地正文")
-        image_map = ({r["page_id"]: _json_read(str(r["images_json"] or "[]").encode())
-                      for r in _records(conn, "SELECT page_id,images_json FROM page_assets WHERE doc_key=?", (key,))}
-                     if "page_assets" in names else {})
-        for item in _records(conn, "SELECT page_id,title,level,page_order,content,fetched_at FROM pages "
-                                 "WHERE doc_key=? ORDER BY page_order,page_id", (key,)):
-            if len(pages) >= MAX_RECORDS:
-                raise VersionError("采集版本页数超出限制")
-            images = []
-            for image in image_map.get(item["page_id"], []):
-                _check_active()
-                if not isinstance(image, dict):
-                    raise VersionError("本地正文图片清单无效")
-                images.append({"key": str(image.get("key") or ""),
-                               "name": str(image.get("name") or "图片"),
-                               "width": int(image.get("width") or 0), "height": int(image.get("height") or 0),
-                               **assets.add(image.get("path"), source="body", status=image.get("status"))})
-            pages.append({"id": item["page_id"], "title": item["title"], "text": item["content"],
-                          "level": item["level"], "order": item["page_order"], "fetched_at": item["fetched_at"],
-                          "images_captured": item["page_id"] in image_map, "images": images})
-        conn.rollback()
-        _check_active()
+    with _probe_scope(_check_active) as probe:
+        assets = _Assets(probe)
+        with _read_database(Path(path or _data_root() / "pages.db")) as conn:
+            names = {r[0] for r in _records(conn, "SELECT name FROM sqlite_master WHERE type='table'")}
+            if "pages" not in names:
+                raise VersionError("暂无可保存的本地正文")
+            image_map = ({r["page_id"]: _json_read(str(r["images_json"] or "[]").encode())
+                          for r in _records(conn, "SELECT page_id,images_json FROM page_assets WHERE doc_key=?", (key,))}
+                         if "page_assets" in names else {})
+            for item in _records(conn, "SELECT page_id,title,level,page_order,content,fetched_at FROM pages "
+                                     "WHERE doc_key=? ORDER BY page_order,page_id", (key,)):
+                if len(pages) >= MAX_RECORDS:
+                    raise VersionError("采集版本页数超出限制")
+                images = []
+                for image in image_map.get(item["page_id"], []):
+                    _check_active()
+                    if not isinstance(image, dict):
+                        raise VersionError("本地正文图片清单无效")
+                    images.append({"key": str(image.get("key") or ""),
+                                   "name": str(image.get("name") or "图片"),
+                                   "width": int(image.get("width") or 0), "height": int(image.get("height") or 0),
+                                   **assets.add(image.get("path"), source="body", status=image.get("status"))})
+                pages.append({"id": item["page_id"], "title": item["title"], "text": item["content"],
+                              "level": item["level"], "order": item["page_order"], "fetched_at": item["fetched_at"],
+                              "images_captured": item["page_id"] in image_map, "images": images})
+            conn.rollback()
+            _check_active()
     return _write(doc, "body", [], pages, assets, complete)
 
 

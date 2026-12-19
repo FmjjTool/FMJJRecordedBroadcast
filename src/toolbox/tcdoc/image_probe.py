@@ -9,6 +9,7 @@ filesystem or network sandbox.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import io
@@ -18,6 +19,7 @@ import multiprocessing
 import numbers
 import os
 from pathlib import Path
+import queue
 import struct
 import subprocess
 import sys
@@ -27,6 +29,9 @@ import warnings
 import zlib
 
 _MAX_BYTES = 128 * 1024 * 1024
+# 腾讯文档图床会返回 8192×6144（50.33 MP）及 15000×10000（150 MP）原图，
+# 单图策略上限需覆盖后者；仍为固定硬上限，不放开任意尺寸。
+MAX_SOURCE_PIXELS = 160_000_000
 _MAX_OUTPUT = 4096
 _MAX_HEADER = 1024
 MAX_RASTER_SIDE = 2048
@@ -43,9 +48,11 @@ _METADATA_FORMATS = frozenset({"JPEG", "PNG", "GIF", "WEBP", "BMP", "TIFF", "HEI
 _FLAG = "--tcdoc-image-probe-worker"
 _SLOTS = threading.BoundedSemaphore(2)
 _QUARANTINED = []
+# MPO 是相机常见的多图 JPEG（文件扩展名通常仍是 .jpg），按 JPEG 容器接收并只校验主图。
 _FORMATS = {"JPEG": (".jpg", "image/jpeg"), "PNG": (".png", "image/png"),
             "GIF": (".gif", "image/gif"), "WEBP": (".webp", "image/webp"),
-            "BMP": (".bmp", "image/bmp"), "AVIF": (".avif", "image/avif")}
+            "BMP": (".bmp", "image/bmp"), "AVIF": (".avif", "image/avif"),
+            "MPO": (".jpg", "image/jpeg")}
 _GENERAL_FORMATS = {**_FORMATS, "TIFF": (".tiff", "image/tiff"),
                     "HEIF": (".heif", "image/heif"), "ICO": (".ico", "image/x-icon")}
 _REASONS = {"input", "size", "format", "dimensions", "frames", "pixels", "decode",
@@ -67,7 +74,7 @@ def _policy(value, *, max_side_limit=32768):
     if any(type(value[key]) is not int for key in names):
         raise ImageProbeError("input")
     if not (0 < value["length"] <= value["max_bytes"] <= _MAX_BYTES
-            and 0 < value["max_pixels"] <= 80_000_000
+            and 0 < value["max_pixels"] <= MAX_SOURCE_PIXELS
             and 0 < value["max_side"] <= max_side_limit
             and 0 < value["max_frames"] <= 256
             and 0 < value["max_total_pixels"] <= 256_000_000):
@@ -323,6 +330,10 @@ def _decode_info(data, policy, formats):
                     frame_width, frame_height = image.size
                     frame_budget(frame_width, frame_height)
                     image.load()  # Every frame, including frames after a valid first frame.
+                    if kind == "MPO":
+                        # MPO 只对外提供主图；图床转码过的 MPO 常见附带失效的扩展帧索引，
+                        # 不把未暴露的扩展帧当动图强校验，也不解码它们。
+                        break
                 if not frames:
                     raise ImageProbeError("decode")
         return {"format": kind, "width": width, "height": height,
@@ -631,6 +642,8 @@ def _read_exact(stream, size):
 
 def worker_main() -> int:
     """Fixed private-pipe gateway; also used by the earliest frozen entry."""
+    if "--worker-batch" in sys.argv[1:]:
+        return _batch_worker_main()
     decoder = channel = child = None
     try:
         source, destination = sys.stdin.buffer, sys.stdout.buffer
@@ -1241,6 +1254,282 @@ def _run_probe(data, policy, timeout, check):
             raise ImageProbeError("cleanup") from None
 
 
+_BATCH_REQUESTS = 200
+_BATCH_PIXELS = 32_000_000
+
+
+def _batch_worker_main() -> int:
+    """Persistent stdlib-only gateway for sequential probe requests.
+
+    Reads the same length-prefixed policy/data frames as the one-shot worker
+    and answers each with a length-prefixed result frame. It never imports
+    application modules, configuration, credentials, URLs or storage paths;
+    every item is still checked by the same policy and full-frame decoder.
+    """
+    source, destination = sys.stdin.buffer, sys.stdout.buffer
+    try:
+        while True:
+            head = source.read(4)
+            if not head:
+                return 0
+            if len(head) != 4:
+                return 1
+            length = struct.unpack(">I", head)[0]
+            if not 0 < length <= _MAX_HEADER:
+                return 1
+            policy = _request_policy(_json(_read_exact(source, length)))
+            if "operation" in policy:
+                return 1
+            data = _read_exact(source, policy["length"])
+            try:
+                image = _decode_bytes(data, policy, _FORMATS)
+                result = {"ok": True, "image": image}
+            except ImageProbeError as exc:
+                result = {"ok": False, "reason": exc.reason}
+            except BaseException:
+                result = {"ok": False, "reason": "decode"}
+            payload = json.dumps(result, separators=(",", ":")).encode("ascii")
+            if len(payload) > _MAX_OUTPUT:
+                return 1
+            destination.write(struct.pack(">I", len(payload)) + payload)
+            destination.flush()
+    except BaseException:
+        return 1
+
+
+def _run_batch_probe_process(check=None):
+    """启动一个受控批处理探测进程；返回 (process, job, responses, fault, reader)。"""
+    job = _WindowsJob()
+    executable = str(Path(sys.executable).resolve())
+    command = ([executable, _FLAG, "--worker-batch"] if getattr(sys, "frozen", False)
+               else [executable, "-I", "-B", str(Path(__file__).resolve()), "--worker-batch"])
+    try:
+        process = subprocess.Popen(command, shell=False, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+            cwd=str(Path(__file__).resolve().parent), env=_environment(),
+            creationflags=subprocess.CREATE_NO_WINDOW | 0x00000004)
+    except (OSError, ValueError):
+        job.stop(time.monotonic() + 2.0)
+        raise ImageProbeError("start") from None
+    try:
+        job.assign(process)
+    except BaseException:
+        try:
+            process.kill()
+            process.wait(timeout=2)
+        except Exception:
+            pass
+        job.stop(time.monotonic() + 2.0)
+        raise
+    responses, fault = queue.Queue(maxsize=4), threading.Event()
+
+    def read_output():
+        try:
+            while True:
+                head = _read_exact(process.stdout, 4)
+                length = struct.unpack(">I", head)[0]
+                if not 0 < length <= _MAX_OUTPUT:
+                    raise ImageProbeError("protocol")
+                payload = _read_exact(process.stdout, length)
+                responses.put(payload)
+        except BaseException:
+            fault.set()
+            try:
+                responses.put(None, timeout=0.5)
+            except Exception:
+                pass
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    return process, job, responses, fault, reader
+
+
+def _stop_batch_probe(process, job, reader):
+    """终止批处理探测进程并等待回收；清理未确认返回 False。"""
+    until = time.monotonic() + 2.0
+    cleaned = True
+    try:
+        if process is not None and process.stdin is not None:
+            try:
+                process.stdin.close()
+            except Exception:
+                pass
+        if job is not None:
+            cleaned = job.stop(until) and cleaned
+        if process is not None:
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except Exception:
+                    cleaned = False
+            try:
+                process.wait(timeout=max(.01, until - time.monotonic()))
+            except Exception:
+                cleaned = False
+            if reader is not None:
+                reader.join(max(0, until - time.monotonic()))
+                cleaned = cleaned and not reader.is_alive()
+            if cleaned:
+                for stream in (process.stdin, process.stdout):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+    except Exception:
+        cleaned = False
+    if not cleaned:
+        _QUARANTINED.append((process, job, [reader] if reader is not None else []))
+    return cleaned
+
+
+class _ProbeSession:
+    """串行复用一个受控批处理探测进程，仍逐张完整校验策略与帧。
+
+    进程归属、Job 内存/进程数上限、Windows 收尾与一次性 probe_image 相同；
+    用完（或处理过大图 / 每 200 张）后回收重建，避免常驻内存累积。
+    """
+
+    def __init__(self):
+        self._process = self._job = self._reader = None
+        self._responses = None
+        self._fault = None
+        self._requests = 0
+        self._closed = True
+        self._cleanup_failed = False
+
+    def _start(self):
+        process, job, responses, fault, reader = _run_batch_probe_process()
+        self._process, self._job = process, job
+        self._responses, self._fault, self._reader = responses, fault, reader
+        self._requests = 0
+        self._closed = False
+
+    def _shutdown(self) -> bool:
+        process, job, reader = self._process, self._job, self._reader
+        self._process = self._job = self._reader = None
+        self._responses = None
+        self._fault = None
+        self._closed = True
+        cleaned = _stop_batch_probe(process, job, reader)
+        if not cleaned:
+            self._cleanup_failed = True
+        return cleaned
+
+    def probe(self, data, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_000,
+              max_side=32768, max_frames=256, max_total_pixels=200_000_000,
+              timeout=10.0, check=None):
+        """校验一张图片并返回与 probe_image 相同的元数据字典。"""
+        if (type(timeout) not in (int, float) or not 0 < timeout <= 30
+                or not math.isfinite(timeout)):
+            raise ImageProbeError("input")
+        if type(data) is not bytes or not data:
+            raise ImageProbeError("size")
+        policy = _policy({"length": len(data), "max_bytes": max_bytes,
+                          "max_pixels": max_pixels, "max_side": max_side,
+                          "max_frames": max_frames, "max_total_pixels": max_total_pixels})
+        if self._closed or self._process is None:
+            raise ImageProbeError("protocol")
+        process = self._process
+        deadline = time.monotonic() + timeout
+
+        def checkpoint():
+            if check is not None:
+                check()
+            if time.monotonic() >= deadline:
+                raise ImageProbeError("timeout")
+
+        checkpoint()
+        header = json.dumps(policy, separators=(",", ":")).encode("ascii")
+        payload = struct.pack(">I", len(header)) + header + data
+        fault = threading.Event()
+
+        def send():
+            try:
+                view = memoryview(payload)
+                while view:
+                    count = process.stdin.write(view[:65536])
+                    if not count:
+                        raise OSError()
+                    view = view[count:]
+            except BaseException:
+                fault.set()
+
+        writer = threading.Thread(target=send, daemon=True)
+        writer.start()
+        try:
+            while True:
+                checkpoint()
+                try:
+                    response = self._responses.get_nowait()
+                    break
+                except queue.Empty:
+                    pass
+                if fault.is_set() or self._fault.is_set() or process.poll() is not None:
+                    checkpoint()
+                    try:
+                        response = self._responses.get(timeout=0.05)
+                        break
+                    except queue.Empty:
+                        raise ImageProbeError(
+                            "decode" if process.poll() is not None else "protocol") from None
+                time.sleep(.005)
+            writer.join(max(0, min(.2, deadline - time.monotonic())))
+            if response is None:
+                raise ImageProbeError("protocol")
+            image = _result(response, policy)
+        except BaseException:
+            self._shutdown()
+            raise
+        self._requests += 1
+        if self._requests >= _BATCH_REQUESTS or image["pixels"] > _BATCH_PIXELS:
+            if not self._shutdown():
+                raise ImageProbeError("cleanup")
+            if check is not None:
+                check()
+            self._start()
+        return image
+
+    def close(self, check=None) -> None:
+        cleaned = True
+        if not self._closed or self._cleanup_failed:
+            cleaned = self._shutdown() if not self._closed else False
+        if self._cleanup_failed or not cleaned:
+            self._cleanup_failed = True
+            raise ImageProbeError("cleanup")
+        if check is not None:
+            check()
+
+
+@contextmanager
+def probe_session(*, check=None):
+    """复用同一受控探测进程串行校验多张图片；并发仍受 _SLOTS 上限约束。"""
+    if not _SLOTS.acquire(blocking=False):
+        raise ImageProbeError("busy")
+    session = _ProbeSession()
+    cleaned = True
+    try:
+        session._start()
+        try:
+            yield session
+        finally:
+            try:
+                session.close(check=check)
+            except ImageProbeError:
+                cleaned = False
+                raise
+    except BaseException:
+        if not session._closed:
+            try:
+                session._shutdown()
+            except Exception:
+                cleaned = False
+        raise
+    finally:
+        if cleaned and not session._cleanup_failed:
+            _SLOTS.release()
+
+
 if __name__ == "__main__":
     multiprocessing.freeze_support()
-    sys.exit(worker_main() if sys.argv[1:] == ["--worker"] else 1)
+    sys.exit(worker_main() if sys.argv[1:] in (["--worker"], ["--worker-batch"]) else 1)
