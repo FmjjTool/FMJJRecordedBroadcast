@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
+    QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QVBoxLayout,
 )
 
@@ -53,13 +53,13 @@ class ShoppingHubPage(BasePage):
         tv.setContentsMargins(12, 12, 12, 12)
         tv.setSpacing(8)
 
-        self.input_edit = QPlainTextEdit()
-        self.input_edit.setPlaceholderText(
-            "粘贴店铺 / 商品链接或分享文案，自动识别已勾选平台（抖音一行一条）\n"
-            "B站小店支持 UP主 UID；搜索闲鱼可直接输入周边关键词")
-        self.input_edit.setFixedHeight(60)
-        self.input_edit.setTabChangesFocus(True)
-        self.input_edit.installEventFilter(self)
+        self.input_edit = QLineEdit()
+        self.input_edit.setPlaceholderText("粘贴商品链接或输入关键词，留空获取默认来源")
+        self.input_edit.setAccessibleName("商品链接或关键词")
+        self.input_edit.setToolTip(
+            "支持淘宝、抖音商城、B站小店、闲鱼链接或分享文案；"
+            "B站小店可填 UP主 UID，闲鱼可直接输入关键词")
+        self.input_edit.returnPressed.connect(self._search_or_parse)
         self.input_edit.textChanged.connect(self._update_hint)
         tv.addWidget(self.input_edit)
 
@@ -151,7 +151,7 @@ class ShoppingHubPage(BasePage):
         selected = self._selected_platforms()
         if not selected:
             raise ValueError("请至少勾选一个平台")
-        text = self.input_edit.toPlainText().strip()
+        text = self.input_edit.text().strip()
         if not text:
             text = self._default_text(selected)
             if not text:
@@ -179,7 +179,7 @@ class ShoppingHubPage(BasePage):
         self._sync_platform_controls()
 
     def _update_hint(self):
-        blank = not self.input_edit.toPlainText().strip()
+        blank = not self.input_edit.text().strip()
         try:
             plan = self._plan()
         except ValueError as exc:
@@ -257,12 +257,6 @@ class ShoppingHubPage(BasePage):
             self._syncing_controls = False
 
     def eventFilter(self, watched, event):
-        if (watched is self.input_edit and event.type() == QEvent.KeyPress
-                and event.key() in (Qt.Key_Return, Qt.Key_Enter)
-                and (event.modifiers() & Qt.ControlModifier or
-                     (not self.input_edit.toPlainText().strip() and not event.modifiers()))):
-            self.parse_btn.click()
-            return True
         if event.type() == QEvent.EnabledChange and any(
                 watched is page.parse_btn for page in self._panels.values()):
             self._sync_platform_controls()

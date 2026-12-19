@@ -5,7 +5,7 @@ import threading
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QCheckBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QMenu, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
     QTextEdit, QVBoxLayout,
 )
@@ -37,6 +37,8 @@ COLS = ["选", "标题", "平台", "城市", "时间", "票价", "状态"]
 class TicketsPage(BasePage):
     # 输入框留空时的默认关键词
     DEFAULT_KEYWORD = "封茗囧菌"
+    # 固定查询范围：包含历史演出，保持原有结果范围
+    QUERY_SCOPE = "all"
 
     def __init__(self, app):
         super().__init__(app)
@@ -60,16 +62,6 @@ class TicketsPage(BasePage):
         self.url_entry.returnPressed.connect(self._parse)
         self.url_entry.textChanged.connect(self.url_entry.setToolTip)
         row.addWidget(self.url_entry, 1)
-        self.scope_sel = QComboBox()
-        self.scope_sel.addItem("近期（在售）", "recent")
-        self.scope_sel.addItem("所有（含历史）", "all")
-        self.scope_sel.setCurrentIndex(1)   # 默认含历史，保持原有结果范围
-        self.scope_sel.setAccessibleName("查询范围")
-        self.scope_sel.setMinimumWidth(150)
-        self.scope_sel.setToolTip(
-            "查询范围：近期=今天及以后（B站会过滤已结束项目）；"
-            "所有=包含历史演出（关键词查询会额外走大麦/秀动艺人页通道）")
-        row.addWidget(self.scope_sel)
 
         platform_row = QHBoxLayout()
         platform_row.setSpacing(8)
@@ -245,7 +237,6 @@ class TicketsPage(BasePage):
         self.cancel_btn.setVisible(stoppable)
         self.cancel_btn.setEnabled(stoppable)
         self.url_entry.setEnabled(not busy)
-        self.scope_sel.setEnabled(not busy)
         self.table.horizontalHeader().setEnabled(not busy)
         self.table.setEnabled(not busy)
         for check in self.platform_checks.values():
@@ -279,7 +270,7 @@ class TicketsPage(BasePage):
             name = dict(tickets_mod.TICKET_PLATFORM_OPTIONS)[platform]
             self.status_label.setText(f"获取失败，链接所属平台「{name}」未勾选")
             return
-        scope = self.scope_sel.currentData() or "all"
+        scope = self.QUERY_SCOPE
         self._cancel_event.clear()
         self._set_busy(True, stoppable=True)
         self.status_label.setText(f"正在搜索「{self.DEFAULT_KEYWORD}」…" if url == self.DEFAULT_KEYWORD else "正在获取演出…")
@@ -310,13 +301,10 @@ class TicketsPage(BasePage):
             if self._events:
                 self.table.selectRow(0)
             tip = "｜" + "，".join(diag) if diag else ""
-            scope_cn = "近期" if scope == "recent" else "所有"
+            scope_cn = "所有"
             empty_tip = ""
             if not self._events and not diag:
-                if scope == "recent":
-                    empty_tip = "；近期无在售场次，可切换到「所有（含历史）」"
-                else:
-                    empty_tip = "；可切换范围或更换关键词/链接"
+                empty_tip = "；可更换关键词/链接"
             self.status_label.setText(
                 f"已获取 {len(self._events)} 场演出（{scope_cn}）{tip}{empty_tip}"
                 + ("，列表缓存未保存" if cache_error else ""))
