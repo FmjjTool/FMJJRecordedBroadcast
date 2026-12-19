@@ -22,7 +22,8 @@ _PLATFORM_RULES = (
     ("douyin.com", "douyin"), ("weibo.com", "weibo"), ("weibo.cn", "weibo"),
     ("kuaishou.com", "kuaishou"), ("xiaohongshu.com", "xiaohongshu"),
     ("acfun.cn", "acfun"),
-    ("music.163.com", "netease"), ("y.qq.com", "qq"), ("kugou.com", "kugou"),
+    ("music.163.com", "netease"), ("look.163.com", "netease"), ("iplay.163.com", "netease"),
+    ("y.qq.com", "qq"), ("kugou.com", "kugou"),
     ("kuwo.cn", "kuwo"), ("5sing.kugou.com", "fivesing"), ("5sing.com", "fivesing"),
 )
 
@@ -94,6 +95,11 @@ def canonical_url(platform: str, url: str) -> str:
         if match:
             return f"https://www.acfun.cn/u/{match.group(1)}"
     if platform == "netease":
+        if host.endswith(("look.163.com", "iplay.163.com")) or "/live" in raw.lower():
+            from toolbox.live_stream import parse_room as _netease_room
+            room = _netease_room("netease", raw)
+            if room:
+                return f"https://look.163.com/live?id={room}"
         fragment = parts.fragment or ""
         target = fragment if "id=" in fragment else path
         match = re.search(r"id=(\d+)", target)

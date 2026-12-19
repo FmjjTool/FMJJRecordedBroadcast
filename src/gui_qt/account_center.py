@@ -575,7 +575,7 @@ class AccountCenterWidget(QWidget):
                     live_rooms.cached_note(account["id"], account["url"]) or "获取中…")
             if auto:
                 live_edit.setToolTip(
-                    "填房间号或直播间链接（自动提取房间号）；B站/快手/抖音可自动获取，取不到可手填更正")
+                    "填房间号或直播间链接（自动提取房间号）；B站/快手/抖音/网易云可自动获取，取不到可手填更正")
             else:
                 live_edit.setToolTip(
                     "请手动粘贴直播间地址（自动提取房间号）或填写房间号")
@@ -840,9 +840,14 @@ class AccountCenterWidget(QWidget):
             edit.setText(room)
         if not room and not live_rooms.can_resolve(account["platform"], account["url"]):
             self._revert_live_box(account_id)
-            self._toast(
-                f"{account['platform_name']}没有自动获取功能：请先在框里贴入直播房间地址",
-                "warning")
+            if account["platform"] == "netease":
+                self._toast(
+                    "网易云需先粘贴 LOOK 直播分享链接（自动提取房间号）；歌手/用户主页无公开房间号",
+                    "warning")
+            else:
+                self._toast(
+                    f"{account['platform_name']}没有自动获取功能：请先在框里贴入直播房间地址",
+                    "warning")
             return
         # 还没房间号（抖音等）：先记成「待开播」主播，随即强制解析一次补号
         ok, msg = self._bind_live_anchor(account_id, account, room)

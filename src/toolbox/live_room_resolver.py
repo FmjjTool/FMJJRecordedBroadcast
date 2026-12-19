@@ -8,7 +8,11 @@
               owner.web_rid（真正的直播间短号，如 582775732015）：纯 httpx，
               未开播也能走；房间没有历史场次（reflow 无数据）时才退回抖音号，
               抖音号同样能被 room/enter 认，录制不受影响
-  · 微博 / 小红书 / 网易云  主页链接没有固定房间号，只有链接本身就是直播链接时才能解析
+  · 微博 / 小红书  主页链接没有固定房间号，只有链接本身就是直播链接时才能解析
+  · 网易云  主页链接同样没有公开的房间号映射；账号链接本身是 LOOK 直播链接
+            （look.163.com/live?id=、h5.look.163.com 手机分享、h5.iplay.163.com
+            等）时自动抽出直播间号，并用 LOOK 房间接口核实房间与主播（参考
+            github.com/ihmily/DouyinLiveRecorder 的 Look 直播接口）
 
 账号解析结果按账号 ID 缓存到 config/cache/live_rooms.json 的 accounts 分区。
 空结果也写缓存，默认 6 小时内不重复开浏览器（抖音未开播时不会反复重试）；
@@ -74,9 +78,11 @@ def parse_account_url(url):
     m = re.search(r"xiaohongshu\.com/livestream/([0-9A-Za-z_\-]+)", u)
     if m:
         return "xiaohongshu", m.group(1), "", ""
-    m = re.search(r"(?:look|music)\.163\.com/live\?(?:[^#]*&)?id=([0-9A-Za-z_\-]+)", u)
-    if m:
-        return "netease", m.group(1), "", ""
+    if "163.com" in u.lower() and "/live" in u.lower():
+        from toolbox import live_stream
+        room = live_stream.parse_room("netease", u)
+        if room:
+            return "netease", room, "", ""
     return "", "", "", ""
 
 
@@ -356,6 +362,45 @@ def resolve_douyin_sec(sec_uid, timeout_ms=30000):
         sec_uid, ("", "", False))
 
 
+def netease_room_info(room, timeout=8):
+    """LOOK 直播间号 → (状态, 主播昵称, 主播网易云用户 ID, 是否直播中)。
+
+    参考 github.com/ihmily/DouyinLiveRecorder 的 Look 直播取数（其 weapi 接口
+    api.look.163.com/weapi/livestream/room/get/v3 按 {"liveRoomNo": 房间号} 查询）；
+    网易云网页游客接口 music.163.com/api/livestream/room/get 同样只需房间号、
+    不依赖登录，按同一份房间与主播数据核实房间。状态："ok" / "not_found" / "error"。
+    """
+    s = str(room or "").strip()
+    if not re.fullmatch(r"\d{3,20}", s):
+        return "error", "", "", False
+    try:
+        r = httpx.get("https://music.163.com/api/livestream/room/get",
+                      params={"liveRoomNo": s},
+                      headers={"User-Agent": UA, "Referer": "https://look.163.com/"},
+                      timeout=timeout, follow_redirects=False)
+        status = getattr(r, "status_code", 200)
+        raw = getattr(r, "content", b"")
+        if status != 200 or len(raw) > 256 * 1024:
+            return "error", "", "", False
+        data = r.json()
+    except Exception:  # noqa: BLE001 - 网络 / 非 JSON 响应按未核实处理
+        return "error", "", "", False
+    if not isinstance(data, dict):
+        return "error", "", "", False
+    code = data.get("code")
+    if type(code) is int and code == 404:
+        return "not_found", "", "", False
+    if type(code) is not int or code != 200:
+        return "error", "", "", False
+    info = data.get("data")
+    anchor = info.get("anchor") if isinstance(info, dict) else None
+    if not isinstance(anchor, dict):
+        return "error", "", "", False
+    live = info.get("liveStatus") == 1
+    return ("ok", str(anchor.get("nickName") or ""),
+            str(anchor.get("userId") or ""), live)
+
+
 # ==================== 解析入口 ====================
 
 def can_resolve(platform, url) -> bool:
@@ -373,10 +418,27 @@ def can_resolve(platform, url) -> bool:
     return False
 
 
+def _resolve_netease_room(room):
+    """网易云直播链接里的房间号：用 LOOK 房间接口核实房间与主播。
+
+    房间明确不存在时拒绝；网络异常等无法核实时仍以链接里的房间号为准，
+    避免已在播的账号因一次查询失败被缓存成空结果。
+    """
+    state, nick, _uid, _live = netease_room_info(room)
+    if state == "ok":
+        return room, (f"网易云 LOOK 直播间（{nick}）" if nick else "网易云 LOOK 直播间")
+    if state == "not_found":
+        return "", "网易云直播间不存在或已失效"
+    return room, "网易云 LOOK 直播间（未核实）"
+
+
 def resolve_room(platform, url, allow_browser=True):
     """解析直播间号，返回 (room, note)。room 为空时 note 说明原因。"""
     plat, room, uid, sec = parse_account_url(url)
     if room:
+        plat = _platform(plat) or _platform(platform)
+        if plat == "netease":
+            return _resolve_netease_room(room)
         return room, "链接里直接带直播间号"
     plat = _platform(plat) or _platform(platform)
     if plat == "bilibili" and uid:
@@ -419,7 +481,7 @@ def resolve_many(items, allow_browser=True):
     tasks = []
     for index, (platform, url) in enumerate(items):
         plat, room, _uid, sec = parse_account_url(url)
-        if room:
+        if room and _platform(plat or platform) != "netease":
             out[index] = (room, "链接里直接带直播间号")
             continue
         tasks.append((index, platform, url, sec))

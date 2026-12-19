@@ -29,7 +29,7 @@ import re
 import secrets
 import threading
 import time
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlsplit
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
@@ -76,7 +76,7 @@ SPECS = {
         "referer": "https://look.163.com/",
         "url": "https://look.163.com/live?id={room}",
         "cookie_domains": (".163.com", ".music.163.com"),
-        "hint": "如 123456789 / https://look.163.com/live?id=123456789",
+        "hint": "如 123456789 / https://look.163.com/live?id=123456789（也支持 h5.look.163.com / h5.iplay.163.com 分享链接）",
     },
 }
 
@@ -115,6 +115,46 @@ def live_url(platform: str, room: str) -> str:
     return spec["url"].format(room=quote(str(room), safe=":"))
 
 
+_NETEASE_LIVE_HOST_RE = re.compile(
+    r"^(?:(?:h5|m|www)\.)?(?:look|iplay|music)\.163\.com$", re.I)
+_NETEASE_LIVE_URL_RE = re.compile(
+    r"(?:https?://)?(?:[A-Za-z0-9\-]+\.)*(?:look|iplay|music)\.163\.com"
+    r"/[^\s\"'<>，。；、\u3000]*", re.I)
+_NETEASE_ROOM_KEYS = frozenset({"id", "liveroomno", "liveroomid", "roomid", "roomno"})
+
+
+def _netease_room_no(text) -> str:
+    """从 LOOK / 网易云直播链接或分享文案里抽出直播间号。
+
+    支持 PC（look.163.com/live?id=）、手机分享（h5.look.163.com/live?liveId=..&id=..、
+    h5.iplay.163.com/live?id=..&ud=..）与 music.163.com/live 等格式；
+    手机分享链接里的 liveId 是场次 ID，不是直播间号，不能当房间号。
+    """
+    for match in _NETEASE_LIVE_URL_RE.finditer(str(text or "")):
+        raw = match.group(0)[:4096]
+        url = raw if "://" in raw else "https://" + raw
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            continue
+        if not _NETEASE_LIVE_HOST_RE.match((parts.hostname or "").lower()):
+            continue
+        path = (parts.path or "").lower()
+        fragment = (parts.fragment or "").lower()
+        if not (path.startswith("/live") or "/live" in "/" + fragment):
+            continue
+        query = parts.query or ""
+        if not query and "?" in fragment:
+            query = fragment.split("?", 1)[1]
+        for key, value in parse_qsl(query, keep_blank_values=False):
+            if key.strip().lower() not in _NETEASE_ROOM_KEYS:
+                continue
+            value = str(value or "").strip()
+            if re.fullmatch(r"\d{3,20}", value):
+                return value
+    return ""
+
+
 def parse_room(platform: str, text) -> str:
     """从房间号或直播间链接提取房间 ID；识别不了返回空串。"""
     s = str(text or "").strip()
@@ -140,8 +180,10 @@ def parse_room(platform: str, text) -> str:
             return m.group(1)
         return _raw_id(s, r"[0-9A-Za-z_\-]{4,64}")
     if platform == "netease":
-        m = (re.search(r"(?:look|music)\.163\.com/live\?(?:[^#]*&)?id=([0-9A-Za-z_\-]+)", s)
-             or re.search(r"(?:liveId|roomId)=([0-9A-Za-z_\-]+)", s))
+        room = _netease_room_no(s)
+        if room:
+            return room
+        m = re.search(r"(?:liveRoomNo|liveRoomId|roomId|roomNo)=(\d{3,20})", s, re.I)
         if m:
             return m.group(1)
         return _raw_id(s, r"\d{3,20}")

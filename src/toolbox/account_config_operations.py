@@ -46,7 +46,8 @@ _ROOM_HOSTS = {
     'live.kuaishou.com': 'kuaishou', 'www.kuaishou.com': 'kuaishou', 'kuaishou.com': 'kuaishou',
     'live.weibo.com': 'weibo', 'www.weibo.com': 'weibo', 'weibo.com': 'weibo',
     'www.xiaohongshu.com': 'xiaohongshu', 'xiaohongshu.com': 'xiaohongshu',
-    'look.163.com': 'netease', 'music.163.com': 'netease',
+    'look.163.com': 'netease', 'h5.look.163.com': 'netease', 'm.look.163.com': 'netease',
+    'h5.iplay.163.com': 'netease', 'iplay.163.com': 'netease', 'music.163.com': 'netease',
 }
 _ROOM_SHORT_HOSTS = {'v.douyin.com': 'douyin', 'b23.tv': 'bilibili', 'bili2233.cn': 'bilibili'}
 _ROOM_MESSAGES = {
@@ -137,9 +138,12 @@ def _offline_room(platform, raw, *, source='input'):
     elif platform == 'xiaohongshu':
         valid = re.fullmatch(r'/livestream/[A-Za-z0-9_-]{1,128}', path) is not None
     elif platform == 'netease' and path == '/live':
-        valid = _room_id(platform, query.get('id'))
-        if valid:
-            normalized += '?id=' + query['id']
+        for key in ('id', 'liveRoomNo', 'liveRoomId', 'roomId', 'roomNo'):
+            room = query.get(key)
+            if _room_id(platform, room):
+                valid = True
+                normalized += '?id=' + room
+                break
     if not valid:
         return 'unrecognized', '', 'not_room_link'
     # Reuse only existing deterministic parsers after exact URL validation.
