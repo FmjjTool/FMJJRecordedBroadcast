@@ -5,6 +5,7 @@ Markdown / HTML / DOCX / 纯文本 → 可嵌入的 HTML 片段。
 
 from __future__ import annotations
 
+import csv
 import html as html_lib
 import io
 import os
@@ -173,3 +174,69 @@ def files_summary_html(files: list, empty_tip: str = "（没有可预览的文�
     more = "" if len(files) <= 300 else f"<p style='color:#888;'>… 其余 {len(files) - 300} 个文件</p>"
     return ("<p style='color:#666;'>该条目没有可内嵌预览的正文，包含以下文件：</p><ul>"
             + "".join(rows) + "</ul>" + more)
+
+
+DANMAKU_STATS_HEADER = ("时间", "在线人数", "点赞数", "粉丝数", "累计观看")
+
+
+def parse_danmaku_stats(text: str, limit: int = 2000) -> dict | None:
+    """识别弹幕录制统计 CSV（B站/抖音）并解析为时间序列原始行。"""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        reader = csv.reader(io.StringIO(text.lstrip("\ufeff")))
+        header = next(reader)
+    except (StopIteration, csv.Error):
+        return None
+    header = [(cell or "").strip() for cell in header]
+    if tuple(header[:len(DANMAKU_STATS_HEADER)]) != DANMAKU_STATS_HEADER:
+        return None
+    width = len(DANMAKU_STATS_HEADER)
+    rows, total = [], 0
+    try:
+        for raw in reader:
+            cells = [((raw[i] if i < len(raw) else "") or "").strip()
+                     for i in range(width)]
+            if not any(cells):
+                continue
+            total += 1
+            if len(rows) < limit:
+                rows.append(cells)
+    except csv.Error:
+        return None
+    if not rows:
+        return None
+    return {"columns": list(DANMAKU_STATS_HEADER), "rows": rows,
+            "total": total, "truncated": total > len(rows)}
+
+
+def load_danmaku_stats(path: str, limit: int = 2000,
+                       max_bytes: int = 2_000_000) -> dict | None:
+    """有界读取并解析弹幕统计 CSV；非该格式或读取失败返回 None。"""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(max_bytes + 1)
+    except OSError:
+        return None
+    cut = len(data) > max_bytes
+    data = data[:max_bytes]
+    if cut:
+        # 截断点可能落在多字节字符或末行中间；只保留下一个换行前的完整行
+        text = data.decode("utf-8-sig", errors="ignore")
+        newline = text.rfind("\n")
+        if newline >= 0:
+            text = text[:newline]
+    else:
+        text = None
+        for enc in ("utf-8-sig", "utf-8", "gb18030"):
+            try:
+                text = data.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            text = data.decode("utf-8", errors="ignore")
+    result = parse_danmaku_stats(text, limit=limit)
+    if result is not None and cut:
+        result["truncated"] = True
+    return result

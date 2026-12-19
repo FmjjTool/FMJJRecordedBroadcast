@@ -23,9 +23,9 @@ from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import (QEvent, QItemSelectionModel, QMimeData, QObject, QPoint, QPointF,
-                            Qt, QTimer, QUrl, Signal)
-from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QFont, QImage, QPainter,
-                           QPalette, QPen, QPixmap, QPolygonF, QTextCursor, QTextFormat)
+                            QRectF, Qt, QTimer, QUrl, Signal)
+from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QFont, QImage, QLinearGradient,
+                           QPainter, QPalette, QPen, QPixmap, QPolygonF, QTextCursor, QTextFormat)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QBoxLayout, QCheckBox, QComboBox, QCompleter, QDialog,
     QDialogButtonBox, QPlainTextEdit,
@@ -632,6 +632,241 @@ class _ContentBrowser(QTextBrowser):
 
 
 
+
+
+def _stat_number(raw):
+    """弹幕统计单元格 → 数值；空值或无法解析返回 None（"1万+" 按近似值处理）。"""
+    t = str(raw or "").strip().replace(",", "").replace("，", "").replace(" ", "")
+    if not t:
+        return None
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(万|亿)\+?", t)
+    if m:
+        try:
+            return float(m.group(1)) * (1e8 if m.group(2) == "亿" else 1e4)
+        except ValueError:
+            return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", t):
+        try:
+            return float(t)
+        except ValueError:
+            return None
+    return None
+
+
+def _fmt_stat_axis(value):
+    v = float(value)
+    if abs(v) >= 1e8:
+        return f"{v / 1e8:.1f}亿".replace(".0亿", "亿")
+    if abs(v) >= 1e6:
+        return f"{v / 1e4:.1f}万".replace(".0万", "万")
+    return f"{int(round(v)):,}"
+
+
+def _fmt_stat_value_text(raw):
+    """最新值/固定值文本：数字加千分位，保留 "1万+" 等平台缩写。"""
+    t = str(raw or "").strip()
+    if re.fullmatch(r"\d{4,}", t):
+        try:
+            return f"{int(t):,}"
+        except ValueError:
+            pass
+    return t
+
+
+class _DanmakuStatsPreview(QWidget):
+    """弹幕录制统计 CSV 的快捷图表预览（每次绘制读取当前主题色板）。"""
+
+    _COLORS = ("link", "success", "warning", "accent")
+
+    def __init__(self, stats, parent=None):
+        super().__init__(parent)
+        rows = list((stats or {}).get("rows") or [])
+        columns = list((stats or {}).get("columns") or [])
+        self._total = int((stats or {}).get("total") or len(rows))
+        self._truncated = bool((stats or {}).get("truncated"))
+        self._times = [r[0] if r else "" for r in rows]
+        self._metrics = []
+        self._notes = []
+        for ci in range(1, min(len(columns), 5)):
+            name = columns[ci] or f"指标{ci}"
+            raws = [r[ci] if ci < len(r) else "" for r in rows]
+            values = [_stat_number(v) for v in raws]
+            valid = [(i, v) for i, v in enumerate(values) if v is not None]
+            latest = next((v for v in reversed(raws) if v), "")
+            if not valid:
+                self._notes.append(f"{name}：未记录")
+                continue
+            if len({round(v, 6) for _, v in valid}) <= 1:
+                shown = _fmt_stat_value_text(latest) or _fmt_stat_axis(valid[-1][1])
+                self._notes.append(f"{name}：{shown}（无变化）")
+                continue
+            self._metrics.append({
+                "name": name,
+                "points": valid,
+                "latest": _fmt_stat_value_text(latest) or _fmt_stat_axis(valid[-1][1]),
+                "color": self._COLORS[(ci - 1) % len(self._COLORS)],
+            })
+        self._cols = 2 if len(self._metrics) >= 2 else 1
+        rows_n = max(1, (len(self._metrics) + self._cols - 1) // self._cols)
+        self._empty = not self._metrics
+        self._header_h = 30
+        self._notes_h = 22 if self._notes else 0
+        height = self._header_h + self._notes_h + (110 if self._empty else rows_n * 176 + 8)
+        self.setFixedHeight(height)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setToolTip("\n".join(self._notes))
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        palette = theme.current_palette()
+        text_color = palette.color(QPalette.WindowText)
+        muted = palette.color(QPalette.PlaceholderText)
+        base = palette.color(QPalette.Base)
+        border = palette.color(QPalette.Shadow)
+        w = self.width()
+        margin = 4
+        font = QFont(p.font())
+        font.setPointSize(10)
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(text_color)
+        start = self._times[0] if self._times else ""
+        end = self._times[-1] if self._times else ""
+        span = start if start == end else f"{start} – {end}"
+        head = f"数据图表预览 · 共 {self._total} 条记录"
+        if span:
+            head += f" · {span}"
+        if self._truncated:
+            head += f"（已解析前 {len(self._times)} 条）"
+        p.drawText(QRectF(margin, 2, w - margin * 2, 24),
+                   Qt.AlignLeft | Qt.AlignVCenter,
+                   p.fontMetrics().elidedText(head, Qt.ElideRight, max(10, w - margin * 2)))
+        y = self._header_h
+        if self._notes:
+            note_font = QFont(p.font())
+            note_font.setPointSizeF(8.5)
+            note_font.setBold(False)
+            p.setFont(note_font)
+            p.setPen(muted)
+            note = ("未绘制指标：" if not self._empty else "") + " · ".join(self._notes)
+            p.drawText(QRectF(margin, y - 2, w - margin * 2, 20),
+                       Qt.AlignLeft | Qt.AlignVCenter,
+                       p.fontMetrics().elidedText(note, Qt.ElideRight, max(10, w - margin * 2)))
+            y += self._notes_h
+        if self._empty:
+            rect = QRectF(margin, y, w - margin * 2, 92)
+            p.setPen(QPen(border, 1))
+            p.setBrush(base)
+            p.drawRoundedRect(rect, 10, 10)
+            empty_font = QFont(p.font())
+            empty_font.setPointSize(10)
+            empty_font.setBold(False)
+            p.setFont(empty_font)
+            p.setPen(muted)
+            p.drawText(rect, Qt.AlignCenter,
+                       "该文件暂无可绘制的数值趋势\n在线人数 / 点赞数 / 粉丝数 / 累计观看为空或全程无变化")
+            return
+        gap = 12
+        card_w = (w - margin * 2 - gap * (self._cols - 1)) / self._cols
+        card_h = 176
+        for idx, metric in enumerate(self._metrics):
+            row, col = divmod(idx, self._cols)
+            rect = QRectF(margin + col * (card_w + gap), y + row * card_h,
+                          card_w, card_h - 8)
+            self._paint_card(p, rect, metric, palette)
+
+    def _paint_card(self, p, rect, metric, palette):
+        text_color = palette.color(QPalette.WindowText)
+        muted = palette.color(QPalette.PlaceholderText)
+        base = palette.color(QPalette.Base)
+        border = palette.color(QPalette.Shadow)
+        grid = palette.color(QPalette.Shadow)
+        line_color = QColor(theme.color(metric["color"]))
+        p.setPen(QPen(border, 1))
+        p.setBrush(base)
+        p.drawRoundedRect(rect, 10, 10)
+        pad = 12
+        inner = rect.adjusted(pad, pad - 2, -pad, -pad + 2)
+        title_font = QFont(p.font())
+        title_font.setPointSize(10)
+        title_font.setBold(True)
+        p.setFont(title_font)
+        p.setPen(text_color)
+        p.drawText(QRectF(inner.left(), inner.top(), inner.width() * 0.5, 20),
+                   Qt.AlignLeft | Qt.AlignVCenter, metric["name"])
+        p.setPen(line_color)
+        p.drawText(QRectF(inner.left() + inner.width() * 0.5, inner.top(),
+                          inner.width() * 0.5, 20),
+                   Qt.AlignRight | Qt.AlignVCenter, f"最新 {metric['latest']}")
+        left = inner.left() + 52
+        right = inner.right() - 6
+        top = inner.top() + 28
+        bottom = inner.bottom() - 20
+        pw = max(10.0, right - left)
+        ph = max(10.0, bottom - top)
+        vals = [v for _, v in metric["points"]]
+        vmin, vmax = min(vals), max(vals)
+        span = vmax - vmin
+        if span <= 0:
+            span = abs(vmax) or 1.0
+        low = vmin - span * 0.18
+        if vmin >= 0:
+            low = max(0.0, low)
+        high = vmax + span * 0.18
+        if high <= low:
+            high = low + 1.0
+        axis_font = QFont(p.font())
+        axis_font.setPointSizeF(8.0)
+        axis_font.setBold(False)
+        p.setFont(axis_font)
+        for i in range(3):
+            gy = top + ph * i / 2
+            p.setPen(QPen(grid, 1))
+            p.drawLine(QPointF(left, gy), QPointF(right, gy))
+            tick_val = high - (high - low) * i / 2
+            p.setPen(muted)
+            p.drawText(QRectF(inner.left(), gy - 9, left - inner.left() - 4, 18),
+                       Qt.AlignRight | Qt.AlignVCenter, _fmt_stat_axis(tick_val))
+        n = max(1, len(self._times))
+        pts = []
+        for row_i, val in metric["points"]:
+            x = left + (pw * row_i / (n - 1) if n > 1 else pw / 2)
+            py = bottom - (val - low) / (high - low) * ph
+            pts.append(QPointF(x, py))
+        if pts:
+            area = QPolygonF([QPointF(pts[0].x(), bottom)] + pts
+                             + [QPointF(pts[-1].x(), bottom)])
+            grad = QLinearGradient(0, top, 0, bottom)
+            grad.setColorAt(0, QColor(line_color.red(), line_color.green(),
+                                      line_color.blue(), 72))
+            grad.setColorAt(1, QColor(line_color.red(), line_color.green(),
+                                      line_color.blue(), 6))
+            p.setPen(Qt.NoPen)
+            p.setBrush(grad)
+            p.drawPolygon(area)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(line_color, 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            for a, b in zip(pts, pts[1:]):
+                p.drawLine(a, b)
+            if len(pts) <= 40:
+                p.setPen(Qt.NoPen)
+                p.setBrush(line_color)
+                for pt in pts:
+                    p.drawEllipse(pt, 2.6, 2.6)
+        p.setFont(axis_font)
+        p.setPen(muted)
+        if self._times:
+            t_start, t_end = self._times[0], self._times[-1]
+            p.drawText(QRectF(left, bottom + 3, 70, 16),
+                       Qt.AlignLeft | Qt.AlignVCenter, t_start)
+            if t_end != t_start:
+                p.drawText(QRectF(right - 70, bottom + 3, 70, 16),
+                           Qt.AlignRight | Qt.AlignVCenter, t_end)
+                if pw > 190:
+                    mid = self._times[len(self._times) // 2]
+                    p.drawText(QRectF(left + pw / 2 - 35, bottom + 3, 70, 16),
+                               Qt.AlignCenter, mid)
 
 
 def _sanitize_title_key(title: str) -> str:
@@ -3377,53 +3612,69 @@ class AssetPage(BasePage):
         root_lbl.setWordWrap(True)
         v.addWidget(root_lbl)
 
-        art_list = None
-        if len(articles) > 1:
-            art_list = QListWidget()
-            art_list.setFixedWidth(240)
-            art_list.setStyleSheet("QListWidget { font-size: 12px; }")
-            for art in articles:
-                it = QListWidgetItem(
-                    self._pretty_article_title(art["key"], g.get("title")))
-                it.setToolTip(art["key"])
-                art_list.addItem(it)
-
-        content = _ContentBrowser()
-        content.setOpenExternalLinks(True)
-        content.setStyleSheet(
-            "QTextBrowser { background: palette(base); border: 1px solid palette(shadow);"
-            " color: palette(text); }")
-        content.document().setDefaultStyleSheet(
-            f"body {{ font-family:'Microsoft YaHei'; font-size:15px;"
-            f" color:{theme.color('text')}; }}"
-            f"blockquote {{ color:{theme.color('muted')}; }}"
-            f"code {{ background:{theme.color('surface_alt')}; }}")
-
-        def sync_content_height(*_args):
-            """按文档实际高度收缩内容框，短内容不留大片空白；长文在框内滚动。"""
+        stats = None
+        for f in files:
+            if os.path.splitext(f.get("name") or "")[1].lower() != ".csv":
+                continue
             try:
-                doc_h = content.document().size().height()
-                target = int(max(110, min(560, doc_h + 26)))
-                if content.height() != target:
-                    content.setFixedHeight(target)
-                if art_list is not None:
-                    list_h = max(180, target)
-                    if art_list.height() != list_h:
-                        art_list.setFixedHeight(list_h)
-            except RuntimeError:
-                pass
-
-        content.document().documentLayout().documentSizeChanged.connect(
-            sync_content_height)
-        if art_list is not None:
-            row = QHBoxLayout()
-            row.setSpacing(8)
-            row.addWidget(art_list, 0, Qt.AlignTop)
-            row.addWidget(content, 1, Qt.AlignTop)
-            v.addLayout(row)
+                from toolbox.asset_content import load_danmaku_stats
+                stats = load_danmaku_stats(f.get("path") or "")
+            except Exception:
+                stats = None
+            if stats is not None:
+                break
+        art_list = None
+        content = None
+        sync_content_height = lambda *a: None
+        if stats is not None:
+            v.addWidget(_DanmakuStatsPreview(stats))
         else:
-            v.addWidget(content)
-        sync_content_height()
+            if len(articles) > 1:
+                art_list = QListWidget()
+                art_list.setFixedWidth(240)
+                art_list.setStyleSheet("QListWidget { font-size: 12px; }")
+                for art in articles:
+                    it = QListWidgetItem(
+                        self._pretty_article_title(art["key"], g.get("title")))
+                    it.setToolTip(art["key"])
+                    art_list.addItem(it)
+
+            content = _ContentBrowser()
+            content.setOpenExternalLinks(True)
+            content.setStyleSheet(
+                "QTextBrowser { background: palette(base); border: 1px solid palette(shadow);"
+                " color: palette(text); }")
+            content.document().setDefaultStyleSheet(
+                f"body {{ font-family:'Microsoft YaHei'; font-size:15px;"
+                f" color:{theme.color('text')}; }}"
+                f"blockquote {{ color:{theme.color('muted')}; }}"
+                f"code {{ background:{theme.color('surface_alt')}; }}")
+
+            def sync_content_height(*_args):
+                """按文档实际高度收缩内容框，短内容不留大片空白；长文在框内滚动。"""
+                try:
+                    doc_h = content.document().size().height()
+                    target = int(max(110, min(560, doc_h + 26)))
+                    if content.height() != target:
+                        content.setFixedHeight(target)
+                    if art_list is not None:
+                        list_h = max(180, target)
+                        if art_list.height() != list_h:
+                            art_list.setFixedHeight(list_h)
+                except RuntimeError:
+                    pass
+
+            content.document().documentLayout().documentSizeChanged.connect(
+                sync_content_height)
+            if art_list is not None:
+                row = QHBoxLayout()
+                row.setSpacing(8)
+                row.addWidget(art_list, 0, Qt.AlignTop)
+                row.addWidget(content, 1, Qt.AlignTop)
+                v.addLayout(row)
+            else:
+                v.addWidget(content)
+            sync_content_height()
 
         media_files = [f for f in files
                        if f.get("type") in ("image", "video", "audio")]
@@ -3535,13 +3786,14 @@ class AssetPage(BasePage):
 
             run_bg(work, done)
 
-        if art_list is not None:
-            art_list.currentRowChanged.connect(
-                lambda r: show_article(articles[r])
-                if 0 <= r < len(articles) else None)
-            art_list.setCurrentRow(0)
-        else:
-            show_article(articles[0])
+        if stats is None:
+            if art_list is not None:
+                art_list.currentRowChanged.connect(
+                    lambda r: show_article(articles[r])
+                    if 0 <= r < len(articles) else None)
+                art_list.setCurrentRow(0)
+            else:
+                show_article(articles[0])
         win.exec()
 
     def _set_batch_enabled(self, enabled: bool):
