@@ -163,7 +163,7 @@ class QuizPage(BasePage):
         empty_title.setProperty("role", "pageTitle")
         empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         el.addWidget(empty_title)
-        empty_desc = QLabel("从左侧选择题库，或先导入一个题库文件（支持 Excel / CSV / Word）")
+        empty_desc = QLabel("从左侧选择题库，或先导入题库文件（Excel / CSV / Word）")
         empty_desc.setProperty("role", "subtitle")
         empty_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_desc.setWordWrap(True)

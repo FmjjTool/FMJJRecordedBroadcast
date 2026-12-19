@@ -1584,8 +1584,8 @@ class TagSettingsDialog(QDialog):
         self.threads.setValue(int(settings.get("threads", 3) or 3))
         form.addRow("自动匹配并发：", self.threads)
         v.addLayout(form)
-        hint = QLabel("ID3v2.3 用 UTF-16 写入，兼容老播放器；ID3v2.4 用 UTF-8。\n"
-                      "多值连接符只影响读取多个艺术家/风格时的拼接显示。")
+        hint = QLabel("ID3v2.3 写入 UTF-16（兼容老播放器），ID3v2.4 写入 UTF-8；\n"
+                      "多值连接符仅影响读取显示。")
         hint.setStyleSheet("color:#888;")
         hint.setWordWrap(True)
         v.addWidget(hint)

@@ -37,8 +37,8 @@ class _BulkImportDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(8)
-        hint = QLabel("每行粘贴一个 QQ 群号或群资料分享链接；按群号自动匹配官方目录，"
-                      "匹配不到就追加到名单末尾。群号需要先完成 QQ 群登录。")
+        hint = QLabel("每行粘贴一个群号或群资料分享链接，按群号匹配官方目录；"
+                      "需先完成 QQ 群登录。")
         hint.setProperty("role", "caption")
         hint.setWordWrap(True)
         layout.addWidget(hint)

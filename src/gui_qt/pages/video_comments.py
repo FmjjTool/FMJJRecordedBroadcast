@@ -225,7 +225,7 @@ class _LibraryPickerDialog(QDialog):
         self.table.doubleClicked.connect(self._double_clicked)
         outer.addWidget(self.table, 1)
 
-        hint = QLabel("双击条目：自动抓取评论与弹幕（B站 / AcFun 支持弹幕）", self)
+        hint = QLabel("双击条目抓取评论与弹幕（B站 / AcFun 支持弹幕）", self)
         hint.setProperty("role", "caption")
         outer.addWidget(hint)
 
@@ -558,10 +558,8 @@ class VideoCommentsPage(BasePage):
         v.addLayout(head)
 
         comment_rule = QLabel(
-            "命名与输出：保存到「评论区/<平台>/<作品ID>/」，"
-            "命中资产条目时归档到条目目录；"
-            "原始数据为 <基础名>.json / .txt 与 _images/ 原图，长图为 <基础名>.png。"
-            "基础名默认 comments，命中资产条目时为 <条目名>_comments，重名自动加序号。",
+            "保存到「评论区/<平台>/<作品ID>/」，命中资产条目时归档到条目目录；"
+            "基础名默认 comments（命中时 <条目名>_comments），重名自动加序号。",
             card)
         comment_rule.setProperty("role", "caption")
         comment_rule.setWordWrap(True)

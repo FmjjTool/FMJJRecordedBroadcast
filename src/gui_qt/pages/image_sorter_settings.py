@@ -39,7 +39,7 @@ class ShortcutMappingDialog(QDialog):
         layout = QVBoxLayout(self)
 
         tips = QLabel(
-            "点击快捷键框后，直接按键录入（支持 Ctrl/Alt/Shift/Num 组合），无需手动输入",
+            "点击快捷键框后直接按键录入（支持 Ctrl / Alt / Shift / Num 组合）",
             self,
         )
         tips.setWordWrap(True)

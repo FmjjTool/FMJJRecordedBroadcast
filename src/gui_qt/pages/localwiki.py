@@ -124,8 +124,7 @@ class LocalWikiPage(BasePage):
         h.setContentsMargins(0, 0, 0, 2)
         left = QVBoxLayout()
         left.setSpacing(5)
-        note = QLabel("私有项目：拉取代码与一键部署需要有效的 GitHub 登录状态；"
-                      "仓库本身请保持在 GitHub 私有。")
+        note = QLabel("拉取与部署需要有效的 GitHub 登录状态；仓库请保持私有。")
         note.setObjectName("wikiWarn")
         note.setWordWrap(True)
         left.addWidget(note)
@@ -236,8 +235,8 @@ class LocalWikiPage(BasePage):
         start_row.addStretch(1)
         box.addLayout(start_row)
         start_note = QLabel(
-            "仅小程序：先启动本地后端（127.0.0.1:8010）再打开工程，避免前端静默改用线上接口；"
-            "仅 Wiki：启动网页和 API；全部：依次执行两项。这里不会更新仓库，也不会上传或发布小程序。")
+            "仅小程序：启动本地后端（127.0.0.1:8010）并打开工程；"
+            "仅 Wiki：启动网页与 API；全部：依次执行。不更新仓库，不发布小程序。")
         start_note.setObjectName("wikiMuted")
         start_note.setWordWrap(True)
         box.addWidget(start_note)
@@ -405,7 +404,7 @@ class LocalWikiPage(BasePage):
             self.analytics_table, skip_columns=())
         box.addWidget(self.analytics_table)
 
-        sched_hint = QLabel("每日定时采集已统一到「任务」页面，可在那里修改计划与安装 / 删除任务。")
+        sched_hint = QLabel("每日定时采集已统一到「任务」页面。")
         sched_hint.setObjectName("wikiMuted")
         sched_hint.setWordWrap(True)
         box.addWidget(sched_hint)
@@ -429,8 +428,8 @@ class LocalWikiPage(BasePage):
         row.addWidget(monitor)
         box.addLayout(row)
         hint = QLabel(
-            "预览用系统默认浏览器打开源文档；本站数据直接读取「腾讯文档」已同步的本地表格，"
-            "点「重建站点数据」即可，不需要重新联网拉取。")
+            "预览用默认浏览器打开源文档；站点数据读取腾讯文档本地表格，"
+            "点「重建站点数据」更新。")
         hint.setObjectName("wikiMuted")
         hint.setWordWrap(True)
         box.addWidget(hint)
@@ -694,8 +693,7 @@ class LocalWikiPage(BasePage):
                 text += f" · 本地图片 {result['local_images']} 张优先"
             self.data_status.setText(text)
         else:
-            self.data_status.setText(
-                "尚未重建（点「重建站点数据」或「一键更新全部并部署 Wiki 网站」）")
+            self.data_status.setText("尚未重建（点「重建站点数据」更新）")
         self.path_label.setText(str(result.get("root") or self.service.root))
         self._update_service_label()
         self._refresh_actions()

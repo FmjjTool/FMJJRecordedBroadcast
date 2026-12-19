@@ -94,11 +94,11 @@ class _DocDialog(QDialog):
         self.name_edit.setPlaceholderText("如：封茗囧菌数据汇总库")
         v.addWidget(self.name_edit)
         v.addSpacing(4)
-        v.addWidget(QLabel("文档链接（支持 /sheet/、/smartsheet/、/aio/、/doc/ 等）"))
+        v.addWidget(QLabel("文档链接"))
         self.url_edit = QLineEdit((doc or {}).get("url", ""))
         self.url_edit.setPlaceholderText("https://docs.qq.com/sheet/文档ID")
         v.addWidget(self.url_edit)
-        hint = QLabel("保存后写入配置，数量不设上限；同一链接不能重复添加。")
+        hint = QLabel("保存后写入配置；同一链接不能重复添加。")
         hint.setStyleSheet("color: #888;")
         v.addWidget(hint)
 
@@ -1047,7 +1047,7 @@ class TcDocPage(BasePage):
         layout.addWidget(self.tabs, 1)
 
         # ---------- 底部提示：定时设置已统一到「任务」页 ----------
-        hint = QLabel("定时采集已统一到「任务」页面，可在那里修改计划并安装 / 删除 Windows 计划任务。")
+        hint = QLabel("定时采集已统一到「任务」页面。")
         hint.setProperty("role", "caption")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -1581,9 +1581,8 @@ class TcDocPage(BasePage):
         paging.addWidget(self.next_btn)
         v.addLayout(paging)
 
-        self.sheet_hint = QLabel("点「同步表格」把文档里的表格内容抓到本地；"
-                                "图片字段会自动增量下载到 图片/。默认最新在前，"
-                                "取消勾选可恢复原顺序；本地检测记录见「最近变更」。")
+        self.sheet_hint = QLabel("点「同步表格」抓取到本地，图片增量下载到 图片/；"
+                                "默认最新在前，取消勾选恢复原顺序。")
         self.sheet_hint.setWordWrap(True)
         self.sheet_hint.setStyleSheet("color: #888;")
         v.addWidget(self.sheet_hint)
@@ -1659,10 +1658,8 @@ class TcDocPage(BasePage):
         self._rev_loading = False
 
         self.rev_hint = QLabel(
-            "点「拉取修订记录（增量）」从第 1 页开始，遇到上次已拉取且内容一致的"
-            "记录就停止；同版本/同修订号不同编辑人会全部保留。"
-            "需要重建时点「全量重拉」。每行对应一次编辑，编辑人昵称来自文档作者接口。"
-            "表格默认加载最近 2000 条，滚动到底自动继续加载。")
+            "「拉取修订记录（增量）」遇已拉取且内容一致的记录停止，"
+            "同版本不同编辑人全部保留；重建点「全量重拉」，默认加载最近 2000 条。")
         self.rev_hint.setStyleSheet("color: #888;")
         self.rev_hint.setWordWrap(True)
         v.addWidget(self.rev_hint)
@@ -2146,7 +2143,7 @@ class TcDocPage(BasePage):
         dlg.resize(420, 460)
         v = QVBoxLayout(dlg)
         tip = QLabel("勾选的子表参与定时同步；未勾选的不拉取、不下图片，"
-                     "本地已有数据保留不删。全部勾选等于「同步全部子表」。")
+                     "本地已有数据保留。")
         tip.setProperty("role", "caption")
         tip.setWordWrap(True)
         v.addWidget(tip)
@@ -2504,7 +2501,7 @@ class TcDocPage(BasePage):
         if not doc:
             self.sheet_hint.setText("尚未配置文档")
         elif (doc.get("kind") or "").lower() not in tables.SYNC_KINDS:
-            self.sheet_hint.setText("该文档类型没有表格数据，内容 Tab 已自动切换为正文预览")
+            self.sheet_hint.setText("该文档类型没有表格数据，已切换为正文预览")
         elif not sheets:
             self.sheet_hint.setText("该文档还没有本地表格数据，可在「文档维护」中更新本地表格快照")
         elif skipped:
@@ -2513,8 +2510,8 @@ class TcDocPage(BasePage):
             self.sheet_hint.setText(f"已跳过 {len(skipped)} 个非表格页：{names}{more}"
                                     "（普通表格 / 图表页 / 文章页不支持同步）")
         else:
-            self.sheet_hint.setText("在「文档维护」中点「更新本地表格快照」把表格内容抓到本地；"
-                                    "图片字段会自动增量下载到 图片/。")
+            self.sheet_hint.setText("在「文档维护」点「更新本地表格快照」抓取，"
+                                    "图片增量下载到 图片/。")
 
     def _current_tab_id(self) -> str:
         data = self.sheet_combo.currentData()
@@ -2725,8 +2722,7 @@ class TcDocPage(BasePage):
                 self.app.toast(item["tables_error"][:120], "warning")
                 return
             if item.get("version_error"):
-                self.status_label.setText(
-                    "当前表格已保存，但采集版本保存失败，请检查磁盘空间后重新同步")
+                self.status_label.setText(str(item["version_error"])[:200])
                 self._refresh_bridge_hint()
                 return
             if item.get("tables_unchanged"):
@@ -2777,12 +2773,10 @@ class TcDocPage(BasePage):
                 return
             if count:
                 self.sheet_hint.setText(
-                    f"本地有 {count} 行尚未同步到当前腾讯表格 · "
-                    "点上方「中间层同步」页签查看并一键复制")
+                    f"本地有 {count} 行尚未同步到当前表格 · 在「中间层同步」页签查看并复制")
             else:
                 self.sheet_hint.setText(
-                    "本地与当前腾讯表格已对齐（默认时间范围/账号）· "
-                    "点上方「中间层同步」页签可查看明细")
+                    "本地与当前表格已对齐（默认时间范围/账号）·「中间层同步」页签查看明细")
 
         run_bg(work, done)
 

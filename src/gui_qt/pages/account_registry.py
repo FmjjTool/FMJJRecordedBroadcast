@@ -74,8 +74,7 @@ class AccountRegistryPage(BasePage):
         header.setSectionResizeMode(5, QHeaderView.Stretch)
         outer.addWidget(self.table, 1)
 
-        self.note = QLabel(
-            "只读总览：展示各平台账号、分组及可用功能，本页不改写账号信息。")
+        self.note = QLabel("只读总览，本页不改写账号信息。")
         self.note.setProperty("role", "caption")
         self.note.setWordWrap(True)
         outer.addWidget(self.note)

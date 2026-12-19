@@ -63,7 +63,7 @@ class BatchScoreDialog(QDialog):
     def _build(self):
         layout = QVBoxLayout(self)
 
-        tip = QLabel("勾选要修改的题型并填写分值；分值填 0 表示恢复「自动平分剩余分数」。")
+        tip = QLabel("勾选题型并填写分值；0 表示恢复「自动平分剩余分数」。")
         tip.setWordWrap(True)
         tip.setProperty("role", "muted")
         layout.addWidget(tip)

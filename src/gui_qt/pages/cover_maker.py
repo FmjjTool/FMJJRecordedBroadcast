@@ -639,7 +639,7 @@ class BackgroundPickerDialog(QDialog):
         self.listw.itemDoubleClicked.connect(lambda _item: self.accept())
         v.addWidget(self.listw, 1)
 
-        hint = QLabel("双击方块或选中后点「使用此图」；缩略图在后台逐张生成")
+        hint = QLabel("双击或选中后点「使用此图」；缩略图后台生成")
         hint.setStyleSheet("font-size: 11px; color: palette(placeholder-text);")
         v.addWidget(hint)
 
@@ -2210,8 +2210,7 @@ class CoverMakerPage(BasePage):
         listw.setCurrentRow(0)
         listw.itemDoubleClicked.connect(lambda _i: dlg.accept())
         v.addWidget(listw, 1)
-        hint = QLabel("模板保存三字段样式与位置比例，并记忆保存时所用底图"
-                      "（文件仍在时加载自动切换）；不保存文字内容")
+        hint = QLabel("模板保存样式与位置比例，并记忆所用底图；不保存文字内容")
         hint.setWordWrap(True)
         hint.setStyleSheet("font-size: 11px; color: palette(placeholder-text);")
         v.addWidget(hint)

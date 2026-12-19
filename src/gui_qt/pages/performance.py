@@ -175,12 +175,6 @@ class PerformancePage(BasePage):
         report_layout.addWidget(self.startup_table, 1)
         self.tabs.addTab(self.report_panel, "启动与报告")
         layout.addWidget(self.tabs, 1)
-        note = QLabel("工作集与私有提交是不同指标，不能相加；Python 分配不等于进程总内存。"
-                      "页面切换增量可能包含同期后台任务。CPU 100% 表示用满一个逻辑核。"
-                      "每秒自动采样，最多保留 3600 次采样和 2000 个事件。")
-        note.setProperty("role", "caption")
-        note.setWordWrap(True)
-        layout.addWidget(note)
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self._render)
@@ -373,7 +367,7 @@ class PerformancePage(BasePage):
             stamp = str(autosave['saved_at']).replace('T', ' ')[:19]
             self.save_status.setText(f"自动报告已保存 · {stamp} · logs/performance · 每 15 秒保存，停止与正常退出时保存")
         else:
-            self.save_status.setText("开启检测后每 15 秒自动保存，停止与正常退出时保存；保留最近 20 份自动报告")
+            self.save_status.setText("开启检测后每 15 秒自动保存，保留最近 20 份报告")
         if recorder.active:
             self.status.setText(f"检测中 · {len(samples)} 次采样 · 工作集 {_mb(latest.get('rss'))} MB"
                                 f" · 私有提交 {_mb(latest.get('private'))} MB · 可切走继续检测")

@@ -242,8 +242,7 @@ class SettingsPanel(QWidget):
         self.total_score_spin.setSuffix(" 分")
         self.total_score_spin.setFixedWidth(112)
         self.total_score_spin.setToolTip(
-            "本次练习的满分。未单独设置分值的题目将平分剩余分数；\n"
-            "若单题分值之和超过上限，会自动等比缩放防止溢出。")
+            "本次练习满分；未设分值的题目平分剩余分数，\n超限时等比缩放。")
         sr.addWidget(self.total_score_spin)
         score_hint = QLabel("未设分值的题目自动平分")
         score_hint.setProperty("role", "muted")
@@ -333,7 +332,7 @@ class SettingsPanel(QWidget):
         self.subset_list.customContextMenuRequested.connect(self._show_subset_menu)
         rl.addWidget(self.subset_list, 1)
 
-        hint = QLabel("子集只记录题目编号，与原题库共享进度；双击即可开练。")
+        hint = QLabel("子集仅记录题目编号，与原题库共享进度；双击开始练习。")
         hint.setProperty("role", "muted")
         hint.setWordWrap(True)
         rl.addWidget(hint)

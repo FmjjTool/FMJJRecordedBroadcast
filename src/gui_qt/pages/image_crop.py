@@ -1080,7 +1080,7 @@ class ImageCropPage(BasePage):
         h.addWidget(self._separator(vertical=True))
         self.btn_auto = QPushButton("自动对齐", bar)
         self.btn_auto.setProperty("variant", "secondary")
-        self.btn_auto.setToolTip("自动识别内容边界，一键裁掉黑边")
+        self.btn_auto.setToolTip("自动识别内容边界并裁掉黑边")
         self.btn_auto.clicked.connect(self._auto_align)
         self._register_icon(self.btn_auto, "expand")
         h.addWidget(self.btn_auto)

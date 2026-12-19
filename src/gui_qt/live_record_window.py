@@ -905,7 +905,7 @@ class PlatformPane(QWidget):
         dlg = QDialog(self)
         dlg.setWindowTitle("录制清晰度（%d 个主播）" % len(items))
         lay = QVBoxLayout(dlg)
-        lay.addWidget(QLabel("选择录制清晰度（取不到时自动回退到最高可用）："))
+        lay.addWidget(QLabel("录制清晰度（取不到时回退到最高可用）："))
         cb = QComboBox()
         for label, key in QUALITY_PRESETS[self.platform]:
             cb.addItem(label, key)
@@ -1571,7 +1571,7 @@ class RecordSettingsDialog(QDialog):
         self.sp_stop.setRange(0, 1440)
         self.sp_stop.setValue(int(s.get("stop_minutes") or 0))
         stl.addWidget(self.sp_stop)
-        stl.addWidget(QLabel("分钟后自动停止（0=不限）"))
+        stl.addWidget(QLabel("分钟后自动停止（0 = 不限）"))
         stl.addStretch(1)
         f1.addRow("", stop)
         lay.addWidget(g1)
@@ -2073,8 +2073,7 @@ class TimecodeDialog(QDialog):
         self.resize(780, 560)
         lay = QVBoxLayout(self)
 
-        tip = QLabel("录制结束后使用：只重封装、不重编码，画质不变；"
-                     "时间码写进 mp4 的 tmcd 轨，供播放器/剪辑软件读取。")
+        tip = QLabel("只重封装、不重编码，画质不变；时间码写入 mp4 的 tmcd 轨。")
         tip.setWordWrap(True)
         tip.setStyleSheet("color:#555;")
         lay.addWidget(tip)
@@ -2093,7 +2092,7 @@ class TimecodeDialog(QDialog):
         self.ed_start.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
         self.ed_start.setCalendarPopup(True)
         form.addRow("录制起始时间", self.ed_start)
-        hint = QLabel("默认取文件名里的时间（如 主播_20261116-183009.ts）；分段文件请改成该段自己的起点。")
+        hint = QLabel("默认取文件名时间；分段文件请填该段起始时间。")
         hint.setStyleSheet("color:#777;")
         hint.setWordWrap(True)
         form.addRow("", hint)
@@ -2311,7 +2310,7 @@ class LiveRecordWindow(QMainWindow):
             self.plat_btns[key] = b
             bh.addWidget(b)
         bh.addStretch(1)
-        self.plat_hint = QLabel("各平台的列表与录制任务互相独立，切换不会中断录制")
+        self.plat_hint = QLabel("各平台录制任务独立，切换不中断录制")
         self.plat_hint.setStyleSheet("color:#777;font-size:11px;")
         if self.embedded:
             self.plat_hint.setWordWrap(True)
@@ -2424,7 +2423,7 @@ class LiveRecordWindow(QMainWindow):
         for k, b in self.plat_btns.items():
             b.setChecked(k == key)
         self.plat_hint.setText(
-            "%s · 列表与录制任务独立，切换不会中断录制" % LR.PLATFORMS[key]["name"])
+            "%s · 录制任务独立，切换不中断录制" % LR.PLATFORMS[key]["name"])
         self.refresh_status()
 
     @property

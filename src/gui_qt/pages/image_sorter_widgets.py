@@ -2336,11 +2336,6 @@ class FileInfoPanel(QWidget):
         template_edit_layout.addWidget(delete_template_btn)
         rename_layout.addLayout(template_edit_layout)
 
-        template_hint = QLabel("模板和自动改名共用下方占位符。", body)
-        template_hint.setWordWrap(True)
-        template_hint.setProperty("role", "caption")
-        rename_layout.addWidget(template_hint)
-
         rename_layout.addSpacing(8)
         auto_title = QLabel("分类后自动改名", body)
         auto_title.setProperty("role", "sectionTitle")
@@ -2363,7 +2358,7 @@ class FileInfoPanel(QWidget):
         rename_layout.addLayout(auto_form)
 
         auto_hint = QLabel(
-            "占位符用 {} 包裹，其他文字原样保留；重名时自动加 (1)/(2) 后缀。", body
+            "占位符用 {} 包裹，其余文字原样保留；重名自动加 (1)/(2)", body
         )
         auto_hint.setWordWrap(True)
         auto_hint.setProperty("role", "caption")

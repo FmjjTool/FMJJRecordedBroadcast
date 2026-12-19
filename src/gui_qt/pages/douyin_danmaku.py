@@ -323,10 +323,6 @@ class DouyinDanmakuPage(BasePage):
         self.save_stats_var.toggled.connect(self._on_save_stats_toggle)
         tb.addWidget(self.save_stats_var)
         tb.addStretch(1)
-        login_hint = QLabel("登录态由软件统一管理（连接时自动套用）")
-        login_hint.setProperty("role", "caption")
-        login_hint.setWordWrap(True)
-        tb.addWidget(login_hint, 1)
         outer.addWidget(toolbar)
 
         # ===== 主体三栏 =====
@@ -508,8 +504,7 @@ class DouyinDanmakuPage(BasePage):
         dlg.setMinimumWidth(520)
         v = QVBoxLayout(dlg)
         tip = QLabel(
-            "粘贴抖音 / B站直播间链接（支持带参数的推荐页、首页链接、\n"
-            "v.douyin.com / b23.tv 短链），自动提取房间号并填入：")
+            "粘贴抖音 / B站直播间链接（支持推荐页、首页、短链），自动提取房间号：")
         tip.setStyleSheet("color: palette(placeholder-text);")
         v.addWidget(tip)
         edit = QPlainTextEdit()
@@ -1536,7 +1531,7 @@ class DouyinDanmakuPage(BasePage):
         except OSError as exc:
             destination = realtime = str(exc)
         v.addWidget(QLabel(
-            f"自动导出回放包到：{destination}（断开连接 / 退出软件时自动打包 zip，含全量弹幕与分类 TXT）",
+            f"回放包导出到：{destination}（断开或退出时自动打包 zip）",
             styleSheet="color: palette(placeholder-text); font-size: 11px;"))
         v.addWidget(QLabel(
             f"实时记录（每条即写）：{realtime}",
@@ -2701,7 +2696,7 @@ class DouyinDanmakuPage(BasePage):
                             f"主播当前未开播：每{interval}秒自动重试中，开播后自动连接；"
                             "点「轮询」可取消等待", "info")
                 else:
-                    self.status_label.setText("主播未开播（点「轮询」可自动等待开播）")
+                    self.status_label.setText("主播未开播（点「轮询」等待开播）")
                     self._set_action_btn("连接", "connect")
                     if not was_waiting:
                         self.app.toast("主播当前未开播，未建立连接", "info")
@@ -2755,7 +2750,7 @@ class DouyinDanmakuPage(BasePage):
                     # 轮询关着：停在已断开，不自动重连
                     self._waiting_live = False
                     self.status_dot.setStyleSheet("color: palette(bright-text); font-size: 14px;")
-                    self.status_label.setText("直播已结束（点「轮询」可自动等待下次开播）")
+                    self.status_label.setText("直播已结束（点「轮询」等待下次开播）")
                     self.status_label.setStyleSheet("color: palette(placeholder-text);")
                     self._set_action_btn("连接", "connect")
                 self._setup_poll_timer()

@@ -169,10 +169,6 @@ class _ScheduleDialog(QDialog):
         self.schedule_error.setWordWrap(True)
         self.schedule_error.hide()
         form.addRow("", self.schedule_error)
-        time_hint = QLabel("每天可在多个时间点执行，时间点可随时添加或删除。", self)
-        time_hint.setProperty("role", "caption")
-        time_hint.setWordWrap(True)
-        form.addRow("", time_hint)
 
         self._collection_fields = {}
         self._collection_required = set()

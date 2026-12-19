@@ -81,10 +81,9 @@ class FieldMapDialog(QDialog):
         layout.addWidget(title)
 
         tip = QLabel(
-            "右边是腾讯文档的列（固定不改），左边选这一列用本地哪个字段：\n"
-            "「本地：」= 程序字段，「JSON：」= 本地原始数据键（@title、@cover_url）。\n"
-            "没有对应程序字段的列会留「本地：列名（预留）」占位；选「（不写）」也保留"
-            "这个逻辑字段名，随时能改回来。")
+            "右侧为腾讯文档列（固定）。左侧选择对应的本地字段：\n"
+            "「本地」为程序字段，「JSON」为原始数据键；\n"
+            "「（不写）」保留字段名，可随时改回。")
         tip.setWordWrap(True)
         tip.setProperty("role", "caption")
         layout.addWidget(tip)

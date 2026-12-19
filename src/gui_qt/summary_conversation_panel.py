@@ -126,7 +126,7 @@ class SummaryConversationPanel(QWidget):
         self.question_edit.textChanged.connect(self._update_controls)
         right.addWidget(self.question_edit)
         actions = QHBoxLayout()
-        self.status_label = QLabel("选择会话后，可使用“生成总结”页中的模型设置继续提问。")
+        self.status_label = QLabel("选择会话后，使用「生成总结」页的模型设置继续提问。")
         self.status_label.setWordWrap(True)
         self.status_label.setProperty("role", "caption")
         actions.addWidget(self.status_label, 1)

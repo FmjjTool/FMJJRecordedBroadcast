@@ -93,8 +93,8 @@ class UpdateDialog(QDialog):
         self._supported = supported
         if supported:
             self.hint.setText(
-                "点「立即更新」会下载安装包并校验 SHA256；随后自动关闭本程序、"
-                "静默安装并重新启动。安装时可能出现系统权限（UAC）确认，请点「是」。")
+                "点「立即更新」将下载安装包并校验 SHA256，随后自动关闭、安装并重启；"
+                "出现 UAC 提示请点「是」。")
         else:
             self.hint.setText(f"{reason}。可点「打开下载页」手动下载安装。")
             self.hint.setStyleSheet("color: palette(bright-text); font-size: 11px;")

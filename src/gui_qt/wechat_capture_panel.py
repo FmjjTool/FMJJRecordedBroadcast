@@ -177,7 +177,7 @@ class WechatCapturePanel(QFrame):
                 "每轮最长 120 秒；结束后可使用阅读信息，视频结果可直接在下方查看和下载。")
         else:
             self.notice.setText(
-                "默认仅只读监听本机视频缓存，不修改系统代理或证书，不检测公众号阅读。")
+                "仅只读监听本机视频缓存，不修改系统代理或证书，不检测公众号阅读。")
             self.consent.setText("同意本次视频缓存监听")
             self.instruction.setText(
                 "开始后，在电脑版微信打开并播放视频号。每轮最长 120 秒；"

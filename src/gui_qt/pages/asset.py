@@ -1115,7 +1115,7 @@ class AssetPage(BasePage):
         files = self._all_files
         lock = "已锁定 · " if getattr(self, "_dir_locked", False) else ""
         if not files:
-            self.local_status.setText(f"{lock}尚未扫描到资源，请检查目录与扫描上限；所有子文件夹都会包含在内")
+            self.local_status.setText(f"{lock}尚未扫描到资源，请检查目录与扫描上限（含子文件夹）")
             return
         imgs = sum(1 for x in files if x["type"] == "image")
         vids = sum(1 for x in files if x["type"] == "video")
@@ -4532,10 +4532,9 @@ class AssetPage(BasePage):
                 + (len(vid_files) if not cb_vid.isChecked() else 0)
             if not doc_files and (img_files or vid_files) and remaining == 0:
                 vanish_lbl.setText(
-                    "该条目无数据文件（json），当前勾选会删光全部媒体文件——"
-                    "条目就是这些文件，删除后此行将从列表消失！")
+                    "该条目无数据文件（json），当前勾选会删除全部媒体文件，删除后此行将从列表消失。")
             elif not doc_files and (img_files or vid_files):
-                vanish_lbl.setText("ℹ 该条目为独立媒体条目（无 json），请留意删光媒体会导致条目消失")
+                vanish_lbl.setText("该条目为独立媒体条目（无 json），删光媒体文件会导致条目消失")
             else:
                 vanish_lbl.setText("")
 

@@ -84,7 +84,7 @@ class MappingDialog(QDialog):
         self.remote_edit.setPlaceholderText("例如：备份/录播素材（不存在会自动创建）")
         layout.addWidget(self.remote_edit)
 
-        hint = QLabel("云端路径相对网盘根目录，可用 / 分层；留空表示根目录。")
+        hint = QLabel("相对网盘根目录，可用 / 分层；留空为根目录。")
         hint.setProperty("role", "caption")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -102,7 +102,7 @@ class MappingDialog(QDialog):
         self.max_size.setValue(int(self._mapping.max_file_mb or 0))
         self.max_size.setSuffix(" MB")
         self.max_size.setFixedWidth(120)
-        self.max_size.setToolTip("超过该大小的文件跳过不传；0 表示不限")
+        self.max_size.setToolTip("超过该大小跳过；0 为不限")
         size_row.addWidget(self.max_size)
         size_row.addSpacing(8)
         self.enabled_cb = QCheckBox("启用这条备份")
@@ -114,8 +114,8 @@ class MappingDialog(QDialog):
         self.replace_cb = QCheckBox("文件内容变化时覆盖云端旧版本")
         self.replace_cb.setChecked(bool(self._mapping.replace_changed))
         self.replace_cb.setToolTip(
-            "开启：本地文件改了，先删掉本工具上次上传的那一份再传新版本（只删自己传的文件）。\n"
-            "关闭：只追加不上删，云端会保留旧版本并生成 a(1).txt 这类副本。")
+            "开启：覆盖本工具上次上传的文件；\n"
+            "关闭：保留旧版本并生成副本。")
         layout.addWidget(self.replace_cb)
 
         share_row = QHBoxLayout()

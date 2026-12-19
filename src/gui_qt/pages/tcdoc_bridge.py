@@ -522,8 +522,7 @@ class _PushHistoryDialog(QDialog):
         path.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(path)
 
-        self.empty = QLabel("还没有推送记录：完成一次校对并确认写入后，"
-                            "这里会按表记下时间、新增/跳过/图片数量。")
+        self.empty = QLabel("还没有推送记录；完成一次校对并确认写入后，这里会按表记录结果。")
         self._history_empty_text = self.empty.text()
         self.empty.setWordWrap(True)
         self.empty.setProperty("role", "caption")
@@ -671,10 +670,8 @@ class _PartnerFilterDialog(QDialog):
         self.keyword_edit.setPlaceholderText("多个关键词用逗号分隔，如：封茗囧菌，囧菌")
         form.addRow("关键词", self.keyword_edit)
         layout.addLayout(form)
-        tip = QLabel(
-            "名单内账号（封茗囧菌、封茗囧菌咨讯站等）不受影响；\n"
-            "名单外的合作方账号只保留标题或正文提到关键词的作品，"
-            "对方空间的无关投稿不会进入待同步。")
+        tip = QLabel("名单内账号全部同步；"
+                     "名单外合作方仅保留标题或正文命中关键词的作品。")
         tip.setWordWrap(True)
         tip.setStyleSheet("color: gray;")
         layout.addWidget(tip)
@@ -1065,7 +1062,7 @@ class TcDocBridgePanel(QWidget):
         self._empty_title.setAlignment(Qt.AlignCenter)
         v.addWidget(self._empty_title)
         self._empty_hint = QLabel(
-            "本地数据与腾讯表格一致时会停在这里；比对结果只读，不会修改腾讯文档。")
+            "本地与腾讯表格一致时会停在这里；比对只读，不修改腾讯文档。")
         self._empty_hint.setProperty("role", "muted")
         self._empty_hint.setAlignment(Qt.AlignCenter)
         self._empty_hint.setWordWrap(True)
@@ -1443,10 +1440,8 @@ class TcDocBridgePanel(QWidget):
         self.account_btn.setText("全部")
         self._set_summary("完整歌曲：输入歌名，五平台 + B站检索后生成按表头对齐的录入行；可复制或上传")
         self.status.setText(
-            "输入歌曲名后点「多平台检索」：生成一行与完整歌曲表头完全一致的数据，"
-            "QQ音乐 / 网易云音乐 / 酷狗音乐 / 酷我音乐 / 5sing 链接分别填入对应列；"
-            "B站没有歌曲实体，按「歌名 + 时长 + 演唱者」搜索匹配，三项都对上才自动填 "
-            "B站链接，其余候选在右侧下拉里就地选；生成行可复制或上传。")
+            "输入歌曲名后点「多平台检索」，生成按表头对齐的一行；"
+            "五平台链接填入对应列，B站按歌名、时长、演唱者三项匹配。")
 
     def _search_song(self, *_args) -> None:
         if self._closed or not self._songs_mode or not self.song_search_btn.isEnabled():
@@ -2584,8 +2579,8 @@ class TcDocBridgePanel(QWidget):
             root.addWidget(hint)
             root.addStretch(1)
             return body, None
-        tip = QLabel("选一场活动，粘贴平台歌单链接或只填歌单 ID（可留空）；"
-                     "只补充该活动的三列歌单链接，默认保留已有其它链接。")
+        tip = QLabel("选一场活动，粘贴歌单链接或填歌单 ID（可留空）；"
+                     "只补充该活动三列歌单链接，保留已有链接。")
         tip.setWordWrap(True)
         tip.setProperty("role", "muted")
         root.addWidget(tip)
@@ -2738,7 +2733,7 @@ class TcDocBridgePanel(QWidget):
         new_page = QWidget()
         new_layout = QVBoxLayout(new_page)
         new_layout.setContentsMargins(0, 0, 0, 0)
-        tip = QLabel("只生成可复制的 TSV，不会写入腾讯文档；图片列请单独处理。")
+        tip = QLabel("只生成可复制 TSV，不写入腾讯文档；图片列需单独处理。")
         tip.setWordWrap(True)
         tip.setProperty("role", "muted")
         new_layout.addWidget(tip)
@@ -2889,7 +2884,7 @@ class TcDocBridgePanel(QWidget):
             self._set_summary("正在比对抖音直播历史与直播记录表…")
             self.status.setText(
                 f"只读比对：重复场次按「{bridge.LIVE_DUP_MODES.get(mode, mode)}」处理，"
-                "AI 摘要 / 截图 / 标签 / 备注等人工列不会被覆盖。")
+                "人工列不会被覆盖。")
 
             def work():
                 return bridge.build_live_pending(days=days, accounts=accounts,
@@ -2911,7 +2906,7 @@ class TcDocBridgePanel(QWidget):
 
         try:
             self._set_summary("正在比对本地数据与腾讯表格…")
-            self.status.setText("本地已获取 + 增量数据库合并去重后比对，不会修改腾讯文档。")
+            self.status.setText("合并本地数据与增量库去重后比对，不修改腾讯文档。")
             days = int(self.days_combo.currentData() or 0)
             accounts = self._selected_accounts()
             doc_key, tab_id = target["doc_key"], target["tab_id"]
@@ -3129,11 +3124,8 @@ class TcDocBridgePanel(QWidget):
         self.upload_btn.setEnabled(bool(result["rows"]) and self._upload_target_ok())
         self.copy_images_btn.setEnabled(False)
         self.status.setText(
-            "可选择待补行进入校对，也可复制 TSV；直播链接1 填 B 站投稿回放"
-            "（按录制日期 + 平台匹配，同一天取开播时间最近的一条，没有投稿就留空）；"
-            "直播时长 / 直播距今是公式列，不写；AI 摘要 / 截图 / 标签 / 初编 / 终编属人工列，"
-            "任何模式都不会覆盖；新增行的「备注信息」会追加「自动推送程序上传+当前时间」，"
-            "表里已有行不改。")
+            "可勾选待补行校对或复制 TSV；直播链接1 填 B站回放（按录制日期 + 平台匹配）；"
+            "公式列不写，人工列不覆盖；新增行备注追加「自动推送程序上传+当前时间」。")
         if stats.get("duplicates") and str(stats.get("mode")) == "skip":
             self.status.setText(
                 self.status.text()

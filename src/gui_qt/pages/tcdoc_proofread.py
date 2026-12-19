@@ -329,7 +329,7 @@ class TcDocProofreadPanel(QWidget):
             if key == "binding":
                 box.addWidget(self._build_mapping_editor(table, key, callback), 1)
             else:
-                empty = QLabel("尚未生成校对结果\n选好来源和目标表、建立对应后，点击“生成校对结果”")
+                empty = QLabel("尚未生成校对结果\n选好来源和目标表、建立对应后，点击「生成校对结果」")
                 empty.setWordWrap(True)
                 empty.setAlignment(Qt.AlignCenter)
                 empty.setProperty("role", "muted")
@@ -1424,7 +1424,7 @@ class TcDocProofreadPanel(QWidget):
 
     def _run_preview(self):
         if self._has_mapping_draft():
-            self.status.setText("请先点击“建立对应”或“更新对应”，再生成校对结果")
+            self.status.setText("请先点击「建立对应」或「更新对应」，再生成校对结果")
             return
         dataset, target = self.dataset_combo.currentData(), self.target_combo.currentData()
         if not dataset or not target:

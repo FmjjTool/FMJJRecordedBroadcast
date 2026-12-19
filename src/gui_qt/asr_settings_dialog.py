@@ -43,7 +43,7 @@ class AsrSettingsDialog(QDialog):
         root.setSpacing(8)
 
         # ---------- Whisper API ----------
-        api_title = QLabel("Whisper API（OpenAI 兼容接口，需自己填 Key）")
+        api_title = QLabel("Whisper API（OpenAI 兼容，需填 Key）")
         api_title.setStyleSheet("font-weight: bold;")
         root.addWidget(api_title)
 

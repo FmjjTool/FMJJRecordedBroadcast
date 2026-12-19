@@ -203,7 +203,7 @@ class DouyinIndexPage(BasePage):
         self.tabs.addTab(self._build_similar_tab(), "相似达人")
         layout.addWidget(self.tabs, 1)
 
-        self.status_label = QLabel("输入达人名称或抖音号 → 搜索 → 确认后自动抓取并回写")
+        self.status_label = QLabel("输入达人名称或抖音号，搜索并确认后抓取回写")
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet("font-size: 12px;")
         layout.addWidget(self.status_label)

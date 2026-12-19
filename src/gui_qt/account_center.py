@@ -136,7 +136,7 @@ class AccountCenterWidget(QWidget):
         v.setContentsMargins(10, 10, 10, 10)
         v.setSpacing(6)
 
-        title = QLabel("识别并添加账号（粘贴链接，自动识别平台与可用功能）")
+        title = QLabel("识别并添加账号")
         title.setProperty("role", "sectionTitle")
         v.addWidget(title)
 
@@ -579,8 +579,7 @@ class AccountCenterWidget(QWidget):
                     "B站/快手/抖音还会自动获取，取不到时可手填更正")
             else:
                 live_edit.setToolTip(
-                    f"{account['platform_name']}没有自动获取功能："
-                    "请手动贴入直播间地址（会自动抽出房间号），也可以直接填房间号")
+                    "请手动粘贴直播间地址（自动提取房间号）或填写房间号")
             live_edit.editingFinished.connect(
                 lambda aid=account["id"]: self._live_room_edited(aid))
             opts2.addWidget(live_edit)

@@ -112,7 +112,7 @@ class DanmakuRenderDialog(QDialog):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         layout.addWidget(self.progress)
-        self.status = QLabel("选一个文件夹即可自动匹配视频与弹幕；默认自动选择 60 秒片段。")
+        self.status = QLabel("选一个文件夹即可自动匹配视频与弹幕（默认 60 秒片段）。")
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -289,7 +289,7 @@ class DanmakuRenderDialog(QDialog):
                 ("发现未完成的分片缓存", "已找回上次未完成", "渲染全片：", "选一个文件夹即可自动匹配")):
             self.progress.setValue(0)
             self.status.setText(
-                "渲染全片：按每 3 分钟一片烧录到「缓存位置/录制日期」缓存文件夹，完成后自动合成。")
+                "渲染全片：分片烧录到「缓存位置/录制日期」，完成后自动合成。")
 
     def _restore_last_job(self):
         """软件退出或重启后再打开本窗口：找回上次未完成的全片渲染现场。"""
@@ -387,12 +387,12 @@ class DanmakuRenderDialog(QDialog):
             return
         if mode == 2:
             if self.status.text().startswith("选一个文件夹即可自动匹配"):
-                self.status.setText("渲染全片：默认按录制时间显示弹幕。勾选对齐片头会将整场弹幕提前。")
+                self.status.setText("渲染全片：默认按录制时间显示；勾选对齐片头会将整场弹幕提前。")
             if not self.cache_dir.text().strip():
                 self._default_cache_dir()
             self._refresh_cache_hint()
         elif self.status.text().startswith(("发现未完成的分片缓存", "渲染全片：")):
-            self.status.setText("选一个文件夹即可自动匹配视频与弹幕；默认自动选择 60 秒片段。")
+            self.status.setText("选一个文件夹即可自动匹配视频与弹幕（默认 60 秒片段）。")
 
     def _set_busy(self, busy):
         for button in self._inputs:

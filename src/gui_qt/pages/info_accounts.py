@@ -404,7 +404,7 @@ class InfoAccountsPage(BasePage):
         # 批量输入：账号主页 → 添加账号，其余 → 解析存入「已获取」
         self.batch_text = _LinkPasteTextEdit()
         self.batch_text.setToolTip(
-            "网页复制的超链接可能只带标题：按 Ctrl+Shift+V 强制粘贴为真实链接地址")
+            "网页复制的超链接可能只带标题：按 Ctrl+Shift+V 粘贴为真实链接地址")
         self.batch_text.setPlaceholderText(
             "一行一个，直接粘贴（支持整段分享文案）：\n"
             "· 账号主页链接（B站空间/抖音/微博/快手/小红书）→ 添加为账号\n"
@@ -1366,7 +1366,7 @@ class InfoAccountsPage(BasePage):
         t = QLabel("设置会话定时间隔")
         t.setProperty("role", "sectionTitle")
         v.addWidget(t, 0, Qt.AlignHCenter)
-        sub = QLabel("按当前采集模式自动获取最新内容（仅在软件打开期间生效，不是 Windows 计划任务）")
+        sub = QLabel("按当前采集模式自动获取（仅软件运行时生效，非计划任务）")
         sub.setProperty("role", "caption")
         v.addWidget(sub, 0, Qt.AlignHCenter)
         row = QHBoxLayout()

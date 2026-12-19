@@ -532,7 +532,7 @@ class HomePage(BasePage):
         v.setSpacing(6)
 
         bar = QHBoxLayout()
-        hint = QLabel("展示已观察账号的最新采集数据（最多 5 个）；观察范围可在配置里调整。")
+        hint = QLabel("已观察账号的最新数据（最多 5 个）")
         hint.setObjectName("workbenchHomeMuted")
         hint.setWordWrap(True)
         bar.addWidget(hint, 1)
@@ -960,8 +960,7 @@ class HomePage(BasePage):
         self._stat_previews[key].show()
         if mode == "accounts":
             self.drawer_title.setText("追踪账号")
-            self.drawer_sub.setText(
-                "网媒 + 音乐账号 · 勾选观察范围并查看最新数据（再次点卡片收起）")
+            self.drawer_sub.setText("网媒 / 音乐账号 · 勾选观察范围查看最新数据")
             self.drawer_stack.setCurrentWidget(self.account_drawer_page)
             self._refresh_account_drawer()
         elif mode == "tcdoc":

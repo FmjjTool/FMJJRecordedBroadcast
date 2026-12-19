@@ -141,7 +141,7 @@ class GlobalSettingsPage(BasePage):
 
         # ---- 目录设置 ----
         card = self._section_card("目录设置", "folder")
-        workdir_title = QLabel("默认工作文件夹（用于录播工具箱）")
+        workdir_title = QLabel("默认工作文件夹")
         workdir_title.setProperty("role", "sectionTitle")
         card.content_layout.addWidget(workdir_title)
         wd_row = QHBoxLayout()
@@ -228,7 +228,7 @@ class GlobalSettingsPage(BasePage):
         background_row.addWidget(self._btn("选择图片...", self._browse_page_background))
         background_row.addWidget(self._btn("清除背景", self._clear_page_background))
         card.content_layout.addLayout(background_row)
-        self.background_image_status = QLabel("支持 PNG、JPG、JPEG、WEBP、BMP；单张不超过 20 MB。")
+        self.background_image_status = QLabel("PNG / JPG / JPEG / WEBP / BMP，单张 ≤ 20 MB")
         self.background_image_status.setWordWrap(True)
         self.background_image_status.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         card.content_layout.addWidget(self.background_image_status)
@@ -287,7 +287,7 @@ class GlobalSettingsPage(BasePage):
         unload_label.setBuddy(self.page_unload_minutes)
         self.unload_on_pressure_cb = QCheckBox("达到软上限后卸载空闲页")
         self.unload_on_pressure_cb.setToolTip(
-            "达到软上限时先释放缓存；仍超限时每 5 秒按 250ms 预算最多卸载 3 个最久未用的空闲页。"
+            "超限时每 5 秒最多卸载 3 个最久未用的空闲页；"
             "当前页、运行任务、常驻服务和受保护页不卸载。")
         unload_row.addWidget(unload_label)
         unload_row.addWidget(self.page_unload_minutes)
@@ -295,18 +295,15 @@ class GlobalSettingsPage(BasePage):
         unload_row.addStretch(1)
         card.content_layout.addLayout(unload_row)
         memory_note = QLabel(
-            "达到软上限时先释放隐藏页可重建的缓存，并暂停预载；开启右侧开关后，"
-            "仍超限时每 5 秒按 250ms 预算最多卸载 3 个最久未用的空闲页。离开页面超过设定分钟也会卸载。"
-            "卸载后该页下次打开为初始状态，未保存输入和文件列表会清空。"
-            "当前页、运行任务、常驻服务、未保存输入和受保护页不卸载。"
-            "0 为关闭；仅统计桌面进程工作集，不含子进程。")
+            "离开页面超过设定分钟，或开启超限卸载后内存仍超限时卸载空闲页；"
+            "重开恢复初始状态，未保存输入和文件列表会清空；0 为关闭，仅统计桌面进程工作集。")
         memory_note.setWordWrap(True)
         memory_note.setProperty("role", "muted")
         card.content_layout.addWidget(memory_note)
         self.memory_status = QLabel("")
         self.memory_status.setWordWrap(True)
         card.content_layout.addWidget(self.memory_status)
-        log_note = QLabel("运行日志统一保存在软件根目录 logs；满卷自动续写，默认保留历史，报错详情脱敏后记录。")
+        log_note = QLabel("运行日志保存在软件根目录 logs/，报错详情脱敏后记录。")
         log_note.setWordWrap(True)
         log_note.setProperty("role", "muted")
         card.content_layout.addWidget(log_note)
@@ -548,11 +545,7 @@ class GlobalSettingsPage(BasePage):
         # ---- AI Skill 下载（内置 Skill 导出到本地，供 AI 助手使用） ----
         card = self._section_card("AI Skill（导出到本地）", "robot")
         skill_row = QHBoxLayout()
-        skill_info = QLabel(
-            "导出项目 Skill，供 AI 助手读取项目规则与操作说明。")
-        skill_info.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
-        skill_info.setWordWrap(True)
-        skill_row.addWidget(skill_info, 1)
+        skill_row.addStretch(1)
         skill_row.addWidget(self._btn("下载 Skill…", self._open_skill_download))
         card.content_layout.addLayout(skill_row)
         v.addWidget(card)
@@ -1119,9 +1112,8 @@ class GlobalSettingsPage(BasePage):
         picture.setAlignment(Qt.AlignCenter)
         layout.addWidget(picture)
         note = QLabel(
-            "手机须信任 HTTPS 证书，并能访问证书名称后扫码打开。\n"
-            f"访问地址：{(status.get('lan_url') or '').partition('?')[0]}\n"
-            "二维码包含访问令牌，请勿转发给不可信设备。")
+            "手机需信任 HTTPS 证书，访问证书名称后扫码；二维码含访问令牌，请勿转发。\n"
+            f"访问地址：{(status.get('lan_url') or '').partition('?')[0]}")
         note.setWordWrap(True)
         layout.addWidget(note)
         close_btn = QPushButton("关闭")
@@ -2904,19 +2896,15 @@ class GlobalSettingsPage(BasePage):
         box.setIcon(QMessageBox.Information)
         box.setTextFormat(Qt.RichText)
         box.setText(
-            "<b>方法一：一键自动安装（推荐）</b><br>"
-            "点依赖清单里的「一键下载」，程序会从 ffmpeg.org 指向的官方 Windows "
-            "构建站下载固定 9.1 essentials 包，验证 SHA-256 后把两个程序发布到"
-            "<br><code>%LOCALAPPDATA%\\FengMingToolbox\\ffmpeg\\9.1\\bin</code><br>"
-            "并自动写入「FFmpeg 位置」，约 110MB，无需手动配置。<br><br>"
+            "<b>一键自动安装</b><br>"
+            "点依赖清单里的「一键下载」：下载官方 FFmpeg 9.1 essentials，"
+            "校验 SHA-256 后安装到本地并写入「FFmpeg 位置」，约 110MB。<br><br>"
             "<b>已有工具</b><br>"
-            "可在上方明确选择自己安装的 FFmpeg 目录或 ffmpeg.exe；留空时检测系统 PATH。"
-            "本机工具通过路径与程序检查后可使用，无需改装为内置固定版本。<br><br>"
+            "可直接选择本机 FFmpeg 目录或 ffmpeg.exe；留空则检测系统 PATH。<br><br>"
             "<b>说明</b><br>"
-            "· ffprobe 与 ffmpeg 在同一个包里，装好 ffmpeg 后 ffprobe 自动可用<br>"
-            "· 自定义位置优先；本机工具与受管下载分别标明来源，不混用校验结论<br>"
-            "· 一键下载的受管组件仍须通过固定包及程序完整性校验，请保留校验用安装包<br>"
-            "· 下载时显示进度与大小；下载后继续校验和安装，可点击「取消」停止")
+            "· ffprobe 随 ffmpeg 包自带<br>"
+            "· 自定义路径优先于受管下载<br>"
+            "· 下载与安装显示进度，可点「取消」停止")
         open_btn = box.addButton("打开官方下载页", QMessageBox.ActionRole)
         box.addButton("知道了", QMessageBox.AcceptRole)
         box.exec()

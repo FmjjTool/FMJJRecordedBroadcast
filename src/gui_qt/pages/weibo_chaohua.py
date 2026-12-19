@@ -67,8 +67,7 @@ class WeiboChaohuaPage(BasePage):
         row.addWidget(self.parse_btn)
         tv.addLayout(row)
 
-        self.overview_label = QLabel("输入超话链接或 ID 后点「采集运营数据」，"
-                                     "一次完成解析、运营指标保存和历史刷新。")
+        self.overview_label = QLabel("输入超话链接或 ID 后点「采集运营数据」")
         self.overview_label.setProperty("role", "muted")
         self.overview_label.setWordWrap(True)
         tv.addWidget(self.overview_label)
@@ -292,7 +291,7 @@ class WeiboChaohuaPage(BasePage):
             head.resizeSection(column, width)
         head.setSectionResizeMode(8, QHeaderView.Stretch)
         v.addWidget(self.history_table, 1)
-        self.history_hint = QLabel("变化列与上一条快照对比：绿色表示增加，红色表示减少；排名变化绿色表示名次上升。")
+        self.history_hint = QLabel("与上一条快照对比：绿色增加、红色减少；排名变化绿色为名次上升。")
         self.history_hint.setProperty("role", "caption")
         v.addWidget(self.history_hint)
         return page

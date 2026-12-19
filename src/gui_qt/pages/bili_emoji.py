@@ -304,7 +304,7 @@ class BiliEmojiPage(BasePage):
         self.all_table.verticalScrollBar().valueChanged.connect(self._all_scroll)
         v.addWidget(self.all_table, 1)
 
-        self.all_info = QLabel("需要 B站 登录。输入名字搜索，列表滚动到底自动加载更多")
+        self.all_info = QLabel("需要 B站登录；输入名字搜索，滚动到底自动加载更多")
         self.all_info.setProperty("role", "caption")
         self.all_info.setWordWrap(True)
         v.addWidget(self.all_info)
@@ -417,7 +417,7 @@ class BiliEmojiPage(BasePage):
         row.addWidget(btn)
         v.addLayout(row)
 
-        self.id_info = QLabel("自动识别普通表情包和装扮；识别到收藏集活动时自动打开活动详情")
+        self.id_info = QLabel("")
         self.id_info.setProperty("role", "caption")
         self.id_info.setWordWrap(True)
         v.addWidget(self.id_info)

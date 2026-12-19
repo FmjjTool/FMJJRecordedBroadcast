@@ -2347,7 +2347,7 @@ class _GitHubTokenDialog(QDialog):
         self._creds = github_creds
 
         v = QVBoxLayout(self)
-        hint = QLabel("Token 只保存在本机加密存储；仓库仍需保持私有。")
+        hint = QLabel("Token 仅保存在本机加密存储。")
         hint.setWordWrap(True)
         v.addWidget(hint)
 

@@ -102,9 +102,7 @@ class TrackerPage(BasePage):
         live_all_btn = QPushButton("抖音直播历史")
         live_all_btn.setStyleSheet(
             "background: transparent; border: 1px solid palette(mid); color: palette(text);")
-        live_all_btn.setToolTip(
-            "一键获取所有抖音账号的直播历史（直播动态公开接口，按房间号去重合并）\n"
-            "只抓直播场次，不采集粉丝/关注/获赞指标")
+        live_all_btn.setToolTip("获取所有抖音账号的直播历史（按房间号去重合并）")
         live_all_btn.clicked.connect(self._collect_douyin_live_all)
         head.addWidget(live_all_btn)
         fetch_all_btn = QPushButton("获取全部")
@@ -463,7 +461,7 @@ class TrackerPage(BasePage):
                 for i, rec in enumerate(history)])
 
         table.horizontalHeader().sectionClicked.connect(_sync_row_labels)
-        hint = QLabel("颜色说明：与上一条采集对比，绿色=数值增加，红色=数值减少（↑/↓ 后为增减量）")
+        hint = QLabel("与上一条采集对比：绿色增加，红色减少（↑/↓ 为增减量）")
         hint.setProperty("role", "caption")
         v.addWidget(hint)
         v.addWidget(table, 1)
@@ -518,8 +516,7 @@ class TrackerPage(BasePage):
             else:
                 status.setText(f"暂无直播历史{suffix}")
                 status.setStyleSheet(_status_style("warning", 12))
-                hint.setText("该账号在抖音「直播动态」中没有可读取的场次"
-                             "（抖音仅保留最近一年；未开播或已隐藏的账号为空）")
+                hint.setText("该账号在抖音「直播动态」中没有可读取的场次（仅保留最近一年）")
             if on_count:
                 on_count(len(rows))
 

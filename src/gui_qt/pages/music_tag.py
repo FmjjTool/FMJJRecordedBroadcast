@@ -157,7 +157,7 @@ class _XlsxDialog(QDialog):
         self.progress.hide()
         v.addWidget(self.progress)
 
-        lbl = QLabel("列映射（用于匹配的字段：文件名 / 标题+艺术家；其余列按需映射）：")
+        lbl = QLabel("列映射（匹配字段：文件名 / 标题+艺术家；其余按需映射）：")
         lbl.setProperty("role", "muted")
         v.addWidget(lbl)
         grid = QGridLayout()

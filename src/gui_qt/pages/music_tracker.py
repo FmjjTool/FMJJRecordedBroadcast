@@ -440,7 +440,7 @@ class MusicTrackerPage(BasePage):
                 for i, rec in enumerate(history)])
 
         table.horizontalHeader().sectionClicked.connect(_sync_row_labels)
-        hint = QLabel("颜色说明：与上一条采集对比，绿色=数值增加，红色=数值减少（↑/↓ 后为增减量）")
+        hint = QLabel("与上一条采集对比：绿色增加，红色减少（↑/↓ 为增减量）")
         hint.setProperty("role", "caption")
         v.addWidget(hint)
         v.addWidget(table, 1)
