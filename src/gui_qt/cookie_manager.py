@@ -126,6 +126,12 @@ BROWSER_LOGIN_CONFIGS = {
             "扫码 / 账号密码登录（进到「我的文件」列表即算成功）"),
 }
 
+# 需要普通浏览器进程登录的平台：登录页会触发腾讯防水墙（TCaptcha）等
+# 自动化检测，Playwright 启动的浏览器会被隐藏滑块交互条，用户无法完成
+# 验证。这些平台改用系统 Edge/Chrome 普通进程（无 webdriver/CDP 注入），
+# 只在 127.0.0.1 随机调试端口读取 Cookie；其余平台保持 Playwright 路径。
+PLAIN_BROWSER_LOGIN_PLATFORMS = {"5sing"}
+
 # 登录窗里"顺手抓昵称"的 JS（接口风控严、只有页面上下文问得到的平台）
 # 返回字符串；抓不到返回空串（不猜 DOM，免得把别人的昵称存进来）
 _NICK_FETCH_JS = {
@@ -828,13 +834,25 @@ class CookieManagerDialog(QDialog):
     def _browser_login(self, plat):
         """内嵌登录：系统浏览器（Edge→Chrome）经 Playwright 有头启动，去边框后
         顶层贴合对话框页签区（视觉内嵌、键盘原生可用），轮询 context.cookies()
-        捕获全量 Cookie（含 HttpOnly）。"""
-        try:
-            from toolbox.browser_process import sync_playwright
-            from toolbox.browser import launch as pw_launch
-        except ImportError:
-            QMessageBox.warning(self, "不可用", "浏览器组件（Playwright）未安装，请改用「输入」手动粘贴 Cookie")
-            return
+        捕获全量 Cookie（含 HttpOnly）。
+
+        对 PLAIN_BROWSER_LOGIN_PLATFORMS（5sing 等会触发腾讯防水墙的登录页）
+        改用普通系统浏览器进程：Playwright 的自动化特征会让 TCaptcha 隐藏
+        滑块交互条，普通进程不会；Cookie 仍通过本机 CDP 只读获取。"""
+        plain_browser = plat in PLAIN_BROWSER_LOGIN_PLATFORMS
+        if plain_browser:
+            try:
+                from toolbox.login_browser import LoginBrowserError, PlainBrowserSession
+            except ImportError:
+                QMessageBox.warning(self, "不可用", "浏览器组件未安装，请改用「输入」手动粘贴 Cookie")
+                return
+        else:
+            try:
+                from toolbox.browser_process import sync_playwright
+                from toolbox.browser import launch as pw_launch
+            except ImportError:
+                QMessageBox.warning(self, "不可用", "浏览器组件（Playwright）未安装，请改用「输入」手动粘贴 Cookie")
+                return
 
         configs = BROWSER_LOGIN_CONFIGS
 
@@ -851,6 +869,9 @@ class CookieManagerDialog(QDialog):
         v = QVBoxLayout(dlg)
         v.setContentsMargins(0, 0, 0, 0)
         capture_hint = (
+            "  在下方普通浏览器中完成登录（滑块/验证码可直接拖动），"
+            "确认登录成功后点击「已获取」读取并保存 Cookie"
+            if plain_browser else
             "  在下方页面完成登录并等待验证后，点击「已获取」按钮保存 Cookie；已有登录态会自动回种"
             if plat == "douyin" else
             "  在下方页面完成登录后，点击「已获取」按钮保存 Cookie（页面已自动登录时可直接点击）")
@@ -1158,6 +1179,7 @@ class CookieManagerDialog(QDialog):
 
         SWP_NOSIZE, SWP_NOMOVE = 0x0001, 0x0002
         SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x0010, 0x0040
+        SWP_NOZORDER, SWP_FRAMECHANGED = 0x0004, 0x0020
         SWP_ASYNCWINDOWPOS = 0x4000  # 关键：跨进程异步改窗口，不等对方窗口
 
         def _bw_show(hwnd, show=True):
@@ -1175,7 +1197,8 @@ class CookieManagerDialog(QDialog):
                                 | SWP_ASYNCWINDOWPOS)
 
         state = {"stop": threading.Event(), "hwnd": 0, "overlay": False,
-                 "box_open": False, "reload": threading.Event()}
+                 "box_open": False, "reload": threading.Event(),
+                 "session": None, "hide_gen": 0}
 
         def _window_rect(hwnd):
             """窗口屏幕矩形 (l, t, r, b)；失败返回 None。"""
@@ -1282,13 +1305,30 @@ class CookieManagerDialog(QDialog):
             if not hwnd or not state.get("overlay") or state.get("box_open"):
                 return
             if _overlay_should_show():
+                state["hide_gen"] = int(state.get("hide_gen") or 0) + 1
                 _bw_show(hwnd, True)
                 _reposition()
                 if (activate or _cursor_in(hwnd)) and _fg_root() != hwnd \
                         and not _mouse_down():
                     _activate(hwnd)
             else:
-                _bw_show(hwnd, False)
+                # 激活判定在跨进程窗口切换瞬间会抖动：延迟 400ms 再确认，
+                # 期间鼠标在页面里或用户还在拖拽则不隐藏（实测点击页面后
+                # 浏览器在 90% 情况下直接消失，就是这里抢在前台切换前隐藏）。
+                generation = int(state.get("hide_gen") or 0) + 1
+                state["hide_gen"] = generation
+
+                def _hide_if_still_inactive(gen=generation):
+                    if int(state.get("hide_gen") or 0) != gen:
+                        return
+                    if not state.get("overlay") or state.get("box_open"):
+                        return
+                    if (_overlay_should_show() or _mouse_down()
+                            or _cursor_in(state.get("hwnd") or 0)):
+                        return
+                    _bw_show(state.get("hwnd") or 0, False)
+
+                QTimer.singleShot(400, _hide_if_still_inactive)
 
         def _reposition(*_a):
             """把无边框浏览器窗口贴到 host 的全局矩形上（含 z 序置顶）。"""
@@ -1339,6 +1379,12 @@ class CookieManagerDialog(QDialog):
                 ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
                 user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
                                       int(ex) | WS_EX_TOOLWINDOW)  # 不进任务栏/Alt-Tab
+                # 立即让去边框样式生效：跨进程只改 GWL_STYLE 不重算边框时，
+                # 普通 Edge 会保留系统标题栏（实测页面被标题栏压掉一截）。
+                user32.SetWindowPos(
+                    hwnd, 0, 0, 0, 0, 0,
+                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+                    | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS)
                 state["overlay"] = True
                 _set_host_hint("")
                 _resync(activate=True)
@@ -1408,8 +1454,62 @@ class CookieManagerDialog(QDialog):
                 time.sleep(0.12)
             return None
 
+        def _plain_worker():
+            """普通系统浏览器（5sing 等 TCaptcha 平台）：无自动化标记。
+
+            登录过程不连接 CDP（连接本身不会暴露给页面，但为稳妥起见只在
+            轮询 Cookie 时短暂调用 Storage.getCookies）；窗口由 _embed 贴合，
+            Cookie 读取失败时保持上一次快照，不清空已捕获内容。"""
+            import shutil
+            import tempfile
+            from pathlib import Path
+            session = None
+            profile = None
+            try:
+                profile = Path(tempfile.mkdtemp(prefix="fmjj-login-"))
+                before = set(_enum_browser_windows())
+                session = PlainBrowserSession(url, profile)
+                state["session"] = session
+                session.start()
+                hwnd = _find_window(before, 12.0)
+                if hwnd:
+                    post_to_main(lambda h=hwnd: _embed(h))
+                else:
+                    post_to_main(lambda: _set_host_hint(
+                        "浏览器窗口未出现，请点下方「改独立窗口」重试"))
+                while not state["stop"].is_set():
+                    time.sleep(0.8)
+                    if session.exited:
+                        break
+                    if state["reload"].is_set():
+                        state["reload"].clear()
+                        session.reload()
+                    try:
+                        captured = session.cookies()
+                    except LoginBrowserError:
+                        continue
+                    _replace_capture(captured)
+                    post_to_main(_refresh_cap)
+            except Exception as exc:
+                def _fail(msg=str(exc)):
+                    _set_host_hint("浏览器启动失败，请改用「输入」手动粘贴 Cookie")
+                    if dlg.isVisible():
+                        _info_box(QMessageBox.Warning, "打开失败",
+                                  f"浏览器启动失败：\n{msg}\n\n可改用「输入」手动粘贴 Cookie",
+                                  on_ok=dlg.close)
+                post_to_main(_fail)
+            finally:
+                state["session"] = None
+                if session is not None:
+                    session.close()
+                if profile is not None:
+                    shutil.rmtree(profile, ignore_errors=True)
+
         def worker():
             """后台线程：Playwright 生命周期必须在创建线程内收尾（sync API 非线程安全）。"""
+            if plain_browser:
+                _plain_worker()
+                return
             try:
                 before = set(_enum_browser_windows())  # 快照必须在 launch 前
                 with sync_playwright() as p:
@@ -1430,9 +1530,12 @@ class CookieManagerDialog(QDialog):
                     ctx_options = {
                         "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                                       "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-                        # 高度 760：快手新版首页在 660 视口下侧栏「立即登录」按钮会被
-                        # 备案号盒子叠住（实测 elementFromPoint 命中备案按钮），加高错开
-                        "viewport": {"width": 1080, "height": 760},
+                        # 快手新版首页在 660 视口下侧栏「立即登录」按钮会被备案号
+                        # 盒子叠住（实测 elementFromPoint 命中备案按钮），保留固定
+                        # 760 高度；其他平台不固定视口，页面跟随嵌入窗口尺寸，
+                        # 避免高 DPI 下固定 1080x760 与窗口不一致导致大片空白/裁剪。
+                        "viewport": ({"width": 1080, "height": 760}
+                                     if plat == "kuaishou" else None),
                         "locale": "zh-CN",
                     }
                     if login_state:
@@ -1570,8 +1673,8 @@ class CookieManagerDialog(QDialog):
                                       int(style) | WS_CAPTION | WS_THICKFRAME)
                 ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
                 user32.SetWindowLongW(hwnd, GWL_EXSTYLE, int(ex) & ~WS_EX_TOOLWINDOW)
-                # 尾部 0x4040 = SWP_SHOWWINDOW|SWP_ASYNCWINDOWPOS
-                user32.SetWindowPos(hwnd, 0, 100, 100, 1100, 760, 0x4040)
+                # 尾部 0x4060 = SHOWWINDOW|FRAMECHANGED|ASYNCWINDOWPOS
+                user32.SetWindowPos(hwnd, 0, 100, 100, 1100, 760, 0x4060)
                 _activate(hwnd)
             except Exception:
                 pass
@@ -1597,6 +1700,9 @@ class CookieManagerDialog(QDialog):
         def _cleanup():
             state["stop"].set()
             state["overlay"] = False
+            session = state.get("session")
+            if session is not None:
+                threading.Thread(target=session.close, daemon=True).start()
             if state["hwnd"]:
                 _bw_show(state["hwnd"], False)  # goto 阻塞期间避免独立窗口闪现
 
