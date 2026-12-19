@@ -149,11 +149,6 @@ class ShoppingResultsView(QWidget):
         self.summary.setProperty("role", "muted")
         self.summary.setWordWrap(True)
         left.heading_layout.addWidget(self.summary)
-        self.empty_label = QLabel("点击「获取」查看商品")
-        self.empty_label.setWordWrap(True)
-        self.empty_label.setAlignment(Qt.AlignCenter)
-        self.empty_label.setProperty("role", "muted")
-        body.addWidget(self.empty_label, 1)
         self.table = QTableView()
         self.table.setObjectName("shoppingSharedTable")
         self.table.setStyleSheet(
@@ -171,9 +166,8 @@ class ShoppingResultsView(QWidget):
         self.table.horizontalHeader().sectionClicked.connect(self._sort)
         self.table.selectionModel().selectionChanged.connect(self._select)
         self.table.doubleClicked.connect(self._double_click)
-        for widget in (self.table, self.empty_label):
-            widget.setContextMenuPolicy(Qt.CustomContextMenu)
-            widget.customContextMenuRequested.connect(self._show_menu)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_menu)
         self.table.setToolTip("右键可查看商品操作、批量选择和导出选项")
         self._columns = configure_table_columns(
             self.table, fixed={0: 36}, minimums={1: 100}, stretch=(1,), auto_fit=True)
@@ -372,8 +366,7 @@ class ShoppingResultsView(QWidget):
             for key, text in entries:
                 menu.addAction(text, lambda _checked=False, key=key: self._invoke(key))
         if not menu.isEmpty():
-            anchor = self.table.viewport() if self.sender() is self.table else self.empty_label
-            menu.exec(anchor.mapToGlobal(pos))
+            menu.exec(self.table.viewport().mapToGlobal(pos))
         menu.deleteLater()
 
     def set_share_busy(self, busy):
@@ -461,8 +454,6 @@ class ShoppingResultsView(QWidget):
             else:
                 self.table.clearSelection()
             self.table.verticalScrollBar().setValue(scroll)
-            self.table.setVisible(source.rowCount() > 0)
-            self.empty_label.setVisible(source.rowCount() == 0)
             count = self._source("check_count_label", "selection_label")
             if source.rowCount():
                 summary = f"{self.labels[self.key]} · {source.rowCount()} 行"
@@ -474,7 +465,6 @@ class ShoppingResultsView(QWidget):
                     summary += f" · {count.text()}"
             else:
                 summary = ""
-            self.empty_label.setText("该商品没有可展示的规格" if self.model.sku else "点击「获取」查看商品")
             self.summary.setText(summary)
             self.table.setColumnHidden(0, self.model.columns[0] is None)
             detail = self._source("detail_text", "detail")
