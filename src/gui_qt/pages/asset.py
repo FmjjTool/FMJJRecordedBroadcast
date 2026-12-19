@@ -24,7 +24,7 @@ from pathlib import Path
 
 from PySide6.QtCore import (QEvent, QItemSelectionModel, QMimeData, QObject, QPoint, QPointF,
                             Qt, QTimer, QUrl, Signal)
-from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QImage, QPainter,
+from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QFont, QImage, QPainter,
                            QPalette, QPen, QPixmap, QPolygonF, QTextCursor, QTextFormat)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QBoxLayout, QCheckBox, QComboBox, QCompleter, QDialog,
@@ -146,6 +146,17 @@ BATCH = 20  # 懒加载：每批渲染数量
 
 # 平台筛选下拉显示中文名 -> 英文标识（筛选用英文键）
 _CN2EN = {cn: en for en, cn in PLATFORM_CN.items()}
+
+# 资源归档「文件夹」下拉的分组顺序：同前缀目录归到同一分类组
+_FOLDER_GROUP_ORDER = (
+    "图片", "媒体", "直播", "账号追踪", "购物", "采集资料", "音乐", "本地工具", "网盘",
+)
+# 无分类前缀的独立导出目录（排在分类组之后）
+_FOLDER_STANDALONE_ORDER = (
+    "已获取数据", "性能诊断", "本地资料站", "站点监控数据", "腾讯文档数据",
+)
+_FOLDER_GROUP_PREFIX = "\x00folder-group:"
+_FOLDER_INDENT = "\u3000"
 
 
 def _asset_styles() -> str:
@@ -797,6 +808,7 @@ class AssetPage(BasePage):
                     item.setForeground(accent)
         for browser in self.findChildren(_ContentBrowser):
             browser.refresh_theme()
+        self._refresh_folder_group_style()
         for button in self.findChildren(QPushButton):
             if button.property("assetPreviewPlayIcon"):
                 button.setIcon(line_icon("play", theme.color("text"), 16))
@@ -1968,8 +1980,8 @@ class AssetPage(BasePage):
         self.folder_sel.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.folder_sel.setMinimumContentsLength(7)
         self.folder_sel.setToolTip(
-            "① 顶级：download/ 分类目录，按一次导出产物聚合；"
-            "② 已获取数据：按平台/作者筛选并含子层级；「返回全部分类」回到顶级")
+            "按归档分类分组展示 download/ 分类目录；选中分类目录后按一次导出产物聚合显示；"
+            "「全部文件夹」查看已获取条目")
         self.folder_sel.currentIndexChanged.connect(self._on_folder_changed)
         filters.addWidget(self.folder_sel, 1)
         self.search_entry = QLineEdit()
@@ -2196,12 +2208,43 @@ class AssetPage(BasePage):
                 return "" if d in ("", ".") else d.replace(os.sep, "/").replace("\\", "/")
         return ""
 
-    def _rebuild_folder_options(self, items, cur=None) -> str:
-        """重建「文件夹」下拉：`全部文件夹` + download/ 下的分类目录。
+    def _add_folder_group_header(self, sel, text):
+        """插入不可选中的分组标题行：加粗 + 次级字色，键盘导航自动跳过。"""
+        sel.addItem(text, f"{_FOLDER_GROUP_PREFIX}{text}")
+        idx = sel.count() - 1
+        model = sel.model()
+        item = model.item(idx) if hasattr(model, "item") else None
+        if item is None:
+            return
+        item.setEnabled(False)
+        item.setSelectable(False)
+        font = QFont(sel.font())
+        font.setBold(True)
+        item.setData(font, Qt.FontRole)
+        item.setData(QBrush(QColor(theme.color("muted"))), Qt.ForegroundRole)
 
-        分类目录（公众号文章 / 淘宝商品 / 弹幕文件 …）选中后走聚合条目视图。
-        「已获取数据」不再展开子级——平台/作者维度已有独立的「平台」下拉，
-        重复列出只会让菜单变成几百项；选它与「全部文件夹」等价（都是条目列表）。
+    def _refresh_folder_group_style(self):
+        """主题切换后刷新分组标题字色；不重建选项、不改选中项。"""
+        sel = getattr(self, "folder_sel", None)
+        if sel is None:
+            return
+        model = sel.model()
+        if not hasattr(model, "item"):
+            return
+        brush = QBrush(QColor(theme.color("muted")))
+        for i in range(sel.count()):
+            if str(sel.itemData(i) or "").startswith(_FOLDER_GROUP_PREFIX):
+                item = model.item(i)
+                if item is not None:
+                    item.setData(brush, Qt.ForegroundRole)
+
+    def _rebuild_folder_options(self, items, cur=None) -> str:
+        """重建「文件夹」下拉：`全部文件夹` + 按归档分类分组的目录。
+
+        同前缀目录归到同一分类组（图片 / 媒体 / 直播 …），组标题为不可选行，
+        子目录缩进显示；「已获取数据」等无前缀目录归入「独立目录」，固定位置
+        导出目录归入「固定位置」。选中值仍是完整分类目录名，选中后走聚合条目
+        视图；「已获取数据」不再展开子级，平台/作者维度已有独立的「平台」下拉。
         """
         from toolbox.asset_query import AssetQueryService
         from toolbox.config_manager import load_convert_config
@@ -2215,9 +2258,30 @@ class AssetPage(BasePage):
             folders = AssetQueryService().folder_names()
         except Exception:
             folders = []
+        grouped, standalone = {}, []
         for name in folders:
-            sel.addItem(f"{name}", f"dir:{name}")
-            sel.setItemData(sel.count() - 1, f"download/{name}", Qt.ToolTipRole)
+            group, sep, leaf = name.partition("/")
+            if sep and leaf:
+                grouped.setdefault(group, []).append((name, leaf))
+            else:
+                standalone.append(name)
+        ordered = [g for g in _FOLDER_GROUP_ORDER if g in grouped]
+        ordered += sorted((g for g in grouped if g not in _FOLDER_GROUP_ORDER),
+                          key=str.lower)
+        sections = []
+        for group in ordered:
+            children = sorted(grouped[group], key=lambda pair: pair[0].lower())
+            sections.append((group, [
+                (f"{_FOLDER_INDENT}{leaf}", f"dir:{name}", f"download/{name}")
+                for name, leaf in children]))
+        if standalone:
+            standalone.sort(key=lambda name: (
+                _FOLDER_STANDALONE_ORDER.index(name)
+                if name in _FOLDER_STANDALONE_ORDER else len(_FOLDER_STANDALONE_ORDER),
+                name.lower()))
+            sections.append(("独立目录", [
+                (f"{_FOLDER_INDENT}{name}", f"dir:{name}", f"download/{name}")
+                for name in standalone]))
         # 页面里选了「固定位置」的导出目录也列出来（否则资产页完全看不到）
         try:
             cfg = load_convert_config()
@@ -2229,12 +2293,26 @@ class AssetPage(BasePage):
             ("歌曲下载（固定位置）", "歌曲文件",
              cfg.get("music_download_custom_dir") if cfg.get("music_download_use_custom") else ""),
         )
-        for label, cat, path in custom:
-            if path and os.path.isdir(path):
-                sel.addItem(label, f"path:{cat}|{path}")
-                sel.setItemData(sel.count() - 1, path, Qt.ToolTipRole)
-        idx = sel.findData(cur) if cur else 0
-        sel.setCurrentIndex(idx if idx >= 0 else 0)
+        fixed = [(label, f"path:{cat}|{path}", path)
+                 for label, cat, path in custom if path and os.path.isdir(path)]
+        if fixed:
+            sections.append(("固定位置", [
+                (f"{_FOLDER_INDENT}{label}", data, path)
+                for label, data, path in fixed]))
+        for title, entries in sections:
+            if not entries:
+                continue
+            self._add_folder_group_header(sel, title)
+            for text, data, tip in entries:
+                sel.addItem(text, data)
+                sel.setItemData(sel.count() - 1, tip, Qt.ToolTipRole)
+        idx = 0
+        if cur:
+            for i in range(sel.count()):
+                if sel.itemData(i) == cur:
+                    idx = i
+                    break
+        sel.setCurrentIndex(idx)
         sel.blockSignals(False)
         return sel.currentData() or ""
 
