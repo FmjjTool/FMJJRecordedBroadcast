@@ -1,8 +1,10 @@
 """Dashboard read adapter; existing business owners remain the only writers.
 
 No application owner initialization, migrations, source SQLite connections or
-credential files. Native handles pin local NTFS components and deny source
-writes/deletion while read. SQLite sidecars are processed only in private temp.
+credential files. Native handles pin local NTFS components and allow shared I/O
+so the app's own SQLite connections can coexist; identity, size, write time and
+link counts are checked before and after each read/copy and any concurrent
+change is rejected. SQLite sidecars are processed only in private temp.
 """
 from __future__ import annotations
 
@@ -25,6 +27,10 @@ from .convert_cache_store import (_WindowsApi, _PinnedDirectory,
 
 MAX_JSON = 16 * 1024**2
 MAX_DATABASE = 512 * 1024**2
+# FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE：应用自身的 SQLite 连接以
+# 读写方式打开业务库，只允许共享读会把正常占用误判为读取失败并阻塞对方释放；
+# 完整性由句柄身份与读取/复制前后的元数据校验保证，期间发生修改仍拒绝。
+_SHARED_READ = 0x7
 
 
 class DashboardReadError(ValueError):
@@ -95,7 +101,11 @@ def _metadata(api, handle):
 
 
 class ReadFiles:
-    """Short-lived pinned sources; never requests create/write/delete access."""
+    """Short-lived pinned sources; never requests create/write/delete access.
+
+    Shared I/O keeps already-open business readers/writers compatible; a change
+    during read is still rejected by the before/after metadata comparison.
+    """
     def __init__(self):
         self.stack = ExitStack()
         self.api = _WindowsApi()
@@ -122,7 +132,7 @@ class ReadFiles:
         self.check(); path = Path(path)
         try:
             directory = self.directory(path.parent)
-            handle = directory.file(path.name, share=1)
+            handle = directory.file(path.name, share=_SHARED_READ)
         except OSError as exc:
             if missing and (isinstance(exc, FileNotFoundError) or getattr(exc, "winerror", None) in (2, 3)):
                 return None
@@ -213,7 +223,12 @@ def files(root, depth=2, maximum=20000):
 
 
 def copy_database(source, target, *, maximum=MAX_DATABASE):
-    """Pin DB/WAL/journal together before copying; source never enters SQLite."""
+    """Pin DB/WAL/journal together before copying; source never enters SQLite.
+
+    The source may already be held open by the app's own SQLite connections;
+    shared I/O permits a consistent snapshot while metadata and digests reject
+    any change made during the copy.
+    """
     source, target = Path(source), Path(target)
     with ReadFiles() as files:
         handles = [files.open(Path(str(source)+suffix)) for suffix in ("", "-wal", "-journal")]
