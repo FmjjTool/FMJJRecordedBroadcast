@@ -75,7 +75,7 @@ NAV_GROUPS = _index_nav_groups()
 # 侧栏条目改短名后，搜索仍按旧叫法命中（只参与匹配，不显示）
 NAV_SEARCH_ALIASES = search_aliases()
 
-# Cookie 管理平台列表取自 gui_qt.cookie_manager.COOKIE_PLATFORMS（单一事实来源），
+# Cookie 管理平台列表取自 gui_qt.cookie_platforms.COOKIE_PLATFORMS（单一事实来源），
 # 这里不再复制一份：以前两处各写一遍，新增平台时计数口径会悄悄对不上。
 
 # 回车键分发时，这些控件的回车留给控件自身处理（对应原版 event.widget 判断）
@@ -867,7 +867,7 @@ class MainWindow(QMainWindow):
 
     def _recheck_cookie_status(self):
         """重新检测各平台登录态（检测在 account_health 中间层）。"""
-        from gui_qt.cookie_manager import COOKIE_PLATFORMS
+        from gui_qt.cookie_platforms import COOKIE_PLATFORMS
         platforms = [p for p, *_rest in COOKIE_PLATFORMS if p != "kugou_lite"]
         self._start_login_check(platforms, announce=True)
 
@@ -881,7 +881,7 @@ class MainWindow(QMainWindow):
             return
         try:
             from auth import get_netease_cookie_stored, load_cookies
-            from gui_qt.cookie_manager import COOKIE_PLATFORMS
+            from gui_qt.cookie_platforms import COOKIE_PLATFORMS
             cookies = load_cookies()
             netease_ok = bool(get_netease_cookie_stored().strip())
             platforms = []
@@ -937,7 +937,7 @@ class MainWindow(QMainWindow):
     def _refresh_cookie_status(self):
         try:
             from auth import load_cookies, is_cookie_enabled, get_netease_cookie_stored
-            from gui_qt.cookie_manager import COOKIE_PLATFORMS as _PLATFORMS
+            from gui_qt.cookie_platforms import COOKIE_PLATFORMS as _PLATFORMS
             from toolbox import account_health
 
             enabled = is_cookie_enabled()

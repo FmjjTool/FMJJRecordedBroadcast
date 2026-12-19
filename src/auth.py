@@ -16,11 +16,18 @@ from pathlib import Path
 from typing import Optional
 from datetime import datetime, timedelta
 
-from rich.console import Console
-
 from toolbox.config_manager import get_config_dir
 
-console = Console()
+_console_instance = None
+
+
+def _console():
+    """按需创建终端输出对象，普通登录读取不加载 rich。"""
+    global _console_instance
+    if _console_instance is None:
+        from rich.console import Console
+        _console_instance = Console()
+    return _console_instance
 
 # 统一走 config_manager：exe 旁不可写（如装在 Program Files）时自动落 AppData
 COOKIE_FILE = str(get_config_dir() / "cookies.json")
@@ -545,7 +552,7 @@ def get_cookie(platform: str) -> str:
     try:
         saved_dt = datetime.strptime(saved_at, "%Y-%m-%d %H:%M:%S")
         if datetime.now() - saved_dt > timedelta(days=ttl):
-            console.print(f"[yellow]! {platform} Cookie 已过期（超过 {ttl} 天），请重新登录[/yellow]")
+            _console().print(f"[yellow]! {platform} Cookie 已过期（超过 {ttl} 天），请重新登录[/yellow]")
             return ""
     except ValueError:
         pass
@@ -568,7 +575,7 @@ def set_cookie_enabled(enabled: bool):
         _write_store(raw, expected)
     state = "[green]开启[/green]" if enabled else "[red]关闭[/red]"
     try:
-        console.print(f"Cookie 总开关已{state}")
+        _console().print(f"Cookie 总开关已{state}")
     except Exception:
         pass  # 写入已成功；可选终端输出失败不改变保存结果。
 

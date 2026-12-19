@@ -28,12 +28,6 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-try:
-    from tracker import kuaishou_health as _kuaishou_health
-    _kuaishou_health.install()
-except Exception:  # 登录健康层不能因单个平台的兼容钩子失效而整体不可用
-    _kuaishou_health = None
-
 # ==================== 常量 ====================
 
 CACHE_NAME = "account_health.json"

@@ -1664,7 +1664,7 @@ class HomePage(BasePage):
             QLabel#workbenchDrawerTitle {
                 color: palette(text); background: transparent; font-size: 15px; font-weight: bold;
             }
-            QLabel#workbenchStatValue { color: palette(text); background: transparent; font-family: "Segoe UI", "Microsoft YaHei"; font-size: 27px; font-weight: bold; }
+            QLabel#workbenchStatValue { color: palette(text); background: transparent; font-family: "Segoe UI"; font-size: 27px; font-weight: bold; }
             QLabel#workbenchStatCaption { color: palette(placeholder-text); background: transparent; font-size: 11px; }
             QLabel#workbenchStatPreviewLine { color: palette(text); background: transparent; font-size: 12px; }
             QLabel#workbenchDetailLabel { color: palette(text); background: transparent; font-size: 12px; padding: 4px 0; }

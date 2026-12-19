@@ -498,10 +498,13 @@ def main():
 
     # 程序内代理：上次处于启用状态就在后台恢复内核与进程环境变量，不阻塞首屏。
     # 只影响本进程及其子进程，不改系统代理；失败只记日志，不打断启动。
+    # 关闭时只轻量读取开关，避免启动导入整个 proxy 包。
     try:
         with _startup_phase("恢复本地代理"):
-            from toolbox.proxy import bootstrap as _proxy_bootstrap
-            _proxy_bootstrap()
+            from toolbox.proxy_switch import may_be_enabled as _proxy_may_be_enabled
+            if _proxy_may_be_enabled():
+                from toolbox.proxy import bootstrap as _proxy_bootstrap
+                _proxy_bootstrap()
     except Exception:
         pass
 
@@ -636,8 +639,9 @@ def main():
 
     # 代理收尾：停内核、恢复进程环境变量（幂等，页面 shutdown 已调用过也不影响）
     try:
-        from toolbox.proxy import shutdown as _proxy_shutdown
-        _proxy_shutdown()
+        if "toolbox.proxy" in sys.modules:
+            from toolbox.proxy import shutdown as _proxy_shutdown
+            _proxy_shutdown()
     except Exception:
         pass
 

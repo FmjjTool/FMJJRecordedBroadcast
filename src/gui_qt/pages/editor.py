@@ -561,13 +561,13 @@ class EditorPage(BasePage):
 
         self.time_label = QLabel("00:00")
         self.time_label.setStyleSheet(
-            "font-family: Consolas, monospace; color: palette(link);")
+            "font-family: Consolas; color: palette(link);")
         self.time_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.time_label.setFixedWidth(58)
         self.time_label.setToolTip("当前位置")
         self.dur_label = QLabel("00:00")
         self.dur_label.setStyleSheet(
-            "font-family: Consolas, monospace; color: palette(placeholder-text);")
+            "font-family: Consolas; color: palette(placeholder-text);")
         self.dur_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.dur_label.setFixedWidth(58)
         self.dur_label.setToolTip("总时长")

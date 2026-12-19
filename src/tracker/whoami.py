@@ -67,6 +67,12 @@ def probe(platform: str) -> dict:
 
 def verify(platform: str, cookie: str) -> dict:
     """用指定 Cookie 串验证登录态（不读存储；弹窗捕获中即时校验用）。"""
+    if platform == "kuaishou":
+        try:
+            from tracker import kuaishou_health
+            kuaishou_health.install()
+        except Exception:
+            pass
     if platform == "douyin":
         return _douyin(cookie)
     if platform == "5sing":

@@ -20,7 +20,7 @@ _log = logging.getLogger(__name__)
 
 # 选中指示器交给 Qt 原生绘制，避免给 :checked 覆盖背景后丢失勾号/圆点。
 NEUTRAL_QSS = """
-QWidget { background-color: transparent; color: palette(window-text); font-family: "Microsoft YaHei", "Segoe UI Emoji", "Segoe UI Symbol"; font-size: 13px; }
+QWidget { background-color: transparent; color: palette(window-text); font-family: "Microsoft YaHei"; font-size: 13px; }
 QMainWindow, QDialog, QMessageBox, QWidget[windowSurface="true"] { background-color: palette(window); }
 QStackedWidget, QWidget[pageSurface="true"] { background-color: transparent; }
 QScrollArea { border: none; background: palette(window); }
@@ -80,7 +80,7 @@ QSlider::sub-page:horizontal { background: palette(highlight); border-radius: 3p
 QSlider::handle:horizontal { background: palette(highlighted-text); border: 1px solid #9aa3b0; width: 12px; margin: -4px 0; border-radius: 6px; }
 QWidget#navigationPanel { background: palette(base); border-right: 1px solid palette(shadow); }
 QWidget#navigationItems, QWidget#navigationViewport, QScrollArea#navigationScroll { background: palette(base); border: none; }
-QPushButton#navigationTitle, QPushButton#navigationButton, QLabel#navigationGroup { font-family: "Microsoft YaHei", "Segoe UI Emoji", "Segoe UI Symbol"; }
+QPushButton#navigationTitle, QPushButton#navigationButton, QLabel#navigationGroup { font-family: "Microsoft YaHei"; }
 QPushButton#navigationTitle { background: transparent; color: palette(window-text); border: none; padding: 16px 10px; text-align: left; font-size: 14px; font-weight: bold; }
 QPushButton#navigationTitle:hover, QPushButton#navigationTitle:checked { color: palette(link); }
 QLabel#navigationGroup { background: transparent; color: palette(placeholder-text); font-size: 11px; font-weight: bold; padding: 12px 8px 4px; }

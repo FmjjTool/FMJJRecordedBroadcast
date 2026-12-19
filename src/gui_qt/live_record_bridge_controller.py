@@ -10,7 +10,6 @@ from __future__ import annotations
 import threading
 import time
 
-from toolbox import live_record
 from toolbox.live_record_bridge_contract import MAX_CALL_TIMEOUT, checked_room, public_action, public_status
 
 _CALL_TIMEOUT = 20.0
@@ -28,6 +27,8 @@ class DesktopRecordController:
         return self.dispatch("status")
 
     def _status_on_main(self) -> dict:
+        from toolbox import live_record
+
         win = getattr(self._app, "live_record_win", None)
         if win is None:
             return {"open": False, "platforms": _config_platforms(),
@@ -250,6 +251,8 @@ def _save_pane(pane, checkpoint) -> None:
 def _add_anchor(pane, manager, platform: str, room: str,
                 extra: dict, checkpoint) -> dict:
     """新增一个主播：与桌面「添加主播」同样的落库路径（追加 + 刷新 + 保存）。"""
+    from toolbox import live_record
+
     anchor = live_record.Anchor(
         platform=platform, room=room,
         name=str(extra.get("name") or ""),
@@ -277,6 +280,7 @@ def _add_anchor(pane, manager, platform: str, room: str,
 
 def _import_anchors(pane, manager, platform: str, extra: dict, checkpoint) -> dict:
     """批量导入：每行一个房间号或直播间链接，重复的跳过。"""
+    from toolbox import live_record
     from toolbox.live_room_resolver import parse_room_input
 
     lines = [line.strip() for line in str(extra.get("text") or "").splitlines()
@@ -317,6 +321,7 @@ def _import_anchors(pane, manager, platform: str, extra: dict, checkpoint) -> di
 def _config_platforms() -> list[dict]:
     """录制窗口未打开时，从已保存状态返回主播配置（只读）。"""
     try:
+        from toolbox import live_record
         state = live_record.load_state() or {}
     except Exception:
         return []
