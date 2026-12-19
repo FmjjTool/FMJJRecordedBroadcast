@@ -15,8 +15,8 @@ from pathlib import Path
 from PySide6.QtCore import QSize, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
-    QLabel, QMessageBox, QProgressBar, QPushButton, QTableWidget,
+    QAbstractItemView, QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout,
+    QHeaderView, QLabel, QMessageBox, QProgressBar, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -70,8 +70,18 @@ class ImageSearchDialog(QDialog):
         super().__init__(parent)
         self.setObjectName("imageSearchDialog")
         self.setWindowTitle("图识别 · 以图搜图")
-        self.resize(1040, 720)
-        self.setMinimumSize(760, 540)
+        screen = parent.screen() if isinstance(parent, QWidget) else None
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        width, height, min_width, min_height = 1040, 720, 760, 540
+        if screen is not None:
+            area = screen.availableGeometry()
+            width = min(width, max(480, area.width() - 48))
+            height = min(height, max(360, area.height() - 80))
+            min_width = min(min_width, width)
+            min_height = min(min_height, height)
+        self.setMinimumSize(min_width, min_height)
+        self.resize(width, height)
         self.setStyleSheet(_styles())
         self.setAcceptDrops(True)
 

@@ -1227,13 +1227,29 @@ class AssetPage(BasePage):
                                   tip="查看预览（二级弹窗）"))
         self.local_layout.addWidget(row)
 
+    def _fit_dialog_to_screen(self, win, width, height, min_width=0, min_height=0):
+        """把弹窗尺寸限制在当前屏幕可用区以内，避免超出屏幕被裁切。"""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            max_w = max(320, area.width() - 48)
+            max_h = max(240, area.height() - 80)
+            width = min(width, max_w)
+            height = min(height, max_h)
+            if min_width:
+                min_width = min(min_width, max_w)
+            if min_height:
+                min_height = min(min_height, max_h)
+        if min_width > 0 or min_height > 0:
+            win.setMinimumSize(max(1, min_width), max(1, min_height))
+        win.resize(max(1, width), max(1, height))
+
     def _show_local_detail(self, item):
         """本地资源 → 二级预览弹窗（图片大图 / 视频首帧 + 文件信息）。"""
         kind = item.get("type")
         win = QDialog(self)
         win.setWindowTitle(f"预览 · {(item.get('name') or '')[:40]}")
-        win.resize(880, 700)
-        win.setMinimumSize(560, 520)
+        self._fit_dialog_to_screen(win, 880, 700, 560, 520)
 
         outer = QVBoxLayout(win)
         outer.setContentsMargins(10, 10, 10, 10)
@@ -1280,8 +1296,11 @@ class AssetPage(BasePage):
                 preview.setPixmap(QPixmap.fromImage(qimg).scaled(
                     target_w, target_h, Qt.KeepAspectRatio,
                     Qt.SmoothTransformation))
-                win.resize(min(880, max(560, target_w + 40)),
-                           min(760, max(520, target_h + 210)))
+                self._fit_dialog_to_screen(
+                    win,
+                    min(880, max(560, target_w + 40)),
+                    min(760, max(520, target_h + 210)),
+                    560, 520)
             except RuntimeError:
                 pass  # 弹窗已关闭
 
@@ -3319,48 +3338,56 @@ class AssetPage(BasePage):
         return title, wrapper
 
     def _show_group_detail(self, g):
-        """目录聚合条目 → 二级内容弹窗（公众号可直接阅读正文）。"""
+        """目录聚合条目 → 二级内容弹窗（正文、媒体与文件单页展示，不设内部分页）。"""
         files = g.get("files") or []
         if not files:
             self.app.toast("该条目没有文件", "warning")
             return
         win = QDialog(self)
         win.setWindowTitle(f"详情 · {(g.get('title') or '')[:30]}")
-        win.resize(1120, 760)
-        win.setMinimumSize(720, 480)
+        self._fit_dialog_to_screen(win, 1120, 760, 720, 480)
 
         outer = QVBoxLayout(win)
         outer.setContentsMargins(10, 10, 10, 6)
+        outer.setSpacing(6)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        body = QWidget()
+        v = QVBoxLayout(body)
+        v.setContentsMargins(6, 6, 6, 6)
+        v.setSpacing(8)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
+
         title_lbl = QLabel(g.get("title") or "(未命名)")
         title_lbl.setStyleSheet("font-size: 16px; font-weight: bold;")
         title_lbl.setWordWrap(True)
-        outer.addWidget(title_lbl)
+        v.addWidget(title_lbl)
         articles = self._group_articles(g)
         meta = QLabel(
             f"{g.get('date') or '-'} · {_fmt_size(g.get('size', 0))}"
             f" · {len(articles)} 篇 / {len(files)} 个文件"
             f" · 文档 {g.get('n_doc', 0)} 图片 {g.get('n_img', 0)} 视频 {g.get('n_vid', 0)}")
         meta.setStyleSheet("color: palette(placeholder-text); font-size: 12px;")
-        outer.addWidget(meta)
+        meta.setWordWrap(True)
+        v.addWidget(meta)
         root_lbl = QLabel(_wrappable(g.get("root_dir") or ""))
         root_lbl.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         root_lbl.setWordWrap(True)
-        outer.addWidget(root_lbl)
+        v.addWidget(root_lbl)
 
-        body = QHBoxLayout()
         art_list = None
         if len(articles) > 1:
             art_list = QListWidget()
-            art_list.setFixedWidth(260)
+            art_list.setFixedWidth(240)
             art_list.setStyleSheet("QListWidget { font-size: 12px; }")
             for art in articles:
                 it = QListWidgetItem(
                     self._pretty_article_title(art["key"], g.get("title")))
                 it.setToolTip(art["key"])
                 art_list.addItem(it)
-            body.addWidget(art_list)
 
-        tabs = QTabWidget()
         content = _ContentBrowser()
         content.setOpenExternalLinks(True)
         content.setStyleSheet(
@@ -3371,15 +3398,41 @@ class AssetPage(BasePage):
             f" color:{theme.color('text')}; }}"
             f"blockquote {{ color:{theme.color('muted')}; }}"
             f"code {{ background:{theme.color('surface_alt')}; }}")
-        tabs.addTab(content, "内容")
+
+        def sync_content_height(*_args):
+            """按文档实际高度收缩内容框，短内容不留大片空白；长文在框内滚动。"""
+            try:
+                doc_h = content.document().size().height()
+                target = int(max(110, min(560, doc_h + 26)))
+                if content.height() != target:
+                    content.setFixedHeight(target)
+                if art_list is not None:
+                    list_h = max(180, target)
+                    if art_list.height() != list_h:
+                        art_list.setFixedHeight(list_h)
+            except RuntimeError:
+                pass
+
+        content.document().documentLayout().documentSizeChanged.connect(
+            sync_content_height)
+        if art_list is not None:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            row.addWidget(art_list, 0, Qt.AlignTop)
+            row.addWidget(content, 1, Qt.AlignTop)
+            v.addLayout(row)
+        else:
+            v.addWidget(content)
+        sync_content_height()
 
         media_files = [f for f in files
                        if f.get("type") in ("image", "video", "audio")]
         if media_files:
-            mscroll = QScrollArea()
-            mscroll.setWidgetResizable(True)
-            mbody = QWidget()
-            flow = _FlowLayout(mbody, spacing=4)
+            mh = QLabel(f"媒体（{len(media_files)}）")
+            mh.setStyleSheet("color: palette(placeholder-text); font-weight: bold;")
+            v.addWidget(mh)
+            holder = QWidget()
+            flow = _FlowLayout(holder, spacing=4)
             for mf in media_files[:150]:
                 if mf.get("type") == "audio":
                     cell = QLabel("")
@@ -3393,15 +3446,18 @@ class AssetPage(BasePage):
                         mf["path"], 128, is_video=mf.get("type") == "video")
                 flow.addWidget(cell)
             if len(media_files) > 150:
-                more_lbl = QLabel(f"… 其余 {len(media_files) - 150} 个见「文件」页")
+                more_lbl = QLabel(f"… 其余 {len(media_files) - 150} 个见下方文件列表")
                 more_lbl.setStyleSheet("color: palette(placeholder-text); padding: 8px;")
                 flow.addWidget(more_lbl)
-            mscroll.setWidget(mbody)
-            tabs.addTab(mscroll, f"媒体（{len(media_files)}）")
+            v.addWidget(holder)
 
+        fh = QLabel(f"文件（{len(files)}）")
+        fh.setStyleSheet("color: palette(placeholder-text); font-weight: bold;")
+        v.addWidget(fh)
         fw = QTableWidget(len(files), 4)
         fw.setHorizontalHeaderLabels(["名称", "类型", "大小", "所在目录"])
         fw.verticalHeader().setVisible(False)
+        fw.verticalHeader().setDefaultSectionSize(32)
         fw.setEditTriggers(QTableWidget.NoEditTriggers)
         fw.setSelectionBehavior(QAbstractItemView.SelectRows)
         fw.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -3418,16 +3474,17 @@ class AssetPage(BasePage):
                 it = QTableWidgetItem(str(text))
                 it.setToolTip(f.get("path") or "")
                 fw.setItem(r, c, it)
+        fw.setFixedHeight(min(300, max(96, 40 + len(files) * 32)))
         fw.doubleClicked.connect(
             lambda idx, fl=files: self._open_media(fl[idx.row()]["path"]))
         # 表头点击排序：行号与 files 一一对应，走记录模式
         table_sort.install(fw, rows=files)
-        tabs.addTab(fw, f"文件（{len(files)}）")
-        body.addWidget(tabs, 1)
-        outer.addLayout(body, 1)
+        v.addWidget(fw)
+        v.addStretch(1)
 
         bottom = QHBoxLayout()
-        tip = QLabel("单击左侧文章切换内容 · 按 ESC 关闭")
+        tip = QLabel("单击左侧文章切换内容 · 按 ESC 关闭" if art_list is not None
+                     else "按 ESC 关闭")
         tip.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         bottom.addWidget(tip)
         bottom.addStretch(1)
@@ -3465,12 +3522,14 @@ class AssetPage(BasePage):
                         content.setHtml(
                             f'<p style="color:{theme.color("danger")};">'
                             f"读取失败：{html_lib.escape(err)}</p>")
+                        sync_content_height()
                         return
                     _title, html = result
                     content.setHtml(
                         html or f"<p style='color:{theme.color('muted')};'>"
                         "（没有可预览的内容）</p>")
                     content.moveCursor(QTextCursor.Start)
+                    sync_content_height()
                 except RuntimeError:
                     pass  # 弹窗已关闭
 
@@ -5437,8 +5496,7 @@ class AssetPage(BasePage):
         kind_cn = {"dynamic": "动态", "image": "图文"}.get(row[2], "视频")
         win = QDialog(self)
         win.setWindowTitle(f"详情 · {(row[4] or '')[:30]}")
-        win.resize(980, 740)
-        win.setMinimumSize(640, 420)
+        self._fit_dialog_to_screen(win, 980, 740, 640, 420)
 
         outer = QVBoxLayout(win)
         outer.setContentsMargins(10, 10, 10, 6)
@@ -5599,8 +5657,7 @@ class AssetPage(BasePage):
         """弹二级窗口展示完整内容（ESC 关闭）。"""
         win = QDialog(self)
         win.setWindowTitle(f"详情 · {(item.get('title') or '')[:30]}")
-        win.resize(1080, 720)
-        win.setMinimumSize(640, 400)
+        self._fit_dialog_to_screen(win, 1080, 720, 640, 400)
 
         outer = QVBoxLayout(win)
         outer.setContentsMargins(10, 10, 10, 6)
