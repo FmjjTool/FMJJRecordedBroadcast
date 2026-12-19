@@ -269,7 +269,7 @@ def list_artifacts(kind: str, group_limit: int = 200,
         for entry in root_entries:
             if _linked_entry(entry) or not entry.is_file(follow_symlinks=False):
                 continue
-            if kind in _SHOPPING and entry.name.startswith("."):
+            if kind in _SHOPPING and (entry.name.startswith(".") or entry.name == "_backups"):
                 continue
             row = _file_row(Path(entry.path), root)
             if row:
@@ -285,7 +285,7 @@ def list_artifacts(kind: str, group_limit: int = 200,
                 continue
             folder = Path(entry.path)
             if kind in _SHOPPING:
-                if folder.name.startswith("."):
+                if folder.name.startswith(".") or folder.name == "_backups":
                     continue
                 from toolbox.shopping_archive import inside
                 try:

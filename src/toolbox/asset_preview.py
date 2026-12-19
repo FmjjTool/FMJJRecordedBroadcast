@@ -500,8 +500,9 @@ def render_asset_preview(item: dict, out_path=None, theme: str = "light") -> str
             "资产数据 · 本地媒体", theme)
         render.draw_share_codes(image, height - render.SHARE_CODES_H, theme, codes=codes)
         if out_path is None:
-            from toolbox.config_manager import get_export_subdir_path
-            out_dir = get_export_subdir_path("images")
+            from datetime import datetime
+            from toolbox.config_manager import export_output_dir
+            out_dir = export_output_dir("images", datetime.now().strftime("%Y-%m"))
             object_name = f"{item.get('date_part', '')}_{author}_{title}"
             out_path = render.build_output_path(out_dir, "asset", object_name)
         return render.save_share_png(image, out_path)

@@ -744,8 +744,12 @@ class LivestreamSummaryPage(BasePage):
 
     @staticmethod
     def _default_output_dir() -> str:
-        """输出固定跟随全局统一导出目录。"""
-        return str(get_export_subdir("livestream_summary"))
+        """输出固定跟随全局统一导出目录，按北京时间年月归档。"""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        path = get_export_subdir("livestream_summary") / datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m")
+        path.mkdir(parents=True, exist_ok=True)
+        return str(path)
 
     def _collect_settings(self) -> ls_config.Settings:
         current = ls_config.load_settings()

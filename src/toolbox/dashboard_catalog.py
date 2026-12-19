@@ -310,10 +310,18 @@ def load_catalog(root, config, export, convert):
             raise CatalogError("清单格式不支持")
         return len(values)
 
-    def shopping_manifest_count(category, predicate, depth=2):
-        # New 资料 sidecars and legacy root sidecars belong to the same item.
-        return len({p.parent.parent if p.parent.name == "资料" else p.parent
-                    for p in files(category, depth) if predicate(p)})
+    def shopping_manifest_count(category, predicate, depth=3):
+        # 商品目录/快照两级与旧扁平目录归到同一商品计数。
+        homes = set()
+        for path in files(category, depth):
+            if not predicate(path):
+                continue
+            home = path.parent.parent if path.parent.name == "资料" else path.parent
+            if home.parent != sub(category) and not home.name.startswith("网页批次_"):
+                if not home.parent.name.startswith("网页批次_"):
+                    home = home.parent
+            homes.add(home)
+        return len(homes)
 
     sections.append(_section("commerce", "商品与演出", "最近解析清单与单项归档分别统计，不合并为总量", [
         db_metric("shopping_archive_items", "购物归档商品",
@@ -324,7 +332,7 @@ def load_catalog(root, config, export, convert):
         _metric("bili_shops", "B站小店归档", lambda: shopping_manifest_count("bili_shop", lambda p: p.name == "小店信息.json", 3), "家"),
         _metric("xianyu_products", "闲鱼商品归档", lambda: shopping_manifest_count("xianyu_shop", lambda p: p.name == "item.json"), "件"),
         _metric("ticket_events", "最近演出清单", lambda: listing_count("tickets", "events"), "场"),
-        _metric("ticket_archives", "演出资料归档", lambda: manifest_count("tickets", lambda p: p.name == "event.json", 1), "场"),
+        _metric("ticket_archives", "演出资料归档", lambda: manifest_count("tickets", lambda p: p.name == "event.json", 2), "场"),
     ]))
     sections.append(_section("archive", "历史与任务成果", "主库和派生归档独立展示；此处不发起任何任务", [
         db_metric("collected_rows", "采集主库", config / "collected.db", "SELECT COUNT(*) FROM videos"),

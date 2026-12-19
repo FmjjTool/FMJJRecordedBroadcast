@@ -179,13 +179,41 @@ class DanmakuRenderDialog(QDialog):
 
     @staticmethod
     def _danmaku_dirs():
-        """本软件自己的弹幕导出目录（回放包 / 实时记录），用于跨目录匹配。"""
+        """本软件自己的弹幕导出目录（按平台/主播并入录制目录，兼容旧分类目录）。"""
         from toolbox.config_manager import get_export_subdir_path
+        result = []
+        for category in ("danmaku", "danmaku_bili"):
+            try:
+                base = get_export_subdir_path(category)
+            except Exception:
+                continue
+            for folder in (base, base / "实时记录"):
+                if folder.is_dir() and folder not in result:
+                    result.append(folder)
         try:
-            base = get_export_subdir_path("danmaku")
+            live = get_export_subdir_path("live_record")
         except Exception:
-            return []
-        return [base, base / "实时记录"]
+            live = None
+        if live is not None and live.is_dir():
+            try:
+                platforms = sorted(live.iterdir(), key=lambda p: p.name)
+            except OSError:
+                platforms = []
+            for platform in platforms:
+                if not platform.is_dir():
+                    continue
+                try:
+                    anchors = sorted(platform.iterdir(), key=lambda p: p.name)
+                except OSError:
+                    continue
+                for anchor in anchors:
+                    folder = anchor / "弹幕"
+                    if folder.is_dir():
+                        result.append(folder)
+                        realtime = folder / "实时记录"
+                        if realtime.is_dir():
+                            result.append(realtime)
+        return result
 
     def _pick_folder(self):
         if self._scanning:

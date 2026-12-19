@@ -103,6 +103,69 @@ def safe_name(s):
     return sanitize_filename(str(s or ""), 80, "未知主播", collapse_ws=False)
 
 
+def _danmaku_account(platform, platform_root, room):
+    """房间号 → 主播目录名；优先读取已绑定主播，其次匹配已有弹幕文件。"""
+    room = str(room or "").strip()
+    try:
+        state = load_state() or {}
+        platforms = state.get("platforms") if isinstance(state, dict) else {}
+        data = platforms.get(platform) if isinstance(platforms, dict) else {}
+        anchors = data.get("anchors") if isinstance(data, dict) else []
+        for item in anchors or []:
+            if not isinstance(item, dict):
+                continue
+            if room and str(item.get("room") or "").strip() != room:
+                continue
+            name = str(item.get("name") or "").strip()
+            if name:
+                return name
+            break
+    except Exception:
+        pass
+    if not room:
+        return ""
+    try:
+        from pathlib import Path
+        pattern = re.compile(r"(?<!\d)" + re.escape(room) + r"(?!\d)")
+        for child in sorted(Path(platform_root).iterdir(), key=lambda p: p.name):
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            folder = child / "弹幕"
+            if not folder.is_dir():
+                continue
+            for entry in folder.iterdir():
+                if pattern.search(entry.name):
+                    return child.name
+    except OSError:
+        pass
+    return room
+
+
+def live_danmaku_dir(platform, room=None, *, create=True, realtime=False):
+    """独立弹幕输出与录制同主播目录：直播/录制/<平台>/<主播>/弹幕[/实时记录]。"""
+    from pathlib import Path
+    from toolbox import config_manager as config
+    from toolbox.convert_cache_store import ConvertCacheError
+    from toolbox.native_media_directory import locked_directory
+
+    try:
+        root = config.configured_export_root()
+        base = config.export_category_path("live_record", root)
+        platform_name = (PLATFORMS.get(platform) or {}).get("name") or str(platform)
+        platform_root = base / platform_name
+        anchor = _danmaku_account(platform, platform_root, room)
+        path = platform_root / safe_name(anchor) / "弹幕" if anchor else platform_root
+        if realtime:
+            path = path / "实时记录"
+        path = config._check_directory_chain(path)
+        if create:
+            with locked_directory(Path(path), create=True):
+                pass
+        return Path(path)
+    except (OSError, TypeError, ValueError, ConvertCacheError) as exc:
+        raise OSError("弹幕保存目录不可用，请检查保存目录和权限") from exc
+
+
 def record_dir(base_dir, anchor_name, when=None, date_folder=True):
     """主播录制目录：`<保存目录>/<主播名>/<YYYYMMDD>`。
 

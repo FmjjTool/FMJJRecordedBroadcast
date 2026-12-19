@@ -102,6 +102,104 @@ def _read_manifest(folder, *, output=None):
     return None
 
 
+_CONTAINER_SKIP = {"资料", "图片", "导出", "main", "sku", "desc", "_backups"}
+
+
+def _container_dir(root, title, key, output=None):
+    """One product folder per stable ID; captures live in dated child folders."""
+    from toolbox.utils import sanitize_filename
+    value = sanitize_filename(str(title or ""), 50, "未命名", collapse_ws=True)
+    pattern = re.compile(r"_" + re.escape(key) + r"\Z")
+    children = output.children(root) if output is not None else root.iterdir()
+    for folder in sorted(children, key=lambda p: p.name, reverse=True):
+        if output is not None:
+            output.checkpoint()
+        if (folder.is_dir() and not _link(folder) and folder.name != "_backups"
+                and pattern.search(folder.name)):
+            return inside(folder, root)
+    return inside(root / f"{value}_{key}", root)
+
+
+def _snapshot_candidates(root, key, explicit, output=None):
+    """Yield candidate snapshot folders (flat legacy, product/snapshot, 网页批次)."""
+    folders = sorted(output.children(root) if output is not None else root.iterdir(),
+                     key=lambda p: p.name, reverse=True)
+    suffix = re.compile(r"_" + re.escape(key) + r"(?:_\d{8}_\d{6})?\Z")
+    for folder in folders:
+        if output is not None:
+            output.checkpoint()
+        if folder.name.startswith(".") or folder.name == "_backups" or _link(folder) or not folder.is_dir():
+            continue
+        direct = [folder]
+        if folder.name.startswith("网页批次_"):
+            children = output.children(folder) if output is not None else folder.iterdir()
+            direct = sorted((p for p in children if not _link(p) and p.is_dir()),
+                            key=lambda p: p.name, reverse=True)
+        else:
+            manifest = _read_manifest(folder, output=output)
+            if manifest is None:
+                children = output.children(folder) if output is not None else folder.iterdir()
+                nested = sorted((p for p in children
+                                 if not _link(p) and p.is_dir()
+                                 and p.name not in _CONTAINER_SKIP
+                                 and not p.name.startswith(".")),
+                                key=lambda p: p.name, reverse=True)
+                if nested:
+                    direct.extend(nested)
+        for candidate in direct:
+            if output is not None:
+                output.checkpoint()
+            inside(candidate, root)
+            named = (candidate.name == key or candidate.name in explicit
+                     or suffix.search(candidate.name))
+            manifest = _read_manifest(candidate, output=output)
+            nested_match = candidate.parent != root and suffix.search(candidate.parent.name)
+            artifacts = bool(
+                any((candidate / name).exists() for name in
+                    ("main", "sku", "desc", "资料", "图片", "导出", "images"))
+                or any(candidate.glob("*.xlsx")))
+            if manifest is not None:
+                if str(manifest.get("item_id") or "") == key:
+                    yield candidate
+            elif (nested_match and artifacts) or (named and (
+                    candidate.name == key or (candidate / "item.json").is_file()
+                    or (candidate / f"商品信息_{key}.json").is_file()
+                    or (candidate / "资料" / "item.json").is_file()
+                    or re.match(r"^\d{8}_\d{6}_", candidate.name)
+                    or candidate.name in explicit)):
+                yield candidate
+
+
+def _has_item_files(folder):
+    return (folder / "资料" / "item.json").is_file() or (folder / "item.json").is_file() or any(
+        p.is_file() for p in folder.glob("商品信息_*.json"))
+
+
+def iter_archive_folders(root, *, output=None):
+    """Enumerate current snapshot folders (product/snapshot and legacy flat)."""
+    root = inside(root, root)
+    if not root.is_dir():
+        return
+    for top in sorted(output.children(root) if output is not None else root.iterdir(),
+                      key=lambda p: p.name):
+        if output is not None:
+            output.checkpoint()
+        if top.name.startswith(".") or top.name == "_backups" or _link(top) or not top.is_dir():
+            continue
+        inside(top, root)
+        if _read_manifest(top, output=output) is not None or _has_item_files(top):
+            yield top
+            continue
+        children = output.children(top) if output is not None else top.iterdir()
+        for child in sorted((p for p in children if not _link(p) and p.is_dir()
+                             and p.name not in _CONTAINER_SKIP and not p.name.startswith(".")),
+                            key=lambda p: p.name):
+            if output is not None:
+                output.checkpoint()
+            inside(child, root)
+            yield child
+
+
 def find_archive(root, item_id, *, legacy_names=(), output=None):
     """Read-only lookup by stable ID, including previous platform layouts."""
     key = item_key(item_id)
@@ -111,40 +209,13 @@ def find_archive(root, item_id, *, legacy_names=(), output=None):
     if not root.is_dir():
         return None
     explicit = {str(name) for name in legacy_names}
-    # Taobao previously created named batch containers in the platform root.
-    folders = sorted(output.children(root) if output is not None else root.iterdir(),
-                     key=lambda p: p.name)
-    candidates = []
-    for folder in folders:
+    for folder in _snapshot_candidates(root, key, explicit, output=output):
         if output is not None:
             output.checkpoint()
-        if folder.name.startswith(".") or _link(folder) or not folder.is_dir():
-            continue
-        candidates.append(folder)
-        if folder.name.startswith("网页批次_"):
-            children = output.children(folder) if output is not None else folder.iterdir()
-            candidates.extend(sorted((p for p in children
-                                      if not _link(p) and p.is_dir()), key=lambda p: p.name))
-    suffix = re.compile(r"_" + re.escape(key) + r"(?:_\d{8}_\d{6})?\Z")
-    matches = []
-    for folder in candidates:
-        if output is not None:
-            output.checkpoint()
-        named = (folder.name == key or folder.name in explicit or suffix.search(folder.name))
-        inside(folder, root)
-        manifest = _read_manifest(folder, output=output)
-        if manifest is not None:
-            if str(manifest.get("item_id") or "") == key:
-                matches.append(folder)
-        elif named:
-            # Restrict old title_ID folders to actual product artifacts. Store
-            # folders can also end in an ID and must not be mistaken for items.
-            if (folder.name == key or (folder / "item.json").is_file()
-                    or (folder / f"商品信息_{key}.json").is_file()
-                    or re.match(r"^\d{8}_\d{6}_", folder.name)
-                    or folder.name in explicit):
-                matches.append(folder)
-    return matches[0] if matches else None
+        # Restrict old title_ID folders to actual product artifacts. Store
+        # folders can also end in an ID and must not be mistaken for items.
+        return folder
+    return None
 
 
 def archive_dir(root, item_id, title="", *, create=True, legacy_names=(), preferred=None,
@@ -163,9 +234,14 @@ def archive_dir(root, item_id, title="", *, create=True, legacy_names=(), prefer
             if manifest and str(manifest.get("item_id") or "") == key:
                 folder = candidate
     if folder is None:
+        container = _container_dir(root, title, key, output=output)
         stamp = datetime.now(_BEIJING).strftime("%Y%m%d_%H%M%S")
-        name = sanitize_filename(str(title or ""), 50, "未命名", collapse_ws=True)
-        folder = inside(root / f"{stamp}_{name}_{key}", root)
+        candidate = container / stamp
+        suffix = 1
+        while _link(candidate) or candidate.exists():
+            suffix += 1
+            candidate = container / f"{stamp}_{suffix}"
+        folder = inside(candidate, root)
     if create:
         if output is None:
             folder.mkdir(parents=True, exist_ok=True)

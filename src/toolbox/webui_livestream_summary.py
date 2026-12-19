@@ -255,6 +255,25 @@ def _saved_dir() -> Path:
     return Path(get_export_subdir("livestream_summary"))
 
 
+def _saved_files(root: Path):
+    """按年月子目录和旧根目录列出总结文件（只读，不跟随链接）。"""
+    rows = []
+    try:
+        top = sorted(root.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return rows
+    for path in top:
+        if path.is_dir() and not path.is_symlink() and path.name[:4].isdigit() and path.name[4:5] == "-":
+            try:
+                rows.extend(child for child in path.iterdir()
+                            if child.is_file() and not child.is_symlink())
+            except OSError:
+                continue
+        elif path.is_file() and not path.is_symlink():
+            rows.append(path)
+    return rows
+
+
 def _source_rels(value) -> list[str]:
     if not isinstance(value, list) or not value or len(value) > 2000:
         raise ValueError("请选择有效的转录来源组")
@@ -308,7 +327,7 @@ def overview(rel: str = "", rels=None) -> dict:
     saved = []
     out_dir = _saved_dir()
     if out_dir.is_dir():
-        for path in sorted(out_dir.iterdir(),
+        for path in sorted(_saved_files(out_dir),
                            key=lambda item: item.stat().st_mtime
                            if item.is_file() else 0, reverse=True):
             if not path.is_file() or path.suffix.lower() not in (".txt", ".md"):
@@ -318,7 +337,7 @@ def overview(rel: str = "", rels=None) -> dict:
             except OSError:
                 continue
             saved.append({
-                "name": path.name,
+                "name": path.relative_to(out_dir).as_posix(),
                 "size": int(stat.st_size),
                 "mtime": _ts(stat.st_mtime),
             })
@@ -363,10 +382,11 @@ def saved_text(name: str) -> dict:
     root = _saved_dir().resolve()
     target = (root / name).resolve()
     try:
-        target.relative_to(root)
+        relative = target.relative_to(root)
     except ValueError as exc:
         raise ValueError("文件不在总结目录内") from exc
-    if not target.is_file() or target.suffix.lower() not in (".txt", ".md"):
+    if (len(relative.parts) > 2 or any(part in (".", "..") for part in relative.parts)
+            or not target.is_file() or target.suffix.lower() not in (".txt", ".md")):
         raise ValueError("总结文件不存在")
     try:
         if target.stat().st_size > _MAX_TEXT:

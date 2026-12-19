@@ -870,13 +870,13 @@ class DouyinDanmakuPage(BasePage):
             if not quiet:
                 self.app.toast("当前没有弹幕数据可打包", "warning")
             return None
+        room = self.room_entry.text().strip() or "room"
         try:
-            d = self._backend()._danmaku_dir()
+            d = self._backend()._danmaku_dir(room=room)
         except OSError as exc:
             if not quiet:
                 self.app.toast(str(exc), "error")
             return None
-        room = self.room_entry.text().strip() or "room"
         anchor = (self.anchor_fields["anchor_name"].text() or "").strip() or "未知主播"
         title = self.anchor_fields["live_title"].text().strip()
 
@@ -921,9 +921,11 @@ class DouyinDanmakuPage(BasePage):
         if not paths:
             return
 
+        room = self.room_entry.text().strip()
+
         def work():
             from toolbox.danmaku_convert import convert_many
-            return convert_many(paths, self._backend()._danmaku_dir())
+            return convert_many(paths, self._backend()._danmaku_dir(room=room or None))
 
         def done(result, err=None):
             if err or not isinstance(result, dict):
@@ -961,8 +963,10 @@ class DouyinDanmakuPage(BasePage):
     def _merge_replay_zips(self, paths):
         """读取多个回放包 → casts 按毫秒时间戳排序、断线重叠去重 → 重建
         data.json/全量弹幕.json/分类 TXT/封面 → 打包新 zip 到当前平台的弹幕目录。"""
+        room = self.room_entry.text().strip()
+
         def work():
-            out_dir = self._backend()._danmaku_dir()
+            out_dir = self._backend()._danmaku_dir(room=room or None)
             return merge_replay_zips(paths, out_dir)
 
         def done(result, err=None):
@@ -1519,9 +1523,10 @@ class DouyinDanmakuPage(BasePage):
 
         e_stats = row("统计数据采集间隔(秒):", s.get("stats_interval", 1))
         e_poll = row("轮询间隔(秒):", s.get("poll_interval", 60))
+        room = self.room_entry.text().strip()
         try:
-            destination = self._backend()._danmaku_dir(create=False)
-            realtime = self._backend()._danmaku_dir(create=False, realtime=True)
+            destination = self._backend()._danmaku_dir(room=room or None, create=False)
+            realtime = self._backend()._danmaku_dir(room=room or None, create=False, realtime=True)
         except OSError as exc:
             destination = realtime = str(exc)
         v.addWidget(QLabel(
@@ -2054,7 +2059,7 @@ class DouyinDanmakuPage(BasePage):
     def _rt_file_path(self, room):
         from toolbox.danmaku_output import room_number
         number = room_number(room)
-        base = self._backend()._danmaku_dir(realtime=True)
+        base = self._backend()._danmaku_dir(room=number, realtime=True)
         return base / f"{number}_{datetime.now():%Y%m%d}.jsonl"
 
     def _rt_open(self, room):

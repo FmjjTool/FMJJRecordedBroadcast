@@ -224,7 +224,7 @@ def _iter_json(root: Path, limit=20000):
         return
     count = 0
     for base, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d != "图片" and not d.startswith(".archive-locks")]
+        dirs[:] = [d for d in dirs if d not in ("图片", "_backups") and not d.startswith(".archive-locks")]
         for name in files:
             if not name.lower().endswith(".json"):
                 continue

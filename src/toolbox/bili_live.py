@@ -198,10 +198,10 @@ def save_settings(s):
     live_config_store.save_settings("bili", s)
 
 
-def _danmaku_dir(*, create=True, realtime=False):
-    """回放、统计与实时日志按平台归类，路径不可用时拒绝另选位置。"""
-    from toolbox.config_manager import export_output_dir
-    return export_output_dir("danmaku_bili", "实时记录" if realtime else None, create=create)
+def _danmaku_dir(*, room=None, create=True, realtime=False):
+    """回放、统计与实时日志按平台/主播并入直播录制目录，路径不可用时拒绝另选位置。"""
+    from toolbox.live_record import live_danmaku_dir
+    return live_danmaku_dir("bili", room, create=create, realtime=realtime)
 
 
 def append_stats_file(room_num, stats_line):

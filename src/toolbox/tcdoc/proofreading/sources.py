@@ -525,7 +525,7 @@ def _category(export, key):
 
 
 def _recording_roots(r):
-    result = [(_category(r["export"], "live_record"), 3)]
+    result = [(_category(r["export"], "live_record"), 4)]
     state = _settings(r["config"] / "live_record.json", r["config"])
     platforms = state.get("platforms", {})
     if not isinstance(platforms, dict):
@@ -653,7 +653,7 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
                 return p.suffix.lower() == ".json" and (p.name.startswith("商品信息_") or
                        (sid == "shop_bili" and p.name == "小店信息.json"))
             return p.name == filename
-        files = find_files(root, 3 if sid in {"shop_bili", "shop_taobao"} else 2, detail, cancel)
+        files = find_files(root, 3, detail, cancel)
         if probe is not None:
             if files:
                 return files, []
@@ -707,7 +707,7 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
         return find_files(r["work"], 3, ext(_MEDIA | _IMAGES | {".xml"}), cancel, "录播附件属性", work=True), []
     if sid == "live_record":
         files = []
-        default = (category("live_record"), 3)
+        default = (category("live_record"), 4)
 
         def recording_roots():
             if probe is not None:
@@ -730,7 +730,14 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
         return files, []
     if sid in {"bili_danmaku", "douyin_danmaku"}:
         root = category("danmaku_bili" if sid == "bili_danmaku" else "danmaku")
-        return find_files(root, 2, ext({".xml", ".jsonl", ".ass", ".csv", ".txt"}), cancel), []
+        suffixes = {".xml", ".jsonl", ".ass", ".csv", ".txt"}
+        files = find_files(root, 2, ext(suffixes), cancel)
+        live_root = category("live_record") / ("B站直播" if sid == "bili_danmaku" else "抖音直播")
+        files += find_files(
+            live_root, 3,
+            lambda p, parts: p.suffix.lower() in suffixes and "弹幕" in parts[:-1],
+            cancel)
+        return files, []
     if sid in {"subtitles", "lyrics", "video_segments"}:
         def accepted(p, parts):
             suffix = p.suffix.lower()

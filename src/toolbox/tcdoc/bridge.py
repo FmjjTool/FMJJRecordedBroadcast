@@ -909,7 +909,8 @@ def read_shop_item(path: Path, root: Path) -> dict:
     path = inside(path, root)
     folder = path.parent.parent if path.parent.name == "资料" else path.parent
     parts = folder.relative_to(root.absolute()).parts
-    if not (len(parts) == 1 or len(parts) == 2 and parts[0].startswith("网页批次_")):
+    if (not 1 <= len(parts) <= 3 or parts[0] == "_backups"
+            or (len(parts) == 3 and not parts[0].startswith("网页批次_"))):
         raise ValueError("商品归档层级不正确")
     if path != metadata_path(folder, "item.json"):
         raise ValueError("非当前商品资料")
@@ -933,10 +934,14 @@ def _load_sidecars(category: str, filename: str, kind: str, days) -> list:
     since = _since_date(days)
     records = []
     paths = list(root.glob(f"*/{filename}"))
+    # 产品/场次分组后的快照目录与旧扁平目录并存，只读兼容。
+    paths.extend(p for p in root.glob(f"*/*/{filename}")
+                 if p.parent.parent.name != "_backups")
     if category == "taobao_shop" and filename == "item.json":
         # Shopping archives now keep sidecars in 资料; also read the previous
         # Web batch layout without moving or rewriting any downloaded files.
         paths.extend(root.glob(f"*/资料/{filename}"))
+        paths.extend(root.glob(f"*/*/资料/{filename}"))
         paths.extend(root.glob(f"网页批次_*/*/{filename}"))
         paths.extend(root.glob(f"网页批次_*/*/资料/{filename}"))
     for path in sorted(set(paths)):

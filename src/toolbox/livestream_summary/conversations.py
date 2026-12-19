@@ -152,8 +152,11 @@ def save_summary(result, source, text, settings, output_dir="", cancel=None, *, 
     try:
         directory = str(output_dir or getattr(settings, "output_dir", "") or "")
         if not directory:
-            from toolbox.config_manager import get_export_subdir
-            directory = str(get_export_subdir("livestream_summary"))
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            from toolbox.config_manager import export_output_dir
+            directory = str(export_output_dir(
+                "livestream_summary", datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m")))
         exported = export_text(summary, Path(directory) / (_safe_name(title) + ".txt"))
         export_name = exported.name
     except Exception:

@@ -564,7 +564,12 @@ def _archive_candidates(doc, root, batch):
         hint = _within(doc.local_dir, root)
         relative = hint.relative_to(root)
         if relative.parts:
-            if relative.parts[0].startswith("网页批次_") and len(relative.parts) >= 2:
+            if doc.platform in _TICKETS:
+                hint = (root / relative.parts[0] / relative.parts[1]
+                        if len(relative.parts) >= 2 else root / relative.parts[0])
+            elif relative.parts[0].startswith("网页批次_") and len(relative.parts) >= 2:
+                hint = root / relative.parts[0] / relative.parts[1]
+            elif len(relative.parts) >= 2:
                 hint = root / relative.parts[0] / relative.parts[1]
             else:
                 hint = root / relative.parts[0]
@@ -572,6 +577,7 @@ def _archive_candidates(doc, root, batch):
             yield hint
     if doc.platform in _TICKETS:
         return
+    skip = {"资料", "图片", "导出", "main", "sku", "desc"}
     for folder in _children(root, batch):
         batch.check()
         if folder.name.startswith(("_", ".")):
@@ -583,12 +589,36 @@ def _archive_candidates(doc, root, batch):
             except (OSError, ValueError):
                 batch.check()
                 continue
+            for child in children:
+                if child not in seen:
+                    seen.add(child)
+                    yield child
+                yield from _expand_snapshot(child, skip, seen, batch)
         else:
-            children = (folder,)
-        for child in children:
-            if child not in seen:
-                seen.add(child)
-                yield child
+            if folder not in seen:
+                seen.add(folder)
+                yield folder
+            yield from _expand_snapshot(folder, skip, seen, batch)
+
+
+def _expand_snapshot(folder, skip, seen, batch):
+    """产品/场次分组目录下的快照子目录。"""
+    from toolbox.media_file_guard import locked_directory
+    if folder.name in skip or folder.name.startswith((".", "_")):
+        return
+    try:
+        with locked_directory(folder):
+            children = _children(folder, batch)
+    except (OSError, ValueError):
+        return
+    if any(child.name in skip for child in children):
+        return
+    for child in children:
+        if child.name in skip or child.name.startswith((".", "_")):
+            continue
+        if child not in seen:
+            seen.add(child)
+            yield child
 
 
 def _identity_and_files(doc, folder, batch):
@@ -615,10 +645,10 @@ def _identity_and_files(doc, folder, batch):
             if type(rows) is not list or len(rows) > 80:
                 return ()
             for name in rows[:3]:
-                if (type(name) is str and name.startswith(folder.name + "/")
-                        and re.fullmatch(group + r"_[0-9]{3}\.jpg", name.split("/")[-1])
-                        and len(Path(name).parts) == 2):
-                    names.append(folder / Path(name).name)
+                parts = Path(name).parts if type(name) is str else ()
+                if (len(parts) in (2, 3) and parts[-2] == folder.name
+                        and re.fullmatch(group + r"_[0-9]{3}\.jpg", parts[-1])):
+                    names.append(folder / parts[-1])
         return tuple(names[:3])
     valid = False
     for path in (folder / "资料" / "归档信息.json", folder / "资料" / "item.json",

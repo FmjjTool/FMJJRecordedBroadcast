@@ -96,16 +96,20 @@ class TicketStore:
         return self.owner.backup_replace(name, data, None)
 
     @contextmanager
-    def folder(self, name):
+    def folder(self, name, group=None):
         if not self.write or not valid_name(name): raise ValueError('票务图片目录无效')
+        if group is not None and not valid_name(group): raise ValueError('票务场次目录无效')
         self.owner.names(MAX_ENTRIES)
-        with locked_directory(self.path / name, create=True) as guard:
+        target = self.path / (group or '') / name
+        with locked_directory(target, create=True) as guard:
             with recording_directory(guard.path, write=True) as owner:
                 yield TicketStore(owner, self.binding, True)
 
     def outputs(self):
         rows = []
         for name in self.owner.names(MAX_ENTRIES):
+            if name.startswith('.') or name == '_backups':
+                continue
             try:
                 snap = self.owner.snapshot(name)
             except Exception:
@@ -182,6 +186,20 @@ class TicketAssetFailure(ValueError):
         self.assets = assets
 
 
+def event_folder_name(metadata):
+    """演出场次目录名：标题_演出ID（兼容嵌套 data 与扁平元数据）。"""
+    data = metadata.get('data') if isinstance(metadata, dict) and isinstance(metadata.get('data'), dict) else metadata
+    if not isinstance(data, dict):
+        data = {}
+    from .utils import sanitize_filename
+    title = sanitize_filename(str(data.get('标题') or '').strip(), 40, '未命名场次', collapse_ws=False)
+    event_id = str(data.get('演出ID') or '').strip()
+    if event_id:
+        return f'{title}_{event_id}'
+    platform = sanitize_filename(str(data.get('平台') or '').strip(), 12, '', collapse_ws=False)
+    return f'{title}_{platform}' if platform else title
+
+
 def download_assets(groups, *, base=None, expected=None, check=None, store=None, metadata=None):
     from . import ticket_http as http
     if type(groups) is not dict or len(groups) > 6:
@@ -190,12 +208,14 @@ def download_assets(groups, *, base=None, expected=None, check=None, store=None,
     if total > 80 or any(type(urls) is not list for urls in groups.values()):
         raise ValueError('票务图片数量超过预算')
     folder = 'ticket_' + secrets.token_hex(16)
-    result = {'folder': folder, 'groups': {}, 'saved': 0, 'failed': 0}
+    group_name = event_folder_name(metadata) if metadata is not None else ''
+    relative_folder = f'{group_name}/{folder}' if group_name else folder
+    result = {'folder': relative_folder, 'groups': {}, 'saved': 0, 'failed': 0}
     try:
         with (nullcontext(store) if store is not None else session(write=True, expected=expected, base=base)) as active:
             if not isinstance(active, TicketStore) or not active.write:
                 raise ValueError('票务图片会话无效')
-            with active.folder(folder) as destination:
+            with active.folder(folder, group_name or None) as destination:
                 for group, urls in groups.items():
                     if type(group) is not str or not re.fullmatch(r'[a-z]{1,12}', group):
                         raise ValueError('票务图片分组无效')
@@ -225,7 +245,7 @@ def download_assets(groups, *, base=None, expected=None, check=None, store=None,
                         except Exception as exc:
                             result['uncertain'] = {'name': name, 'requires_check': True}
                             raise TicketAssetFailure(result) from None
-                        result['groups'][group].append(folder + '/' + name)
+                        result['groups'][group].append(relative_folder + '/' + name)
                         result['saved'] += 1
                 if metadata is not None:
                     data = json_bytes({'schema': 1, 'kind': 'ticket_event',

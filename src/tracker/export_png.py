@@ -76,7 +76,7 @@ def _plat_key(account, rec):
 def _resolve_output_dir(output_dir):
     if output_dir is None:
         from toolbox.config_manager import get_export_subdir
-        output_dir = get_export_subdir("tracker")
+        output_dir = get_export_subdir("tracker") / "导出图片"
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     return output_dir

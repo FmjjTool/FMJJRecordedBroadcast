@@ -22,7 +22,8 @@ VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".flv", ".avi", ".ts", ".m4v", ".wmv"}
 AUDIO_EXTS = {".mp3", ".flac", ".wav", ".m4a", ".ogg", ".aac", ".opus"}
 
 SCAN_SKIP_DIRS = {"__pycache__", ".git", ".svn", ".idea", ".vscode",
-                  "node_modules", "$recycle.bin", "system volume information"}
+                  "node_modules", "$recycle.bin", "system volume information",
+                  "_backups"}
 
 
 def classify(path: str) -> str:

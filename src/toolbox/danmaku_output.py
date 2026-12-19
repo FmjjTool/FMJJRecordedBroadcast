@@ -19,7 +19,7 @@ def append_stats(directory, room, line):
         fields = line.split(",")
         if len(fields) != 5:
             return ""
-        path = directory() / f"{number}_{datetime.now():%Y%m%d}.csv"
+        path = directory(room=number) / f"{number}_{datetime.now():%Y%m%d}.csv"
         header = ["时间", "在线人数", "点赞数", "粉丝数", "累计观看"]
         return str(path) if append_recording_csv(path, fields, header) else ""
     except (OSError, ValueError):

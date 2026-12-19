@@ -24,7 +24,8 @@ import httpx
 from platforms import xianyu
 from toolbox.durable_io import atomic_write_json
 from toolbox.shopping_archive import (archive_dir, archive_lock, find_archive,
-                                      inside as _inside, layout, metadata_path)
+                                      inside as _inside, iter_archive_folders,
+                                      layout, metadata_path)
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
@@ -344,9 +345,7 @@ def list_saved(limit=200):
     rows = []
     seen = set()
     if root.is_dir():
-        for folder in sorted(root.iterdir()):
-            if not folder.is_dir() or folder.name.startswith("."):
-                continue
+        for folder in iter_archive_folders(root):
             try:
                 record = _existing(_inside(folder, root))
             except (ValueError, OSError):
