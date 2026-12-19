@@ -272,6 +272,46 @@ def load_overview_history(topic_id: str, limit: int = 500, *, days=None,
     return result
 
 
+def load_latest_topic() -> dict | None:
+    """读取最近一次采集的超话头部资料，供页面进入时恢复显示。"""
+    import re
+
+    if not db_path().exists():
+        return None
+    conn = _connect()
+    try:
+        row = conn.execute(
+            'SELECT topic_id, nick, labels, "desc", post_count_str, fans_label,'
+            " fans_str, url, last_seen FROM topics"
+            " ORDER BY last_seen DESC, topic_id ASC LIMIT 1").fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    topic_id = row["topic_id"] or ""
+    if re.fullmatch(r"10080[0-9a-fA-F]{10,64}", topic_id) is None:
+        return None
+    try:
+        labels = json.loads(row["labels"] or "[]")
+    except (TypeError, ValueError):
+        labels = []
+    if not isinstance(labels, list):
+        labels = []
+    labels = [item for item in labels
+              if isinstance(item, str) and len(item) <= 1024][:128]
+    return {
+        "topic_id": topic_id,
+        "nick": row["nick"] or "",
+        "labels": labels,
+        "desc": row["desc"] or "",
+        "post_count_str": row["post_count_str"] or "",
+        "fans_label": row["fans_label"] or "",
+        "fans_str": row["fans_str"] or "",
+        "url": row["url"] or "",
+        "last_seen": float(row["last_seen"] or 0),
+    }
+
+
 def save_crawl(info: dict, data: dict[str, list[dict]], started_at: float,
                finished_at: float, status: str = "done") -> dict:
     """把一次采集结果写入长效库，返回本次新增/累计统计。"""

@@ -122,8 +122,10 @@ class MigratePage(BasePage):
         # 上半部分统一包一个白底圆角边框容器，与下方勾选列表视觉一致
         # （原代码散开放置，在某些主题下与下方白色列表对比断裂）
         top_frame = QFrame()
+        top_frame.setObjectName("migrateTop")
         top_frame.setStyleSheet(
-            "QFrame { background: palette(base); border-radius: 6px; }")
+            "QFrame#migrateTop { background: palette(base); "
+            "border: 1px solid palette(mid); border-radius: 6px; }")
         top_v = QVBoxLayout(top_frame)
         top_v.setContentsMargins(10, 8, 10, 8)
         top_v.setSpacing(6)
@@ -198,6 +200,8 @@ class MigratePage(BasePage):
         top_v.addLayout(progress_row)
         self.progress_bar.hide()
         self.cancel_btn.hide()
+        # 空闲时不保留空白状态行，任务开始或结束有状态文本时再显示。
+        self.status_lbl.hide()
 
         layout.addWidget(top_frame)
 
@@ -246,6 +250,7 @@ class MigratePage(BasePage):
         self.cancel_btn.setEnabled(True)
         self.cancel_btn.setVisible(cancellable)
         self.status_lbl.setText(title + "中")
+        self.status_lbl.show()
         self._progress_timer.start()
         return self._job_serial
 
@@ -267,6 +272,7 @@ class MigratePage(BasePage):
         self.progress_bar.hide()
         self.cancel_btn.hide()
         self.status_lbl.setText(status)
+        self.status_lbl.setVisible(bool(status))
         if self._duplicate_pending and self.isVisible():
             self._duplicate_pending = False
             QTimer.singleShot(0, self._show_duplicate_report)

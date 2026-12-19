@@ -41,6 +41,9 @@ class WeiboChaohuaPage(BasePage):
         self._posts_stop_event = threading.Event()
         self._channel_rows = []
         self._history_seq = 0
+        self._restored_from_db = False
+        self._restoring_last = False
+        self._last_restore_at = 0.0
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -191,6 +194,9 @@ class WeiboChaohuaPage(BasePage):
     def _show_posts_dialog(self):
         if not self._info:
             self.status_label.setText("请先解析超话")
+            return
+        if not self._channel_rows:
+            self.status_label.setText("请先点「采集运营数据」解析频道后再采集帖子")
             return
         self.posts_dialog.show()
         self.posts_dialog.raise_()
@@ -383,6 +389,7 @@ class WeiboChaohuaPage(BasePage):
             self._topic_id = new_topic
             self._info = info
             self._overview_saved = True
+            self._restored_from_db = True
             self._render_overview(info)
             self._populate_channels(info.get("channels") or [])
             if changed:
@@ -785,6 +792,71 @@ class WeiboChaohuaPage(BasePage):
             self.posts_progress.setValue(100 if self._data else 0)
         if text:
             self.posts_status.setText(text)
+
+    # ==================== 进入页面自动恢复 ====================
+    def on_show(self):
+        """进入页面时自动加载上次运营数据；切回时按需刷新历史。"""
+        if self._busy:
+            return
+        if not self._restored_from_db:
+            self._load_last_topic()
+        elif (self._topic_id
+              and time.monotonic() - self._last_restore_at > 30):
+            self._last_restore_at = time.monotonic()
+            self._refresh_history()
+
+    def _load_last_topic(self):
+        if self._busy or self._restoring_last:
+            return
+        self._restoring_last = True
+        self._last_restore_at = time.monotonic()
+
+        def work():
+            return chs.load_latest_topic()
+
+        def done(topic, err):
+            self._restoring_last = False
+            if self._busy:
+                return
+            if err:
+                self.status_label.setText(f"读取上次运营数据失败：{err}")
+                return
+            topic = topic or {}
+            topic_id = topic.get("topic_id") or ""
+            if not topic_id:
+                return
+            changed = topic_id != self._topic_id
+            self._topic_id = topic_id
+            self._info = {
+                "topic_id": topic_id,
+                "nick": topic.get("nick") or "",
+                "labels": topic.get("labels") or [],
+                "desc": topic.get("desc") or "",
+                "post_count_str": topic.get("post_count_str") or "",
+                "fans_label": topic.get("fans_label") or "",
+                "fans_str": topic.get("fans_str") or "",
+                "url": topic.get("url") or "",
+            }
+            self._overview_saved = True
+            self.input_edit.setText(topic.get("url") or topic_id)
+            self._render_overview(self._info)
+            if changed:
+                self._populate_channels([])
+            self._refresh_history()
+            self._set_busy(False)
+            self._restored_from_db = True
+            stamp = ""
+            try:
+                last_seen = float(topic.get("last_seen") or 0)
+                if last_seen:
+                    stamp = datetime.fromtimestamp(last_seen).strftime("%Y-%m-%d %H:%M")
+            except (TypeError, ValueError, OSError):
+                stamp = ""
+            suffix = f"（最近采集 {stamp}）" if stamp else ""
+            self.status_label.setText(
+                f"已加载上次运营数据{suffix}，点「采集运营数据」可更新")
+
+        run_bg(work, done)
 
     def on_hide(self):
         self._stop_event.set()

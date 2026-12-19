@@ -229,6 +229,26 @@ def read_latest(platform: str, owner_id: str):
         conn.close()
 
 
+def read_latest_overall(platform: str | None = None):
+    """读取最近一份快照；platform 为空时跨平台取最近一份。"""
+    if platform is not None and platform not in LABELS:
+        return None
+    conn = _connect(create=False)
+    if conn is None:
+        return None
+    try:
+        sql = "SELECT * FROM snapshots"
+        args = ()
+        if platform is not None:
+            sql += " WHERE platform=?"
+            args = (platform,)
+        sql += " ORDER BY recorded_ts DESC, id DESC LIMIT 1"
+        row = conn.execute(sql, args).fetchone()
+        return None if row is None else _rows_to_payload(conn, row)
+    finally:
+        conn.close()
+
+
 def read_history(platform: str, owner_id: str, *, limit: int = MAX_HISTORY) -> dict:
     if platform not in LABELS or type(owner_id) is not str or not owner_id:
         raise ValueError("粉丝群历史目标无效")

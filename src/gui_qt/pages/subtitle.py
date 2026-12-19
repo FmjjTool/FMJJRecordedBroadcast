@@ -99,6 +99,12 @@ class SubtitlePage(BasePage):
         bar.addWidget(self.clear_selection_btn)
         bar.addWidget(self._btn("删除选中", self._delete_selected, small=True, danger=True))
         bar.addStretch(1)
+        self.result_label = QLabel("")
+        bar.addWidget(self.result_label)
+        self.convert_btn = QPushButton("开始转换")
+        self.convert_btn.setProperty("variant", "primary")
+        self.convert_btn.clicked.connect(self._convert)
+        bar.addWidget(self.convert_btn)
 
         self.file_list = RowCheckList()
         self.file_list.setMaximumHeight(150)
@@ -119,20 +125,10 @@ class SubtitlePage(BasePage):
         opt_row.addWidget(self.date_folder)
         opt_row.addStretch(1)
 
-        action_row = QHBoxLayout()
-        self.convert_btn = QPushButton("开始转换")
-        self.convert_btn.setProperty("variant", "primary")
-        self.convert_btn.clicked.connect(self._convert)
-        action_row.addWidget(self.convert_btn)
-        self.result_label = QLabel("")
-        action_row.addWidget(self.result_label)
-        action_row.addStretch(1)
-
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
         run_card = self._section("转换与日志", "play")
         run_card.content_layout.addLayout(opt_row)
-        run_card.content_layout.addLayout(action_row)
         run_card.content_layout.addWidget(self.log_text, 1)
         layout.addWidget(run_card, 1)
 

@@ -843,6 +843,12 @@ def load_latest(platform: str, owner_id: str) -> dict | None:
     return read_latest(platform, owner_id)
 
 
+def load_recent(platform: str | None = None) -> dict | None:
+    """最近一份结构化快照；platform 为空时跨平台取最近一份。"""
+    from toolbox.fan_groups_store import read_latest_overall
+    return read_latest_overall(platform)
+
+
 def diff_members(groups: list[FanGroup], previous: dict | None) -> dict[str, int | None]:
     """当前群列表 vs 上次快照 → {group_id: 人数变化}（新群为 None）。"""
     if not previous:

@@ -249,6 +249,11 @@ def read_latest(platform, owner_id):
         return None
 
 
+def read_latest_overall(platform=None):
+    """最近一份快照（可指定平台），供页面进入时恢复显示。"""
+    return _db().read_latest_overall(platform)
+
+
 def save_snapshot(platform, owner_id, payload, *, new_snapshot=True):
     return _db().save_snapshot(platform, owner_id, payload, new_snapshot=new_snapshot)
 

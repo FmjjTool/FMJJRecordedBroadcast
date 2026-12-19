@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import os
+import time
 from io import StringIO
 
 from PySide6.QtCore import QSize, Qt, QUrl
@@ -31,6 +32,7 @@ from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
 from gui_qt.safe_image import ImageSafetyError, image_qpixmap
 from platforms import fan_groups as fg
+from toolbox.config_manager import load_convert_config, save_convert_config
 
 _PLATFORMS = [
     ("douyin", "抖音"),
@@ -102,6 +104,12 @@ class FanGroupsPage(BasePage):
         self._qq_configured: set[str] = set()
         self._qq_sources: dict[str, str] = {}
         self._history_dialogs = {}
+        self._restored_last = False
+        self._cache_serial = 0
+        self._cache_loaded_at = 0.0
+        self._saved_platform = ""
+        self._saved_owners = {}
+        self._load_view_prefs()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -229,6 +237,7 @@ class FanGroupsPage(BasePage):
         self.status_label = QLabel("选平台 → 粘贴主页链接 → 查询")
         self.status_label.setStyleSheet("color: palette(placeholder-text);")
         layout.addWidget(self.status_label)
+        self._apply_saved_platform()
         self._reload_subscription_box()
 
     # ---------- 状态 ----------
@@ -306,6 +315,9 @@ class FanGroupsPage(BasePage):
         self.export_btn.setEnabled(bool(self._groups))
         self.dir_btn.setEnabled(bool(self._groups))
         self.avatar_btn.setEnabled(bool(self._groups))
+        self._restored_last = True
+        self._cache_loaded_at = time.monotonic()
+        self._save_view_prefs("qqgroup")
         self.status_label.setText(
             f"QQ群：共 {len(rows)} 个，已配置群号/分享链接 "
             f"{len(self._qq_configured)} 个；粘贴群号或分享链接可添加或更新")
@@ -313,6 +325,154 @@ class FanGroupsPage(BasePage):
     def _refresh_qq_view(self):
         if self._platform == "qqgroup" and not self._busy:
             self._load_qq_groups()
+
+    # ---------- 上次查看的平台 / 账号 ----------
+    def _load_view_prefs(self):
+        try:
+            cfg = load_convert_config()
+        except Exception:  # noqa: BLE001 - 配置不可读时按默认平台启动
+            cfg = {}
+        platform = str(cfg.get("fan_groups_last_platform") or "")
+        if platform in dict(_PLATFORMS):
+            self._saved_platform = platform
+        owners = cfg.get("fan_groups_last_owners")
+        if isinstance(owners, dict):
+            self._saved_owners = {
+                key: value for key, value in owners.items()
+                if key in dict(_PLATFORMS) and isinstance(value, str) and value
+            }
+
+    def _save_view_prefs(self, platform=None, owner_id=None):
+        platform = platform or self._platform
+        if platform not in dict(_PLATFORMS):
+            return
+        try:
+            cfg = load_convert_config()
+            cfg["fan_groups_last_platform"] = platform
+            if owner_id:
+                owners = dict(self._saved_owners)
+                owners[platform] = owner_id
+                self._saved_owners = owners
+            cfg["fan_groups_last_owners"] = dict(self._saved_owners)
+            save_convert_config(cfg)
+        except Exception:  # noqa: BLE001 - 记录上次视图失败不影响查询
+            pass
+
+    def _apply_saved_platform(self):
+        if not self._saved_platform:
+            return
+        index = self.platform_box.findData(self._saved_platform)
+        if index < 0:
+            return
+        self.platform_box.blockSignals(True)
+        self.platform_box.setCurrentIndex(index)
+        self.platform_box.blockSignals(False)
+        self._platform = self._saved_platform
+        self._apply_columns()
+        self.input_edit.setPlaceholderText(_PLACEHOLDERS[self._platform])
+        self.hint_label.setText(_HINTS[self._platform])
+
+    # ---------- 进入页面自动恢复本地快照 ----------
+    def on_show(self):
+        if self._busy:
+            return
+        if not self._restored_last:
+            self._load_cached(self._platform)
+        elif time.monotonic() - self._cache_loaded_at > 30:
+            self._load_cached(self._platform)
+
+    def _load_cached(self, platform=None):
+        """读取上次本地快照并直接展示，不联网、不重新查询。"""
+        if self._busy:
+            return
+        platform = platform or self._platform
+        if platform == "qqgroup":
+            self._load_qq_groups()
+            return
+        self._cache_serial += 1
+        serial = self._cache_serial
+
+        def work():
+            owner_id = self._saved_owners.get(platform, "")
+            payload = fg.load_latest(platform, owner_id) if owner_id else None
+            if not payload:
+                payload = fg.load_recent(platform)
+            if not payload:
+                return None
+            previous = None
+            try:
+                from toolbox import fan_groups_store as fgs
+                history = fgs.read_history_snapshots(
+                    payload.get("platform") or platform or "",
+                    payload.get("owner_id") or "", limit=2)
+                snapshots = history.get("snapshots") or []
+                previous = snapshots[1] if len(snapshots) > 1 else None
+            except Exception:  # noqa: BLE001 - 变化列读取失败不影响快照展示
+                previous = None
+            return {"payload": payload, "previous": previous}
+
+        def done(result, err):
+            if serial != self._cache_serial:
+                return
+            self._cache_loaded_at = time.monotonic()
+            if err:
+                if platform is not None:
+                    self.status_label.setText(f"读取上次粉丝群数据失败：{err}")
+                return
+            if not result:
+                if platform is not None:
+                    self.status_label.setText("暂无上次数据；粘贴主页链接后点「获取更新」")
+                return
+            payload = result.get("payload") or {}
+            got_platform = str(payload.get("platform") or "")
+            if got_platform not in dict(_PLATFORMS):
+                return
+            if got_platform != self._platform:
+                index = self.platform_box.findData(got_platform)
+                if index >= 0:
+                    self.platform_box.blockSignals(True)
+                    self.platform_box.setCurrentIndex(index)
+                    self.platform_box.blockSignals(False)
+                    self._platform = got_platform
+                    self._apply_columns()
+                    self.input_edit.setPlaceholderText(_PLACEHOLDERS[got_platform])
+                    self.hint_label.setText(_HINTS[got_platform])
+                    self._reload_subscription_box()
+            self._apply_cached_payload(payload, previous=result.get("previous"))
+
+        run_bg(work, done, owner=self)
+
+    def _apply_cached_payload(self, payload, *, previous=None):
+        platform = str(payload.get("platform") or self._platform)
+        owner_id = str(payload.get("owner_id") or "")
+        groups = []
+        for row in payload.get("groups") or []:
+            if not isinstance(row, dict) or not row.get("group_id"):
+                continue
+            values = {"platform": platform}
+            for key in ("group_id", "name", "member_count", "member_limit",
+                        "group_no", "owner_uid", "avatar", "avatar_path",
+                        "entry_limit", "tags", "notice", "url"):
+                if key in row:
+                    values[key] = row.get(key)
+            groups.append(fg.FanGroup(**values))
+        self._owner_id = owner_id
+        self._groups = groups
+        self._changes = fg.diff_members(groups, previous)
+        self._prev_at = (previous or {}).get("fetched_at") or ""
+        self._fill_table()
+        if groups:
+            self.table.selectRow(0)
+        self.input_edit.setText(owner_id)
+        self.export_btn.setEnabled(bool(groups))
+        self.dir_btn.setEnabled(bool(owner_id))
+        self.avatar_btn.setEnabled(bool(groups))
+        self._restored_last = True
+        fetched_at = payload.get("fetched_at") or ""
+        suffix = f"（快照 {fetched_at}）" if fetched_at else ""
+        self.status_label.setText(
+            f"{fg.PLATFORM_LABELS.get(platform, platform)} 已加载上次数据："
+            f"{owner_id}，{len(groups)} 个群{suffix}")
 
     def _set_busy(self, busy: bool, text: str = ""):
         self._busy = busy
@@ -389,8 +549,11 @@ class FanGroupsPage(BasePage):
         self.hint_label.setText(_HINTS[self._platform])
         self._reload_subscription_box()
         self._clear()
+        self._save_view_prefs(self._platform)
         if self._platform == "qqgroup":
             self._load_qq_groups()
+        else:
+            self._load_cached(self._platform)
 
     def _on_clear_clicked(self):
         if self._platform == "qqgroup":
@@ -452,6 +615,9 @@ class FanGroupsPage(BasePage):
             self._groups = groups
             self._changes = changes
             self._prev_at = prev_at
+            self._restored_last = True
+            self._cache_loaded_at = time.monotonic()
+            self._save_view_prefs(platform, owner_id)
             self._fill_table()
             if groups:
                 self.table.selectRow(0)

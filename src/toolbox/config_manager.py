@@ -422,6 +422,9 @@ DEFAULT_CONVERT_CONFIG_DICT = {
     "fangroups_snapshot_time": "09:00",
     "fangroups_extra_times": [],
     "fangroups_interval_minutes": 360,
+    # 粉丝群页：上次查看的平台与各平台账号（仅用于进入页面自动恢复）
+    "fan_groups_last_platform": "",
+    "fan_groups_last_owners": {},
     # 信息获取作品增量：账号取 accounts.txt，只入库不下载媒体
     "info_schedule_mode": "daily",
     "info_collect_time": "08:30",
