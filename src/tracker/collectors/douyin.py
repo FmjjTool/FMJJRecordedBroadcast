@@ -411,8 +411,13 @@ def _sync_collect(sec_uid=None) -> dict:
         if (not browser_result.get("error")
                 and not browser_result.get("fans_approximate")):
             return browser_result
+        if browser_result.get("error") or browser_result.get("fans_approximate"):
+            print("[抖音采集] 浏览器结果未采用（error=%r，粉丝为近似值=%r）"
+                  % (browser_result.get("error"), browser_result.get("fans_approximate")))
+        http_detail = cookie_result.get("error") or "仅取得近似粉丝"
+        browser_detail = browser_result.get("error") or "仅取得近似粉丝"
         return {"platform": "douyin",
-                "error": "抖音登录态未取得最新账号统计"}
+                "error": f"抖音登录态未取得最新账号统计（HTTP：{http_detail}；浏览器：{browser_detail}）"}
 
     # 二级：登录态失败或只返回约数时，再试游客 HTTP。
     guest_result = _attempt(_http_collect, cookie="")
@@ -657,7 +662,10 @@ def _playwright_collect(sec_uid=None, cookie: str = "") -> dict:
         if profile_error or time.monotonic() >= deadline:
             return {"platform": "douyin", "error": "抖音资料接口响应校验失败"}
         return _record_from_user(user_data, sec_uid)
-    except Exception:
+    except Exception as exc:
+        from toolbox.component_trust import ComponentTrustError
+        if isinstance(exc, ComponentTrustError) and str(exc):
+            return {"platform": "douyin", "error": str(exc)[:120]}
         return {"platform": "douyin", "error": "抖音采集浏览器请求失败"}
     finally:
         _PLAYWRIGHT_SLOTS.release()

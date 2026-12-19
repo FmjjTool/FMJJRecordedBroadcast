@@ -44,6 +44,9 @@ _START_SECONDS = 30.0
 _STOP_SECONDS = 3.0
 _BLOCKED = threading.Event()
 _RETAINED = []
+# 1.65+ 上游同步入口在进入时必须临时替换全局 PipeTransport；并发进入会互相覆盖
+# 出厂传输导致部分会话未绑定受控 _DriverOwner，因此串行化这一段。
+_UPSTREAM_ENTER_LOCK = threading.Lock()
 
 
 def _error(reason='driver'):
@@ -671,19 +674,20 @@ class _Context:
             self.transport = transport_type(loop, self.timeout)
             return self.transport
 
-        out_of_process.PipeTransport = owned_transport
-        try:
-            context = PlaywrightContextManager()
-            playwright = context.__enter__()
-        except BaseException as failure:
-            if self.transport is not None and self.transport.owner is not None:
-                try:
-                    self.transport.request_stop()
-                except Exception:
-                    pass
-            raise _error('cleanup' if _cleanup_error(failure) else 'driver') from None
-        finally:
-            out_of_process.PipeTransport = original
+        with _UPSTREAM_ENTER_LOCK:
+            out_of_process.PipeTransport = owned_transport
+            try:
+                context = PlaywrightContextManager()
+                playwright = context.__enter__()
+            except BaseException as failure:
+                if self.transport is not None and self.transport.owner is not None:
+                    try:
+                        self.transport.request_stop()
+                    except Exception:
+                        pass
+                raise _error('cleanup' if _cleanup_error(failure) else 'driver') from None
+            finally:
+                out_of_process.PipeTransport = original
         self._upstream_context = context
         self.playwright = playwright
         playwright._fmjj_driver_transport = self.transport
