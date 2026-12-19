@@ -304,17 +304,6 @@ class CookieManagerDialog(QDialog):
         cookie_layout = QVBoxLayout(cookie_tab)
         cookie_layout.setContentsMargins(0, 0, 0, 0)
         cookie_layout.setSpacing(6)
-        # 只显示管理层实际绑定的路径，不迁移或导入另一处登录记录。
-        self.storage_location = QLabel()
-        path_text = str(auth.COOKIE_FILE)
-        shown_path = (path_text if len(path_text) <= 46
-                      else path_text[:16] + "…" + path_text[-27:])
-        self.storage_location.setText(f"登录记录位置：{shown_path}")
-        self.storage_location.setWordWrap(True)
-        self.storage_location.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.storage_location.setToolTip(
-            f"{path_text}\n登录数据只从此位置读取；更新不会合并或覆盖其他位置的 Cookie。")
-        cookie_layout.addWidget(self.storage_location)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         self.container = QWidget()
