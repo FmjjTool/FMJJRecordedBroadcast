@@ -16,7 +16,7 @@ from toolbox.utils import format_size
 from toolbox.config_manager import get_rename_config, load_convert_config, save_convert_config
 
 from gui_qt.pages.base import BasePage
-from gui_qt.common import run_bg
+from gui_qt.common import FlowLayout, run_bg
 from gui_qt import theme
 from gui_qt.navigation import line_icon
 from gui_qt.row_widgets import RowCheckList
@@ -53,22 +53,25 @@ class SubtitlePage(BasePage):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
 
-        # 日期文件夹：指定日期 / 当天一键 / 扫描 / 全部
-        frow = QHBoxLayout()
+        # 扫描与输出格式同排展示，窗口变窄时整组换行
+        scan_row = QHBoxLayout()
+        scan_row.setSpacing(8)
         self.date_combo = QComboBox()
         self.date_combo.setMinimumWidth(118)
         self.date_combo.setToolTip("工作目录下的日期文件夹（YYYYMMDD），选中后点「扫描」只处理这一天")
-        frow.addWidget(self.date_combo)
-        frow.addWidget(self._btn("当天", self._scan_today))
-        frow.addWidget(self._btn("扫描", self._scan_selected_date))
-        frow.addWidget(self._btn("全部日期", self._scan_date_folders))
+        scan_row.addWidget(self.date_combo)
+        scan_row.addWidget(self._btn("当天", self._scan_today))
+        scan_row.addWidget(self._btn("扫描", self._scan_selected_date))
+        scan_row.addWidget(self._btn("全部日期", self._scan_date_folders))
         self.file_count_label = QLabel("未选择文件")
         self.file_count_label.setProperty("role", "muted")
-        frow.addWidget(self.file_count_label)
-        frow.addStretch(1)
+        scan_row.addWidget(self.file_count_label)
+        scan_group = QWidget()
+        scan_group.setLayout(scan_row)
 
         # 输出格式（持久化）
         fmt_row = QHBoxLayout()
+        fmt_row.setSpacing(6)
         fmt_row.addWidget(QLabel("输出格式:"))
         self.fmt_checks = {}
         for label, key in self.FORMATS:
@@ -77,12 +80,15 @@ class SubtitlePage(BasePage):
             cb.toggled.connect(lambda _c: self._save_fmt_settings())
             self.fmt_checks[key] = cb
             fmt_row.addWidget(cb)
-        fmt_row.addStretch(1)
+        fmt_group = QWidget()
+        fmt_group.setLayout(fmt_row)
 
-        # 扫描与输出格式合并在同一张卡片
+        top_row = QWidget()
+        frow = FlowLayout(top_row, spacing=12, center_items=True)
+        frow.addWidget(scan_group)
+        frow.addWidget(fmt_group)
         scan_card = self._section("扫描与输出格式", "folder")
-        scan_card.content_layout.addLayout(frow)
-        scan_card.content_layout.addLayout(fmt_row)
+        scan_card.content_layout.addWidget(top_row)
         layout.addWidget(scan_card)
         self._refresh_date_combo()
 
