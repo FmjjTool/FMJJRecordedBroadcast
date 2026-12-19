@@ -544,8 +544,7 @@ class GlobalSettingsPage(BasePage):
         # ---- 备份与恢复 ----
         card = self._section_card("备份与恢复", "package")
         backup_note = QLabel(
-            "配置与资产备份都在本卡片完成；网盘备份与网盘下载在「网络库」页，"
-            "计划任务仍在「任务」页管理。")
+            "配置与资产备份都在本卡片完成；网盘备份与网盘下载在「网络库」页。")
         backup_note.setProperty("role", "caption")
         backup_note.setWordWrap(True)
         card.content_layout.addWidget(backup_note)

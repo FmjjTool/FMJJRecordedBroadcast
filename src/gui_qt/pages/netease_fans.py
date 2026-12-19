@@ -102,7 +102,7 @@ class NeteaseFansPage(BasePage):
         column.addWidget(self._caption(
             "输入网易云歌手 ID、歌手名或歌手主页链接（默认填入封茗囧菌），读取乐迷团公开成员统计与今日听歌、"
             "今日发布笔记人数，并保存本地快照。今日两项为每日 0 点重置的计数器，"
-            "未登录网易云时可能为 0。定时快照请在「任务」页设置。"))
+            "未登录网易云时可能为 0。"))
         return card
 
     def _build_summary_card(self) -> QFrame:

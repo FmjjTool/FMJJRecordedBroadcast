@@ -459,7 +459,7 @@ class QuarkBackupPage(BasePage):
         body.setSpacing(12)
 
         left = ToolSectionCard(
-            "备份目录", "每一组映射单独判定增量，互不影响；定时备份在「任务」页设置。")
+            "备份目录", "每一组映射单独判定增量，互不影响。")
         self.count_label = QLabel("0 组")
         self.count_label.setProperty("role", "caption")
         left.heading_layout.addWidget(self.count_label)

@@ -832,6 +832,22 @@ class _DocPreviewPanel(QWidget):
         return f"{heading}\n\n来源：{url}\n导出时间：{ts}\n\n{text.strip()}\n"
 
 
+class _AutoHideLabel(QLabel):
+    """底部状态提示：空文本时隐藏，避免底部预留空白。"""
+
+    def __init__(self, parent=None):
+        super().__init__("", parent)
+        self.setVisible(False)
+
+    def setText(self, text):  # noqa: N802 - 与 Qt 接口保持一致
+        super().setText(text)
+        self.setVisible(bool(text))
+
+    def clear(self):  # noqa: N802 - 与 Qt 接口保持一致
+        super().clear()
+        self.setVisible(False)
+
+
 class TcDocPage(BasePage):
     def __init__(self, app):
         super().__init__(app)
@@ -1041,19 +1057,13 @@ class TcDocPage(BasePage):
         self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs, 1)
 
-        # ---------- 底部提示：定时设置已统一到「任务」页 ----------
-        hint = QLabel("定时采集已统一到「任务」页面。")
-        hint.setProperty("role", "caption")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-
         self._display_progress = QProgressBar()
         self._display_progress.setRange(0, 0)
         self._display_progress.setTextVisible(False)
         self._display_progress.setVisible(False)
         layout.addWidget(self._display_progress)
 
-        self.status_label = QLabel("")
+        self.status_label = _AutoHideLabel(self)
         self.status_label.setProperty("role", "caption")
         layout.addWidget(self.status_label)
         # 「取消」不再单独占一行：运行期间原来的按钮直接变成「取消」，

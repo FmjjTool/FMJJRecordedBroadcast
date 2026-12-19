@@ -934,9 +934,9 @@ class HomePage(BasePage):
             from toolbox.webwiki import analytics_task
 
             self.site_schedule.setText(
-                f"定时采集：{analytics_task.next_run_text()}（计划在「任务」页修改）")
+                f"定时采集：{analytics_task.next_run_text()}")
         except Exception:  # noqa: BLE001 - 计划任务查询失败不影响历史展示
-            self.site_schedule.setText("定时采集：状态不可用（计划在「任务」页查看）")
+            self.site_schedule.setText("定时采集：状态不可用")
         self._fit_table_height(self.site_log_table, 6)
         self._fit_drawer_height()
         for button in (self.site_collect_btn, self.site_date_btn,

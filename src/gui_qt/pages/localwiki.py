@@ -399,11 +399,6 @@ class LocalWikiPage(BasePage):
         self._analytics_sorter = table_sort.install(
             self.analytics_table, skip_columns=())
         box.addWidget(self.analytics_table)
-
-        sched_hint = QLabel("每日定时采集已统一到「任务」页面。")
-        sched_hint.setObjectName("wikiMuted")
-        sched_hint.setWordWrap(True)
-        box.addWidget(sched_hint)
         return card
 
     def _build_docs_card(self):
@@ -1170,8 +1165,7 @@ class LocalWikiPage(BasePage):
 
     def _analytics_note_text(self, row: dict | None, rows: list[dict]) -> str:
         if not row:
-            return ("尚未采集：保存密码后点「采集今日」，"
-                    "或到「任务」页面安装每日定时。")
+            return "尚未采集：保存密码后点「采集今日」。"
         prev, week = analytics.deltas(row, rows)
         fetched = str(row.get("fetched_at") or "-")
         generated = str(row.get("generated_at") or "-")
