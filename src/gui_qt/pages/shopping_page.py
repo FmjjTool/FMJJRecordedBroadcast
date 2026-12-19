@@ -18,7 +18,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
-    QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit,
+    QPushButton, QSizePolicy, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit,
     QVBoxLayout,
 )
 
@@ -148,8 +148,12 @@ class ShoppingPage(BasePage):
         rv.addWidget(self.detail_text, 1)
         self.pic_label = QLabel("选中商品后显示主图预览")
         self.pic_label.setAlignment(Qt.AlignCenter)
+        self.pic_label.setWordWrap(True)
         self.pic_label.setMinimumHeight(180)
-        self.pic_label.setStyleSheet("color: palette(placeholder-text);")
+        self.pic_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.pic_label.setStyleSheet(
+            "QLabel { background: palette(alternate-base); border: 1px solid palette(shadow); "
+            "border-radius: 6px; color: palette(placeholder-text); }")
         rv.addWidget(self.pic_label)
         btn_row = QHBoxLayout()
         self.export_xlsx_btn = QPushButton("导出单商品 Excel")
@@ -612,9 +616,7 @@ class ShoppingPage(BasePage):
                 pm = QPixmap()
             if not pm.isNull():
                 self.pic_label.setText("")
-                self.pic_label.setPixmap(
-                    pm.scaled(self.pic_label.size(), Qt.KeepAspectRatio,
-                              Qt.SmoothTransformation))
+                self._fit_preview(pm)
             else:
                 self.pic_label.setText("图片加载失败")
             return
@@ -639,11 +641,15 @@ class ShoppingPage(BasePage):
                 self.pic_label.setText("图片解析失败")
                 return
             self.pic_label.setText("")
-            self.pic_label.setPixmap(
-                pm.scaled(self.pic_label.size(), Qt.KeepAspectRatio,
-                          Qt.SmoothTransformation))
+            self._fit_preview(pm)
 
         run_bg(work, done)
+
+    def _fit_preview(self, pixmap):
+        size = self.pic_label.size()
+        self.pic_label.setPixmap(pixmap.scaled(
+            max(1, size.width() - 8), max(1, size.height() - 8),
+            Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     # ==================== 交互 ====================
 

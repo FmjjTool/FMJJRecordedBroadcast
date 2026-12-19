@@ -142,7 +142,7 @@
         if (item.image_scope === 'search') lines.push('完整图片数量将在入库时获取');
         lines.push('', '商品描述', item.description || '本次解析未提供详细描述。');
       }
-      var imageHost = h('div', { 'aria-label': '商品主图', style: 'min-height:150px;display:flex;align-items:center;justify-content:center;margin-top:12px' });
+      var imageHost = h('div', { 'aria-label': '商品主图', style: 'min-height:150px;display:flex;align-items:center;justify-content:center;margin-top:12px;padding:8px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px' });
       var firstImage = item && Array.isArray(item.images) ? item.images[0] : '';
       if (item && xianyu() && firstImage) {
         var previewUrl = '/api/tools/shopping/xianyu/preview?item_id=' + encodeURIComponent(item.item_id)

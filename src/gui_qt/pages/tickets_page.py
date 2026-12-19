@@ -4,20 +4,23 @@ import re
 import threading
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QMenu, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
+    QMenu, QPushButton, QSizePolicy, QSplitter, QTableWidget, QTableWidgetItem,
     QTextEdit, QVBoxLayout,
 )
 
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
+from gui_qt.safe_image import ImageSafetyError, image_qimage
 from gui_qt.table_columns import configure_table_columns
 from gui_qt.table_sort import install as install_table_sort
 from gui_qt.toolbox_common import ToolSectionCard
 
 import tickets as tickets_mod
 from toolbox import ticket_desktop
+from toolbox.image_fetch import fetch_image
 
 
 _TIME_PREFIX = re.compile(r"(\d{4})[./-](\d{1,2})[./-](\d{1,2})")
@@ -32,6 +35,28 @@ def _event_time_key(event):
     return (1, int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 COLS = ["选", "标题", "平台", "城市", "时间", "票价", "状态"]
+
+_PREVIEW_REFERERS = (
+    ("hdslb.com", "https://show.bilibili.com/"),
+    ("damai.cn", "https://m.damai.cn/"),
+    ("alicdn.com", "https://m.damai.cn/"),
+    ("showstart.com", "https://www.showstart.com/"),
+)
+
+
+def _preview_url(value):
+    """主图地址归一化：补全协议相对地址，非文本按无图处理。"""
+    url = value.strip() if isinstance(value, str) else ""
+    if url.startswith("//"):
+        url = "https:" + url
+    return url
+
+
+def _preview_referer(url):
+    for host, referer in _PREVIEW_REFERERS:
+        if host in url:
+            return referer
+    return ""
 
 
 class _StatusLabel(QLabel):
@@ -56,6 +81,9 @@ class TicketsPage(BasePage):
         self._filling = False      # 表格填充中（抑制勾选计数刷新）
         self._busy = False
         self._cancel_event = threading.Event()
+        self._preview_key = None
+        self._preview_seq = 0
+        self._preview_pixmap = QPixmap()
         self.platform_checks = {}
 
         layout = QVBoxLayout(self)
@@ -144,11 +172,21 @@ class TicketsPage(BasePage):
         right_card = ToolSectionCard("演出详情")
         right_card.layout().setContentsMargins(12, 12, 12, 12)
         rv = right_card.content_layout
-        rv.setSpacing(6)
+        rv.setSpacing(10)
         self.detail_text = QTextEdit()
         self.detail_text.setReadOnly(True)
         self.detail_text.setPlaceholderText("选中演出查看详情，入库时补齐场次和票档")
         rv.addWidget(self.detail_text, 1)
+        self.preview = QLabel("选中演出后显示主图预览")
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setWordWrap(True)
+        self.preview.setMinimumHeight(180)
+        self.preview.setMaximumHeight(240)
+        self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.preview.setStyleSheet(
+            "QLabel { background: palette(alternate-base); border: 1px solid palette(shadow); "
+            "border-radius: 6px; color: palette(placeholder-text); }")
+        rv.addWidget(self.preview)
         from gui_qt.item_share_job import ItemShareJob
         self._share_job = ItemShareJob(self, rv, self._set_busy)
         splitter.addWidget(right_card)
@@ -235,8 +273,14 @@ class TicketsPage(BasePage):
 
     def shutdown(self):
         self._cancel_event.set()
+        self._preview_seq += 1
         self._share_job.cancel()
         super().shutdown()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "preview"):
+            self._fit_preview()
 
     def _set_busy(self, busy, *, stoppable=False):
         self._busy = busy
@@ -309,6 +353,8 @@ class TicketsPage(BasePage):
             self._fill_table()
             if self._events:
                 self.table.selectRow(0)
+            else:
+                self._update_preview()
             tip = "｜" + "，".join(diag) if diag else ""
             scope_cn = "所有"
             empty_tip = ""
@@ -451,11 +497,93 @@ class TicketsPage(BasePage):
         self._update_action_buttons()
         if not rows or not 0 <= rows[0].row() < len(self._events):
             self.detail_text.clear()
+            self._update_preview()
             return
         ev = self._events[rows[0].row()]
         cached = self._detail_cache.get(self._event_key(ev))
         self.detail_text.setPlainText(self._format_detail(
             ev, cached.to_dict() if cached is not None else None))
+        self._update_preview()
+
+    def _event_preview(self, ev):
+        """主图来源：优先本地已入库图片，其次封面、海报与首张宣传图。"""
+        if ev is None:
+            return False, ""
+        detail = self._detail_cache.get(self._event_key(ev))
+        for source in (detail, ev):
+            if source is None:
+                continue
+            for attr in ("local_cover", "local_poster", "local_images"):
+                paths = getattr(source, attr, None) or []
+                if paths and isinstance(paths[0], str) and paths[0]:
+                    return True, paths[0]
+            for attr in ("cover", "poster"):
+                url = _preview_url(getattr(source, attr, ""))
+                if url:
+                    return False, url
+            for value in (getattr(source, "images", None) or []):
+                url = _preview_url(value)
+                if url:
+                    return False, url
+        return False, ""
+
+    def _update_preview(self):
+        if not hasattr(self, "preview"):
+            return
+        rows = self.table.selectionModel().selectedRows()
+        ev = (self._events[rows[0].row()]
+              if rows and 0 <= rows[0].row() < len(self._events) else None)
+        if ev is None:
+            self._preview_key = None
+            self._preview_seq += 1
+            self._preview_pixmap = QPixmap()
+            self.preview.setPixmap(QPixmap())
+            self.preview.setText("选中演出后显示主图预览")
+            return
+        local, source = self._event_preview(ev)
+        key = (self._event_key(ev), local, source)
+        if key == self._preview_key:
+            return
+        self._preview_key = key
+        self._preview_seq += 1
+        seq = self._preview_seq
+        self._preview_pixmap = QPixmap()
+        self.preview.setPixmap(QPixmap())
+        if not source:
+            self.preview.setText("当前演出没有封面图")
+            return
+        self.preview.setText("主图加载中...")
+
+        def work():
+            data = source if local else fetch_image(
+                source, referer=_preview_referer(source), timeout=15)
+            if not data:
+                return None
+            try:
+                return image_qimage(data, max_side=32768)
+            except ImageSafetyError:
+                return QImage()
+
+        def done(image, err):
+            if seq != self._preview_seq or self._disposed:
+                return
+            pixmap = QPixmap.fromImage(image) if not err and image is not None else QPixmap()
+            if pixmap.isNull():
+                self.preview.setText("主图加载失败，可重新选择演出重试")
+                self._preview_key = None
+                return
+            self._preview_pixmap = pixmap
+            self._fit_preview()
+
+        run_bg(work, done, owner=self)
+
+    def _fit_preview(self):
+        if self._preview_pixmap.isNull():
+            return
+        size = self.preview.size()
+        self.preview.setPixmap(self._preview_pixmap.scaled(
+            max(1, size.width() - 8), max(1, size.height() - 8),
+            Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def _archive(self, *, json_path=None):
         if self._busy:

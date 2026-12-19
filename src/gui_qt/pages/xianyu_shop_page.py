@@ -138,7 +138,9 @@ class XianyuShopPage(BasePage):
         self.pic_label.setMinimumHeight(180)
         self.pic_label.setMaximumHeight(260)
         self.pic_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.pic_label.setProperty("role", "muted")
+        self.pic_label.setStyleSheet(
+            "QLabel { background: palette(alternate-base); border: 1px solid palette(shadow); "
+            "border-radius: 6px; color: palette(placeholder-text); }")
         detail_layout.addWidget(self.pic_label)
         detail_actions = QHBoxLayout()
         detail_actions.addStretch(1)
@@ -420,8 +422,10 @@ class XianyuShopPage(BasePage):
 
     def _fit_preview(self):
         if not self._preview_pixmap.isNull():
+            size = self.pic_label.size()
             self.pic_label.setPixmap(self._preview_pixmap.scaled(
-                self.pic_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                max(1, size.width() - 8), max(1, size.height() - 8),
+                Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

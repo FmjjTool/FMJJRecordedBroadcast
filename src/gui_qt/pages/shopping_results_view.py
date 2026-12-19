@@ -217,7 +217,9 @@ class ShoppingResultsView(QWidget):
         self.preview.setMinimumHeight(160)
         self.preview.setMaximumHeight(240)
         self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.preview.setProperty("role", "muted")
+        self.preview.setStyleSheet(
+            "QLabel { background: palette(alternate-base); border: 1px solid palette(shadow); "
+            "border-radius: 6px; color: palette(placeholder-text); }")
         self.preview.installEventFilter(self)
         detail.addWidget(self.preview)
         # 三个主操作由合并页按操作顺序排在一起。
@@ -547,8 +549,10 @@ class ShoppingResultsView(QWidget):
 
     def _fit_preview(self):
         if not self._pixmap.isNull():
+            size = self.preview.size()
             self.preview.setPixmap(self._pixmap.scaled(
-                self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                max(1, size.width() - 8), max(1, size.height() - 8),
+                Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def _sync_preview_sizes(self):
         # 隐藏来源页没有可见布局，不能让其按默认100px宽先缩小主图。
