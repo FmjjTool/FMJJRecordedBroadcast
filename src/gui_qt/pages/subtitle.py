@@ -6,7 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidgetItem,
+    QCheckBox, QComboBox, QHBoxLayout, QLabel, QListWidgetItem,
     QPushButton, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
@@ -53,26 +53,19 @@ class SubtitlePage(BasePage):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
 
-        # 文件按钮
+        # 日期文件夹：指定日期 / 当天一键 / 扫描 / 全部
         frow = QHBoxLayout()
-        frow.addWidget(self._btn("选择文件", self._select_files))
-        frow.addWidget(self._btn("选择文件夹", self._select_folder))
-        # 日期文件夹：当天一键 / 指定日期 / 全部
-        frow.addWidget(self._btn("当天", self._scan_today))
         self.date_combo = QComboBox()
         self.date_combo.setMinimumWidth(118)
         self.date_combo.setToolTip("工作目录下的日期文件夹（YYYYMMDD），选中后点「扫描」只处理这一天")
         frow.addWidget(self.date_combo)
+        frow.addWidget(self._btn("当天", self._scan_today))
         frow.addWidget(self._btn("扫描", self._scan_selected_date))
         frow.addWidget(self._btn("全部日期", self._scan_date_folders))
         self.file_count_label = QLabel("未选择文件")
         self.file_count_label.setProperty("role", "muted")
         frow.addWidget(self.file_count_label)
         frow.addStretch(1)
-        scan_card = self._section("选择与扫描", "folder")
-        scan_card.content_layout.addLayout(frow)
-        layout.addWidget(scan_card)
-        self._refresh_date_combo()
 
         # 输出格式（持久化）
         fmt_row = QHBoxLayout()
@@ -85,9 +78,13 @@ class SubtitlePage(BasePage):
             self.fmt_checks[key] = cb
             fmt_row.addWidget(cb)
         fmt_row.addStretch(1)
-        fmt_card = self._section("输出格式", "document")
-        fmt_card.content_layout.addLayout(fmt_row)
-        layout.addWidget(fmt_card)
+
+        # 扫描与输出格式合并在同一张卡片
+        scan_card = self._section("扫描与输出格式", "folder")
+        scan_card.content_layout.addLayout(frow)
+        scan_card.content_layout.addLayout(fmt_row)
+        layout.addWidget(scan_card)
+        self._refresh_date_combo()
 
         # 文件列表（勾选）
         bar = QHBoxLayout()
@@ -253,20 +250,7 @@ class SubtitlePage(BasePage):
         self._log(f"拖放文件夹: {os.path.basename(folder)}")
         self._log_scanned()
 
-    # ---- 文件选择 ----
-    def _select_files(self):
-        files, _ = QFileDialog.getOpenFileNames(
-            self, "选择字幕文件", "", "字幕文件 (*.bcc *.json *.ass *.srt *.txt);;所有文件 (*.*)")
-        if files:
-            self.input_files = list(files)
-            self._log_scanned()
-
-    def _select_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "选择文件夹")
-        if folder:
-            self._add_folder_files(folder)
-            self._log_scanned()
-
+    # ---- 文件夹收集（拖放 / 扫描） ----
     def _add_folder_files(self, folder):
         self.input_files = []
         for root, _dirs, files in os.walk(folder):
