@@ -5,17 +5,22 @@ from __future__ import annotations
 import math
 import random
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
+from threading import Event, Lock
 
 from .config_manager import get_rename_config, save_rename_config_settings
 from .convert_cache_store import RenamePreviewDefaults
 from .date_folders import date_folder_value
-from .edit_engine import EditCancelled, EditError, frame_bytes
+from .edit_engine import EditCancelled, EditError, frame_jpeg
 from .image_safety import ImageSafetyError, image_raster
 from .recording_file_store import recording_directory
 from .utils import get_video_info, is_video_file
+
+# 与 image_probe 的图片 worker 并发槽位（2）一致，避免第三路并发拿到 busy 丢帧。
+_PREVIEW_WORKERS = 2
 
 
 def default_choice(choices, name):
@@ -100,26 +105,33 @@ def inspect_rename_video(root, video, *, cancel):
 
 
 def load_rename_frames(root, video, inspected, defaults, *, cancel, on_frame):
-    """逐张返回有界缩略图。单张失败保留原位，切换文件或文件变化即停止。"""
+    """并发返回有界缩略图（最多两帧同时）。单张失败保留原位，切换文件或文件变化即停止。"""
     info, expected = inspected
     deadline = time.monotonic() + 30
+    halted = Event()
+    emit_lock = Lock()
 
     def stopped():
-        return cancel() or time.monotonic() >= deadline
+        return halted.is_set() or cancel() or time.monotonic() >= deadline
 
     def checkpoint():
         if stopped():
             raise EditCancelled("已停止取帧")
 
     times = _sample_times_ms(info["duration"], defaults, info["fps"])
-    for index, timestamp in enumerate(times):
+    if not times:
+        return
+
+    def render(index, timestamp):
         if stopped():
             return
         try:
             with _source(root, video) as (path, snapshot):
                 if snapshot != expected:
+                    halted.set()
                     return
-                data = frame_bytes(path, timestamp, "jpg", cancel=stopped)
+                # 压缩图不在此进程解码：同一 worker 一次完成全部帧校验与缩略图栅格化。
+                data = frame_jpeg(path, timestamp, cancel=stopped)
             raster = image_raster(data, side=640, max_frames=1, max_total_pixels=40_000_000,
                                   allowed_formats=("JPEG",), check=checkpoint)
         except EditCancelled:
@@ -127,6 +139,15 @@ def load_rename_frames(root, video, inspected, defaults, *, cancel, on_frame):
         except (EditError, ImageSafetyError):
             raster = None
         except (OSError, ValueError):
+            halted.set()
             return
         if not stopped():
-            on_frame(index, timestamp, raster)
+            with emit_lock:
+                on_frame(index, timestamp, raster)
+
+    workers = min(_PREVIEW_WORKERS, len(times))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(render, index, timestamp)
+                   for index, timestamp in enumerate(times)]
+        for future in futures:
+            future.result()

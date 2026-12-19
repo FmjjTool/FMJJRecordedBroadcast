@@ -424,6 +424,41 @@ def snapshot(src: Path, time_ms: int, out_dir: Path = None,
     return out
 
 
+def _extract_frame(src: Path, time_ms: int, image_format: str, *,
+                   cancel: CancelCb = None) -> bytes:
+    """只调用 ffmpeg 把指定时间点的一帧写到 stdout（不落盘、不在此进程解码）。"""
+    if cancel is not None and not callable(cancel):
+        raise EditError("取帧参数无效")
+
+    def checkpoint():
+        if cancel is not None and cancel():
+            raise EditCancelled("已停止取帧")
+
+    checkpoint()
+    try:
+        src = Path(src)
+        if not src.is_file():
+            raise EditError("取帧失败：源文件不可读")
+        codec = "png" if str(image_format).lower() == "png" else "mjpeg"
+        cmd = [find_ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
+               "-ss", f"{max(0, int(time_ms)) / 1000:.3f}", "-i", str(src),
+               "-frames:v", "1", "-f", "image2pipe", "-vcodec", codec, "pipe:1"]
+        proc = run_media(cmd, capture_output=True, timeout=120, cancel=cancel,
+                         max_output_bytes=20 * 1024 * 1024,
+                         creationflags=_no_window())
+        checkpoint()
+        data = proc.stdout or b""
+        if proc.returncode != 0:
+            raise EditError("取帧失败：外部程序执行失败")
+        return data
+    except ProcessError as error:
+        if error.reason == "cancelled":
+            raise EditCancelled("已停止取帧") from None
+        raise EditError("取帧失败：外部程序未安全完成") from None
+    except (OSError, TypeError, ValueError, OverflowError):
+        raise EditError("取帧失败：参数或源文件无效") from None
+
+
 def frame_bytes(src: Path, time_ms: int, image_format: str = "png", *,
                 cancel: CancelCb = None) -> bytes:
     """把指定时间点的一帧读进内存（不落盘），用于复制到剪贴板。
@@ -438,37 +473,28 @@ def frame_bytes(src: Path, time_ms: int, image_format: str = "png", *,
         if cancel is not None and cancel():
             raise EditCancelled("已停止取帧")
 
-    checkpoint()
+    data = _extract_frame(src, time_ms, image_format, cancel=cancel)
     try:
-        src = Path(src)
-        if not src.is_file():
-            raise EditError("取帧失败：源文件不可读")
-        codec = "png" if str(image_format).lower() == "png" else "mjpeg"
-        kind = "PNG" if codec == "png" else "JPEG"
-        cmd = [find_ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
-               "-ss", f"{max(0, int(time_ms)) / 1000:.3f}", "-i", str(src),
-               "-frames:v", "1", "-f", "image2pipe", "-vcodec", codec, "pipe:1"]
-        proc = run_media(cmd, capture_output=True, timeout=120, cancel=cancel,
-                         max_output_bytes=20 * 1024 * 1024,
-                         creationflags=_no_window())
-        checkpoint()
-        data = proc.stdout or b""
-        if proc.returncode != 0:
-            raise EditError("取帧失败：外部程序执行失败")
+        kind = "PNG" if str(image_format).lower() == "png" else "JPEG"
         info = image_metadata(data, max_frames=1, max_total_pixels=40_000_000,
                               allowed_formats=(kind,), timeout=10.0, check=checkpoint)
         if info["format"] != kind or info["frames"] != 1:
             raise EditError("取帧失败：图片格式不符")
         checkpoint()
         return data
-    except ProcessError as error:
-        if error.reason == "cancelled":
-            raise EditCancelled("已停止取帧") from None
-        raise EditError("取帧失败：外部程序未安全完成") from None
     except ImageSafetyError:
         raise EditError("取帧失败：图片未通过安全验证") from None
     except (OSError, TypeError, ValueError, OverflowError):
         raise EditError("取帧失败：参数或源文件无效") from None
+
+
+def frame_jpeg(src: Path, time_ms: int, *, cancel: CancelCb = None) -> bytes:
+    """只抽取单帧 JPEG 原始字节，不在此进程解码校验压缩图。
+
+    仅供随后立即交给受控图片 worker（如 ``image_raster``）完成全部帧校验、
+    格式限制与缩略图解码的只读预览链路；调用方不得直接展示或落盘原始字节。
+    """
+    return _extract_frame(src, time_ms, "jpg", cancel=cancel)
 
 
 def snapshot_every(src: Path, interval_sec: float, out_dir: Path = None,
