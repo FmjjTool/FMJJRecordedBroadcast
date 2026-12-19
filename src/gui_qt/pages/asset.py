@@ -2035,8 +2035,12 @@ class AssetPage(BasePage):
         self.batch_upload_btn = _asset_action(
             "上传选中", self._batch_tcdoc_checked,
             tip="核验当前筛选下的勾选作品，确认后只新增尚未上传的作品")
+        self.batch_cover_btn = _asset_action(
+            "补封面", self._batch_cover_checked,
+            tip="为勾选作品对应的本地视频补缺失的同名封面（沿用封面制作页当前样式）")
         self.batch_dl_btn = _asset_action("下载所选", self._batch_download_checked, primary=True)
-        for button in (self.batch_check_btn, self.batch_upload_btn, self.batch_dl_btn):
+        for button in (self.batch_check_btn, self.batch_upload_btn,
+                       self.batch_cover_btn, self.batch_dl_btn):
             actions.addWidget(button)
         toolbar.addWidget(batch_bar)
 
@@ -3485,6 +3489,7 @@ class AssetPage(BasePage):
         """文件清单视图下，批量勾选/下载（面向 JSON 条目）无意义 → 置灰。"""
         for w in (getattr(self, "select_all_cb", None),
                   getattr(self, "batch_thread_sel", None),
+                  getattr(self, "batch_cover_btn", None),
                   getattr(self, "batch_dl_btn", None)):
             if w is not None:
                 w.setEnabled(enabled)
@@ -3742,6 +3747,86 @@ class AssetPage(BasePage):
             self.app.toast("请先勾选当前列表里的作品", "info")
             return
         self._review_tcdoc(items, check_only=check_only)
+
+    def _batch_cover_checked(self):
+        """为勾选作品对应的本地视频补缺失封面；沿用封面制作页当前样式与底图。"""
+        if self._view_mode != "entries":
+            return
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+            self._apply_search()
+        if getattr(self, "_collected_loading", False) and (
+                self._collected_pending or self._loaded_view_scope != self._collected_request_scope):
+            self.app.toast("资产列表正在后台刷新，请等刷新完成后再操作；已下载文件不受影响", "info")
+            return
+        items = [it for it in self._collected_all_items
+                 if self._selection_key(it) in self._checked_keys]
+        if not items:
+            self.app.toast("请先勾选要补封面的作品", "info")
+            return
+        existing = getattr(self, "_cover_dialog", None)
+        if existing is not None:
+            from shiboken6 import isValid
+            if isValid(existing):
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+                return
+        from gui_qt.pages.cover_maker import cover_template_snapshot
+        pages = getattr(self.app, "pages", None)
+        page = pages.get("cover_maker") if isinstance(pages, dict) else None
+        template = cover_template_snapshot(page)
+        if not str(template.get("bg") or ""):
+            self.app.toast("请先在封面制作页选择底图，再补封面", "warning")
+            return
+        from toolbox.config_manager import get_export_dir_readonly
+        try:
+            root = Path(get_export_dir_readonly()).resolve(strict=True)
+            if not root.is_dir():
+                raise ValueError
+        except (OSError, ValueError):
+            self.app.toast("导出目录不可用，无法补封面", "error")
+            return
+        videos = []
+        for it in items:
+            for media in it.get("media_files") or []:
+                if not isinstance(media, dict) or media.get("type") != "video":
+                    continue
+                raw = str(media.get("path") or "")
+                if not raw:
+                    continue
+                try:
+                    relative = Path(raw).resolve(strict=True).relative_to(root).as_posix()
+                except (OSError, ValueError):
+                    continue
+                if relative:
+                    videos.append(relative)
+        videos = list(dict.fromkeys(videos))
+        if not videos:
+            self.app.toast("勾选的作品没有本地视频文件，无法补封面", "info")
+            return
+        from toolbox import cover_automation
+        label = f"资源归档勾选 · {len(items)} 个作品 / {len(videos)} 个视频"
+        template_copy = dict(template)
+
+        def work():
+            return cover_automation.scan_paths(root, videos)
+
+        def done(rows, error):
+            if error:
+                self.app.toast("补封面扫描失败，请稍后重试", "error")
+                return
+            if not rows:
+                self.app.toast("勾选的作品没有可用的本地视频文件", "info")
+                return
+            from gui_qt.cover_automation_dialog import CoverAutomationDialog
+            dialog = CoverAutomationDialog(
+                template_copy, self,
+                preset={"root": root, "rows": rows, "label": label})
+            self._cover_dialog = dialog
+            dialog.show()
+
+        run_bg(work, done)
 
     def _review_tcdoc(self, items, *, check_only=False, single=False):
         from toolbox.tcdoc import single_upload

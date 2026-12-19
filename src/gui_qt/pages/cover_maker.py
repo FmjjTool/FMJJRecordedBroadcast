@@ -498,6 +498,58 @@ class BackgroundProvider:
         return scaled
 
 
+def cover_template_snapshot(page=None) -> Dict[str, Any]:
+    """封面制作页当前样式快照；页面未构造时按已保存配置与底图文件夹重建。"""
+    if page is not None:
+        try:
+            from shiboken6 import isValid
+            if isValid(page) and hasattr(page, "current_template_snapshot"):
+                snapshot = page.current_template_snapshot()
+                if isinstance(snapshot, dict):
+                    return snapshot
+        except Exception:  # noqa: BLE001 - 页面状态不可用时回退已保存配置
+            pass
+    section = _read_cover_config()
+    states = _restore_states(section.get("fields"))
+    try:
+        y_shift = max(-0.3, min(0.3, float(section.get("y_shift") or 0.0)))
+    except (TypeError, ValueError):
+        y_shift = 0.0
+    fit_mode = str(section.get("fit_mode") or FIT_CROP)
+    if fit_mode not in (FIT_CROP, FIT_CONTAIN):
+        fit_mode = FIT_CROP
+    export_resolution = str(section.get("export_resolution") or EXPORT_RESOLUTIONS[0])
+    if export_resolution not in EXPORT_RESOLUTIONS:
+        export_resolution = EXPORT_RESOLUTIONS[0]
+    try:
+        jpg_quality = max(JPG_QUALITY_MIN, min(
+            JPG_QUALITY_MAX, int(section.get("jpg_quality") or JPG_QUALITY_DEFAULT)))
+    except (TypeError, ValueError):
+        jpg_quality = JPG_QUALITY_DEFAULT
+    bg_path = str(section.get("bg_path") or "")
+    if not bg_path or not Path(bg_path).is_file():
+        stored_folder = str(section.get("bg_folder") or "")
+        if stored_folder and Path(stored_folder).is_dir():
+            folder = Path(stored_folder)
+        else:
+            try:
+                folder = export_output_dir("cover_source", create=False)
+            except OSError:
+                folder = None
+        picked = BackgroundProvider(folder).random_path()
+        bg_path = str(picked) if picked is not None else ""
+    return {
+        "version": TEMPLATE_VERSION,
+        "bg": bg_path,
+        "fields": {key: states[key].to_dict(include_text=True) for key in FIELD_KEYS},
+        "fit_mode": fit_mode,
+        "y_shift": round(float(y_shift), 4),
+        "export_resolution": export_resolution,
+        "jpg_quality": jpg_quality,
+        "remark": states["remark"].text,
+    }
+
+
 # ==================== 滚轮拦截 / 弹窗主题控件 ====================
 
 def _combo_popup_colors():
@@ -2101,6 +2153,10 @@ class CoverMakerPage(BasePage):
             "jpg_quality": self.quality_slider.value(),
             "remark": self.states["remark"].text if include_text else "",
         }
+
+    def current_template_snapshot(self) -> Dict[str, Any]:
+        """供资源归档等外部入口使用的当前样式、底图与备注快照。"""
+        return self._template_snapshot(include_text=True)
 
     def _on_batch_cover(self):
         from shiboken6 import isValid

@@ -30,7 +30,7 @@ _STATUS_TEXT = {
 class CoverAutomationDialog(QDialog):
     """使用封面页当前样式，在视频旁补充缺失的同名封面。"""
 
-    def __init__(self, template: dict, parent=None):
+    def __init__(self, template: dict, parent=None, *, preset: dict | None = None):
         super().__init__(parent, Qt.WindowType.Window)
         self.setWindowTitle("批量补封面")
         self.setModal(False)
@@ -43,6 +43,8 @@ class CoverAutomationDialog(QDialog):
                     min(720, available.height() - 64) if available else 720)
         self._template = deepcopy(template)
         self._root: Path | None = None
+        self._range_locked = False
+        self._scope_label = ""
         self._rows: list[dict] = []
         self._selected: set[str] = set()
         self._page = 0
@@ -61,6 +63,8 @@ class CoverAutomationDialog(QDialog):
         self._build_ui()
         self._refresh_controls()
         self._load_backfill_targets()
+        if isinstance(preset, dict):
+            self._apply_preset(preset)
 
     def _build_ui(self):
         root = QVBoxLayout(self)
@@ -349,6 +353,22 @@ class CoverAutomationDialog(QDialog):
         target = self.target_combo.currentData()
         return dict(target) if isinstance(target, dict) else None
 
+    def _apply_preset(self, preset: dict):
+        """外部页面传入固定视频范围（如资源归档勾选作品），锁定目录切换与重扫。"""
+        root, rows = preset.get("root"), preset.get("rows")
+        if root is None or not isinstance(rows, list):
+            return
+        self._root = Path(root)
+        self._range_locked = True
+        label = str(preset.get("label") or self._root.name)
+        self._scope_label = label
+        self.directory_edit.setText(label)
+        self.directory_edit.setCursorPosition(len(label))
+        self.directory_edit.setToolTip(str(self._root))
+        self._scan_done([dict(row) for row in rows], None)
+        self.status_label.setText(
+            f"已载入{label}；待生成 {len(self._selected)} 条，双击标题或日期可修正后生成封面")
+
     def _scan(self):
         if self._busy or self._root is None:
             return
@@ -530,9 +550,9 @@ class CoverAutomationDialog(QDialog):
         filling = self._fill_timer.isActive()
         pages = (len(self._rows) + _PAGE_SIZE - 1) // _PAGE_SIZE
         self.page_label.setText(f"第 {self._page + 1 if pages else 0} / {pages} 页 · 共 {len(self._rows):,} 条")
-        self.browse_button.setEnabled(not busy)
-        self.recursive_checkbox.setEnabled(not busy)
-        self.scan_button.setEnabled(not busy and self._root is not None)
+        self.browse_button.setEnabled(not busy and not self._range_locked)
+        self.recursive_checkbox.setEnabled(not busy and not self._range_locked)
+        self.scan_button.setEnabled(not busy and self._root is not None and not self._range_locked)
         self.table.setEnabled(not busy and not filling)
         self.previous_button.setEnabled(not busy and not filling and self._page > 0)
         self.next_button.setEnabled(not busy and not filling and self._page + 1 < pages)
@@ -563,7 +583,7 @@ class CoverAutomationDialog(QDialog):
         confirm = QMessageBox(self)
         confirm.setWindowTitle("生成封面")
         confirm.setIcon(QMessageBox.Icon.Question)
-        confirm.setText(f"为「{self._root.name}」中勾选的 {len(rows)} 条视频生成封面？")
+        confirm.setText(f"为「{self._scope_label or self._root.name}」中勾选的 {len(rows)} 条视频生成封面？")
         confirm.setInformativeText("封面按识别到的标题和日期套用当前样式，保存到视频旁；已有封面跳过。")
         cancel = confirm.addButton("取消", QMessageBox.ButtonRole.RejectRole)
         go = confirm.addButton("生成封面", QMessageBox.ButtonRole.AcceptRole)

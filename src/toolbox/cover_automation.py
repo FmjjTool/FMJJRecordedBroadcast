@@ -149,6 +149,71 @@ def scan_videos(root: Path, recursive: bool = True, *,
     return sorted(rows, key=lambda row: row["video"].casefold())
 
 
+def scan_paths(root: Path, videos: list[str], *,
+               is_cancelled: Callable[[], bool] = lambda: False) -> list[dict]:
+    """按显式相对路径集合生成与 scan_videos 相同的扫描行，不遍历其它目录。
+
+    供资源归档勾选作品按本地视频补封面使用；逐条重新校验路径、已有封面与
+    同主名多格式冲突，越界、链接或不可用路径直接跳过。
+    """
+    root = _root(root)
+    rows: list[dict] = []
+    targets: dict[str, list[dict]] = {}
+    entries_cache: dict[Path, tuple] = {}
+
+    def entries(folder: Path):
+        if folder not in entries_cache:
+            try:
+                entries_cache[folder] = tuple(folder.iterdir())
+            except OSError:
+                entries_cache[folder] = ()
+        return entries_cache[folder]
+
+    seen: set[str] = set()
+    for value in videos if isinstance(videos, (list, tuple)) else ():
+        if is_cancelled():
+            return rows
+        if not isinstance(value, str) or not value.strip():
+            continue
+        try:
+            video = _video(root, value.strip())
+        except (OSError, ValueError):
+            continue
+        relative = video.relative_to(root).as_posix()
+        key = relative.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cover = video.with_suffix(".jpg")
+        folder_entries = entries(video.parent)
+        found = existing_cover(video, folder_entries)
+        metadata = recognize_video(video, root)
+        reason = metadata["reason"]
+        row = {"video": relative, **metadata,
+               "cover": cover.relative_to(root).as_posix(),
+               "status": "exists" if found else "invalid" if reason else "ready"}
+        if found:
+            row["cover"] = found.relative_to(root).as_posix()
+            row["reason"] = "已有封面，已跳过"
+        elif not reason and not metadata["date"]:
+            row["reason"] = "未识别日期，日期将留空（可填写）"
+        rows.append(row)
+        targets.setdefault(str(cover).casefold(), []).append(row)
+        siblings = [p for p in folder_entries
+                    if p.stem.casefold() == video.stem.casefold()
+                    and p.suffix.lower() in VIDEO_EXTENSIONS]
+        if len(siblings) > 1 and row["status"] != "exists":
+            row["status"] = "conflict"
+            row["reason"] = "多个视频对应同一封面名，请先区分文件主名"
+    for group in targets.values():
+        if len(group) > 1:
+            for row in group:
+                if row["status"] != "exists":
+                    row["status"] = "conflict"
+                    row["reason"] = "多个视频对应同一封面名，请先区分文件主名"
+    return sorted(rows, key=lambda row: row["video"].casefold())
+
+
 def _date_value(value: str) -> str:
     if not value:
         return ""
