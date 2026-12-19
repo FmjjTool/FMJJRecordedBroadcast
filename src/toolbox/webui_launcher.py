@@ -69,6 +69,7 @@ class _OwnedWebUIProcess:
         self._job_close_attempted = self._job_closed = False
         self._pipe_close_attempted = self._pipe_closed = False
         self._log_close_attempted = self._log_closed = False
+        self._log_limit_reached = threading.Event()
         self._process_close_attempted = self._process_closed = False
         self._pins_close_attempted = False
         self._reader = self._watcher = None
@@ -176,10 +177,10 @@ class _OwnedWebUIProcess:
         self._close_tree()
 
     def _write_log(self, text):
-        if getattr(self._log_sink, "_saturated", False):
+        if self._log_limit_reached.is_set():
             raise RuntimeError("WebUI 日志超过安全上限")
         self._log_sink.write(text)
-        if getattr(self._log_sink, "_saturated", False):
+        if self._log_limit_reached.is_set():
             raise RuntimeError("WebUI 日志超过安全上限")
 
     def _drain(self):
@@ -681,7 +682,13 @@ class WebUILauncher:
             handle = open(log_dir / "webui.log", "ab", buffering=0)
             owner._log_sink = owner._log_raw = handle
             handle.seek(0, os.SEEK_END)
-            log_sink = _BoundedLogSink(handle, min(_MAX_CHILD_LOG_BYTES, MAX_LOG_BYTES))
+            def rotate_log_segment():
+                # WebUI 子进程日志沿用单文件固定上限；超限后的行只丢弃并立即拒绝输出。
+                owner._log_limit_reached.set()
+                return open(os.devnull, "wb", buffering=0)
+            log_sink = _BoundedLogSink(
+                handle, min(_MAX_CHILD_LOG_BYTES, MAX_LOG_BYTES),
+                next_segment=rotate_log_segment)
             owner._log_sink = log_sink
             log_sink._size = handle.tell()
             if log_sink._size >= log_sink._maximum:
