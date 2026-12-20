@@ -9,7 +9,9 @@
 - 微博：带已保存登录态的直播页 HTTP 优先，拿不到再转浏览器嗅探。
 - 小红书 / 网易云：网页接口依赖动态签名或登录，直接浏览器嗅探页面自身请求。
 - CCTV：本机投屏 worker（开源央视频设备协议）取未加密高清流，无需登录。
-- 自定义直播源：校验并探测用户填写的公网 http/https HLS/FLV/TS 地址。
+- 自定义直播源：公网 http/https HLS/FLV/TS 直链先探测；若粘贴的是网页地址，
+  交给 webpage_stream 用隔离无头浏览器捕获页面发出的 m3u8/flv 并校验公网、
+  请求头白名单与 DRM 拒绝（见 toolbox/webpage_stream.py）。
 浏览器嗅探只捕获页面已经发出的 m3u8/flv 请求与 JSON 响应，不伪造登录态；
 登录态只来自统一管理接口 auth.get_cookie(platform)，读取后即用即弃。
 
@@ -20,7 +22,7 @@
 | 小红书 | 支持 | 浏览器 | 已存登录态 | 签名动态生成，游客可能被拦 |
 | 网易云 | 支持 | 浏览器 | 游客 / 已存登录态 | 以 LOOK 直播页为准 |
 | CCTV | 支持 | 本地投屏 worker | 无需登录 | 18 个公开频道，无弹幕 |
-| 自定义源 | 支持 | HTTP 探测 | 无需登录 | 仅公网 http/https HLS/FLV/TS，无弹幕 |
+| 自定义源 | 支持 | HTTP 探测 / 网页取流 | 无需登录 | 公网 HLS/FLV/TS 直链或公开网页地址；网页取流需无头浏览器、较慢，DRM/需登录页面可能取不到，无弹幕 |
 
 自动化测试只覆盖纯解析函数；真实取流属于平台联调，需用户明确要求后手工验证。
 """
@@ -125,7 +127,7 @@ SPECS = {
         "referer": "",
         "url": "{room}",
         "cookie_domains": (),
-        "hint": "填入直接直播流地址（m3u8/FLV/TS），不能填网页链接；仅支持 http/https 公网地址",
+        "hint": "填入 HLS/FLV/TS 直链（如 https://example.com/live.m3u8）或公开直播网页地址（如 https://example.com/live/123，会自动从页面识别直播流）",
     },
 }
 
@@ -133,6 +135,7 @@ NEW_PLATFORMS = tuple(SPECS)
 
 _MEDIA_RE = re.compile(
     r"https?://[^\s\"'<>\\]+?\.(?:m3u8|flv)(?:\?[^\s\"'<>\\]*)?", re.I)
+_MEDIA_PATH_RE = re.compile(r"\.(?:m3u8|flv|ts)(?:$|[?#])", re.I)
 _API_HINTS = ("/api/", "livedetail", "live_info", "room", "detail", "stream", "play")
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 _ONLINE_RES = (
@@ -410,7 +413,7 @@ def _first_text(node, keys) -> str:
 def _info(**kwargs) -> dict:
     info = {"live": False, "status": 0, "title": "", "name": "", "online": 0,
             "cover": "", "stream": "", "quality": "", "quality_key": "",
-            "qualities": {}, "is_hls": False, "error": ""}
+            "qualities": {}, "is_hls": False, "headers": {}, "error": ""}
     stream = str(kwargs.get("stream") or "")
     info.update(kwargs)
     info["is_hls"] = bool(info.get("is_hls") or ".m3u8" in stream.lower())
@@ -435,8 +438,10 @@ def _custom_url(text) -> str:
     if not m:
         return ""
     url = m.group(0).rstrip("，。；;,)")
+    if "#" in url:
+        url = url.split("#", 1)[0]
     if (len(url) > 2048 or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in url)
-            or "\\" in url or "#" in url):
+            or "\\" in url):
         return ""
     try:
         parts = urlsplit(url)
@@ -518,7 +523,7 @@ def _custom_probe(url: str, _depth: int = 0):
     """探测自定义源：校验公网目标、限制重定向，判断 HLS/FLV/TS 或网页内嵌流。"""
     current = _custom_url(url)
     if not current or current != str(url or "").strip():
-        raise _CustomProbeError("无法识别直播源链接（仅支持 http/https 公网地址）")
+        raise _CustomProbeError("无法识别直播源链接（请输入 http/https 网页地址或 HLS/FLV/TS 直链）")
     import httpx
     headers = {"User-Agent": UA, "Referer": "%s://%s/" % (urlsplit(current).scheme,
                                                           urlsplit(current).netloc)}
@@ -595,17 +600,27 @@ def _custom_probe(url: str, _depth: int = 0):
 def _fetch_custom(room: str, quality: str):
     url = _custom_url(room)
     if not url:
-        return _info(status=None, error="无法识别直播源链接（仅支持 http/https 公网地址）")
+        return _info(status=None, error="无法识别直播源链接（请输入 http/https 网页地址或 HLS/FLV/TS 直链）")
+    probe_error = ""
     try:
         final_url, is_hls = _custom_probe(url)
     except _CustomProbeError as exc:
-        return _info(status=None, error=str(exc))
-    host = (urlsplit(final_url).hostname or "").lower()
-    return _info(
-        live=True, status=1, title=host, name=host, online=0, cover="",
-        stream=final_url, quality="自定义源", quality_key="custom",
-        qualities={}, is_hls=is_hls,
-    )
+        probe_error = str(exc)
+    else:
+        host = (urlsplit(final_url).hostname or "").lower()
+        return _info(
+            live=True, status=1, title=host, name=host, online=0, cover="",
+            stream=final_url, quality="自定义源", quality_key="custom",
+            qualities={}, is_hls=is_hls,
+        )
+    if _MEDIA_PATH_RE.search(urlsplit(url).path or ""):
+        return _info(status=None, error=probe_error or "直播源不可用或返回内容不是 HLS/FLV/TS")
+    if probe_error and "登录" in probe_error:
+        # 页面明确要求登录：匿名浏览器同样无法取流，直接保留明确提示
+        return _info(status=None, error=probe_error)
+    # 网页地址：动态播放器 / 需点击播放 / JS 渲染，交给隔离无头浏览器捕获页面请求
+    from toolbox import webpage_stream
+    return webpage_stream.resolve_page(url, quality)
 
 
 # ==================== 统一入口 ====================

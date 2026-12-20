@@ -2118,6 +2118,14 @@ class RecordManager:
             seg_min, seg_mb, stop_min = self._record_params(a)
             headers = {"User-Agent": UA,
                        "Referer": PLATFORMS[a.platform]["referer"]}
+            if a.platform == "custom":
+                # 网页取流捕获的请求头在录制边界再过一次白名单：只允许
+                # Referer/Origin/User-Agent/Accept-Language，不转发 Cookie。
+                try:
+                    from toolbox.webpage_stream import recording_headers
+                    headers.update(recording_headers(info.get("headers")))
+                except Exception:  # noqa: BLE001 - 校验失败按无额外请求头处理
+                    pass
             mode = self.settings.get("mode") or "下载流"
             if audio_only or info.get("is_hls") or fmt == "ts":
                 # 音频录制 / HLS / TS 输出都只能走 ffmpeg（下载流只写 FLV）
@@ -2180,7 +2188,7 @@ class RecordManager:
             self._retry.pop(a.key, None)
             # 录播姬的「保存直播封面」：开录时把封面存到该主播目录（失败不影响录制）
             if info.get("cover") and self.settings.get("save_cover", True):
-                self._save_cover(info["cover"], outdir, base)
+                self._save_cover(info["cover"], outdir, base, strict=(a.platform == "custom"))
             # 录播姬的「弹幕录制」：和视频同名，B站 XML / 抖音 JSONL
             self._notify_record_state(a, True)
             if early is not None:
@@ -2240,14 +2248,21 @@ class RecordManager:
         return stopped
 
     @staticmethod
-    def _save_cover(url, outdir, base):
+    def _save_cover(url, outdir, base, *, strict=False):
+        dest = os.path.join(outdir, base + "_封面.jpg")
+
         def work():
             try:
+                if strict:
+                    # 自定义源的封面可能来自任意网页：逐跳公网校验、限体积、只收图片
+                    from toolbox.webpage_stream import download_cover
+                    download_cover(url, dest)
+                    return
                 import httpx
                 r = httpx.get(url, timeout=15, follow_redirects=True,
                               headers={"User-Agent": UA})
                 if r.status_code == 200 and r.content:
-                    with open(os.path.join(outdir, base + "_封面.jpg"), "wb") as f:
+                    with open(dest, "wb") as f:
                         f.write(r.content)
             except Exception:
                 pass

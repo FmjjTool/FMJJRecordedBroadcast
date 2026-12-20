@@ -979,8 +979,10 @@ class PlatformPane(QWidget):
         self._log("已添加：%s（%s）" % (a.name or a.room, a.room), "ok")
 
     def on_batch(self):
+        prompt = ("每行一个直播源链接或网页地址：" if self.platform == "custom"
+                  else "每行一个房间号或直播间链接：")
         text, ok = QInputDialog.getMultiLineText(
-            self, "批量导入", "每行一个房间号或直播间链接：", "")
+            self, "批量导入", prompt, "")
         if not ok or not text.strip():
             return
         added = 0
@@ -988,7 +990,11 @@ class PlatformPane(QWidget):
             room = _parse_room(self.platform, line)
             if not room or any(x.room == room for x in self.manager.anchors):
                 continue
-            a = LR.Anchor(platform=self.platform, room=room, monitoring=True)
+            name = ""
+            if self.platform == "custom":
+                from urllib.parse import urlsplit
+                name = (urlsplit(room).hostname or "自定义源").lower()
+            a = LR.Anchor(platform=self.platform, room=room, name=name, monitoring=True)
             a._want_record = False
             self.manager.anchors.append(a)
             added += 1
@@ -1243,7 +1249,12 @@ class PlatformPane(QWidget):
             url = info.get("stream") or ""
             if url:
                 QApplication.clipboard().setText(url)
-                self.bridge.logged.emit("ok", "已复制直播源：%s" % url[:80])
+                if a.platform == "custom":
+                    from urllib.parse import urlsplit
+                    host = (urlsplit(url).hostname or "自定义源").lower()
+                    self.bridge.logged.emit("ok", "已复制直播源（%s）" % host)
+                else:
+                    self.bridge.logged.emit("ok", "已复制直播源：%s" % url[:80])
             else:
                 self.bridge.logged.emit("warn", "未取到直播源（未开播或被限制）")
 
@@ -1380,7 +1391,8 @@ class AddAnchorDialog(QDialog):
         self.setMinimumWidth(640)
 
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("房间号或直播间链接："))
+        lay.addWidget(QLabel("直播源链接或网页地址：" if platform == "custom"
+                             else "房间号或直播间链接："))
         row = QHBoxLayout()
         self.edit = QLineEdit()
         if platform == "bili":
@@ -1406,7 +1418,7 @@ class AddAnchorDialog(QDialog):
         if platform == "custom":
             lay.addWidget(QLabel("名称（可选，用于文件名和列表显示）："))
             self.ed_name = QLineEdit()
-            self.ed_name.setPlaceholderText("如 四川卫视")
+            self.ed_name.setPlaceholderText("如 四川卫视（留空取域名）")
             lay.addWidget(self.ed_name)
 
         self.info = QPlainTextEdit()
@@ -1471,7 +1483,7 @@ class AddAnchorDialog(QDialog):
         room = _parse_room(self.platform, self.edit.text())
         if not room:
             if self.platform == "custom":
-                self.info.setPlainText("无法识别直播源链接：请粘贴 http/https 公网 HLS/FLV 地址")
+                self.info.setPlainText("无法识别直播源链接：请输入 http/https 网页地址或 HLS/FLV/TS 直链")
             else:
                 self.info.setPlainText("无法识别房间号：请粘贴直播间链接或直接填数字房间号")
             return
@@ -1505,7 +1517,7 @@ class AddAnchorDialog(QDialog):
             self.ed_name.setText(str(info.get("name") or ""))
         self.info.setPlainText(
             "识别成功：\n"
-            f"  房间号：{room}\n"
+            f"  {'地址' if self.platform == 'custom' else '房间号'}：{room}\n"
             f"  主播：{info.get('name') or '-'}\n"
             f"  状态：{'直播中' if info.get('live') else '未开播'}"
             f"{'　在线 ' + str(info.get('online')) if info.get('online') else ''}\n"
@@ -1516,7 +1528,7 @@ class AddAnchorDialog(QDialog):
     def _ok(self):
         room = _parse_room(self.platform, self.edit.text())
         if not room:
-            self.info.setPlainText("请先填写直播源链接" if self.platform == "custom"
+            self.info.setPlainText("请先填写直播源链接或网页地址" if self.platform == "custom"
                                    else "请先填写房间号/链接")
             return
         name = ""
