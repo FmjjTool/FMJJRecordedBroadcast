@@ -216,7 +216,7 @@ def _asset_styles() -> str:
     QFrame#assetDataPanel { background: palette(base); border: 1px solid palette(shadow); border-radius: 12px; }
     QLabel#assetDataTitle { color: palette(window-text); font-size: 15px; font-weight: bold; }
     QLabel#assetDataMeta { color: palette(placeholder-text); font-size: 11px; }
-    QLabel#assetDataAccountValue { color: palette(window-text); font-size: 12px; font-weight: bold; }
+    QLabel#assetDataAccountValue, QLabel#assetDataPlatformValue { color: palette(window-text); font-size: 12px; font-weight: bold; }
     QFrame#assetDataKpi { background: palette(alternate-base); border: none; border-radius: 10px; }
     QLabel#assetDataKpiLabel { color: palette(placeholder-text); font-size: 11px; background: transparent; }
     QLabel#assetDataKpiValue { color: palette(window-text); font-size: 22px; font-weight: bold; background: transparent; font-family: "Segoe UI", "Microsoft YaHei"; }
@@ -4144,6 +4144,25 @@ class AssetPage(BasePage):
 
         account_row = QHBoxLayout()
         account_row.setSpacing(6)
+        platform_caption = _asset_label("平台", "assetDataMeta")
+        platform_caption.hide()
+        account_row.addWidget(platform_caption)
+        platform_combo = QComboBox()
+        platform_combo.setObjectName("assetDataPlatformCombo")
+        platform_combo.setMinimumWidth(120)
+        platform_combo.setMinimumContentsLength(4)
+        platform_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        platform_combo.setFocusPolicy(Qt.StrongFocus)
+        platform_combo.setToolTip("按平台筛选作品")
+        platform_combo.hide()
+        account_row.addWidget(platform_combo)
+        platform_value = QLabel("")
+        platform_value.setObjectName("assetDataPlatformValue")
+        platform_value.setTextFormat(Qt.PlainText)
+        platform_value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        platform_value.hide()
+        account_row.addWidget(platform_value)
+        account_row.addSpacing(10)
         account_caption = _asset_label("账号", "assetDataMeta")
         account_row.addWidget(account_caption)
         combo = QComboBox()
@@ -4190,6 +4209,8 @@ class AssetPage(BasePage):
         ui = {
             "cat": cat, "host": panel, "v": v, "title": title_lbl, "meta": meta_lbl,
             "combo": combo, "account_caption": account_caption, "account_value": account_value,
+            "platform_caption": platform_caption, "platform_combo": platform_combo,
+            "platform_value": platform_value, "platforms": [], "platform": "",
             "session_caption": session_caption, "session_combo": session_combo,
             "account_meta": account_meta, "content_lay": content_lay, "content": content,
             "index": None, "accounts": {}, "account_id": "", "payload": None,
@@ -4459,6 +4480,58 @@ class AssetPage(BasePage):
             state.setdefault("sessions", {})[account_id] = str(session_id)
             load_account(account_id, str(session_id))
 
+        def _account_text(acc):
+            name = str(acc.get("name") or acc.get("id") or "")
+            platform_label = str(acc.get("platform_label") or "")
+            if platform_label and not ui.get("platforms"):
+                return f"{platform_label} · {name}"
+            return name
+
+        def _apply_account_options(account_list, selected, state):
+            """按当前平台刷新作品下拉 / 只读文本，并加载选中的作品。"""
+            if len(account_list) > 1:
+                combo.blockSignals(True)
+                combo.clear()
+                for acc in account_list:
+                    combo.addItem(_account_text(acc), acc.get("id"))
+                    idx = combo.count() - 1
+                    meta = str(acc.get("meta") or "")
+                    if meta:
+                        combo.setItemData(idx, meta, Qt.ToolTipRole)
+                target = combo.findData(selected)
+                combo.setCurrentIndex(target if target >= 0 else 0)
+                combo.blockSignals(False)
+                combo.show()
+                account_value.hide()
+                chosen = str(combo.currentData() or "")
+                acc = (ui.get("accounts") or {}).get(chosen) or {}
+                combo.setToolTip(str(acc.get("meta") or ""))
+                state["account"] = chosen
+                if ui.get("platforms") and ui.get("platform"):
+                    state.setdefault("platform_accounts", {})[ui["platform"]] = chosen
+                saved_session = (state.get("sessions") or {}).get(chosen)
+                if chosen:
+                    load_account(chosen, saved_session)
+            else:
+                combo.blockSignals(True)
+                combo.clear()
+                combo.blockSignals(False)
+                combo.hide()
+                acc = (ui.get("accounts") or {}).get(selected) or (
+                    account_list[0] if account_list else {})
+                acc = acc or {}
+                account_value.setText(_account_text(acc))
+                account_value.setToolTip(str(acc.get("meta") or ""))
+                account_value.show()
+                chosen = str(acc.get("id") or selected or "")
+                state["account"] = chosen
+                if ui.get("platforms") and ui.get("platform"):
+                    state.setdefault("platform_accounts", {})[ui["platform"]] = chosen
+                ui["account_index_meta"] = str(acc.get("meta") or "")
+                if chosen:
+                    saved_session = (state.get("sessions") or {}).get(chosen)
+                    load_account(chosen, saved_session)
+
         def on_account_changed(index):
             if index < 0:
                 return
@@ -4467,12 +4540,34 @@ class AssetPage(BasePage):
                 return
             state = self._data_preview_state.setdefault(cat, {})
             state["account"] = account_id
+            if ui.get("platforms") and ui.get("platform"):
+                state.setdefault("platform_accounts", {})[ui["platform"]] = account_id
             acc = (ui.get("accounts") or {}).get(account_id) or {}
             combo.setToolTip(str(acc.get("meta") or ""))
             saved_session = (state.get("sessions") or {}).get(account_id)
             load_account(account_id, saved_session)
 
+        def on_platform_changed(index):
+            if index < 0:
+                return
+            platform_id = str(platform_combo.itemData(index) or "")
+            if not platform_id or platform_id == ui.get("platform"):
+                return
+            ui["platform"] = platform_id
+            state = self._data_preview_state.setdefault(cat, {})
+            state["platform"] = platform_id
+            all_accounts = (ui.get("index") or {}).get("accounts") or []
+            filtered = [acc for acc in all_accounts
+                        if str(acc.get("platform") or "") == platform_id]
+            saved_map = state.setdefault("platform_accounts", {})
+            selected = str(saved_map.get(platform_id) or "")
+            ids = [str(acc.get("id") or "") for acc in filtered]
+            if selected not in ids:
+                selected = ids[0] if ids else ""
+            _apply_account_options(filtered, selected, state)
+
         combo.currentIndexChanged.connect(on_account_changed)
+        platform_combo.currentIndexChanged.connect(on_platform_changed)
         session_combo.currentIndexChanged.connect(on_session_changed)
 
         def done_index(payload, err):
@@ -4536,53 +4631,76 @@ class AssetPage(BasePage):
                 ui["tab"] = ""
                 ui["tab_buttons"] = {}
                 tab_frame.hide()
-            saved = str(state.get("account") or "")
-            ids = list(ui["accounts"].keys())
-            selected = saved if saved in ui["accounts"] else (
-                str(payload.get("default_account") or "") if payload.get("default_account") in ui["accounts"]
-                else (ids[0] if ids else ""))
-            if len(accounts) > 1:
-                combo.blockSignals(True)
-                combo.clear()
-                for acc in accounts:
-                    platform_label = str(acc.get("platform_label") or "")
-                    name = str(acc.get("name") or acc.get("id") or "")
-                    text = f"{platform_label} · {name}" if platform_label else name
-                    combo.addItem(text, acc.get("id"))
-                    idx = combo.count() - 1
-                    meta = str(acc.get("meta") or "")
-                    if meta:
-                        combo.setItemData(idx, meta, Qt.ToolTipRole)
-                target = combo.findData(selected)
-                combo.setCurrentIndex(target if target >= 0 else 0)
-                combo.blockSignals(False)
-                combo.show()
-                account_value.hide()
-                acc = (ui["accounts"].get(selected) or {})
-                combo.setToolTip(str(acc.get("meta") or ""))
-                state["account"] = selected
-                saved_session = (state.get("sessions") or {}).get(selected)
-                load_account(selected, saved_session)
+            platforms = [item for item in (payload.get("platforms") or [])
+                         if isinstance(item, dict) and item.get("id")]
+            ui["platforms"] = platforms
+            if platforms:
+                platform_ids = [str(item.get("id")) for item in platforms]
+                saved_platform = str(state.get("platform") or "")
+                saved_account = str(state.get("account") or "")
+                if saved_platform not in platform_ids:
+                    saved_platform = ""
+                    if saved_account in ui["accounts"]:
+                        saved_platform = str(ui["accounts"][saved_account].get("platform") or "")
+                chosen_platform = (saved_platform if saved_platform in platform_ids
+                                   else platform_ids[0])
+                ui["platform"] = chosen_platform
+                state["platform"] = chosen_platform
+                if len(platforms) > 1:
+                    platform_combo.blockSignals(True)
+                    platform_combo.clear()
+                    for item in platforms:
+                        pid = str(item.get("id"))
+                        platform_combo.addItem(str(item.get("name") or pid), pid)
+                    target = platform_combo.findData(chosen_platform)
+                    platform_combo.setCurrentIndex(target if target >= 0 else 0)
+                    platform_combo.blockSignals(False)
+                    platform_combo.show()
+                    platform_value.hide()
+                else:
+                    platform_combo.blockSignals(True)
+                    platform_combo.clear()
+                    platform_combo.blockSignals(False)
+                    platform_combo.hide()
+                    first = platforms[0]
+                    platform_value.setText(str(first.get("name") or first.get("id")))
+                    platform_value.show()
+                platform_caption.show()
+                filtered = [acc for acc in accounts
+                            if str(acc.get("platform") or "") == chosen_platform]
+                ids = [str(acc.get("id") or "") for acc in filtered]
+                saved_map = state.setdefault("platform_accounts", {})
+                selected = str(saved_map.get(chosen_platform) or "")
+                if not selected and str(state.get("account") or "") in ids:
+                    selected = str(state.get("account"))
+                if selected not in ids:
+                    default_acc = str(payload.get("default_account") or "")
+                    selected = default_acc if default_acc in ids else (ids[0] if ids else "")
+                _apply_account_options(filtered, selected, state)
             else:
-                combo.hide()
-                acc = ui["accounts"].get(selected) if selected else (accounts[0] if accounts else {})
-                acc = acc or {}
-                platform_label = str(acc.get("platform_label") or "")
-                name = str(acc.get("name") or acc.get("id") or "")
-                account_value.setText(f"{platform_label} · {name}" if platform_label else name)
-                account_value.setToolTip(str(acc.get("meta") or ""))
-                account_value.show()
-                state["account"] = selected or str(acc.get("id") or "")
-                ui["account_index_meta"] = str(acc.get("meta") or "")
-                if selected or acc.get("id"):
-                    chosen = str(acc.get("id") or selected)
-                    saved_session = (state.get("sessions") or {}).get(chosen)
-                    load_account(chosen, saved_session)
+                ui["platform"] = ""
+                platform_caption.hide()
+                platform_combo.blockSignals(True)
+                platform_combo.clear()
+                platform_combo.blockSignals(False)
+                platform_combo.hide()
+                platform_value.hide()
+                saved = str(state.get("account") or "")
+                ids = list(ui["accounts"].keys())
+                selected = saved if saved in ui["accounts"] else (
+                    str(payload.get("default_account") or "") if payload.get("default_account") in ui["accounts"]
+                    else (ids[0] if ids else ""))
+                _apply_account_options(accounts, selected, state)
 
         def start():
             loading("正在读取数据…")
             ui["account_value"].hide()
             ui["combo"].hide()
+            ui["platform_caption"].hide()
+            ui["platform_combo"].hide()
+            ui["platform_value"].hide()
+            ui["platforms"] = []
+            ui["platform"] = ""
             ui["session_caption"].hide()
             ui["session_combo"].hide()
             ui["tab"] = ""
@@ -5190,7 +5308,8 @@ class AssetPage(BasePage):
             grid.setContentsMargins(12, 10, 12, 10)
             grid.setHorizontalSpacing(16)
             grid.setVerticalSpacing(6)
-            for idx, (key, value) in enumerate(detail_fields[:8]):
+            shown_fields = list(detail_fields[:8])
+            for idx, (key, value) in enumerate(shown_fields):
                 row_i, col_i = divmod(idx, 2)
                 box = QVBoxLayout()
                 box.setSpacing(2)
@@ -5210,7 +5329,10 @@ class AssetPage(BasePage):
                 self._attach_copy_menu(val_lbl, str(value), str(key))
                 box.addWidget(key_lbl)
                 box.addWidget(val_lbl)
-                grid.addLayout(box, row_i, col_i)
+                if idx == len(shown_fields) - 1 and len(shown_fields) % 2 == 1:
+                    grid.addLayout(box, row_i, 0, 1, 2)
+                else:
+                    grid.addLayout(box, row_i, col_i)
             grid.setColumnStretch(0, 1)
             grid.setColumnStretch(1, 1)
             v.addWidget(card)
@@ -5266,7 +5388,8 @@ class AssetPage(BasePage):
 
             content = _ContentBrowser()
             content.setOpenExternalLinks(True)
-            content.setMaximumWidth(920)
+            content.setMinimumWidth(0)
+            content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             content.setStyleSheet(
                 "QTextBrowser { background: palette(base); border: 1px solid palette(shadow);"
                 " color: palette(text); }")
@@ -5296,9 +5419,7 @@ class AssetPage(BasePage):
             row.setSpacing(8)
             if art_list is not None:
                 row.addWidget(art_list, 0, Qt.AlignTop)
-            row.addWidget(content, 1 if art_list is not None else 0, Qt.AlignTop)
-            if art_list is None:
-                row.addStretch(1)
+            row.addWidget(content, 1, Qt.AlignTop)
             v.addLayout(row)
             sync_content_height()
 

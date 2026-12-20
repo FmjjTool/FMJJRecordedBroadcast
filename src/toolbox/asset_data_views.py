@@ -1920,7 +1920,15 @@ def _work_danmaku_index(root: Path) -> dict:
         })
     if not accounts:
         raise ValueError("未找到作品弹幕数据")
-    accounts.sort(key=lambda a: (-int(a.get("_count") or 0), a["name"]))
+    accounts.sort(key=lambda a: (_PLATFORM_ORDER.get(str(a.get("platform") or ""), 50),
+                                 -int(a.get("_count") or 0), a["name"]))
+    platforms, seen_platforms = [], set()
+    for item in accounts:
+        platform_id = str(item.get("platform") or "")
+        if platform_id and platform_id not in seen_platforms:
+            seen_platforms.add(platform_id)
+            platforms.append({"id": platform_id,
+                              "name": str(item.get("platform_label") or platform_id)})
     for item in accounts:
         item.pop("_count", None)
     return {
@@ -1929,6 +1937,7 @@ def _work_danmaku_index(root: Path) -> dict:
         "title": PREVIEW_TITLES["work_danmaku"],
         "subtitle": f"数据来源：弹幕 JSON（只读） · {len(accounts)} 个作品",
         "selector_label": "作品",
+        "platforms": platforms,
         "accounts": accounts,
         "default_account": accounts[0]["id"],
         "empty_text": "该作品暂无弹幕记录\n可先在采集工具中采集作品弹幕后刷新",
@@ -2168,6 +2177,13 @@ def _comments_index(root: Path) -> dict:
         raise ValueError("未找到评论区数据")
     accounts.sort(key=lambda a: (int(a["_order"]) if a.get("_order") is not None else 50,
                                  -int(a.get("_count") or 0), a["name"]))
+    platforms, seen_platforms = [], set()
+    for item in accounts:
+        platform_id = str(item.get("platform") or "")
+        if platform_id and platform_id not in seen_platforms:
+            seen_platforms.add(platform_id)
+            platforms.append({"id": platform_id,
+                              "name": str(item.get("platform_label") or platform_id)})
     for item in accounts:
         item.pop("_count", None)
         item.pop("_order", None)
@@ -2177,6 +2193,7 @@ def _comments_index(root: Path) -> dict:
         "title": PREVIEW_TITLES["comments_data"],
         "subtitle": f"数据来源：comments.json 与评论配图（只读） · {len(accounts)} 个作品",
         "selector_label": "作品",
+        "platforms": platforms,
         "accounts": accounts,
         "default_account": accounts[0]["id"],
         "empty_text": "该作品暂无评论数据\n可能尚未采集评论，或评论已关闭",
