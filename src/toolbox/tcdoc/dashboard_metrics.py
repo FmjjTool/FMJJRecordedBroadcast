@@ -2,8 +2,9 @@
 """腾讯文档「管理后台」两格指标自动写回（只读凭据 + 固定目标）。
 
 2026-12-20 用户明确授权：指标采集成功后，把主文档本次最新采集到的
-浏览量写入同一文档「管理后台」工作表 AZ173、成员数写入 AZ171。
-只允许这两个单元格的数值变更；其它文档、工作表、单元格、字段与结构一律拒绝。
+浏览量写入同一文档「管理后台」工作表 AZ171、成员数写入 AZ173。
+只允许这两个单元格按标准样式写入：宋体 10 号、黑色、左对齐、非粗体 /
+斜体 / 下划线 / 删除线，不改背景色与其它单元格、工作表或结构。
 写前读取工作表与旧值，写后读回两格确认；失败或结果未知只记录，不自动重试。
 """
 
@@ -21,11 +22,21 @@ from .import_local import ImportErrorDetail, ManagedAuth, NoRedirects
 API_ROOT = "https://docs.qq.com/openapi"
 DASHBOARD_DOC_KEY = "DRnd3bkhkQUR1aEJr"
 DASHBOARD_SHEET_ID = "33mt1g"
-# A1 坐标固定：AZ=第 52 列（0 基 51）；行号 173/171（0 基 172/170）。
+# A1 坐标固定：AZ=第 52 列（0 基 51）；AZ171=浏览人数（0 基 170），AZ173=注册/成员数（0 基 172）。
 CELL_SPECS = {
-    "views": {"ref": "AZ173", "row": 172, "col": 51, "label": "浏览量"},
-    "members": {"ref": "AZ171", "row": 170, "col": 51, "label": "成员数"},
+    "views": {"ref": "AZ171", "row": 170, "col": 51, "label": "浏览量"},
+    "members": {"ref": "AZ173", "row": 172, "col": 51, "label": "成员数"},
 }
+_TEXT_FORMAT = {
+    "font": "SimSun",
+    "fontSize": 10,
+    "bold": False,
+    "italic": False,
+    "strikethrough": False,
+    "underline": False,
+    "color": {"red": 0, "green": 0, "blue": 0, "alpha": 255},
+}
+_CELL_FORMAT = {"textFormat": _TEXT_FORMAT}
 _TIMEOUT = 20
 _MAX_RESPONSE_BYTES = 256 * 1024
 _MAX_METRIC = 10 ** 12
@@ -89,6 +100,38 @@ def _same_number(left, right: int) -> bool:
         return float(left) == float(right)
     except (TypeError, ValueError):
         return False
+
+
+def _cell_format() -> dict:
+    return {"textFormat": {
+        "font": _TEXT_FORMAT["font"],
+        "fontSize": _TEXT_FORMAT["fontSize"],
+        "bold": False,
+        "italic": False,
+        "strikethrough": False,
+        "underline": False,
+        "color": dict(_TEXT_FORMAT["color"]),
+    }}
+
+
+def _is_target_format(cell_format) -> bool:
+    if not isinstance(cell_format, dict) or set(cell_format) != {"textFormat"}:
+        return False
+    text_format = cell_format.get("textFormat")
+    if not isinstance(text_format, dict) or set(text_format) != set(_TEXT_FORMAT):
+        return False
+    for key in ("font", "fontSize", "bold", "italic", "strikethrough", "underline"):
+        value, expected = text_format.get(key), _TEXT_FORMAT[key]
+        if type(value) is not type(expected) or value != expected:
+            return False
+    color = text_format.get("color")
+    if not isinstance(color, dict) or set(color) != set(_TEXT_FORMAT["color"]):
+        return False
+    for key, expected in _TEXT_FORMAT["color"].items():
+        value = color.get(key)
+        if type(value) is not int or value != expected:
+            return False
+    return True
 
 
 def _unique_object(pairs):
@@ -166,7 +209,7 @@ class DashboardMetricsClient:
                         if grid.get("startRow") == spec["row"]
                         and grid.get("startColumn") == spec["col"]), None)
             if key is None or key in targets:
-                raise DashboardWriteError("数据防护已阻止请求：仅允许写入 AZ173 / AZ171")
+                raise DashboardWriteError("数据防护已阻止请求：仅允许写入 AZ171 / AZ173")
             rows = grid.get("rows")
             if not isinstance(rows, list) or len(rows) != 1:
                 raise DashboardWriteError("数据防护已阻止请求：每次只能写入一个单元格值")
@@ -177,16 +220,20 @@ class DashboardMetricsClient:
             if not isinstance(values, list) or len(values) != 1:
                 raise DashboardWriteError("数据防护已阻止请求：每次只能写入一个单元格值")
             cell = values[0]
-            if not isinstance(cell, dict) or set(cell) != {"cellValue"}:
-                raise DashboardWriteError("数据防护已阻止请求：不得修改单元格样式或结构")
+            if not isinstance(cell, dict) or set(cell) != {"cellValue", "cellFormat"}:
+                raise DashboardWriteError("数据防护已阻止请求：必须同时写入数值与标准文字样式")
             cell_value = cell.get("cellValue")
-            if not isinstance(cell_value, dict) or set(cell_value) != {"number"}:
-                raise DashboardWriteError("数据防护已阻止请求：仅允许写入数值")
-            number = cell_value.get("number")
-            if isinstance(number, bool) or not isinstance(number, int):
-                raise DashboardWriteError("数据防护已阻止请求：写入值必须为整数")
+            if not isinstance(cell_value, dict) or set(cell_value) != {"text"}:
+                raise DashboardWriteError("数据防护已阻止请求：仅允许写入标准文本数值")
+            text = cell_value.get("text")
+            if type(text) is not str or re.fullmatch(r"\d{1,13}", text) is None:
+                raise DashboardWriteError("数据防护已阻止请求：写入值必须为非负整数文本")
+            number = int(text)
             if not 0 <= number <= _MAX_METRIC:
                 raise DashboardWriteError("数据防护已阻止请求：写入值超出范围")
+            if not _is_target_format(cell.get("cellFormat")):
+                raise DashboardWriteError(
+                    "数据防护已阻止请求：仅允许写入标准文字样式（宋体 10 号黑色左对齐、无粗斜下划线删除线、不改背景）")
             targets.add(key)
         return targets
 
@@ -379,7 +426,10 @@ class DashboardMetricsClient:
                 "gridData": {
                     "startRow": spec["row"],
                     "startColumn": spec["col"],
-                    "rows": [{"values": [{"cellValue": {"number": changes[key]}}]}],
+                    "rows": [{"values": [{
+                        "cellValue": {"text": str(changes[key])},
+                        "cellFormat": _cell_format(),
+                    }]}],
                 },
             }})
         return {"requests": requests_out}
@@ -388,7 +438,7 @@ class DashboardMetricsClient:
         if not isinstance(changes, dict) or not changes:
             raise DashboardWriteError("写入内容为空")
         if not set(changes) <= set(CELL_SPECS):
-            raise DashboardWriteError("数据防护已阻止请求：仅允许写入 AZ173 / AZ171")
+            raise DashboardWriteError("数据防护已阻止请求：仅允许写入 AZ171 / AZ173")
         if not self.file_id:
             raise DashboardWriteError("尚未核对文档身份")
         file_id = self._file_id(self.file_id)
@@ -474,8 +524,9 @@ def _log_text(name: str, receipt: dict, views, members) -> str:
     label = str(name or DASHBOARD_DOC_KEY)
     status = receipt.get("status")
     if status == "written":
-        return (f"[{label}] 管理后台指标已写回：浏览量 {views}（AZ173）/ "
-                f"成员数 {members}（AZ171）")
+        return (f"[{label}] 管理后台指标已写回：浏览量 {views}"
+                f"（{CELL_SPECS['views']['ref']}）/ 成员数 {members}"
+                f"（{CELL_SPECS['members']['ref']}）")
     if status == "unchanged":
         return f"[{label}] 管理后台指标已是目标值，无需写回"
     if status == "unknown":
