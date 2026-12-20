@@ -21,13 +21,12 @@ FFmpeg 录制内核（不改输出目录、分段、续录与修复流程）。
 
 from __future__ import annotations
 
-import os
 import re
-import shutil
-import tempfile
+import secrets
 import threading
 import time
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urljoin, urlsplit
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -720,7 +719,7 @@ def resolve_page(url, quality=""):
 # 部分站点（如四川卫视 scgczm.com）的 m3u8 地址带 auth_key，但清单里的
 # 分片是相对路径且不带该参数；直接交给 FFmpeg 时播放列表能读、分片全部
 # 403。这里在本地生成一份重写过的实时清单：每个分片/密钥 URI 补上父级
-# 签名参数，并由后台线程按 target duration 持续刷新，FFmpeg 只读本地文件。
+# 签名参数，并由后台线程按 target duration 持续刷新，FFmpeg 通过本机回环 HTTP 读取。
 # 只在父级 query 含签名参数且子 URI 确实缺失时才启用，不影响普通 HLS。
 
 _SIGNED_QUERY_KEYS = frozenset({
@@ -768,10 +767,15 @@ def _append_signed_query(url, signed_parts):
     return url + sep + "&".join(extra)
 
 
-def _rewrite_playlist_uri(uri, base_url, signed_parts):
+def _rewrite_playlist_uri(uri, base_url, signed_parts, host_ok=None):
     absolute = _media_url(urljoin(base_url, str(uri or "").strip()))
     if not absolute:
         return ""
+    if host_ok is not None:
+        parts = urlsplit(absolute)
+        if not _host_allowed((parts.hostname or "").lower(), parts.port,
+                             host_ok, {}):
+            return ""
     if ((urlsplit(absolute).hostname or "").lower()
             != (urlsplit(base_url).hostname or "").lower()):
         # 跨域子资源不继承父级签名，避免把签名发送给无关 CDN。
@@ -779,7 +783,7 @@ def _rewrite_playlist_uri(uri, base_url, signed_parts):
     return _append_signed_query(absolute, signed_parts)
 
 
-def _rewrite_playlist(text, base_url, signed_parts):
+def _rewrite_playlist(text, base_url, signed_parts, host_ok=None):
     """重写清单内全部分片与 URI="..." 属性，返回 (text, uris, target_seconds)。"""
     uris = []
     target = 6.0
@@ -798,7 +802,8 @@ def _rewrite_playlist(text, base_url, signed_parts):
                     pass
 
             def repl(match):
-                new = _rewrite_playlist_uri(match.group(1), base_url, signed_parts)
+                new = _rewrite_playlist_uri(
+                    match.group(1), base_url, signed_parts, host_ok=host_ok)
                 return 'URI="%s"' % new if new else match.group(0)
 
             out.append(re.sub(r'URI="([^"]+)"', repl, line))
@@ -914,7 +919,12 @@ def _fetch_playlist(url, headers=None, *, transport=None, host_ok=None, timeout=
 
 
 class HlsPlaylistRelay:
-    """把带签名 query 的 HLS 直播清单转成本地实时清单供 FFmpeg 读取。"""
+    """把带签名 query 的 HLS 直播清单转成本机回环 HTTP 清单供 FFmpeg 读取。
+
+    使用 HTTP 而不是本地文件：FFmpeg 会按 target duration 重新请求
+    播放列表；Windows 下若用本地文件，FFmpeg 读取期间 os.replace 会被
+    文件锁拒绝，刷新几次后中继停更，录制只剩最初几段。
+    """
 
     def __init__(self, headers, base_url, signed_parts, text, *, transport=None,
                  host_ok=None):
@@ -922,32 +932,84 @@ class HlsPlaylistRelay:
         self._base_url = base_url
         self._signed = list(signed_parts)
         self._transport = transport
-        self._host_ok = host_ok
+        self._host_ok = host_ok or _default_host_ok
         self._stop_event = threading.Event()
         self._thread = None
+        self._server = None
+        self._server_thread = None
+        self._port = 0
         self._target = 6.0
         self._lock = threading.Lock()
+        self._token = secrets.token_urlsafe(24)
+        self._text = ""
         self.error = ""
-        self._dir = tempfile.mkdtemp(prefix="fmjj_hls_")
-        self.path = os.path.join(self._dir, "playlist.m3u8")
+        self.path = ""
         self._write(text)
 
     def _write(self, text):
         rewritten, _uris, target = _rewrite_playlist(
-            text, self._base_url, self._signed)
+            text, self._base_url, self._signed, host_ok=self._host_ok)
         with self._lock:
-            self._target = max(_RELAY_REFRESH_FLOOR, min(_RELAY_REFRESH_CEIL, target))
-            tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(rewritten)
-            for attempt in range(3):
-                try:
-                    os.replace(tmp, self.path)
+            self._target = max(_RELAY_REFRESH_FLOOR,
+                               min(_RELAY_REFRESH_CEIL, target))
+            self._text = rewritten
+
+    def _start_server(self):
+        relay = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def _matches(self):
+                return (urlsplit(self.path).path
+                        == "/%s/playlist.m3u8" % relay._token)
+
+            def _headers_ok(self):
+                host = (self.headers.get("Host") or "").lower()
+                allowed = {"127.0.0.1:%d" % relay._port,
+                           "localhost:%d" % relay._port}
+                return not host or host in allowed
+
+            def _send_playlist(self, body=True):
+                if (not self._matches() or not self._headers_ok()
+                        or relay._server is None):
+                    self.send_error(404)
                     return
-                except OSError:
-                    if attempt >= 2:
-                        raise
-                    time.sleep(0.1)
+                with relay._lock:
+                    data = relay._text.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if body:
+                    try:
+                        self.wfile.write(data)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+
+            def do_GET(self):
+                self._send_playlist(True)
+
+            def do_HEAD(self):
+                self._send_playlist(False)
+
+        try:
+            self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        except OSError:
+            raise HlsRelayError("本地直播清单服务启动失败") from None
+        self._server.daemon_threads = True
+        self._port = int(self._server.server_address[1])
+        self.path = "http://127.0.0.1:%d/%s/playlist.m3u8" % (
+            self._port, self._token)
+        self._server_thread = threading.Thread(
+            target=self._server.serve_forever, daemon=True,
+            name="hls-relay-http")
+        self._server_thread.start()
 
     def _refresh_once(self):
         _final, text = _fetch_playlist(
@@ -986,6 +1048,7 @@ class HlsPlaylistRelay:
                     return
 
     def start(self):
+        self._start_server()
         self._thread = threading.Thread(
             target=self._loop, daemon=True, name="hls-relay")
         self._thread.start()
@@ -995,10 +1058,15 @@ class HlsPlaylistRelay:
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=3)
-        try:
-            shutil.rmtree(self._dir, ignore_errors=True)
-        except Exception:  # noqa: BLE001 - 临时目录清理失败不影响录制收尾
-            pass
+        server, self._server = self._server, None
+        if server is not None:
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception:  # noqa: BLE001 - 收尾失败不影响录制结束
+                pass
+        with self._lock:
+            self._text = ""
 
 
 def prepare_hls_relay(url, headers=None, *, transport=None, host_ok=None):

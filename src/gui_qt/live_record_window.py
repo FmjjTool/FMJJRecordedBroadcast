@@ -112,6 +112,18 @@ def _open_dir(path):
         pass
 
 
+def _fmt_bytes(value):
+    """字节数 → 录制流量显示（B/KB/MB/GB）。"""
+    number = float(value or 0)
+    if number <= 0:
+        return "0 B"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if number < 1024 or unit == "TB":
+            return ("%.0f %s" if unit == "B" else "%.1f %s") % (number, unit)
+        number /= 1024.0
+    return "0 B"
+
+
 _MEDIA_URL_SUFFIXES = (".m3u8", ".flv", ".ts")
 
 
@@ -142,10 +154,15 @@ SCTV_4K_PAGE = "https://www.sctv.com/channelLive/1970689144638746626"
 def _sctv_4k_source(anchor):
     """四川卫视普通频道主播 → 4K 超高清 SDR 频道页；不匹配返回空。"""
     page = str(getattr(anchor, "page_url", "") or "").strip()
-    if not page:
-        room = str(getattr(anchor, "room", "") or "").strip()
-        page = room if not _is_media_url(room) else ""
+    room = str(getattr(anchor, "room", "") or "").strip()
+    if not page and not _is_media_url(room):
+        page = room
     if page.startswith(SCTV_SD_PAGE):
+        return SCTV_4K_PAGE
+    # 兼容旧配置没有保存 page_url、但主播名与流域名能确认是四川卫视的情况。
+    name = str(getattr(anchor, "name", "") or "")
+    if ("四川卫视" in name and "4K" not in name.upper()
+            and ("scgczm.com" in room or "sctv.com" in page)):
         return SCTV_4K_PAGE
     return ""
 
@@ -453,6 +470,8 @@ class PlatformPane(QWidget):
         self._helper_active = False
         self._login_state = None
         self._login_checked = 0.0
+        self._speed_samples = {}
+        self._rec_metrics = {}
 
         state = (win.state.get("platforms") or {}).get(platform) or {}
         self.manager = LR.RecordManager(platform, state.get("settings"),
@@ -574,6 +593,9 @@ class PlatformPane(QWidget):
         bar2.setSpacing(6)
         self._tbtn(bar2, "录制设置", self.on_settings)
         self._tbtn(bar2, "推送设置", self.on_push_settings)
+        if self.platform == "custom":
+            self._tbtn(bar2, "4K频道", self.on_helper_capture_4k,
+                       "四川卫视普通频道切换 4K 超高清 SDR（需辅助窗口登录抓流）")
         self._tbtn(bar2, "FLV / TS 修复", self.on_repair_flv,
                    "修复 FLV 标签与时间戳，或重封装 TS 跳过损坏数据包；保留原文件")
         self._tbtn(bar2, "写时间码", self.on_timecode,
@@ -588,6 +610,7 @@ class PlatformPane(QWidget):
         self._tbtn(bar3, "清除状态", self.on_clear_states,
                    "清空本页运行状态与日志（直播/录制/监控/已录时间/在线人数），"
                    "主播列表、备注和录制设置保留；正在录制会先停止并打包")
+        self._add_rec_status_block(bar3)
         bar3.addStretch(1)
         bt_dm = self._tbtn(bar3, "弹幕姬", self.win._open_danmaku_window,
                            "打开弹幕姬窗口：实时弹幕、回放包、转弹幕机 TXT")
@@ -618,6 +641,9 @@ class PlatformPane(QWidget):
         self._tbtn(bar2, "取消", lambda: self._check_all(False))
         self._tbtn(bar2, "录制设置", self.on_settings)
         self._tbtn(bar2, "推送设置", self.on_push_settings)
+        if self.platform == "custom":
+            self._tbtn(bar2, "4K频道", self.on_helper_capture_4k,
+                       "四川卫视普通频道切换 4K 超高清 SDR（需辅助窗口登录抓流）")
         lay.addLayout(bar2)
 
         bar3 = QHBoxLayout()
@@ -632,6 +658,7 @@ class PlatformPane(QWidget):
         self._tbtn(bar3, "清除状态", self.on_clear_states,
                    "清空本页运行状态与日志（直播/录制/监控/已录时间/在线人数），"
                    "主播列表、备注和录制设置保留；正在录制会先停止并打包")
+        self._add_rec_status_block(bar3)
         bar3.addStretch(1)
         bt_dm = self._tbtn(bar3, "弹幕姬", self.win._open_danmaku_window,
                            "打开弹幕姬窗口：实时弹幕、回放包、转弹幕机 TXT")
@@ -639,6 +666,13 @@ class PlatformPane(QWidget):
         lay.addLayout(bar3)
 
     # ---------- 小工具 ----------
+    def _add_rec_status_block(self, layout):
+        self.rec_status = QLabel("录制：无")
+        self.rec_status.setStyleSheet("color:#777;font-size:11px;")
+        self.rec_status.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self.rec_status)
+
     def _tbtn(self, layout, text, slot, tip="", *, icon=""):
         b = QPushButton(text)
         if icon:
@@ -739,10 +773,59 @@ class PlatformPane(QWidget):
     def _on_changed(self):
         self._login_state = None  # 账号可能在统一管理里切换，下次刷新重新判定
         self.model.refresh_volatile()
+        self.refresh_recording_status()
         self.btn_mon.setText("停止监控录制" if self.manager.running else "开启监控录制")
         self._set_toolbar_icon(self.btn_mon, "stop" if self.manager.running else "play")
         self.win.refresh_status()
         self.win.schedule_save()
+
+    def _sample_rec_metrics(self):
+        """采样本页所有录制任务的累计字节与最近一秒流入速率。"""
+        now = time.monotonic()
+        metrics = {}
+        for anchor in self.manager.anchors:
+            if not anchor.recording:
+                self._speed_samples.pop(anchor.key, None)
+                continue
+            size = self.manager.bytes_written(anchor)
+            previous = self._speed_samples.get(anchor.key)
+            speed = 0.0
+            if previous is not None:
+                previous_size, previous_at = previous
+                elapsed = now - previous_at
+                if elapsed > 0:
+                    speed = max(0.0, (size - previous_size) / elapsed)
+            self._speed_samples[anchor.key] = (size, now)
+            metrics[anchor.key] = (size, speed)
+        alive = {anchor.key for anchor in self.manager.anchors if anchor.recording}
+        for key in list(self._speed_samples):
+            if key not in alive:
+                self._speed_samples.pop(key, None)
+        self._rec_metrics = metrics
+        return metrics
+
+    def recording_metrics(self, anchor):
+        """选中主播的 (已写入字节, 流入速度)。"""
+        if not anchor.recording:
+            return 0, 0.0
+        if not self._rec_metrics:
+            self._sample_rec_metrics()
+        return self._rec_metrics.get(anchor.key, (0, 0.0))
+
+    def refresh_recording_status(self):
+        metrics = self._sample_rec_metrics()
+        parts = []
+        for anchor in self.manager.anchors:
+            if not anchor.recording:
+                continue
+            size, speed = metrics.get(anchor.key, (0, 0.0))
+            parts.append("%s %s %s/s" % (
+                anchor.name or anchor.room, _fmt_bytes(size), _fmt_bytes(speed)))
+        text = "录制：" + (" | ".join(parts) if parts else "无")
+        label = getattr(self, "rec_status", None)
+        if label is not None:
+            label.setText(text)
+            label.setToolTip(text)
 
     def _on_record_state(self, anchor, active):
         # 渲染窗口由弹幕姬中的手动入口打开，录制状态只负责收尾。
@@ -2814,6 +2897,7 @@ class LiveRecordWindow(QMainWindow):
         for pane in self.panes.values():
             pane.manager.sync_tasks()
             pane.model.refresh_volatile()
+            pane.refresh_recording_status()
         self.refresh_status()
         self._update_info()
 
@@ -2834,6 +2918,10 @@ class LiveRecordWindow(QMainWindow):
                    a.online or "-", (a.last_check or "-")[11:19] or "-",
                    LR.fmt_duration(m.elapsed(a)), a.rec_state or "未录制",
                    a.title or ""))
+        if a.recording:
+            size, speed = pane.recording_metrics(a)
+            text += "　|　流大小 %s　|　流入 %s/s" % (
+                _fmt_bytes(size), _fmt_bytes(speed))
         text += "　|　账号：" + pane.login_state()
         if int(getattr(a, "content", 0) or 0) == 1:
             text += "　|　音频"

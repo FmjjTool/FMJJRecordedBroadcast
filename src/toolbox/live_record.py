@@ -788,7 +788,7 @@ class FfmpegRecorder:
         self.hls_relay = hls_relay
 
     def _stop_hls_relay(self):
-        """停止本地 HLS 清单刷新线程并清理临时目录（幂等）。"""
+        """停止 HLS 清单刷新线程并关闭本机回环服务（幂等）。"""
         relay, self.hls_relay = self.hls_relay, None
         if relay is not None:
             try:
@@ -2502,6 +2502,25 @@ class RecordManager:
         if t is not None:
             return t.output_of()
         return (self._task_info.get(a.key) or {}).get("out") or ""
+
+    def bytes_written(self, a):
+        """当前录制任务已写入字节数；优先任务计数，退回文件实际大小。"""
+        task = self._tasks.get(a.key)
+        if task is None:
+            return 0
+        try:
+            written = int(task.bytes_written() or 0)
+        except Exception:
+            written = 0
+        if written > 0:
+            return written
+        try:
+            path = task.output_of()
+            if path and os.path.isfile(path):
+                return int(os.path.getsize(path))
+        except (OSError, TypeError, ValueError):
+            pass
+        return 0
 
     def active_count(self):
         return sum(1 for a in self.anchors if a.recording and self.is_recording(a))
