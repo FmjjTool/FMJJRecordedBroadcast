@@ -190,6 +190,37 @@ class DashboardMetricsClient:
             targets.add(key)
         return targets
 
+    def _stage_label(self, path: str) -> str:
+        if path == self._converter_path():
+            return "转换文档标识："
+        if path.endswith("?concise=1"):
+            return "核对工作表："
+        if path.endswith("/batchUpdate"):
+            return "写入管理后台："
+        if "/33mt1g/AZ173:AZ173" in path:
+            return "读取 AZ173："
+        if "/33mt1g/AZ171:AZ171" in path:
+            return "读取 AZ171："
+        return ""
+
+    @staticmethod
+    def _status_code(parsed: dict) -> tuple[int | None, bool]:
+        for key in ("ret", "code"):
+            value = parsed.get(key)
+            if type(value) is int:
+                return value, True
+        return None, False
+
+    @staticmethod
+    def _code_detail(code: int) -> str:
+        if code == 37019:
+            return "腾讯文档官方授权校验失败（ret=37019）：Access-Token 错误或已过期"
+        if code in (10302, 10303, 10313):
+            return f"腾讯文档官方授权校验失败（ret={code}）"
+        if code == 400006:
+            return "腾讯文档官方接口未授权（ret=400006）：需要在线表格编辑权限"
+        return f"官方接口返回码 {code}"
+
     def _request(self, method: str, path: str, payload=None) -> dict:
         write = method == "POST"
         if method == "GET":
@@ -216,13 +247,14 @@ class DashboardMetricsClient:
         request = Request(API_ROOT + path, data=body, headers=headers, method=method)
         error_type = DashboardUnknownResult if write else DashboardWriteError
         suffix = "；未自动重试" if write else ""
+        stage = self._stage_label(path)
         try:
             with self.opener.open(request, timeout=_TIMEOUT) as response:
                 status = getattr(response, "status", None)
                 if status is None:
                     status = response.getcode()
                 if type(status) is not int or not 200 <= status < 300:
-                    raise error_type(f"官方接口 HTTP {status}{suffix}")
+                    raise error_type(f"{stage}官方接口 HTTP {status}{suffix}")
                 content_type = ""
                 try:
                     content_type = response.headers.get("Content-Type") or ""
@@ -231,38 +263,47 @@ class DashboardMetricsClient:
                 media = content_type.split(";", 1)[0].strip().lower()
                 if not (media in {"application/json", "text/plain", "text/json"}
                         or media.endswith("+json")):
-                    raise error_type(f"官方接口响应类型异常{suffix}")
+                    raise error_type(f"{stage}官方接口响应类型异常{suffix}")
                 raw = response.read(_MAX_RESPONSE_BYTES + 1)
                 if not isinstance(raw, (bytes, bytearray)) or len(raw) > _MAX_RESPONSE_BYTES:
-                    raise error_type(f"官方接口响应超过限制{suffix}")
+                    raise error_type(f"{stage}官方接口响应超过限制{suffix}")
                 parsed = json.loads(bytes(raw).decode("utf-8"),
                                     object_pairs_hook=_unique_object,
                                     parse_constant=_reject_constant)
         except HTTPError as exc:
-            raise error_type(f"官方接口 HTTP {exc.code}{suffix}") from None
+            raise error_type(f"{stage}官方接口 HTTP {exc.code}{suffix}") from None
         except (URLError, TimeoutError, OSError):
-            raise error_type(f"官方接口连接失败{suffix}") from None
+            raise error_type(f"{stage}官方接口连接失败{suffix}") from None
         except (ValueError, UnicodeError, RecursionError):
-            raise error_type(f"官方接口响应无法解析{suffix}") from None
-        if not isinstance(parsed, dict) or type(parsed.get("ret")) is not int:
-            raise error_type(f"官方接口响应格式异常{suffix}")
-        code = parsed["ret"]
-        if code != 0:
-            if code == 37019:
-                detail = "腾讯文档官方授权校验失败（ret=37019）：Access-Token 错误或已过期"
-            elif code in (10302, 10303, 10313):
-                detail = f"腾讯文档官方授权校验失败（ret={code}）"
-            elif code == 400006:
-                detail = "腾讯文档官方接口未授权（ret=400006）：需要在线表格编辑权限"
-            else:
-                detail = f"官方接口 ret={code}"
-            raise DashboardWriteError(detail + suffix)
-        data = parsed.get("data")
-        if data is None:
-            return {}
-        if not isinstance(data, dict):
-            raise error_type(f"官方接口缺少 data{suffix}")
-        return data
+            raise error_type(f"{stage}官方接口响应无法解析{suffix}") from None
+        if not isinstance(parsed, dict):
+            raise error_type(f"{stage}官方接口响应格式异常{suffix}")
+        code, has_envelope = self._status_code(parsed)
+        if has_envelope and code != 0:
+            raise DashboardWriteError(stage + self._code_detail(code) + suffix)
+        if path == self._converter_path():
+            # 文件转换使用 drive v2 统一 ret/data 信封。
+            if not has_envelope:
+                if isinstance(parsed.get("fileID"), str):
+                    return parsed
+                raise error_type(f"{stage}官方接口响应格式异常{suffix}")
+            data = parsed.get("data")
+            if not isinstance(data, dict):
+                raise error_type(f"{stage}官方接口缺少 data{suffix}")
+            return data
+        if has_envelope:
+            # 在线表格 v3 文档：可能返回 ret/code + data 信封，也可能直接返回
+            # 接口定义的回包结构体（HTTP 200 即成功，例如 properties / gridData）。
+            data = parsed.get("data")
+            if isinstance(data, dict):
+                return data
+            if data is not None:
+                raise error_type(f"{stage}官方接口缺少 data{suffix}")
+            return {key: value for key, value in parsed.items()
+                    if key not in ("ret", "code", "msg", "message")}
+        if "error" in parsed and len(parsed) == 1:
+            raise DashboardWriteError(f"{stage}官方接口返回错误{suffix}")
+        return parsed
 
     def connect(self) -> None:
         if self.file_id:
