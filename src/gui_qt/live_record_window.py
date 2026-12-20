@@ -2660,8 +2660,10 @@ class LiveRecordWindow(QMainWindow):
 
         self.status_label = QLabel("就绪")
         if self.embedded:
-            self.status_label.setWordWrap(True)
-            self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            # 底部状态栏固定单行显示，不做自动换行；平台计数用紧凑标识。
+            self.status_label.setWordWrap(False)
+            self.status_label.setStyleSheet("color:#777;font-size:11px;")
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         sb = QStatusBar()
         sb.addWidget(self.status_label, 1)
         self.setStatusBar(sb)
@@ -2802,11 +2804,11 @@ class LiveRecordWindow(QMainWindow):
         cur = self.pane.manager
         push_on = bool((cur.settings.get("push") or {}).get("enabled"))
         self.status_label.setText(
-            "监控：%s　|　%s　|　轮次 %d　|　上次检测 %s　|　推送：%s　|　ffmpeg：%s" % (
+            "监控：%s | %s | 轮次%d | 检测 %s | 推送：%s | ffmpeg：%s" % (
                 "运行中" if cur.running else "已停止",
-                "　|　".join(parts), cur.cycles, cur.last_run or "-",
+                " | ".join(parts), cur.cycles, cur.last_run or "-",
                 "开" if push_on else "关",
-                "已就绪" if LR.find_ffmpeg() else "未找到"))
+                "就绪" if LR.find_ffmpeg() else "未找到"))
 
     def _tick(self):
         for pane in self.panes.values():
