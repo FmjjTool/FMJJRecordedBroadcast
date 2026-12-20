@@ -111,6 +111,8 @@ PLAIN_BROWSER_LOGIN_PLATFORMS = {"5sing"}
 STORAGE_STATE_PLATFORMS = {
     "kuaishou": ("kuaishou.com",),
     "weibo": ("weibo.com", "weibo.cn"),
+    # 5sing 走普通系统浏览器（无 Playwright），同样用加密 storage_state 保存/回种完整 Cookie
+    "5sing": ("kugou.com",),
 }
 
 def _cookie_domain_priority(platform: str, cookie) -> int:
@@ -1486,7 +1488,9 @@ class CookieManagerDialog(QDialog):
 
             登录过程不连接 CDP（连接本身不会暴露给页面，但为稳妥起见只在
             轮询 Cookie 时短暂调用 Storage.getCookies）；窗口由 _embed 贴合，
-            Cookie 读取失败时保持上一次快照，不清空已捕获内容。"""
+            Cookie 读取失败时保持上一次快照，不清空已捕获内容。
+            已有有效登录快照时先通过 CDP 注入完整 Cookie，再打开平台主页，
+            直接显示已登录状态而不是登录表单。"""
             import shutil
             import tempfile
             from pathlib import Path
@@ -1495,7 +1499,22 @@ class CookieManagerDialog(QDialog):
             try:
                 profile = Path(tempfile.mkdtemp(prefix="fmjj-login-"))
                 before = set(_enum_browser_windows())
-                session = PlainBrowserSession(url, profile)
+                login_state = None
+                if plat in STORAGE_STATE_PLATFORMS:
+                    try:
+                        from toolbox.login_state_store import has_live_cookie, load_state
+                        candidate = load_state(plat)
+                        if candidate and has_live_cookie(candidate, auth_keys):
+                            login_state = candidate
+                    except Exception:
+                        login_state = None
+                start_url = url
+                initial_cookies = None
+                if login_state:
+                    initial_cookies = login_state.get("cookies") or None
+                    if plat == "5sing":
+                        start_url = "http://5sing.kugou.com/"
+                session = PlainBrowserSession(start_url, profile, cookies=initial_cookies)
                 state["session"] = session
                 session.start()
                 hwnd = _find_window(before, 12.0)
@@ -1516,6 +1535,12 @@ class CookieManagerDialog(QDialog):
                     except LoginBrowserError:
                         continue
                     _replace_capture(captured)
+                    if plat in STORAGE_STATE_PLATFORMS:
+                        try:
+                            state["storage_state"] = {"cookies": session.state_cookies(),
+                                                      "origins": []}
+                        except LoginBrowserError:
+                            pass
                     post_to_main(_refresh_cap)
             except Exception as exc:
                 def _fail(msg=str(exc)):

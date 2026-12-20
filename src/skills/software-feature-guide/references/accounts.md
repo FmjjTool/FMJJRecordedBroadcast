@@ -29,6 +29,12 @@
 - 已有 storage_state 时还会补种扁平串里快照未覆盖的 Cookie 名称，保证完整注入；微博已有登录态时打开 m 站首页（`https://m.weibo.cn/`，与采集同域）而不是 passport 登录表单页，方便直接确认恢复结果；未登录时仍直达 passport 登录页。
 - 快照保存失败会提示且不关闭登录窗，不把未保存当作成功；同名 Cookie 跨域冲突时，采集侧访问的域（微博 `.weibo.cn`、快手 `.kuaishou.com`）作为扁平串主值，另一域值作为备选保留；单段域名（如 `115.com`）按 `.115.com` 回种以覆盖子域。
 
+## 5sing 登录窗回种（2026-12-20）
+
+- 5sing 为绕过腾讯防水墙使用普通系统浏览器临时 profile（无 Playwright）；登录窗改为同样保存加密 `storage_state`（`config/browser_login_states.json`，与 Cookie 同密钥），通过本机 CDP `Storage.getCookies` 采集 Cookie 名/值/域名/路径/过期/HttpOnly/Secure/SameSite。
+- 再次打开登录窗时，若快照含未过期的 `5sing_auth` / `5sing_ssid` 登录票据，先以 `about:blank` 启动、通过 CDP `Storage.setCookies` 注入完整 Cookie，再导航到 `http://5sing.kugou.com/` 主页直接显示已登录；没有有效快照时仍打开登录页。清除或手动输入 Cookie 时同步清除快照。
+- CDP 注入只在校验域名属于 `kugou.com`、Cookie 名/值/路径长度与字符合法后发送；不改变普通浏览器进程的自动化特征，防水墙滑块仍可正常操作。
+
 ## 抖音网媒统计（2026-12-03）
 
 - 网媒账号的抖音粉丝、获赞与作品数沿用统一管理器的有效登录状态。HTTP 统计只有在取数前后确认同一登录身份后才采用；登录状态读取异常或采集阶段观察到变化时停止。

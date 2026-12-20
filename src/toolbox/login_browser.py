@@ -141,9 +141,10 @@ class _CdpConnection:
 class PlainBrowserSession:
     """普通系统浏览器会话，使用调用方提供的独立临时 profile。"""
 
-    def __init__(self, url: str, profile_dir: Path):
+    def __init__(self, url: str, profile_dir: Path, *, cookies=None):
         self.url = _validate_url(url)
         self.profile_dir = Path(profile_dir)
+        self._initial_cookies = list(cookies) if cookies else []
         self._proc = None
         self._job = None
         self._pin = None
@@ -179,7 +180,7 @@ class PlainBrowserSession:
             "--disable-extensions",
             "--no-proxy-server",
             "--new-window",
-            self.url,
+            "about:blank" if self._initial_cookies else self.url,
         ]
         self._job = create_kill_job()
         if self._job is None:
@@ -220,6 +221,12 @@ class PlainBrowserSession:
         self._cdp = _CdpConnection(self._port, self._ws_path)
         self._cdp.call("Storage.getCookies")
         self._refresh_page_ws()
+        if self._initial_cookies:
+            try:
+                self.set_cookies(self._initial_cookies)
+            except LoginBrowserError:
+                pass
+            self.navigate(self.url)
 
     def _refresh_page_ws(self):
         """从本机调试端点读取当前页面目标（只用于刷新按钮）。"""
@@ -265,6 +272,102 @@ class PlainBrowserSession:
                 continue
             out.append({"name": name, "value": value})
         return out
+
+    def state_cookies(self) -> list[dict]:
+        """读取当前登录站点同域 Cookie 的完整字段（供加密快照保存，不输出值）。"""
+        if self._cdp is None:
+            raise LoginBrowserError("浏览器会话未启动")
+        result = self._cdp.call("Storage.getCookies")
+        raw = result.get("cookies")
+        if not isinstance(raw, list) or len(raw) > _MAX_COOKIES:
+            raise LoginBrowserError("浏览器 Cookie 数量异常")
+        allowed = _registration_domain(self.url)
+        out = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            name, value = item.get("name"), item.get("value")
+            domain = str(item.get("domain") or "").strip().lower()
+            host = domain[1:] if domain.startswith(".") else domain
+            if not allowed or not (host == allowed or host.endswith("." + allowed)):
+                continue
+            if (type(name) is not str or type(value) is not str
+                    or not name or len(name) > _MAX_NAME or len(value) > _MAX_VALUE):
+                continue
+            path = str(item.get("path") or "/")
+            if not path.startswith("/") or len(path) > 256:
+                path = "/"
+            row = {"name": name, "value": value, "domain": domain, "path": path,
+                   "httpOnly": bool(item.get("httpOnly")), "secure": bool(item.get("secure"))}
+            expires = item.get("expires")
+            if isinstance(expires, (int, float)) and not isinstance(expires, bool):
+                row["expires"] = float(expires)
+            same = item.get("sameSite")
+            if same in ("Strict", "Lax", "None"):
+                row["sameSite"] = same
+            out.append(row)
+        return out
+
+    def set_cookies(self, cookies) -> int:
+        """通过本机 CDP 注入已保存 Cookie（仅启动导航前使用，不改页面自动化特征）。"""
+        if self._cdp is None:
+            raise LoginBrowserError("浏览器会话未启动")
+        allowed = _registration_domain(self.url)
+        payload = []
+        for item in cookies or []:
+            if not isinstance(item, dict):
+                continue
+            name, value = item.get("name"), item.get("value")
+            if (type(name) is not str or type(value) is not str or not name
+                    or len(name) > _MAX_NAME or len(value) > _MAX_VALUE
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in name + value)):
+                continue
+            domain = str(item.get("domain") or "").strip().lower()
+            host = domain[1:] if domain.startswith(".") else domain
+            if not allowed or not (host == allowed or host.endswith("." + allowed)):
+                continue
+            path = str(item.get("path") or "/")
+            if not path.startswith("/") or len(path) > 256 or any(
+                    ord(ch) < 32 or ord(ch) == 127 for ch in path):
+                path = "/"
+            row = {"name": name, "value": value, "domain": domain, "path": path,
+                   "secure": bool(item.get("secure")), "httpOnly": bool(item.get("httpOnly"))}
+            same = item.get("sameSite")
+            if same in ("Strict", "Lax", "None"):
+                row["sameSite"] = same
+            expires = item.get("expires")
+            if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires > 0:
+                row["expires"] = float(expires)
+            payload.append(row)
+        if not payload:
+            return 0
+        if len(payload) > _MAX_COOKIES:
+            raise LoginBrowserError("待注入 Cookie 数量异常")
+        self._cdp.call("Storage.setCookies", {"cookies": payload})
+        return len(payload)
+
+    def navigate(self, url: str) -> bool:
+        """在已有页面中导航到指定地址（用于注入登录态后打开平台主页）。"""
+        try:
+            target = _validate_url(url)
+        except LoginBrowserError:
+            return False
+        if self.exited:
+            return False
+        if not self._page_ws_path:
+            self._refresh_page_ws()
+        if not self._page_ws_path:
+            return False
+        try:
+            ws = websocket.create_connection(self._page_ws_path, timeout=_CALL_SECONDS)
+            try:
+                ws.send(json.dumps({"id": 1, "method": "Page.navigate",
+                                    "params": {"url": target}}))
+            finally:
+                ws.close()
+            return True
+        except Exception:
+            return False
 
     def reload(self) -> bool:
         """刷新登录页（用户点「刷新」时调用）。"""
