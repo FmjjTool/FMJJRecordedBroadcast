@@ -21,10 +21,14 @@ FFmpeg 录制内核（不改输出目录、分段、续录与修复流程）。
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import tempfile
+import threading
 import time
 from contextlib import contextmanager
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
@@ -709,6 +713,335 @@ def resolve_page(url, quality=""):
                          _default_host_ok, {}):
         return live_stream._info(status=None, error="仅支持公网 http/https 网页地址")
     return _sniff_browser(clean, quality)
+
+
+# ==================== 签名 HLS 清单中继 ====================
+#
+# 部分站点（如四川卫视 scgczm.com）的 m3u8 地址带 auth_key，但清单里的
+# 分片是相对路径且不带该参数；直接交给 FFmpeg 时播放列表能读、分片全部
+# 403。这里在本地生成一份重写过的实时清单：每个分片/密钥 URI 补上父级
+# 签名参数，并由后台线程按 target duration 持续刷新，FFmpeg 只读本地文件。
+# 只在父级 query 含签名参数且子 URI 确实缺失时才启用，不影响普通 HLS。
+
+_SIGNED_QUERY_KEYS = frozenset({
+    "auth_key", "authkey", "authtoken", "auth_token", "token",
+    "sign", "signature", "sig", "expires", "expire",
+})
+_MAX_PLAYLIST_BYTES = 2 * 1024 * 1024
+_MAX_PLAYLIST_URIS = 2000
+_MAX_PLAYLIST_DEPTH = 2
+_RELAY_REFRESH_FLOOR = 1.0
+_RELAY_REFRESH_CEIL = 5.0
+_RELAY_MAX_FAILURES = 3
+
+
+class HlsRelayError(Exception):
+    """签名 HLS 中继失败（固定用户提示，不携带地址、query 或签名）。"""
+
+
+def _signed_query_parts(query):
+    parts = []
+    for part in str(query or "").split("&"):
+        if not part:
+            continue
+        name = part.split("=", 1)[0].strip().lower()
+        if name in _SIGNED_QUERY_KEYS:
+            parts.append(part)
+    return parts
+
+
+def _append_signed_query(url, signed_parts):
+    """把父级签名参数补到子 URI；已有同名参数不覆盖（保留子级自己的签名）。"""
+    if not signed_parts:
+        return url
+    parsed = urlsplit(url)
+    existing = {name.lower() for name, _value in
+                parse_qsl(parsed.query, keep_blank_values=True)}
+    extra = []
+    for part in signed_parts:
+        name = part.split("=", 1)[0].strip().lower()
+        if name not in existing:
+            extra.append(part)
+    if not extra:
+        return url
+    sep = "&" if "?" in url else "?"
+    return url + sep + "&".join(extra)
+
+
+def _rewrite_playlist_uri(uri, base_url, signed_parts):
+    absolute = _media_url(urljoin(base_url, str(uri or "").strip()))
+    if not absolute:
+        return ""
+    if ((urlsplit(absolute).hostname or "").lower()
+            != (urlsplit(base_url).hostname or "").lower()):
+        # 跨域子资源不继承父级签名，避免把签名发送给无关 CDN。
+        return absolute
+    return _append_signed_query(absolute, signed_parts)
+
+
+def _rewrite_playlist(text, base_url, signed_parts):
+    """重写清单内全部分片与 URI="..." 属性，返回 (text, uris, target_seconds)。"""
+    uris = []
+    target = 6.0
+    out = []
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            out.append(raw)
+            continue
+        if line.startswith("#"):
+            m = re.match(r"#EXT-X-TARGETDURATION:\s*([0-9.]+)", line, re.I)
+            if m:
+                try:
+                    target = float(m.group(1))
+                except ValueError:
+                    pass
+
+            def repl(match):
+                new = _rewrite_playlist_uri(match.group(1), base_url, signed_parts)
+                return 'URI="%s"' % new if new else match.group(0)
+
+            out.append(re.sub(r'URI="([^"]+)"', repl, line))
+            continue
+        if len(uris) >= _MAX_PLAYLIST_URIS:
+            raise HlsRelayError("直播清单条目过多，已停止取流")
+        new = _rewrite_playlist_uri(line, base_url, signed_parts)
+        if not new:
+            raise HlsRelayError("直播清单包含无效地址")
+        uris.append(new)
+        out.append(new)
+    return "\n".join(out) + ("\n" if out else ""), uris, max(1.0, target)
+
+
+def _missing_signed_param(uri, base_url, signed_parts):
+    absolute = _media_url(urljoin(base_url, str(uri or "").strip()))
+    if not absolute:
+        return False
+    if ((urlsplit(absolute).hostname or "").lower()
+            != (urlsplit(base_url).hostname or "").lower()):
+        return False
+    existing = {name.lower() for name, _value in
+                parse_qsl(urlsplit(absolute).query, keep_blank_values=True)}
+    return any(part.split("=", 1)[0].strip().lower() not in existing
+               for part in signed_parts)
+
+
+def _playlist_variant(text, base_url, signed_parts):
+    """主清单选最高分辨率/带宽变体，返回补好签名参数的绝对地址。"""
+    best = None
+    lines = [line.strip() for line in str(text or "").splitlines()]
+    for index, line in enumerate(lines):
+        if not line.upper().startswith("#EXT-X-STREAM-INF:"):
+            continue
+        attrs = {key.upper(): value.strip().strip('"') for key, value in
+                 re.findall(r"([A-Z0-9-]+)=([^,]+)", line.split(":", 1)[1])}
+        variant = ""
+        for nxt in lines[index + 1:]:
+            if nxt and not nxt.startswith("#"):
+                variant = nxt
+                break
+        if not variant:
+            continue
+        bandwidth = int(attrs.get("BANDWIDTH") or 0)
+        pixels = 0
+        match = re.match(r"(\d+)[xX](\d+)", attrs.get("RESOLUTION") or "")
+        if match:
+            pixels = int(match.group(1)) * int(match.group(2))
+        key = (pixels, bandwidth)
+        if best is None or key > best[0]:
+            best = (key, variant)
+    if best is None:
+        return ""
+    return _rewrite_playlist_uri(best[1], base_url, signed_parts)
+
+
+def _fetch_playlist(url, headers=None, *, transport=None, host_ok=None, timeout=8.0):
+    """受控读取 HLS 清单：逐跳公网、最多 3 次重定向、2 MiB 上限。"""
+    import httpx
+
+    host_ok = host_ok or _default_host_ok
+    req_headers = sanitize_headers(headers or {}, referer_fallback=url)
+    if not req_headers.get("User-Agent"):
+        req_headers["User-Agent"] = UA
+    current = _media_url(url)
+    if not current:
+        raise HlsRelayError("直播地址不可用")
+    host_cache = {}
+    origin_host = (urlsplit(current).hostname or "").lower()
+    kwargs = {"trust_env": False, "timeout": timeout, "follow_redirects": False}
+    if transport is not None:
+        kwargs["transport"] = transport
+    try:
+        with httpx.Client(**kwargs) as client:
+            for hop in range(4):
+                parts = urlsplit(current)
+                if not _host_allowed((parts.hostname or "").lower(), parts.port,
+                                     host_ok, host_cache):
+                    raise HlsRelayError("直播地址不是公网地址")
+                hdrs = dict(req_headers)
+                if (parts.hostname or "").lower() != origin_host:
+                    hdrs.pop("Origin", None)
+                with client.stream("GET", current, headers=hdrs) as resp:
+                    status = resp.status_code
+                    if status in (301, 302, 303, 307, 308):
+                        location = resp.headers.get("location") or ""
+                        if not location or hop >= 3:
+                            raise HlsRelayError("直播清单重定向异常")
+                        nxt = _media_url(urljoin(current, location.strip()))
+                        if not nxt:
+                            raise HlsRelayError("直播清单重定向异常")
+                        current = nxt
+                        continue
+                    if status in (401, 403):
+                        raise HlsRelayError(
+                            "直播源拒绝访问（HTTP %d），签名可能已过期" % status)
+                    if status != 200:
+                        raise HlsRelayError("直播源返回 HTTP %d" % status)
+                    buf = bytearray()
+                    for part in resp.iter_bytes(64 * 1024):
+                        buf.extend(part)
+                        if len(buf) > _MAX_PLAYLIST_BYTES:
+                            raise HlsRelayError("直播清单过大，已停止取流")
+                    text = bytes(buf).decode("utf-8-sig", "replace")
+                    if not text.lstrip().startswith("#EXTM3U"):
+                        raise HlsRelayError("返回内容不是 HLS 直播清单")
+                    return current, text
+    except HlsRelayError:
+        raise
+    except Exception:  # noqa: BLE001 - 网络/解析失败统一固定提示
+        raise HlsRelayError("直播清单读取失败") from None
+    raise HlsRelayError("直播清单重定向次数过多")
+
+
+class HlsPlaylistRelay:
+    """把带签名 query 的 HLS 直播清单转成本地实时清单供 FFmpeg 读取。"""
+
+    def __init__(self, headers, base_url, signed_parts, text, *, transport=None,
+                 host_ok=None):
+        self._headers = dict(headers or {})
+        self._base_url = base_url
+        self._signed = list(signed_parts)
+        self._transport = transport
+        self._host_ok = host_ok
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._target = 6.0
+        self._lock = threading.Lock()
+        self.error = ""
+        self._dir = tempfile.mkdtemp(prefix="fmjj_hls_")
+        self.path = os.path.join(self._dir, "playlist.m3u8")
+        self._write(text)
+
+    def _write(self, text):
+        rewritten, _uris, target = _rewrite_playlist(
+            text, self._base_url, self._signed)
+        with self._lock:
+            self._target = max(_RELAY_REFRESH_FLOOR, min(_RELAY_REFRESH_CEIL, target))
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(rewritten)
+            for attempt in range(3):
+                try:
+                    os.replace(tmp, self.path)
+                    return
+                except OSError:
+                    if attempt >= 2:
+                        raise
+                    time.sleep(0.1)
+
+    def _refresh_once(self):
+        _final, text = _fetch_playlist(
+            self._base_url, self._headers,
+            transport=self._transport, host_ok=self._host_ok)
+        depth = 0
+        while ("#EXT-X-STREAM-INF" in text.upper()
+               and depth < _MAX_PLAYLIST_DEPTH):
+            variant = _playlist_variant(text, self._base_url, self._signed)
+            if not variant:
+                raise HlsRelayError("直播清单不可用")
+            self._base_url = variant
+            _final, text = _fetch_playlist(
+                variant, self._headers,
+                transport=self._transport, host_ok=self._host_ok)
+            depth += 1
+        if drm_protected(text):
+            raise HlsRelayError("该直播流受 DRM 保护，无法录制")
+        self._write(text)
+
+    def _loop(self):
+        failures = 0
+        while True:
+            with self._lock:
+                interval = max(_RELAY_REFRESH_FLOOR, self._target / 2.0)
+            if self._stop_event.wait(interval):
+                return
+            try:
+                self._refresh_once()
+                failures = 0
+                self.error = ""
+            except Exception:  # noqa: BLE001 - 单次失败下一轮重试
+                failures += 1
+                if failures >= _RELAY_MAX_FAILURES:
+                    self.error = "直播清单刷新失败"
+                    return
+
+    def start(self):
+        self._thread = threading.Thread(
+            target=self._loop, daemon=True, name="hls-relay")
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3)
+        try:
+            shutil.rmtree(self._dir, ignore_errors=True)
+        except Exception:  # noqa: BLE001 - 临时目录清理失败不影响录制收尾
+            pass
+
+
+def prepare_hls_relay(url, headers=None, *, transport=None, host_ok=None):
+    """签名 HLS URL → 本地实时清单中继；无需中继时返回 None。
+
+    仅当父 URL query 含 auth_key/token/sign 等签名参数，且清单中的分片
+    URI 确实缺少该参数时才创建。清单含 DRM 标记时拒绝，不做绕过。
+    """
+    clean = _media_url(url)
+    if not clean:
+        return None
+    signed = _signed_query_parts(urlsplit(clean).query)
+    if not signed:
+        return None
+    base_url, text = _fetch_playlist(
+        clean, headers, transport=transport, host_ok=host_ok)
+    depth = 0
+    while ("#EXT-X-STREAM-INF" in text.upper()
+           and depth < _MAX_PLAYLIST_DEPTH):
+        variant = _playlist_variant(text, base_url, signed)
+        if not variant:
+            return None
+        base_url, text = _fetch_playlist(
+            variant, headers, transport=transport, host_ok=host_ok)
+        depth += 1
+    if drm_protected(text):
+        raise HlsRelayError("该直播流受 DRM 保护，无法录制")
+    child_lines = [line.strip() for line in text.splitlines()
+                   if line.strip() and not line.startswith("#")]
+    uri_attrs = re.findall(r'URI="([^"]+)"', text)
+    if not child_lines and not uri_attrs:
+        return None
+    needs = any(_missing_signed_param(line, base_url, signed)
+                for line in child_lines)
+    needs = needs or any(_missing_signed_param(uri, base_url, signed)
+                         for uri in uri_attrs)
+    if not needs:
+        return None
+    relay = HlsPlaylistRelay(
+        headers, base_url, signed, text,
+        transport=transport, host_ok=host_ok)
+    relay.start()
+    return relay
 
 
 # ==================== 封面受控下载 ====================

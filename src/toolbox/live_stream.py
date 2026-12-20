@@ -554,8 +554,11 @@ def _custom_probe(url: str, _depth: int = 0, referer: str = ""):
                         current = nxt
                         continue
                     if status in (401, 403):
+                        hint = ("，签名可能已过期，请用「辅助窗口抓流」重新获取"
+                                if "auth_key=" in current.lower() else "")
                         raise _CustomProbeError(
-                            "直播源拒绝访问（HTTP %d），可能需要登录或防盗链" % status)
+                            "直播源拒绝访问（HTTP %d）%s，可能需要登录或防盗链"
+                            % (status, hint))
                     if status != 200:
                         raise _CustomProbeError("直播源返回 HTTP %d" % status)
                     ctype = (resp.headers.get("content-type") or "").lower()

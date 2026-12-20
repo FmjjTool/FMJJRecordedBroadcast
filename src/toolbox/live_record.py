@@ -753,7 +753,8 @@ class FfmpegRecorder:
 
     def __init__(self, url, path, headers=None, stop_minutes=0,
                  segment_minutes=0, segment_mb=0, audio_only=False, log_dir=None,
-                 fmt="flv", ts_offset_ms=0, on_media_start=None, quality_session=None, resume=None):
+                 fmt="flv", ts_offset_ms=0, on_media_start=None, quality_session=None,
+                 resume=None, input_args=None, hls_relay=None):
         self._quality = quality_session
         self._resume_input = resume
         self.resume_capability = None
@@ -783,14 +784,30 @@ class FfmpegRecorder:
         self.start_ts = 0
         self.error = ""
         self._elapsed_at_end = 0
+        self.input_args = list(input_args or [])
+        self.hls_relay = hls_relay
+
+    def _stop_hls_relay(self):
+        """停止本地 HLS 清单刷新线程并清理临时目录（幂等）。"""
+        relay, self.hls_relay = self.hls_relay, None
+        if relay is not None:
+            try:
+                relay.stop()
+            except Exception:  # noqa: BLE001 - 收尾失败不覆盖录制结果
+                pass
 
     # ---------- 命令组装 ----------
     def _build_args(self, exe):
         args = [exe, "-hide_banner", "-loglevel", "warning",
                 "-rw_timeout", "15000000"]
         hdr = "".join("%s: %s\r\n" % (k, v) for k, v in self.headers.items() if v)
-        if hdr:
+        # -headers 是 HTTP 协议选项，本地 HLS 清单输入不能带；清单中分片的
+        # 鉴权已在生成时写入 URL，不再依赖请求头。
+        if hdr and self.url.startswith("http"):
             args += ["-headers", hdr]
+        # 本地 HLS 清单需要显式放行清单内引用的 http/https 分片协议。
+        if self.input_args:
+            args += list(self.input_args)
         if self.url.startswith("http"):
             # HTTP 输入断线自动重连（ffmpeg 原生能力，避免一断就退出）。
             # 进程内续流不产生接缝，比反复重启进程干净得多。
@@ -966,6 +983,7 @@ class FfmpegRecorder:
         exe = find_ffmpeg()
         if not exe:
             self.error = "未找到 ffmpeg（请把 ffmpeg 放到 bin/ 或加入 PATH）"
+            self._stop_hls_relay()
             return False
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         args, use_pipe = self._build_args(exe)
@@ -990,6 +1008,7 @@ class FfmpegRecorder:
         except OSError as e:
             self.error = str(e)
             self._close_all()
+            self._stop_hls_relay()
             return False
         self.start_ts = int(time.time() * 1000)
         if not use_pipe and self.on_media_start:
@@ -1088,36 +1107,58 @@ class FfmpegRecorder:
 
     def stop(self, timeout=20):
         """发 'q' 让 ffmpeg 写完文件尾；超时才 terminate（会丢尾）。"""
-        if self._quality:
-            return self._stop_douyin(timeout)
-        p, self._proc = self._proc, None
-        if p is None:
-            return getattr(self, "_last_stop_ok", True)
-        self._elapsed_at_end = int(time.time() - self.start_ts / 1000) if self.start_ts else 0
         try:
-            if p.stdin:
-                p.stdin.write(b"q")
-                p.stdin.flush()
-                p.stdin.close()
-        except Exception:
-            pass
-        try:
-            p.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
+            if self._quality:
+                return self._stop_douyin(timeout)
+            p, self._proc = self._proc, None
+            if p is None:
+                if not self.error and self.hls_relay is not None:
+                    if getattr(self.hls_relay, "error", ""):
+                        self.error = "直播清单刷新失败（签名可能已过期，请用辅助窗口重新抓流）"
+                return getattr(self, "_last_stop_ok", True)
+            self._elapsed_at_end = int(time.time() - self.start_ts / 1000) if self.start_ts else 0
             try:
-                p.terminate()
-                p.wait(timeout=8)
+                if p.stdin:
+                    p.stdin.write(b"q")
+                    p.stdin.flush()
+                    p.stdin.close()
             except Exception:
+                pass
+            try:
+                code = p.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
                 try:
-                    p.kill()
+                    p.terminate()
+                    code = p.wait(timeout=8)
                 except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+                    code = None
+            if code and not self.error:
+                try:
+                    if not os.path.exists(self.path) or os.path.getsize(self.path) == 0:
+                        self.error = "ffmpeg 异常退出（请查看 .ffmpeg.log）"
+                except OSError:
                     pass
-        t = self._pump_t
-        if t is not None and t.is_alive():
-            t.join(timeout=5)
-        self._close_all()
-        self._last_stop_ok = p.poll() is not None and not (t and t.is_alive())
-        return self._last_stop_ok
+            t = self._pump_t
+            if t is not None and t.is_alive():
+                t.join(timeout=5)
+            self._close_all()
+            if not self.error and self.hls_relay is not None:
+                if getattr(self.hls_relay, "error", ""):
+                    self.error = "直播清单刷新失败（签名可能已过期，请用辅助窗口重新抓流）"
+            if not self.error and not self.segment_minutes:
+                try:
+                    if os.path.exists(self.path) and os.path.getsize(self.path) == 0:
+                        self.error = "录制没有写入任何数据（可能被防盗链拦截）"
+                except OSError:
+                    pass
+            self._last_stop_ok = p.poll() is not None and not (t and t.is_alive())
+            return self._last_stop_ok
+        finally:
+            self._stop_hls_relay()
 
     def _close_all(self):
         for attr in ("_out", "_errf"):
@@ -1686,13 +1727,17 @@ class RecordManager:
             a._want_record = True
             return self.record_intent(a)
 
-    def cancel_record_intent(self, a, *, suppress=True):
+    def cancel_record_intent(self, a, *, suppress=True, stop_danmaku=True):
+        target = None
         with self._lock:
             a._record_serial = getattr(a, '_record_serial', 0) + 1
             if suppress:
                 a._record_suppressed = True
-            if self._preparing_danmaku(a):
-                self._stop_owned(a, None)
+            if stop_danmaku and self._preparing_danmaku(a):
+                target = a
+        # 弹幕收尾可能等待网络/线程退出，放到锁外执行，避免卡住管理锁。
+        if target is not None:
+            self._stop_owned(target, None)
 
     def _preparing_danmaku(self, a):
         # 只在管理锁内判断。取流前已登记，视频成功后转为同一任务的正式连接。
@@ -1738,19 +1783,25 @@ class RecordManager:
     def _stop_owned(self, a, task, *, key=None):
         key = key or a.key
         # Keep pre-stop references: legacy stop() may clear native fields.
-        if key in self._stop_failures:
-            return False
-        info = self._task_info.get(key)
-        rec = self._danmaku.get(key)
-        retained = [task, info, self._timelines.get(key), rec]
-        if task is not None:
-            retained.extend(getattr(task, name, None) for name in
-                            ('_proc', '_out', '_errf', '_thread', '_pump_t', '_w'))
-        self._stop_failures[key] = {
-            'anchor': a, 'task': task, 'info': info, 'retained': retained,
-            'result': 'unknown'}
+        # 只在登记/回收阶段持锁；task.stop() 会等待 ffmpeg/线程退出，
+        # 必须放在锁外，否则界面刷新和监控线程会被一起卡住。
+        with self._lock:
+            if key in self._stop_failures:
+                return False
+            info = self._task_info.get(key)
+            rec = self._danmaku.get(key)
+            retained = [task, info, self._timelines.get(key), rec]
+            if task is not None:
+                retained.extend(getattr(task, name, None) for name in
+                                ('_proc', '_out', '_errf', '_thread', '_pump_t', '_w'))
+            self._stop_failures[key] = {
+                'anchor': a, 'task': task, 'info': info, 'retained': retained,
+                'result': 'unknown'}
         try:
-            result = True if task is None else task.stop()
+            # 自定义源多为本地 HLS 清单，q 后通常立即退出；限制等待时间，
+            # 避免网络卡住时用户长时间停在“停止录制”。
+            timeout = 6 if getattr(a, "platform", "") == "custom" else 20
+            result = True if task is None else task.stop(timeout=timeout)
             self._stop_failures[key]['stop_result'] = result
             stopped = result is True
         except Exception as exc:
@@ -1761,14 +1812,16 @@ class RecordManager:
         if stopped:
             stopped = self._stop_danmaku(key) is True
         if not stopped:
-            self._finish_quality(a, '收尾未确认', confirmed=False)
-            a.recording = True
-            a.rec_state = '收尾未确认'
+            with self._lock:
+                self._finish_quality(a, '收尾未确认', confirmed=False)
+                a.recording = True
+                a.rec_state = '收尾未确认'
             self.changed()
             return False
         if task is not None and info and info.get("media_start"):
             info["media_start"].finish()
-        self._stop_failures.pop(key, None)
+        with self._lock:
+            self._stop_failures.pop(key, None)
         return True
 
     def remove_anchor(self, a):
@@ -1776,7 +1829,9 @@ class RecordManager:
             if not any(item is a for item in self.anchors):
                 return False
             had_owner = a.key in self._tasks or a.key in self._danmaku
-            stopped = self.stop_record(a, reason='删除')
+        # 停止任务可能等待 ffmpeg 退出，不能在持锁时删除主播。
+        stopped = self.stop_record(a, reason='删除')
+        with self._lock:
             if (had_owner and stopped is not True) or a.key in self._stop_failures:
                 return False
             self.anchors.remove(a)
@@ -1807,15 +1862,17 @@ class RecordManager:
         return True
 
     def stop_monitor(self):
+        targets = []
         with self._lock:
             was_running = self.running
             self._epoch += 1
             self._monitor_generation += 1
             self._stop.set()
             self.running = False
-            for a in list(self.anchors):
-                if self._preparing_danmaku(a):
-                    self._stop_owned(a, None)
+            targets = [a for a in list(self.anchors) if self._preparing_danmaku(a)]
+        # 弹幕预接入收尾放到锁外，避免阻塞界面与监控线程。
+        for a in targets:
+            self._stop_owned(a, None)
         if was_running:
             self.emit('监控已停止', 'warn')
             self.changed()
@@ -2040,12 +2097,46 @@ class RecordManager:
         info = self._verify_quality(a, info, lambda: not self._intent_current(a, intent, auto=auto))
         if check is not None:
             check()
+        # 签名 HLS 清单中继会发起网络请求，必须在管理锁外准备；否则
+        # “开始录制”期间的停止/刷新会被取流等待拖住。
+        prepare_url = info.get("stream") or ""
+        prepare_headers = {"User-Agent": UA,
+                           "Referer": getattr(a, "referer", "") or PLATFORMS[a.platform]["referer"]}
+        if a.platform == "custom":
+            try:
+                from toolbox.webpage_stream import recording_headers
+                prepare_headers.update(recording_headers(info.get("headers")))
+            except Exception:  # noqa: BLE001 - 校验失败按无额外请求头处理
+                pass
+        hls_relay = None
+        input_args = None
+        if a.platform == "custom" and info.get("is_hls") and prepare_url:
+            try:
+                from toolbox.webpage_stream import prepare_hls_relay
+                hls_relay = prepare_hls_relay(prepare_url, prepare_headers)
+            except Exception:  # noqa: BLE001 - 无法中继时保留原始地址
+                hls_relay = None
+            if hls_relay is not None:
+                prepare_url = hls_relay.path
+                input_args = ["-protocol_whitelist",
+                              "file,http,https,tcp,tls,crypto,data"]
+
+        def drop_relay():
+            nonlocal hls_relay
+            relay, hls_relay = hls_relay, None
+            if relay is not None:
+                try:
+                    relay.stop()
+                except Exception:  # noqa: BLE001 - 收尾失败不覆盖启动结果
+                    pass
+
         with self._lock:
             if check is not None:
                 check()
             if not self._intent_current(a, intent, auto=auto) or a.recording:
+                drop_relay()
                 return False, '录制请求已取消或上次收尾未确认'
-            url = info.get("stream") or ""
+            url = prepare_url
             # 标题过滤（录播姬 TitleFilterPatterns）：命中则不录，避免录到广告/回放
             tf = str(self.settings.get("title_filter") or "").strip()
             if tf and info.get("title"):
@@ -2058,13 +2149,16 @@ class RecordManager:
                             self.emit("「%s」标题命中过滤规则「%s」，本次不录" % (
                                 a.name or a.room, pat), "warn")
                             self._finish_quality(a, "重连取消")
+                            drop_relay()
                             return False, "标题命中过滤规则"
                     except re.error:
                         continue
             if not url:
                 self._finish_quality(a, "重连失败")
-                self.emit("「%s」没有可用直播流（未开播或被限制）" % (a.name or a.room), "warn")
-                return False, "无可用直播流"
+                error = str(info.get("error") or "无可用直播流（未开播或被限制）")
+                self.emit("「%s」%s" % (a.name or a.room, error), "warn")
+                drop_relay()
+                return False, error
             outdir = record_dir(self.out_dir(), a.name or a.room,
                                 date_folder=bool(self.settings.get("date_folder", True)))
             if a.platform == "douyin":
@@ -2076,6 +2170,7 @@ class RecordManager:
                 except (OSError, ValueError, RuntimeError):
                     self._finish_quality(a, "重连失败")
                     self.emit("抖音录制地址或保存目录未通过校验", "error")
+                    drop_relay()
                     return False, "抖音录制地址或保存目录未通过校验"
             else:
                 os.makedirs(outdir, exist_ok=True)
@@ -2101,6 +2196,7 @@ class RecordManager:
                     path, ts_off = resume.path, resume.offset_ms
                 else:
                     if not resume.close():
+                        drop_relay()
                         return False, "上次录制收尾未确认"
                     resume = None
             elif (a.platform != "douyin" and rs and fmt == "ts" and not audio_only
@@ -2135,16 +2231,9 @@ class RecordManager:
                     tl.add_anchor(file_path or path, wall_ms, pts_ms)
 
             seg_min, seg_mb, stop_min = self._record_params(a)
-            headers = {"User-Agent": UA,
-                       "Referer": getattr(a, "referer", "") or PLATFORMS[a.platform]["referer"]}
-            if a.platform == "custom":
-                # 网页取流捕获的请求头在录制边界再过一次白名单：只允许
-                # Referer/Origin/User-Agent/Accept-Language，不转发 Cookie。
-                try:
-                    from toolbox.webpage_stream import recording_headers
-                    headers.update(recording_headers(info.get("headers")))
-                except Exception:  # noqa: BLE001 - 校验失败按无额外请求头处理
-                    pass
+            # 请求头已在锁外按白名单清洗（录制边界仍只回放 Referer/Origin/
+            # User-Agent/Accept-Language，不转发 Cookie）。
+            headers = dict(prepare_headers)
             mode = self.settings.get("mode") or "下载流"
             if audio_only or info.get("is_hls") or fmt == "ts":
                 # 音频录制 / HLS / TS 输出都只能走 ffmpeg（下载流只写 FLV）
@@ -2156,6 +2245,8 @@ class RecordManager:
                                       audio_only=audio_only, fmt=fmt,
                                       ts_offset_ms=ts_off,
                                       on_media_start=_anchor,
+                                      input_args=input_args,
+                                      hls_relay=hls_relay,
                                       **({"quality_session": session, "resume": resume} if session else {}))
                 ok = task.start()
                 kind = "ff"
@@ -2186,6 +2277,7 @@ class RecordManager:
                 self._finish_quality(a, "重连失败")
                 err = getattr(task, "error", "") or "录制启动失败"
                 self.emit("「%s」%s" % (a.name or a.room, err), "error")
+                drop_relay()
                 return False, err
             if session:
                 if a.key in self._quality:
@@ -2291,7 +2383,8 @@ class RecordManager:
     def stop_record(self, a, reason='', *, keep_intent=False):
         with self._lock:
             preparing = self._preparing_danmaku(a)
-            self.cancel_record_intent(a, suppress=not keep_intent)
+            self.cancel_record_intent(a, suppress=not keep_intent,
+                                      stop_danmaku=False)
             if a.key in self._stop_failures:
                 return False
             task = self._tasks.get(a.key)
@@ -2300,11 +2393,15 @@ class RecordManager:
                     a.elapsed = task.elapsed()
                 except Exception:
                     pass
-            if not preparing and not self._stop_owned(a, task):
+            if not preparing and task is None and a.key not in self._danmaku:
                 return False
             if task and a.key in self._quality and getattr(task, "error", ""):
                 reason = "异常中断"
             a._auto_upload_reason = reason
+        # 等待 ffmpeg/下载线程收尾可能很慢，必须在管理锁外执行。
+        if not self._stop_owned(a, task):
+            return False
+        with self._lock:
             self._finish_quality(a, reason)
             self._tasks.pop(a.key, None)
             self._task_info.pop(a.key, None)
@@ -2334,13 +2431,14 @@ class RecordManager:
                 a = failure['anchor']
                 if not any(item is a for item in anchors):
                     anchors.append(a)
-            stopped = True
-            for a in anchors:
-                had_owner = a.key in self._tasks or a.key in self._danmaku
-                result = self.stop_record(a, reason='一键停止')
-                if had_owner and result is not True:
-                    stopped = False
-            return stopped and not self._stop_failures and not self._tasks and not self._danmaku
+        stopped = True
+        for a in anchors:
+            had_owner = self.has_record_owner(a)
+            result = self.stop_record(a, reason='一键停止')
+            if had_owner and result is not True:
+                stopped = False
+        return (stopped and not self.has_stop_failures()
+                and not self._tasks and not self._danmaku)
 
     def reset_states(self, notify=True, keep_intent=False):
         """清空运行状态（主播列表、备注与录制设置保留）。

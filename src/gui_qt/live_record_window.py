@@ -1064,7 +1064,9 @@ class PlatformPane(QWidget):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         ) != QMessageBox.StandardButton.Yes:
             return
-        self.manager.stop_all()
+        # ffmpeg/下载线程的收尾等待放到后台，避免停止按钮把界面卡死。
+        self._log("正在停止 %d 个录制任务…" % n, "info")
+        self._run_bg(lambda: self.manager.stop_all())
         self.model.refresh_volatile()
 
     def on_clear_states(self):
@@ -1197,15 +1199,31 @@ class PlatformPane(QWidget):
 
         def work():
             for a, intent in requests:
-                if intent is not None:
-                    self.manager.start_record(a, intent=intent)
+                if intent is None:
+                    continue
+                ok, error = self.manager.start_record(a, intent=intent)
+                if (not ok and a.platform == "custom" and error
+                        and any(hint in error for hint in ("网页", "登录", "403", "拒绝访问"))):
+                    # 用户主动点开始录制后才允许自动拉起辅助窗口补抓签名/登录；
+                    # 抓流成功后继续完成这次“开始录制”，不用再点一次。
+                    a._helper_resume_record = True
+                    self.bridge.helper_requested.emit(a, error)
 
         self._run_bg(work)
 
     def on_stop_record(self):
-        for a in self._selected():
-            a._want_record = False
-            self.manager.stop_record(a, reason="手动停止")
+        items = self._selected()
+        if not items:
+            return
+
+        def work():
+            for a in items:
+                a._want_record = False
+                self.manager.stop_record(a, reason="手动停止")
+
+        # 停止等待不能在 UI 线程做，否则 ffmpeg 收尾时窗口会假死。
+        self._run_bg(work)
+        self.model.refresh_volatile()
 
     def on_reset_elapsed(self, restart=True):
         items = self._selected() or self._checked()
@@ -1335,6 +1353,13 @@ class PlatformPane(QWidget):
         host = (urlsplit(url).hostname or "自定义源").lower()
         self._log("已抓取直播流（%s），正在重新检测…" % host, "ok")
         self.on_check_selected([anchor])
+        resume = bool(getattr(anchor, "_helper_resume_record", False))
+        anchor._helper_resume_record = False
+        if resume and not anchor.monitoring:
+            # 手动开始录制触发的辅助抓流：抓完直接继续开录，不用再点一次。
+            intent = self.manager.request_start(anchor)
+            if intent is not None:
+                self._run_bg(lambda a=anchor, i=intent: self.manager.start_record(a, intent=i))
         return True
 
     def on_helper_capture(self):
@@ -2610,6 +2635,12 @@ class LiveRecordWindow(QMainWindow):
                 pane.model.refresh_all()
                 pane._log("已从弹幕姬带入房间 %s" % room, "info")
         for pane in self.panes.values():
+            # 自定义源不随页面打开自动启动监控：网页/辅助窗口取流较重，
+            # 必须等用户点「开启监控录制」或「开始录制」后再开始。
+            if pane.platform == "custom":
+                if any(a.monitoring for a in pane.manager.anchors):
+                    pane._log("自定义直播源未自动启动监控，点击「开启监控录制」后开始", "info")
+                continue
             if any(a.monitoring for a in pane.manager.anchors):
                 pane.manager.start_monitor()
 
@@ -2974,16 +3005,29 @@ class LiveRecordWindow(QMainWindow):
         dlg.show()
         QApplication.processEvents()
 
-        stopped = True
+        # 停止各平台任务可能等待 ffmpeg 收尾，放到后台执行并保持进度框可响应，
+        # 否则关闭窗口时整块界面会像卡死一样。
+        import threading
+        state = {"stopped": True}
+
+        def stop_work():
+            for pane in self.panes.values():
+                try:
+                    pane.manager.stop_monitor()
+                    if pane.manager.stop_all() is not True:
+                        state["stopped"] = False
+                except Exception:
+                    state["stopped"] = False
+
+        worker = threading.Thread(target=stop_work, daemon=True)
+        worker.start()
+        while worker.is_alive():
+            QApplication.processEvents()
+            time.sleep(0.05)
+        worker.join(timeout=1)
         for pane in self.panes.values():
-            try:
-                pane.manager.stop_monitor()
-                if pane.manager.stop_all() is not True:
-                    stopped = False
-            except Exception:
-                stopped = False
             pane.model.refresh_all()
-        if not stopped:
+        if not state["stopped"]:
             dlg.close()
             self.toast('录制收尾未确认，未打包或关闭', 'warning')
             return False
