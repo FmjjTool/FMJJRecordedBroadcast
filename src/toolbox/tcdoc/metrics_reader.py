@@ -890,6 +890,13 @@ def _capture_local(docs, on_status=None, cancel=None, include_history=False):
                 log=_writeback_log)
         except Exception:
             pass  # 写回不改采集回执结构，也不阻断后续历史采集
+        try:
+            from . import dashboard_metrics
+            dashboard_metrics.sync_schedule_after_metrics_capture(
+                doc["key"], doc.get("name") or doc["key"], sample["ok"],
+                log=_writeback_log)
+        except Exception:
+            pass
         if include_history and cancel is not None and cancel():
             break
         if include_history and sample["ok"]:

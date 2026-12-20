@@ -97,6 +97,13 @@ def _store_history_results(samples) -> list[dict]:
                 log=log)
         except Exception:
             pass  # 写回失败只记录日志，不改变指标采集回执与主流程
+        try:
+            from . import dashboard_metrics
+            dashboard_metrics.sync_schedule_after_metrics_capture(
+                result.get("doc_key"), result.get("name") or result.get("doc_key"),
+                result.get("ok") is True, log=log)
+        except Exception:
+            pass
     ok_n = sum(1 for item in results if item["ok"])
     log(f"历史采集结束：成功 {ok_n}，失败 {len(results)-ok_n}")
     http_api.check_job_identity()
@@ -268,6 +275,18 @@ def _store_table_results(results: list[dict], on_status=None, *, tab_ids: set | 
                     if item.get("ok") and not item.get("tables_unchanged"))
     log(f"表格同步结束：成功 {ok_n}（变更 {changed_n}，"
         f"未变化 {ok_n - changed_n}），失败 {len(results) - ok_n}")
+    try:
+        from . import dashboard_metrics
+        main_events = [
+            item for item in results if item.get("ok")
+            and (item.get("doc_key") or item.get("key")) == dashboard_metrics.DASHBOARD_DOC_KEY
+            and (tab_ids is None or dashboard_metrics.EVENT_TABLE_TAB_ID in tab_ids)
+        ]
+        if main_events:
+            dashboard_metrics.sync_schedule_from_snapshot(
+                log=log, label=main_events[0].get("name") or "")
+    except Exception:
+        pass  # 近期日程写回失败只记录日志，不影响表格同步结果
     http_api.check_job_identity()
     return results
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from datetime import date, datetime, timedelta, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener
@@ -22,11 +23,33 @@ from .import_local import ImportErrorDetail, ManagedAuth, NoRedirects
 API_ROOT = "https://docs.qq.com/openapi"
 DASHBOARD_DOC_KEY = "DRnd3bkhkQUR1aEJr"
 DASHBOARD_SHEET_ID = "33mt1g"
+EVENT_TABLE_TAB_ID = "ss_e1kkm2"
 # A1 坐标固定：AZ=第 52 列（0 基 51）；AZ171=浏览人数（0 基 170），AZ173=注册/成员数（0 基 172）。
 CELL_SPECS = {
     "views": {"ref": "AZ171", "row": 170, "col": 51, "label": "浏览量"},
     "members": {"ref": "AZ173", "row": 172, "col": 51, "label": "成员数"},
 }
+# 近期日程：三组 × 三行槽位（名称格各为 2 列 × 2 行合并格，写左上角；日期写右侧时间列顶部格）。
+SCHEDULE_RANGE = "Z5:AH10"
+SCHEDULE_START_ROW = 4
+SCHEDULE_START_COL = 25
+SCHEDULE_ROW_COUNT = 6
+SCHEDULE_COL_COUNT = 9
+_SCHEDULE_PLACEHOLDER = "目前无活动"
+SCHEDULE_SLOTS = (
+    {"name": ("Z5", 4, 25), "date": ("AB5", 4, 27)},
+    {"name": ("AC5", 4, 28), "date": ("AE5", 4, 30)},
+    {"name": ("AF5", 4, 31), "date": ("AH5", 4, 33)},
+    {"name": ("Z7", 6, 25), "date": ("AB7", 6, 27)},
+    {"name": ("AC7", 6, 28), "date": ("AE7", 6, 30)},
+    {"name": ("AF7", 6, 31), "date": ("AH7", 6, 33)},
+    {"name": ("Z9", 8, 25), "date": ("AB9", 8, 27)},
+    {"name": ("AC9", 8, 28), "date": ("AE9", 8, 30)},
+    {"name": ("AF9", 8, 31), "date": ("AH9", 8, 33)},
+)
+_SCHEDULE_NAME_CELLS = {(slot["name"][1], slot["name"][2]): slot for slot in SCHEDULE_SLOTS}
+_SCHEDULE_DATE_CELLS = {(slot["date"][1], slot["date"][2]): slot for slot in SCHEDULE_SLOTS}
+_MAX_UPDATE_REQUESTS = 5
 _TEXT_FORMAT = {
     "font": "SimSun",
     "fontSize": 10,
@@ -134,6 +157,83 @@ def _is_target_format(cell_format) -> bool:
     return True
 
 
+def _valid_schedule_name(value) -> bool:
+    return (type(value) is str and 1 <= len(value) <= 200
+            and value == value.strip()
+            and not any(ord(ch) < 32 for ch in value))
+
+
+def _schedule_name_cell(name: str) -> dict:
+    return {"cellValue": {"text": name}}
+
+
+def _schedule_date_cell(day: date) -> dict:
+    return {"cellValue": {"time": {
+        "year": day.year, "month": day.month, "day": day.day,
+        "hour": 0, "minute": 0, "second": 0,
+    }}}
+
+
+def _valid_schedule_time(cell_value) -> bool:
+    if not isinstance(cell_value, dict) or set(cell_value) != {"time"}:
+        return False
+    value = cell_value.get("time")
+    keys = {"year", "month", "day", "hour", "minute", "second"}
+    if not isinstance(value, dict) or set(value) != keys:
+        return False
+    for key in keys:
+        if type(value.get(key)) is not int:
+            return False
+    if value["hour"] != 0 or value["minute"] != 0 or value["second"] != 0:
+        return False
+    try:
+        day = date(value["year"], value["month"], value["day"])
+    except ValueError:
+        return False
+    return 2000 <= day.year <= 2200
+
+
+def _cell_text_from_value(cell_value) -> str:
+    if isinstance(cell_value, dict) and isinstance(cell_value.get("text"), str):
+        return cell_value["text"]
+    return ""
+
+
+def _cell_date_from_value(cell_value) -> date | None:
+    if not isinstance(cell_value, dict):
+        return None
+    if "time" in cell_value and isinstance(cell_value["time"], dict):
+        value = cell_value["time"]
+        try:
+            return date(int(value.get("year")), int(value.get("month")),
+                        int(value.get("day")))
+        except (TypeError, ValueError):
+            return None
+    if "number" in cell_value:
+        raw = cell_value.get("number")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+            if 1 <= raw <= 100000:
+                try:
+                    return date(1899, 12, 30) + timedelta(days=int(raw))
+                except OverflowError:
+                    return None
+        return None
+    if "text" in cell_value and isinstance(cell_value["text"], str):
+        text = cell_value["text"].strip()
+        match = re.fullmatch(
+            r"(\d{4})\s*[年/\-.]\s*(\d{1,2})\s*[月/\-.]\s*(\d{1,2})\s*日?",
+            text)
+        if not match:
+            match = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T].*)?$", text)
+        if match:
+            try:
+                return date(int(match.group(1)), int(match.group(2)),
+                            int(match.group(3)))
+            except ValueError:
+                return None
+    return None
+
+
 def _unique_object(pairs):
     value = {}
     for key, item in pairs:
@@ -175,6 +275,9 @@ class DashboardMetricsClient:
         file_part = quote(self._file_id(self.file_id), safe="")
         if path == f"/spreadsheet/v3/files/{file_part}?concise=1":
             return
+        if path == (f"/spreadsheet/v3/files/{file_part}/{DASHBOARD_SHEET_ID}"
+                    f"/{SCHEDULE_RANGE}"):
+            return
         for spec in CELL_SPECS.values():
             ref = spec["ref"]
             if path == f"/spreadsheet/v3/files/{file_part}/{DASHBOARD_SHEET_ID}/{ref}:{ref}":
@@ -191,7 +294,7 @@ class DashboardMetricsClient:
         if not isinstance(payload, dict) or set(payload) != {"requests"}:
             raise DashboardWriteError("数据防护已阻止请求：写入载荷格式无效")
         requests = payload.get("requests")
-        if not isinstance(requests, list) or not 1 <= len(requests) <= len(CELL_SPECS):
+        if not isinstance(requests, list) or not 1 <= len(requests) <= _MAX_UPDATE_REQUESTS:
             raise DashboardWriteError("数据防护已阻止请求：写入范围数量无效")
         targets: set[str] = set()
         for item in requests:
@@ -205,11 +308,24 @@ class DashboardMetricsClient:
             grid = request.get("gridData")
             if not isinstance(grid, dict) or set(grid) != {"startRow", "startColumn", "rows"}:
                 raise DashboardWriteError("数据防护已阻止请求：写入区域格式无效")
-            key = next((name for name, spec in CELL_SPECS.items()
-                        if grid.get("startRow") == spec["row"]
-                        and grid.get("startColumn") == spec["col"]), None)
-            if key is None or key in targets:
-                raise DashboardWriteError("数据防护已阻止请求：仅允许写入 AZ171 / AZ173")
+            row_index, col_index = grid.get("startRow"), grid.get("startColumn")
+            if type(row_index) is not int or type(col_index) is not int:
+                raise DashboardWriteError("数据防护已阻止请求：写入坐标无效")
+            metric_key = next((name for name, spec in CELL_SPECS.items()
+                               if row_index == spec["row"] and col_index == spec["col"]), None)
+            is_schedule_name = (row_index, col_index) in _SCHEDULE_NAME_CELLS
+            is_schedule_date = (row_index, col_index) in _SCHEDULE_DATE_CELLS
+            if metric_key is None and not is_schedule_name and not is_schedule_date:
+                raise DashboardWriteError(
+                    "数据防护已阻止请求：仅允许写入 AZ171 / AZ173 或近期日程名称 / 日期格")
+            if metric_key is not None:
+                target_id = "metric:" + metric_key
+            elif is_schedule_name:
+                target_id = f"schedule-name:{row_index}:{col_index}"
+            else:
+                target_id = f"schedule-date:{row_index}:{col_index}"
+            if target_id in targets:
+                raise DashboardWriteError("数据防护已阻止请求：重复写入同一单元格")
             rows = grid.get("rows")
             if not isinstance(rows, list) or len(rows) != 1:
                 raise DashboardWriteError("数据防护已阻止请求：每次只能写入一个单元格值")
@@ -220,21 +336,36 @@ class DashboardMetricsClient:
             if not isinstance(values, list) or len(values) != 1:
                 raise DashboardWriteError("数据防护已阻止请求：每次只能写入一个单元格值")
             cell = values[0]
-            if not isinstance(cell, dict) or set(cell) != {"cellValue", "cellFormat"}:
-                raise DashboardWriteError("数据防护已阻止请求：必须同时写入数值与标准文字样式")
+            if not isinstance(cell, dict):
+                raise DashboardWriteError("数据防护已阻止请求：单元格格式无效")
             cell_value = cell.get("cellValue")
-            if not isinstance(cell_value, dict) or set(cell_value) != {"text"}:
-                raise DashboardWriteError("数据防护已阻止请求：仅允许写入标准文本数值")
-            text = cell_value.get("text")
-            if type(text) is not str or re.fullmatch(r"\d{1,13}", text) is None:
-                raise DashboardWriteError("数据防护已阻止请求：写入值必须为非负整数文本")
-            number = int(text)
-            if not 0 <= number <= _MAX_METRIC:
-                raise DashboardWriteError("数据防护已阻止请求：写入值超出范围")
-            if not _is_target_format(cell.get("cellFormat")):
-                raise DashboardWriteError(
-                    "数据防护已阻止请求：仅允许写入标准文字样式（宋体 10 号黑色左对齐、无粗斜下划线删除线、不改背景）")
-            targets.add(key)
+            if metric_key is not None:
+                if set(cell) != {"cellValue", "cellFormat"}:
+                    raise DashboardWriteError("数据防护已阻止请求：必须同时写入数值与标准文字样式")
+                if not isinstance(cell_value, dict) or set(cell_value) != {"text"}:
+                    raise DashboardWriteError("数据防护已阻止请求：仅允许写入标准文本数值")
+                text = cell_value.get("text")
+                if type(text) is not str or re.fullmatch(r"\d{1,13}", text) is None:
+                    raise DashboardWriteError("数据防护已阻止请求：写入值必须为非负整数文本")
+                number = int(text)
+                if not 0 <= number <= _MAX_METRIC:
+                    raise DashboardWriteError("数据防护已阻止请求：写入值超出范围")
+                if not _is_target_format(cell.get("cellFormat")):
+                    raise DashboardWriteError(
+                        "数据防护已阻止请求：仅允许写入标准文字样式（宋体 10 号黑色左对齐、无粗斜下划线删除线、不改背景）")
+            elif is_schedule_name:
+                if set(cell) != {"cellValue"}:
+                    raise DashboardWriteError("数据防护已阻止请求：近期日程名称格不写入样式或其它字段")
+                if not isinstance(cell_value, dict) or set(cell_value) != {"text"}:
+                    raise DashboardWriteError("数据防护已阻止请求：近期日程名称格仅允许写入文本")
+                if not _valid_schedule_name(cell_value.get("text")):
+                    raise DashboardWriteError("数据防护已阻止请求：近期日程名称无效")
+            else:
+                if set(cell) != {"cellValue"}:
+                    raise DashboardWriteError("数据防护已阻止请求：近期日程日期格不写入样式或其它字段")
+                if not _valid_schedule_time(cell_value):
+                    raise DashboardWriteError("数据防护已阻止请求：近期日程日期格仅允许写入有效日期值")
+            targets.add(target_id)
         return targets
 
     def _stage_label(self, path: str) -> str:
@@ -248,6 +379,8 @@ class DashboardMetricsClient:
             return "读取 AZ173："
         if "/33mt1g/AZ171:AZ171" in path:
             return "读取 AZ171："
+        if path.endswith("/" + SCHEDULE_RANGE):
+            return "读取近期日程："
         return ""
 
     @staticmethod
@@ -452,6 +585,156 @@ class DashboardMetricsClient:
         path = f"/spreadsheet/v3/files/{quote(file_id, safe='')}/batchUpdate"
         self._request("POST", path, payload)
 
+    def read_schedule_grid(self) -> list:
+        if not self.file_id:
+            raise DashboardWriteError("尚未核对文档身份")
+        file_id = self._file_id(self.file_id)
+        path = (f"/spreadsheet/v3/files/{quote(file_id, safe='')}/"
+                f"{DASHBOARD_SHEET_ID}/{SCHEDULE_RANGE}")
+        data = self._request("GET", path)
+        grid = data.get("gridData")
+        if not isinstance(grid, dict):
+            raise DashboardWriteError("近期日程读取结果格式异常")
+        if (grid.get("startRow") != SCHEDULE_START_ROW
+                or grid.get("startColumn") != SCHEDULE_START_COL):
+            raise DashboardWriteError("近期日程读取位置不一致，已停止写回")
+        rows = grid.get("rows")
+        if not isinstance(rows, list) or len(rows) > SCHEDULE_ROW_COUNT:
+            raise DashboardWriteError("近期日程读取结果格式异常")
+        cells = [[{} for _ in range(SCHEDULE_COL_COUNT)]
+                 for _ in range(SCHEDULE_ROW_COUNT)]
+        for row_index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                raise DashboardWriteError("近期日程读取结果格式异常")
+            values = row.get("values")
+            if not isinstance(values, list) or len(values) > SCHEDULE_COL_COUNT:
+                raise DashboardWriteError("近期日程读取结果格式异常")
+            for col_index, cell in enumerate(values):
+                if cell is None:
+                    continue
+                if not isinstance(cell, dict):
+                    raise DashboardWriteError("近期日程读取结果格式异常")
+                cell_value = cell.get("cellValue")
+                if cell_value is None:
+                    cell_value = {}
+                if not isinstance(cell_value, dict):
+                    raise DashboardWriteError("近期日程读取结果格式异常")
+                cells[row_index][col_index] = cell_value
+        return cells
+
+    def _send_schedule_updates(self, updates: list) -> None:
+        if not updates:
+            return
+        if not self.file_id:
+            raise DashboardWriteError("尚未核对文档身份")
+        file_id = self._file_id(self.file_id)
+        path = f"/spreadsheet/v3/files/{quote(file_id, safe='')}/batchUpdate"
+        for start in range(0, len(updates), _MAX_UPDATE_REQUESTS):
+            chunk = updates[start:start + _MAX_UPDATE_REQUESTS]
+            payload = {"requests": [{"updateRangeRequest": {
+                "sheetId": DASHBOARD_SHEET_ID,
+                "gridData": {
+                    "startRow": row, "startColumn": col,
+                    "rows": [{"values": [cell]}],
+                },
+            }} for row, col, cell in chunk]}
+            self._request("POST", path, payload)
+
+    def sync_schedule(self, events: list, today: date) -> dict:
+        if not isinstance(today, date) or isinstance(today, datetime):
+            raise DashboardWriteError("近期日程基准日期无效")
+        if not isinstance(events, list) or len(events) > len(SCHEDULE_SLOTS):
+            raise DashboardWriteError("近期日程数量无效")
+        clean_events = []
+        for item in events:
+            if not isinstance(item, tuple) or len(item) != 2:
+                raise DashboardWriteError("近期日程条目无效")
+            name, day = item
+            if not _valid_schedule_name(name):
+                raise DashboardWriteError("近期日程活动名称无效")
+            if not isinstance(day, date) or isinstance(day, datetime):
+                raise DashboardWriteError("近期日程活动日期无效")
+            if day < today:
+                raise DashboardWriteError("近期日程包含已过期活动")
+            clean_events.append((name, day))
+        if not self.file_id:
+            self.connect()
+        cells = self.read_schedule_grid()
+        updates = []
+        expected = {}
+        for index, slot in enumerate(SCHEDULE_SLOTS):
+            name_row = slot["name"][1] - SCHEDULE_START_ROW
+            name_col = slot["name"][2] - SCHEDULE_START_COL
+            date_row = slot["date"][1] - SCHEDULE_START_ROW
+            date_col = slot["date"][2] - SCHEDULE_START_COL
+            current_name = _cell_text_from_value(
+                cells[name_row][name_col]).strip()
+            current_date = _cell_date_from_value(cells[date_row][date_col])
+            if index < len(clean_events):
+                name, day = clean_events[index]
+                expected[index] = ("event", name, day)
+                if current_name != name:
+                    updates.append((slot["name"][1], slot["name"][2],
+                                    _schedule_name_cell(name)))
+                if current_name != name or current_date != day:
+                    updates.append((slot["date"][1], slot["date"][2],
+                                    _schedule_date_cell(day)))
+            else:
+                expected[index] = ("empty",)
+                if current_name and current_name != _SCHEDULE_PLACEHOLDER:
+                    updates.append((slot["name"][1], slot["name"][2],
+                                    _schedule_name_cell(_SCHEDULE_PLACEHOLDER)))
+                    updates.append((slot["date"][1], slot["date"][2],
+                                    _schedule_date_cell(today)))
+                    expected[index] = ("cleared", "目前无活动", today)
+        if not updates:
+            return {
+                "status": "unchanged",
+                "message": "近期日程已是目标值，无需写入",
+                "events": [(name, day.isoformat()) for name, day in clean_events],
+                "writes": 0,
+            }
+        write_unknown = False
+        try:
+            self._send_schedule_updates(updates)
+        except DashboardUnknownResult:
+            write_unknown = True
+        read_ok = True
+        try:
+            after = self.read_schedule_grid()
+            for index, slot in enumerate(SCHEDULE_SLOTS):
+                expected_state = expected[index]
+                name_row = slot["name"][1] - SCHEDULE_START_ROW
+                name_col = slot["name"][2] - SCHEDULE_START_COL
+                date_row = slot["date"][1] - SCHEDULE_START_ROW
+                date_col = slot["date"][2] - SCHEDULE_START_COL
+                if expected_state[0] == "event":
+                    if (_cell_text_from_value(after[name_row][name_col]).strip()
+                            != expected_state[1]
+                            or _cell_date_from_value(after[date_row][date_col])
+                            != expected_state[2]):
+                        read_ok = False
+                        break
+                elif expected_state[0] == "cleared":
+                    if (_cell_text_from_value(after[name_row][name_col]).strip()
+                            != expected_state[1]
+                            or _cell_date_from_value(after[date_row][date_col])
+                            != expected_state[2]):
+                        read_ok = False
+                        break
+        except DashboardWriteError:
+            read_ok = False
+        if not read_ok:
+            raise DashboardUnknownResult(
+                "近期日程写回后读回未确认；未自动重试")
+        return {
+            "status": "written",
+            "message": ("已写回近期日程（请求响应异常，但读回已确认）"
+                        if write_unknown else "已写回近期日程"),
+            "events": [(name, day.isoformat()) for name, day in clean_events],
+            "writes": len(updates),
+        }
+
     def sync(self, views: int, members: int) -> dict:
         if not self.file_id:
             self.connect()
@@ -550,3 +833,120 @@ def sync_after_metrics_capture(doc_key: str, name: str, ok: bool,
         except Exception:
             pass
     return receipt
+
+
+def _schedule_today() -> date:
+    return datetime.now(timezone(timedelta(hours=8))).date()
+
+
+def _event_value(event, key: str):
+    if isinstance(event, dict):
+        return event.get(key)
+    return getattr(event, key, "")
+
+
+def _parse_event_date(raw) -> date | None:
+    text = str(raw or "").strip()
+    match = re.fullmatch(
+        r"(\d{4})\s*[年/\-.]\s*(\d{1,2})\s*[月/\-.]\s*(\d{1,2})\s*日?", text)
+    if not match:
+        match = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T].*)?$", text)
+    if not match:
+        return None
+    try:
+        return date(int(match.group(1)), int(match.group(2)),
+                    int(match.group(3)))
+    except ValueError:
+        return None
+
+
+def upcoming_schedule_events(today: date | None = None, *, loader=None) -> list:
+    """读取本地「线下活动」快照，返回今天及以后按日期升序的前 9 场。"""
+    base = today or _schedule_today()
+    if loader is None:
+        from toolbox import offline_events
+        events = offline_events.load_events()
+    else:
+        events = loader()
+    upcoming = []
+    for event in events or []:
+        name = str(_event_value(event, "name") or "").strip()
+        day = _parse_event_date(_event_value(event, "date"))
+        if not name or day is None or day < base:
+            continue
+        if not _valid_schedule_name(name):
+            continue
+        upcoming.append((day, name))
+    upcoming.sort(key=lambda item: (item[0], item[1]))
+    return [(name, day) for day, name in upcoming[:len(SCHEDULE_SLOTS)]]
+
+
+def _schedule_log_text(label: str, receipt: dict) -> str:
+    label = str(label or DASHBOARD_DOC_KEY)
+    status = receipt.get("status")
+    if status == "written":
+        events = receipt.get("events") or []
+        dates = [day for _name, day in events]
+        tail = f"：{'、'.join(dates[:3])}" if dates else ""
+        return (f"[{label}] 管理后台近期日程已写回：{len(events)} 场{tail}"
+                f"（改写 {receipt.get('writes', 0)} 格）")
+    if status == "unchanged":
+        return f"[{label}] 管理后台近期日程已是目标值，无需写回"
+    if status == "unknown":
+        return f"[{label}] 管理后台近期日程写回结果待核对：{receipt.get('message') or '未知'}"
+    return f"[{label}] 管理后台近期日程写回失败：{receipt.get('message') or status}"
+
+
+def sync_schedule_from_snapshot(*, today: date | None = None, loader=None,
+                                log=None, label: str = "",
+                                auth=None, opener=None) -> dict:
+    """从本地线下活动快照刷新管理后台「近期日程」9 个槽位。"""
+    base = today or _schedule_today()
+    try:
+        events = upcoming_schedule_events(base, loader=loader)
+    except Exception as exc:  # noqa: BLE001
+        try:
+            from toolbox.offline_events import OfflineEventsUnavailable
+            unavailable = isinstance(exc, OfflineEventsUnavailable)
+        except Exception:
+            unavailable = False
+        receipt = {
+            "status": "unavailable" if unavailable else "failed",
+            "message": (str(exc) if unavailable
+                        else f"读取线下活动快照失败（{type(exc).__name__}）"),
+        }
+        if callable(log):
+            try:
+                log(_schedule_log_text(label, receipt))
+            except Exception:
+                pass
+        return receipt
+    try:
+        client = DashboardMetricsClient(auth or _default_auth(), opener=opener)
+        receipt = client.sync_schedule(events, base)
+    except DashboardUnknownResult as exc:
+        receipt = {"status": "unknown", "message": str(exc)}
+    except (DashboardWriteError, ImportErrorDetail) as exc:
+        receipt = {"status": "failed", "message": str(exc)}
+    except Exception as exc:  # noqa: BLE001 - 不向日志暴露任意底层异常文本
+        receipt = {"status": "failed",
+                   "message": f"近期日程写回失败（{type(exc).__name__}）"}
+    if callable(log):
+        try:
+            log(_schedule_log_text(label, receipt))
+        except Exception:
+            pass
+    return receipt
+
+
+def sync_schedule_after_metrics_capture(doc_key: str, name: str, ok: bool, *,
+                                        log=None, today=None, loader=None,
+                                        auth=None, opener=None) -> dict:
+    """指标采集成功后的近期日程自动刷新入口；仅主文档会联网写回。"""
+    if doc_key != DASHBOARD_DOC_KEY:
+        return {"status": "skipped", "reason": "not-target"}
+    if ok is not True:
+        return {"status": "skipped", "reason": "capture-failed"}
+    return sync_schedule_from_snapshot(
+        today=today, loader=loader, log=log, label=name,
+        auth=auth, opener=opener)
