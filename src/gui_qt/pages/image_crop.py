@@ -19,8 +19,8 @@ from typing import Optional
 
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QPointF, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
-    QColor, QFont, QIcon, QImage, QImageReader, QKeySequence, QPainter, QPalette, QPen, QPixmap,
-    QShortcut, QTransform,
+    QColor, QFont, QIcon, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPen,
+    QPixmap, QShortcut, QTransform,
 )
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QCheckBox, QDialog, QFileDialog, QFrame,
@@ -698,7 +698,7 @@ def _detect_edge_lines(image: QImage, slopes):
             # 阴影修正：若外沿内侧紧贴一条暗而低饱和的阴影带，则向内推进到阴影内沿（卡片真实边缘）
             if _line_band_is_shadow(arr, pick[3], pick[0], vertical, name, inward=True):
                 step = 1 if is_low else -1
-                reach = max(6, int(round(70 * scale)))
+                reach = max(8, int(round(0.045 * min(w, h))))
                 inner = [c for c in sub
                          if 0 < (c[0] - pick[0]) * step <= reach
                          and c[1] >= pick[1] * 0.25
@@ -908,6 +908,88 @@ def _circle_focus_box(work: QImage) -> Optional[CropRect]:
     return CropRect(y0, y1, x0, x1)
 
 
+def _estimate_corner_radius(work: QImage) -> Optional[int]:
+    """用卡片前景掩码沿四角对角线测圆角半径（自动跳过被阴影占据的角），测不准返回 None。"""
+    if _np is None:
+        return None
+    w, h = work.width(), work.height()
+    arr, scale = _edge_small_array(work)
+    hh, ww = arr.shape[:2]
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    mx = arr.max(axis=2)
+    mn = arr.min(axis=2)
+    sat = (mx - mn) / _np.maximum(mx, 1.0)
+    mat_like = (b - r > 35) & (g - r > 25) & (sat > 0.30)
+    paper_like = (mx > 232) & (sat < 0.07)
+    fg = ~(mat_like | paper_like)
+    # 与裁片边界连通的纸面是背景；卡内白边/白图案不连通，算前景
+    seen = _np.zeros_like(paper_like, dtype=bool)
+    stack = []
+    for x in range(ww):
+        for y in (0, hh - 1):
+            if paper_like[y, x] and not seen[y, x]:
+                seen[y, x] = True
+                stack.append((y, x))
+    for y in range(hh):
+        for x in (0, ww - 1):
+            if paper_like[y, x] and not seen[y, x]:
+                seen[y, x] = True
+                stack.append((y, x))
+    while stack:
+        cy, cx = stack.pop()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < hh and 0 <= nx < ww and paper_like[ny, nx] and not seen[ny, nx]:
+                seen[ny, nx] = True
+                stack.append((ny, nx))
+    fg |= paper_like & ~seen
+    # 填洞：从边界洪泛背景，未到达的是卡片内部空洞
+    bg = ~fg
+    reach = _np.zeros_like(bg, dtype=bool)
+    stack = []
+    for x in range(ww):
+        for y in (0, hh - 1):
+            if bg[y, x] and not reach[y, x]:
+                reach[y, x] = True
+                stack.append((y, x))
+    for y in range(hh):
+        for x in (0, ww - 1):
+            if bg[y, x] and not reach[y, x]:
+                reach[y, x] = True
+                stack.append((y, x))
+    while stack:
+        cy, cx = stack.pop()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < hh and 0 <= nx < ww and bg[ny, nx] and not reach[ny, nx]:
+                reach[ny, nx] = True
+                stack.append((ny, nx))
+    mask = fg | (bg & ~reach)
+    max_t = int(min(ww, hh) * 0.16)
+    if max_t < 14:
+        return None
+    est = []
+    for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1)):
+        cx = 0 if sx > 0 else ww - 1
+        cy = 0 if sy > 0 else hh - 1
+        # 角点附近已是前景（阴影或裁切偏移）的角不可信
+        if any(mask[cy + sy * t, cx + sx * t] for t in range(2, 7)):
+            continue
+        t0 = None
+        for t in range(6, max_t - 2):
+            if (mask[cy + sy * t, cx + sx * t]
+                    and mask[cy + sy * (t + 1), cx + sx * (t + 1)]
+                    and mask[cy + sy * (t + 2), cx + sx * (t + 2)]):
+                t0 = t
+                break
+        if t0 is not None:
+            est.append(t0 / 0.2929 / scale * 0.82)
+    if len(est) < 2:
+        return None
+    radius = int(round(float(_np.median(est))))
+    if radius < min(w, h) * 0.01:
+        return None
+    return min(radius, int(min(w, h) * 0.15))
+
+
 def _product_shape(work: QImage, full_bleed: bool):
     """返回 (形状描述, 需要聚焦裁切的圆形框)。"""
     if full_bleed:
@@ -915,7 +997,12 @@ def _product_shape(work: QImage, full_bleed: bool):
     focus = _circle_focus_box(work)
     if focus is not None:
         return ("ellipse",), focus
-    radius = max(2, int(round(min(work.width(), work.height()) * _PRODUCT_RADIUS_RATIO)))
+    limit = max(2, int(round(min(work.width(), work.height()) * _PRODUCT_RADIUS_RATIO)))
+    radius = _estimate_corner_radius(work)
+    if radius is None:
+        radius = limit
+    # 实测半径只允许比经验上限更小（更方的角收得更紧），超过上限按上限，避免切到卡面
+    radius = min(radius, limit)
     return ("rounded", radius, radius), None
 
 
@@ -933,6 +1020,24 @@ def _apply_product_alpha(image: QImage, shape) -> QImage:
         painter.setBrush(Qt.white)
         if shape[0] == "ellipse":
             painter.drawEllipse(QRectF(0, 0, w, h))
+        elif shape[0] == "rounded4":
+            rtl, rtr, rbr, rbl = (float(v) for v in shape[1:5])
+            path = QPainterPath()
+            path.moveTo(rtl, 0)
+            path.lineTo(w - rtr, 0)
+            if rtr > 0:
+                path.arcTo(QRectF(w - 2 * rtr, 0, 2 * rtr, 2 * rtr), 90, -90)
+            path.lineTo(w, h - rbr)
+            if rbr > 0:
+                path.arcTo(QRectF(w - 2 * rbr, h - 2 * rbr, 2 * rbr, 2 * rbr), 0, -90)
+            path.lineTo(rbl, h)
+            if rbl > 0:
+                path.arcTo(QRectF(0, h - 2 * rbl, 2 * rbl, 2 * rbl), 270, -90)
+            path.lineTo(0, rtl)
+            if rtl > 0:
+                path.arcTo(QRectF(0, 0, 2 * rtl, 2 * rtl), 180, -90)
+            path.closeSubpath()
+            painter.drawPath(path)
         else:
             painter.drawRoundedRect(QRectF(-1, -1, w + 2, h + 2), float(shape[1]), float(shape[2]))
     finally:
