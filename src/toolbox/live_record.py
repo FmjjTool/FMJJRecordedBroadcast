@@ -1849,7 +1849,7 @@ class RecordManager:
         if a.room or not a.url:
             return False
         from toolbox import live_room_resolver
-        if not live_room_resolver.can_resolve(a.platform, a.url):
+        if not live_room_resolver.can_resolve_room(a.platform, a.url):
             return False
         return time.time() >= float(a._resolve_at or 0)
 
@@ -2604,7 +2604,7 @@ def set_account_anchor(account_id: str, account_platform: str, room: str,
         return False, "该平台不支持直播录制"
     if not room:
         from toolbox import live_room_resolver
-        if not live_room_resolver.can_resolve(account_platform, url):
+        if not live_room_resolver.can_resolve_room(account_platform, url):
             return False, "缺少直播间号"
     state = load_state() or {}
     platforms = state.setdefault("platforms", {})

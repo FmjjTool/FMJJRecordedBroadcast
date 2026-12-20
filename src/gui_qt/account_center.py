@@ -328,7 +328,7 @@ class AccountCenterWidget(QWidget):
             done = []
             for (aid, platform, url, refresh), (room, note) in zip(targets, results):
                 live_rooms.remember(aid, platform, url, room, note)
-                done.append((aid, room, refresh))
+                done.append((aid, room, refresh, note))
             return done
 
         def finished(result, err):
@@ -338,18 +338,27 @@ class AccountCenterWidget(QWidget):
                 self._toast(f"直播间号自动获取失败：{err}", "warning")
                 return
             filled = pending = 0
-            for aid, room, refresh in result or []:
-                if not room:
-                    pending += 1
-                    continue
+            for aid, room, refresh, note in result or []:
                 edit = self._live_edits.get(aid)
+                account = next((x for x in self._accounts if x["id"] == aid), None)
+                if not room:
+                    if account is not None and live_rooms.identify_only(
+                            account["platform"], account["url"]):
+                        # 网易云主页只识别是否 LOOK 主播：直接显示识别结果，不算获取失败
+                        if edit is not None and note and not edit.text().strip():
+                            edit.setPlaceholderText(note)
+                        continue
+                    pending += 1
+                    if (edit is not None and account is not None and note
+                            and "live" in account["modules"] and not edit.text().strip()):
+                        edit.setPlaceholderText(note)
+                    continue
                 # refresh=旧算法缓存（例如把抖音号当房间号）：直接换成新的短号
                 if edit is not None and (refresh or not edit.text().strip()):
                     if edit.text().strip() != room:
                         edit.setText(room)
                         filled += 1
                 # 已绑定「用于直播录制」的账号：把补到的房间号同步进录制列表
-                account = next((x for x in self._accounts if x["id"] == aid), None)
                 if account is not None and "live" in account["modules"]:
                     self._bind_live_anchor(aid, account, room)
             if filled:
@@ -584,13 +593,21 @@ class AccountCenterWidget(QWidget):
             live_edit.setText(room)
             if pending:
                 live_edit.setPlaceholderText("解析中…")
-            elif not room and "live" in account["modules"]:
-                # 已勾选但还没号：没解析过=正在取；解析失败则直接显示原因
-                live_edit.setPlaceholderText(
-                    live_rooms.cached_note(account["id"], account["url"]) or "获取中…")
+            elif not room:
+                note = live_rooms.cached_note(account["id"], account["url"])
+                if note and ("live" in account["modules"]
+                             or live_rooms.identify_only(account["platform"], account["url"])):
+                    live_edit.setPlaceholderText(note)
+                elif "live" in account["modules"]:
+                    # 已勾选但还没号：没解析过=正在取；解析失败则直接显示原因
+                    live_edit.setPlaceholderText("获取中…")
             if auto:
-                live_edit.setToolTip(
-                    "填房间号或直播间链接（自动提取房间号）；B站/抖音/快手/微博/小红书/网易云可尝试自动获取，取不到可手填更正")
+                if live_rooms.identify_only(account["platform"], account["url"]):
+                    live_edit.setToolTip(
+                        "网易云歌手/用户主页无法直接得到 LOOK 房间号；会识别是否 LOOK 主播并提示，按提示粘贴 LOOK 直播链接或房间号")
+                else:
+                    live_edit.setToolTip(
+                        "填房间号或直播间链接（自动提取房间号）；B站/抖音/快手/微博/小红书/网易云可尝试自动获取，取不到可手填更正")
             else:
                 live_edit.setToolTip(
                     "请手动粘贴直播间地址（自动提取房间号）或填写房间号")
@@ -859,11 +876,12 @@ class AccountCenterWidget(QWidget):
             return
         if edit is not None and room and edit.text().strip() != room:
             edit.setText(room)
-        if not room and not live_rooms.can_resolve(account["platform"], account["url"]):
+        if not room and not live_rooms.can_resolve_room(account["platform"], account["url"]):
             self._revert_live_box(account_id)
             if account["platform"] == "netease":
+                note = live_rooms.cached_note(account["id"], account["url"])
                 self._toast(
-                    "网易云需先粘贴 LOOK 直播分享链接（自动提取房间号）；歌手/用户主页无公开房间号",
+                    note or "网易云需先粘贴 LOOK 直播分享链接（自动提取房间号）；歌手/用户主页无公开房间号",
                     "warning")
             else:
                 self._toast(

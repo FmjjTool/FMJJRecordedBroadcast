@@ -2598,7 +2598,7 @@ class LiveRecordWindow(QMainWindow):
         if pane is None:
             return False, "该平台不支持直播录制"
         room = str(room or "").strip()
-        if not room and not live_room_resolver.can_resolve(account_platform, url):
+        if not room and not live_room_resolver.can_resolve_room(account_platform, url):
             return False, "请先填直播间号"
         anchors = pane.manager.anchors
         target = next((a for a in anchors if room and a.room == room), None)

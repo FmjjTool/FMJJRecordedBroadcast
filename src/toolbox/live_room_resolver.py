@@ -15,10 +15,12 @@
   · 小红书   主页 user_id → 主页 SSR 数据里的 liveStream（当前直播）→ deeplink
               里的 flvUrl 房间号；同样只读复用已保存的小红书登录态；未开播时
               主页没有房间号，可手贴直播链接
-  · 网易云  主页链接同样没有公开的房间号映射；账号链接本身是 LOOK 直播链接
-            （look.163.com/live?id=、h5.look.163.com 手机分享、h5.iplay.163.com
-            等）时自动抽出直播间号，并用 LOOK 房间接口核实房间与主播（参考
-            github.com/ihmily/DouyinLiveRecorder 的 Look 直播接口）
+  · 网易云  歌手/用户主页链接没有公开的房间号映射：解析主页只调用公开接口识别
+            账号昵称与是否 LOOK 主播，并给出明确提示（不是主播 / 是主播请贴直播
+            链接或房间号）；账号链接本身是 LOOK 直播链接（look.163.com/live?id=、
+            h5.look.163.com 手机分享、h5.iplay.163.com 等）时自动抽出直播间号，
+            并用 LOOK 房间接口核实房间与主播（参考 github.com/ihmily/DouyinLiveRecorder
+            的 Look 直播接口）
 
 微博 / 小红书的直播房间号按场次生成（每次开播可能变化），自动解析只返回当前
 正在进行的直播房间；未开播时记为暂未取到，开播后可重试。
@@ -81,6 +83,7 @@ _XHS_USER_RE = re.compile(r"[0-9A-Za-z_\-]{4,64}")
 _XHS_ROOM_RE = re.compile(r"[0-9A-Za-z_\-]{4,64}")
 _DOUYIN_ID_RE = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
 _DOUYIN_ROOM_RE = re.compile(r"[0-9]{6,32}")
+_NETEASE_ID_RE = re.compile(r"[1-9][0-9]{0,19}")
 
 
 def _platform(value: str) -> str:
@@ -208,7 +211,30 @@ def parse_account_url(url):
         room = live_stream.parse_room("netease", u)
         if room:
             return "netease", room, "", ""
+    ref = _parse_netease_account_url(u)
+    if ref:
+        return "netease", "", ref, ""
     return "", "", "", ""
+
+
+def _parse_netease_account_url(url):
+    """网易云歌手/用户主页链接 → artist:<id> / user:<id>（取不到返回空串）。"""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return ""
+    host = (parts.hostname or "").lower()
+    if (host != "music.163.com" and host != "y.music.163.com"
+            and not host.endswith(".music.163.com")):
+        return ""
+    combined = (parts.path or "") + "?" + (parts.query or "") + "#" + (parts.fragment or "")
+    m = re.search(r"/artist\?(?:[^#]*&)?id=(\d{1,20})(?:[&#]|$)", combined)
+    if m and _NETEASE_ID_RE.fullmatch(m.group(1)):
+        return "artist:" + m.group(1)
+    m = re.search(r"/user(?:/home)?\?(?:[^#]*&)?id=(\d{1,20})(?:[&#]|$)", combined)
+    if m and _NETEASE_ID_RE.fullmatch(m.group(1)):
+        return "user:" + m.group(1)
+    return ""
 
 
 def douyin_sec_uid(value):
@@ -892,8 +918,11 @@ def netease_room_info(room, timeout=8):
 
 # ==================== 解析入口 ====================
 
-def can_resolve(platform, url) -> bool:
-    """这条账号链接有没有可能自动拿到直播间号（决定要不要排进解析队列）。"""
+def can_resolve_room(platform, url) -> bool:
+    """账号主页是否能自动得到直播间号（可用于待开播主播持续重试与自动补号）。
+
+    网易云歌手/用户主页只能识别是否 LOOK 主播，不能得到房间号，因此不算。
+    """
     plat, room, uid, sec = parse_account_url(url)
     if room:
         return True
@@ -909,12 +938,134 @@ def can_resolve(platform, url) -> bool:
     return False
 
 
+def can_resolve(platform, url) -> bool:
+    """这条账号链接有没有可自动解析的信息（含网易云主页的主播身份识别）。"""
+    if can_resolve_room(platform, url):
+        return True
+    plat, _room, uid, _sec = parse_account_url(url)
+    plat = _platform(plat) or _platform(platform)
+    return plat == "netease" and bool(uid)
+
+
+def identify_only(platform, url) -> bool:
+    """只做主播身份识别、无法自动得到直播间号的账号（目前是网易云主页）。"""
+    return can_resolve(platform, url) and not can_resolve_room(platform, url)
+
+
 def needs_live_state(platform, url) -> bool:
     """主页解析依赖当前直播状态和已保存登录态的账号（未勾选直播时不在后台预取）。"""
     plat, room, uid, _sec = parse_account_url(url)
     if room or not uid:
         return False
     return _platform(plat or platform) in ("weibo", "xiaohongshu")
+
+
+def _netease_json_get(url, *, params=None, headers=None, timeout=8):
+    status, ctype, body = _http_get(url, params=params, headers=headers,
+                                    timeout=timeout, max_bytes=_JSON_BYTES)
+    if status != 200 or body is None:
+        return None
+    if "json" not in ctype and "text/plain" not in ctype:
+        return None
+    data = _parse_json_object(body)
+    if not data or type(data.get("code")) is not int or data.get("code") != 200:
+        return None
+    return data
+
+
+def _netease_artist_head(artist_id, timeout=8):
+    """歌手 ID → {昵称, 是否 LOOK 主播}；读取失败返回 None。"""
+    s = str(artist_id or "").strip()
+    if not _NETEASE_ID_RE.fullmatch(s):
+        return None
+    data = _netease_json_get(
+        "https://music.163.com/api/artist/head/info/get",
+        params={"id": s},
+        headers={"Referer": "https://music.163.com/artist?id=" + s},
+        timeout=timeout)
+    if not data:
+        return None
+    payload = data.get("data")
+    if not isinstance(payload, dict):
+        return None
+    artist = payload.get("artist") if isinstance(payload.get("artist"), dict) else {}
+    user = payload.get("user") if isinstance(payload.get("user"), dict) else None
+    nick = _clean_text(user.get("nickname"), 60) if user else ""
+    if not nick:
+        nick = _clean_text(artist.get("name"), 60)
+    if not nick and user is None and not artist:
+        return None
+    if user is None:
+        # 没有关联网易云用户的歌手不具备 LOOK 主播身份
+        anchor = False
+    else:
+        raw = user.get("anchor")
+        anchor = raw if isinstance(raw, bool) else None
+    return {"nick": nick, "anchor": anchor}
+
+
+def _netease_user_detail(user_id, timeout=8):
+    """网易云用户 ID → {昵称, 关联歌手 ID}；读取失败返回 None。"""
+    s = str(user_id or "").strip()
+    if not _NETEASE_ID_RE.fullmatch(s):
+        return None
+    data = _netease_json_get(
+        "https://music.163.com/api/v1/user/detail/" + s,
+        headers={"Referer": "https://music.163.com/user/home?id=" + s},
+        timeout=timeout)
+    if not data:
+        return None
+    profile = data.get("profile")
+    if not isinstance(profile, dict):
+        return None
+    nick = _clean_text(profile.get("nickname"), 60)
+    artist_raw = profile.get("artistId")
+    artist_id = ""
+    if type(artist_raw) is int and artist_raw > 0:
+        artist_id = str(artist_raw)
+    elif isinstance(artist_raw, str) and _NETEASE_ID_RE.fullmatch(artist_raw.strip()):
+        artist_id = artist_raw.strip()
+    return {"nick": nick, "artist_id": artist_id}
+
+
+def _netease_anchor_note(nick, anchor):
+    who = _clean_text(nick, 24)
+    if anchor is True:
+        return (f"{who} 是 LOOK 主播；请粘贴直播链接或房间号" if who
+                else "该网易云账号是 LOOK 主播；请粘贴直播链接或房间号")
+    if anchor is False:
+        return (f"{who} 未开通 LOOK 直播；可粘贴直播链接" if who
+                else "该网易云账号未开通 LOOK 直播；可粘贴直播链接")
+    return (f"{who} 的 LOOK 房间号未公开；请粘贴直播链接或房间号" if who
+            else "该网易云账号未公开 LOOK 房间号；请粘贴直播链接或房间号")
+
+
+def _resolve_netease_home(ref):
+    """网易云歌手/用户主页 → 识别是否 LOOK 主播并给出提示（不返回房间号）。
+
+    网易云公开接口只能按 LOOK 房间号查主播，歌手/用户 ID 不能反查房间号；
+    这里查询公开接口只做主播身份识别与明确提示。
+    """
+    ref = str(ref or "").strip()
+    kind, sep, ident = ref.partition(":")
+    if not sep or not _NETEASE_ID_RE.fullmatch(ident or ""):
+        return "", "网易云账号链接无效"
+    if kind == "artist":
+        info = _netease_artist_head(ident)
+        if info is None:
+            return "", "网易云主页读取失败，请稍后重试或粘贴直播链接"
+        return "", _netease_anchor_note(info.get("nick"), info.get("anchor"))
+    if kind == "user":
+        profile = _netease_user_detail(ident)
+        if profile is None:
+            return "", "网易云主页读取失败，请稍后重试或粘贴直播链接"
+        head = None
+        if profile.get("artist_id"):
+            head = _netease_artist_head(profile["artist_id"])
+        anchor = head.get("anchor") if isinstance(head, dict) else None
+        nick = profile.get("nick") or (head or {}).get("nick") or ""
+        return "", _netease_anchor_note(nick, anchor)
+    return "", "网易云账号链接无效"
 
 
 def _resolve_netease_room(room):
@@ -966,6 +1117,8 @@ def resolve_room(platform, url, allow_browser=True):
         return _resolve_weibo_home(uid)
     if plat == "xiaohongshu" and uid:
         return _resolve_xhs_home(uid)
+    if plat == "netease" and uid:
+        return _resolve_netease_home(uid)
     return "", "该平台主页链接推不出直播间号"
 
 

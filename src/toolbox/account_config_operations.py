@@ -736,8 +736,8 @@ class AccountConfigOperations:
             if 'live' not in account['allowed_modules']:
                 raise ValueError('该平台不支持直播录制')
             if enabled and not room:
-                from toolbox.live_room_resolver import can_resolve
-                if not can_resolve(account['platform'], account['url']):
+                from toolbox.live_room_resolver import can_resolve_room
+                if not can_resolve_room(account['platform'], account['url']):
                     raise ValueError('该账号需要填写直播房间号')
             if enabled and room:
                 platform_key = 'bili' if account['platform'] == 'bilibili' else account['platform']

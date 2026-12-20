@@ -76,7 +76,7 @@ SPECS = {
         "referer": "https://look.163.com/",
         "url": "https://look.163.com/live?id={room}",
         "cookie_domains": (".163.com", ".music.163.com"),
-        "hint": "如 123456789 / https://look.163.com/live?id=123456789（也支持 h5.look.163.com / h5.iplay.163.com 分享链接）",
+        "hint": "如 123456789 / https://look.163.com/live?id=123456789（支持 h5.look.163.com / h5.iplay.163.com 分享链接；云音乐主页无公开房间号）",
     },
 }
 
