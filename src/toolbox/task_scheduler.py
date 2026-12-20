@@ -985,21 +985,89 @@ def native_snapshot(name: str, *, deadline=None, is_cancelled=None) -> dict:
             "installation": _task_installation_fingerprint(root), "next_run": next_run}
 
 
-def native_statuses(names, *, deadline=None, is_cancelled=None) -> dict[str, dict]:
-    """Bounded read-only status / next-run lookup for whitelisted native targets.
+_TASK_SERVICE_CLSID = "{0f87369f-a4e5-4cfc-bd3e-73e6154572dd}"
+_COM_TASK_NOT_FOUND = -2147024894  # HRESULT 0x80070002 from ITaskFolder.GetTask
 
-    Uses one list query per target and does not return definition fingerprints;
-    install / delete verification must keep using definition-bound native_snapshot.
-    """
-    if not isinstance(names, (list, tuple)) or len(names) > 128:
-        raise ValueError("原生计划任务列表无效")
-    owned = {value for key in TASK_NAMES for value in native_targets(key)}
-    checked = []
-    for name in names:
-        if type(name) is not str or name not in owned:
-            raise ValueError("未知的原生计划任务")
-        if name not in checked:
-            checked.append(name)
+
+def _com_task_error_code(exc):
+    """Extract the COM EXCEPINFO scode without exposing exception text."""
+    args = getattr(exc, "args", None)
+    if not isinstance(args, tuple) or len(args) < 3:
+        return None
+    info = args[2]
+    if not isinstance(info, tuple) or len(info) < 6:
+        return None
+    code = info[5]
+    return code if type(code) is int else None
+
+
+def _com_task_status(root, name: str) -> dict:
+    """Read-only status / next-run for one whitelisted task from Task Scheduler COM."""
+    unknown = {"name": name, "state": "unknown", "next_run": "-",
+               "error": "系统计划任务状态无法核实"}
+    task = None
+    try:
+        try:
+            task = root.GetTask(name)
+        except Exception as exc:
+            if _com_task_error_code(exc) == _COM_TASK_NOT_FOUND:
+                return {"name": name, "state": "absent", "next_run": "-", "error": ""}
+            return unknown
+        next_run = "-"
+        try:
+            if bool(getattr(task, "Enabled", True)):
+                value = task.NextRunTime
+                if value is not None:
+                    text = value.strftime("%Y/%m/%d %H:%M:%S")
+                    if type(text) is str and len(text) <= 128:
+                        next_run = text
+        except Exception:
+            next_run = "-"
+        return {"name": name, "state": "present", "next_run": next_run, "error": ""}
+    finally:
+        task = None
+
+
+def _native_statuses_com(names, *, deadline=None, is_cancelled=None):
+    """Fast in-process COM lookup for whitelisted targets; None asks caller to fall back."""
+    try:
+        import pythoncom
+        import pywintypes
+        import win32com.client
+    except Exception:
+        return None
+    try:
+        pythoncom.CoInitialize()
+    except Exception:
+        return None
+    raw = service = root = None
+    try:
+        clsid = pywintypes.IID(_TASK_SERVICE_CLSID)
+        raw = pythoncom.CoCreateInstance(
+            clsid, None, getattr(pythoncom, "CLSCTX_SERVER", 21), pythoncom.IID_IDispatch)
+        service = win32com.client.Dispatch(raw)
+        service.Connect()
+        root = service.GetFolder("\\")
+        result = {}
+        for name in names:
+            if ((is_cancelled is not None and is_cancelled()) or
+                    (deadline is not None and time.monotonic() >= deadline)):
+                result[name] = {"name": name, "state": "unknown", "next_run": "-",
+                                "error": "系统计划任务状态无法核实"}
+                continue
+            result[name] = _com_task_status(root, name)
+        return result
+    except Exception:
+        return None
+    finally:
+        root = service = raw = None
+        try:
+            pythoncom.CoUninitialize()
+        except Exception:
+            pass
+
+
+def _native_statuses_cli(checked, *, deadline=None, is_cancelled=None) -> dict[str, dict]:
     result = {}
     for name in checked:
         if is_cancelled is not None and is_cancelled():
@@ -1017,6 +1085,32 @@ def native_statuses(names, *, deadline=None, is_cancelled=None) -> dict[str, dic
             continue
         next_run = str(data.get("Next Run Time") or data.get("下次运行时间") or "-")[:128]
         result[name] = {"name": name, "state": "present", "next_run": next_run, "error": ""}
+    return result
+
+
+def native_statuses(names, *, deadline=None, is_cancelled=None) -> dict[str, dict]:
+    """Bounded read-only status / next-run lookup for whitelisted native targets.
+
+    Prefers the in-process Task Scheduler COM API for exact whitelisted names and
+    falls back to the guarded schtasks list query when COM is unavailable or a
+    target cannot be classified. Does not return definition fingerprints; install
+    and delete verification must keep using definition-bound native_snapshot.
+    """
+    if not isinstance(names, (list, tuple)) or len(names) > 128:
+        raise ValueError("原生计划任务列表无效")
+    owned = {value for key in TASK_NAMES for value in native_targets(key)}
+    checked = []
+    for name in names:
+        if type(name) is not str or name not in owned:
+            raise ValueError("未知的原生计划任务")
+        if name not in checked:
+            checked.append(name)
+    result = _native_statuses_com(checked, deadline=deadline, is_cancelled=is_cancelled)
+    if result is None:
+        return _native_statuses_cli(checked, deadline=deadline, is_cancelled=is_cancelled)
+    pending = [name for name in checked if result.get(name, {}).get("state") == "unknown"]
+    if pending:
+        result.update(_native_statuses_cli(pending, deadline=deadline, is_cancelled=is_cancelled))
     return result
 
 
