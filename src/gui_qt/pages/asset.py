@@ -13,6 +13,7 @@ import base64
 import html as html_lib
 import io
 import json
+import math
 import os
 import re
 import threading
@@ -217,6 +218,12 @@ def _asset_styles() -> str:
     QFrame#assetDataChartTabs QPushButton:hover { color: palette(window-text); }
     QFrame#assetDataChartTabs QPushButton:checked { background: palette(base); border: 1px solid palette(shadow); color: palette(window-text); font-weight: bold; }
     QLabel#assetDataEmpty { color: palette(placeholder-text); font-size: 12px; padding: 16px; }
+    QFrame#assetDataTimeline { background: palette(alternate-base); border: none; border-radius: 10px; }
+    QLabel#assetTimelineTitle { color: palette(window-text); font-size: 12px; font-weight: bold; }
+    QLabel#assetTimelineTime { color: palette(placeholder-text); font-size: 11px; font-family: Consolas, "Cascadia Mono", monospace; }
+    QLabel#assetTimelineAction { color: palette(link); font-size: 11px; font-weight: bold; }
+    QLabel#assetTimelineAccount { color: palette(placeholder-text); font-size: 11px; }
+    QLabel#assetTimelineDetail { color: palette(window-text); font-size: 11px; }
     QLabel#assetBadge, QWidget#assetRow QLabel#assetBadge { color: palette(link); background: palette(alternate-base); border: none; border-radius: 5px; padding: 3px 7px; font-size: 11px; }
     QLabel#assetThumbnail, QWidget#assetRow QLabel#assetThumbnail { background: palette(alternate-base); color: palette(placeholder-text); border: none; border-radius: 8px; font-size: 12px; }
     QPushButton#assetPrimary { background: palette(highlight); color: palette(highlighted-text); border: 1px solid palette(highlight); padding: 6px 12px; border-radius: 7px; }
@@ -1042,6 +1049,13 @@ class _DanmakuStatsPreview(QWidget):
         high = vmax + span * 0.18
         if high <= low:
             high = low + 1.0
+        if (all(float(v).is_integer() for _, v in metric["points"])
+                and high - low >= 1):
+            # 整数计数保持整数刻度，避免 4.5 / 37.4 这类小数轴标。
+            low = math.floor(low)
+            high = math.ceil(high)
+            if int(high - low) % 2:
+                high += 1
         axis_font = QFont(p.font())
         axis_font.setPointSizeF(8.0)
         axis_font.setBold(False)
@@ -3717,6 +3731,18 @@ class AssetPage(BasePage):
         account_value.setTextFormat(Qt.PlainText)
         account_value.setTextInteractionFlags(Qt.TextSelectableByMouse)
         account_row.addWidget(account_value)
+        account_row.addSpacing(10)
+        session_caption = _asset_label("场次", "assetDataMeta")
+        session_caption.hide()
+        account_row.addWidget(session_caption)
+        session_combo = QComboBox()
+        session_combo.setObjectName("assetDataSessionCombo")
+        session_combo.setMinimumWidth(150)
+        session_combo.setMinimumContentsLength(8)
+        session_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        session_combo.setFocusPolicy(Qt.StrongFocus)
+        session_combo.hide()
+        account_row.addWidget(session_combo)
         account_row.addStretch(1)
         v.addLayout(account_row)
 
@@ -3736,6 +3762,7 @@ class AssetPage(BasePage):
         ui = {
             "cat": cat, "host": panel, "v": v, "title": title_lbl, "meta": meta_lbl,
             "combo": combo, "account_caption": account_caption, "account_value": account_value,
+            "session_caption": session_caption, "session_combo": session_combo,
             "account_meta": account_meta, "content_lay": content_lay, "content": content,
             "index": None, "accounts": {}, "account_id": "", "payload": None,
             "account_token": 0, "charts": [], "chart_buttons": {}, "chart_lay": None,
@@ -3797,10 +3824,75 @@ class AssetPage(BasePage):
                 state.setdefault("charts", {})[ui.get("account_id") or ""] = chart.get("id")
             ui["meta_text"] = ui.get("account_meta_text") or ""
 
+        def render_timeline(timeline):
+            if not isinstance(timeline, dict):
+                return
+            items = timeline.get("items") or []
+            if not items:
+                return
+            total = int(timeline.get("total") or len(items))
+            frame = QFrame()
+            frame.setObjectName("assetDataTimeline")
+            box = QVBoxLayout(frame)
+            box.setContentsMargins(12, 10, 12, 10)
+            box.setSpacing(6)
+            title = QLabel(f"录制事件（最近 {len(items)} / 共 {total} 条）"
+                           if total > len(items) else f"录制事件（共 {total} 条）")
+            title.setObjectName("assetTimelineTitle")
+            box.addWidget(title)
+            for item in items[:12]:
+                row = QHBoxLayout()
+                row.setSpacing(8)
+                time_lbl = _asset_label(str(item.get("time") or ""), "assetTimelineTime", elide=True)
+                time_lbl.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+                time_lbl.setFixedWidth(136)
+                row.addWidget(time_lbl)
+                action_lbl = QLabel(str(item.get("action") or "事件"))
+                action_lbl.setObjectName("assetTimelineAction")
+                action_lbl.setTextFormat(Qt.PlainText)
+                action_lbl.setFixedWidth(72)
+                row.addWidget(action_lbl)
+                account_lbl = _asset_label(str(item.get("account") or ""),
+                                           "assetTimelineAccount", elide=True)
+                account_lbl.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+                account_lbl.setFixedWidth(120)
+                row.addWidget(account_lbl)
+                detail = _asset_label(str(item.get("detail") or "—"),
+                                      "assetTimelineDetail", elide=True)
+                row.addWidget(detail, 1)
+                box.addLayout(row)
+            content_lay.addWidget(frame)
+
         def render_payload(payload):
             clear_content()
             ui["payload"] = payload
             account = payload.get("account") or {}
+            sessions = payload.get("sessions") or []
+            selected_session = str(payload.get("selected_session") or
+                                   (sessions[0].get("id") if sessions else "") or "")
+            state = self._data_preview_state.setdefault(cat, {})
+            if sessions:
+                state.setdefault("sessions", {})[ui.get("account_id") or ""] = selected_session
+            if len(sessions) > 1:
+                session_combo.blockSignals(True)
+                session_combo.clear()
+                for session in sessions:
+                    sid = str(session.get("id") or "")
+                    session_combo.addItem(str(session.get("name") or sid), sid)
+                    meta = str(session.get("meta") or "")
+                    if meta:
+                        session_combo.setItemData(session_combo.count() - 1, meta, Qt.ToolTipRole)
+                target = session_combo.findData(selected_session)
+                session_combo.setCurrentIndex(target if target >= 0 else 0)
+                session_combo.blockSignals(False)
+                session_combo.show()
+                session_caption.show()
+            else:
+                session_combo.blockSignals(True)
+                session_combo.clear()
+                session_combo.blockSignals(False)
+                session_combo.hide()
+                session_caption.hide()
             acc_meta = str(account.get("meta") or ui.get("account_index_meta") or "")
             payload_meta = str(payload.get("meta") or "")
             combined_meta = " · ".join(part for part in (acc_meta, payload_meta) if part)
@@ -3841,6 +3933,7 @@ class AssetPage(BasePage):
                 empty.setAlignment(Qt.AlignCenter)
                 empty.setWordWrap(True)
                 content_lay.addWidget(empty)
+                render_timeline(payload.get("timeline"))
                 return
             if len(charts) > 1:
                 tab_frame = QFrame()
@@ -3868,21 +3961,22 @@ class AssetPage(BasePage):
             chart_lay.setSpacing(0)
             content_lay.addWidget(chart_area)
             ui["chart_lay"] = chart_lay
-            state = self._data_preview_state.setdefault(cat, {})
             saved = (state.get("charts") or {}).get(ui.get("account_id") or "")
             ids = [chart.get("id") for chart in charts]
             select_chart(saved if saved in ids else ids[0], persist=False)
+            render_timeline(payload.get("timeline"))
 
-        def load_account(account_id):
+        def load_account(account_id, session_id=None):
             ui["account_id"] = account_id
             ui["account_token"] = int(ui.get("account_token") or 0) + 1
             token = ui["account_token"]
+            session_id = str(session_id or "").strip() or None
             acc = (ui.get("accounts") or {}).get(account_id) or {}
             ui["account_index_meta"] = str(acc.get("meta") or "")
             payload_cache = getattr(self, "_data_preview_payloads", None)
             if payload_cache is None:
                 payload_cache = self._data_preview_payloads = {}
-            cache_key = (cat, account_id)
+            cache_key = (cat, account_id, session_id or "")
             cached = payload_cache.get(cache_key)
             if cached is not None:
                 # 先秒开展示上次结果，同时后台按文件指纹复核；源数据变化时再重绘。
@@ -3894,14 +3988,14 @@ class AssetPage(BasePage):
                 account_meta.setText(ui["account_index_meta"])
 
             def work():
-                return _load_account(cat, account_id)
+                return _load_account(cat, account_id, session_id=session_id)
 
             def done(payload, err):
                 if not alive() or ui.get("account_token") != token:
                     return
                 if err:
                     if cached is None:
-                        show_error(err, lambda a=account_id: load_account(a))
+                        show_error(err, lambda a=account_id, s=session_id: load_account(a, s))
                     return
                 payload = dict(payload or {})
                 account = payload.get("account") or {}
@@ -3910,12 +4004,28 @@ class AssetPage(BasePage):
                     account.setdefault("meta", ui["account_index_meta"])
                 payload["account"] = account
                 payload_cache[cache_key] = payload
+                actual_session = str(payload.get("selected_session") or "")
+                if actual_session and actual_session != (session_id or ""):
+                    payload_cache[(cat, account_id, actual_session)] = payload
                 while len(payload_cache) > 24:
                     payload_cache.pop(next(iter(payload_cache)))
                 if cached is None or payload != cached:
                     render_payload(payload)
 
             run_bg(work, done)
+
+        def on_session_changed(index):
+            if index < 0:
+                return
+            session_id = session_combo.itemData(index)
+            if not session_id:
+                return
+            account_id = ui.get("account_id") or ""
+            if not account_id:
+                return
+            state = self._data_preview_state.setdefault(cat, {})
+            state.setdefault("sessions", {})[account_id] = str(session_id)
+            load_account(account_id, str(session_id))
 
         def on_account_changed(index):
             if index < 0:
@@ -3927,9 +4037,11 @@ class AssetPage(BasePage):
             state["account"] = account_id
             acc = (ui.get("accounts") or {}).get(account_id) or {}
             combo.setToolTip(str(acc.get("meta") or ""))
-            load_account(account_id)
+            saved_session = (state.get("sessions") or {}).get(account_id)
+            load_account(account_id, saved_session)
 
         combo.currentIndexChanged.connect(on_account_changed)
+        session_combo.currentIndexChanged.connect(on_session_changed)
 
         def done_index(payload, err):
             if not alive():
@@ -3941,6 +4053,7 @@ class AssetPage(BasePage):
             ui["index"] = payload
             title_lbl.setText(str(payload.get("title") or "数据预览"))
             meta_lbl.setText(str(payload.get("subtitle") or ""))
+            account_caption.setText(str(payload.get("selector_label") or "账号"))
             accounts = payload.get("accounts") or []
             ui["accounts"] = {str(acc.get("id")): acc for acc in accounts if acc.get("id")}
             state = self._data_preview_state.setdefault(cat, {})
@@ -3969,7 +4082,8 @@ class AssetPage(BasePage):
                 acc = (ui["accounts"].get(selected) or {})
                 combo.setToolTip(str(acc.get("meta") or ""))
                 state["account"] = selected
-                load_account(selected)
+                saved_session = (state.get("sessions") or {}).get(selected)
+                load_account(selected, saved_session)
             else:
                 combo.hide()
                 acc = ui["accounts"].get(selected) if selected else (accounts[0] if accounts else {})
@@ -3982,12 +4096,16 @@ class AssetPage(BasePage):
                 state["account"] = selected or str(acc.get("id") or "")
                 ui["account_index_meta"] = str(acc.get("meta") or "")
                 if selected or acc.get("id"):
-                    load_account(str(acc.get("id") or selected))
+                    chosen = str(acc.get("id") or selected)
+                    saved_session = (state.get("sessions") or {}).get(chosen)
+                    load_account(chosen, saved_session)
 
         def start():
             loading("正在读取数据…")
             ui["account_value"].hide()
             ui["combo"].hide()
+            ui["session_caption"].hide()
+            ui["session_combo"].hide()
             title_lbl.setText("数据预览")
             meta_lbl.setText("")
             account_meta.setText("")
@@ -4371,8 +4489,10 @@ class AssetPage(BasePage):
         has_docs = any(os.path.splitext(f.get("name") or "")[1].lower() in self._ARTICLE_DOC_EXTS
                        for f in files)
         if _data_preview_profile(cat):
-            # 数据目录在资源视图中已有账号/图表预览，单文件详情不再回退展示原始 JSON。
-            doc_like = has_docs
+            # 数据目录在资源视图中已有账号/图表预览，单文件详情不再回退展示原始 JSON/CSV。
+            doc_like = has_docs or any(
+                os.path.splitext(f.get("name") or "")[1].lower() in (".log", ".txt")
+                for f in files)
         else:
             doc_like = (
                 has_docs

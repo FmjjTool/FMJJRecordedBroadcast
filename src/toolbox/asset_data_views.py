@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+import csv
+import io
 import json
 import math
 import os
@@ -25,6 +27,8 @@ CATEGORY_PROFILES = {
     "账号追踪/抖音指数": "douyin_index",
     "账号追踪/网易云乐迷团": "netease_fans",
     "账号追踪/微博超话": "weibo_super",
+    "直播/录制": "live_record_stats",
+    "站点监控数据": "site_monitor",
 }
 
 PREVIEW_TITLES = {
@@ -34,6 +38,8 @@ PREVIEW_TITLES = {
     "douyin_index": "抖音指数",
     "netease_fans": "网易云乐迷团",
     "weibo_super": "微博超话",
+    "live_record_stats": "直播录制数据",
+    "site_monitor": "站点监控数据",
 }
 
 PLATFORM_LABELS = {
@@ -54,7 +60,8 @@ _MAX_JSON_BYTES = 8 * 1024 * 1024
 _MAX_XLSX_BYTES = 16 * 1024 * 1024
 _MAX_DB_BYTES = 64 * 1024 * 1024
 _MAX_ROWS = 8000
-_MAX_CHART_POINTS = 3000
+_MAX_CHART_POINTS = 8000
+_MAX_CSV_BYTES = 4 * 1024 * 1024
 _PREVIEW_CACHE_MAX = 24
 _PREVIEW_CACHE_LOCK = threading.Lock()
 _PREVIEW_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
@@ -143,10 +150,11 @@ def _tree_signature(root: Path) -> tuple:
     return tuple(found)
 
 
-def _cached_preview(kind: str, cat: str, base: Path, account_id, builder) -> dict:
+def _cached_preview(kind: str, cat: str, base: Path, account_id, builder,
+                    session_id=None) -> dict:
     key = (kind, cat, str(base.resolve()))
     if account_id is not None:
-        key = key + (str(account_id),)
+        key = key + (str(account_id), str(session_id or ""))
     signature = _tree_signature(base)
     with _PREVIEW_CACHE_LOCK:
         cached = _PREVIEW_CACHE.get(key)
@@ -893,6 +901,401 @@ def _weibo_account(cat: str, account_id: str, root: Path) -> dict:
     return payload
 
 
+# ==================== 直播录制（弹幕统计 + 录制事件） ====================
+
+_LIVE_PLATFORM_ORDER = ("抖音直播", "B站直播", "快手直播", "微博直播", "小红书直播", "网易云直播")
+_SITE_SCOPE_ORDER = ("all", "human", "qualified")
+_SITE_SCOPE_LABELS = {"all": "全部访问", "human": "真人访问", "qualified": "合格访问"}
+
+
+def _child_dir(root: Path, *parts: str) -> Path:
+    current = root
+    for part in parts:
+        if (not part or part in (".", "..") or "/" in part or "\\" in part
+                or ":" in part):
+            raise ValueError("数据目录层级无效")
+        current = current / part
+        if current.is_symlink() or not current.is_dir():
+            raise ValueError("数据目录不存在")
+        try:
+            current.resolve().relative_to(root.resolve())
+        except ValueError as exc:
+            raise ValueError("数据目录越界") from exc
+    return current
+
+
+def _read_csv_table(root: Path, path: Path) -> tuple[list[str], list[list[str]]]:
+    safe = _safe_file(root, path)
+    if safe is None:
+        return [], []
+    try:
+        if safe.stat().st_size > _MAX_CSV_BYTES:
+            return [], []
+        text = safe.read_bytes().decode("utf-8-sig", errors="replace")
+    except OSError:
+        return [], []
+    try:
+        reader = csv.reader(io.StringIO(text))
+        header = None
+        rows = []
+        for row in reader:
+            if not row or not any(str(cell or "").strip() for cell in row):
+                continue
+            if header is None:
+                header = [str(cell or "").strip() for cell in row]
+                continue
+            rows.append(row)
+            if len(rows) >= _MAX_ROWS:
+                break
+        return header or [], rows
+    except csv.Error:
+        return [], []
+
+
+def _clean_event_detail(raw: Any) -> str:
+    """录制事件详情去机器路径，仅保留文件名与清晰度等说明。"""
+    text = " ".join(str(raw or "").split())
+    if not text:
+        return ""
+    parts = re.split(r"\s*\|\s*", text, maxsplit=1)
+    head = parts[0].strip()
+    if re.match(r"^[A-Za-z]:[\\/]", head) or head.startswith("\\\\"):
+        head = os.path.basename(head.replace("\\", "/").rstrip("/"))
+    detail = head
+    if len(parts) > 1 and parts[1].strip():
+        detail += " · " + parts[1].strip()
+    return detail[:160]
+
+
+def _live_stats_entries(account_dir: Path, root: Path) -> list[dict]:
+    folder = account_dir / "弹幕"
+    if folder.is_symlink() or not folder.is_dir():
+        return []
+    entries = []
+    for path in sorted(folder.glob("*.csv"), key=lambda p: p.name):
+        safe = _safe_file(root, path)
+        if safe is None:
+            continue
+        stem = safe.stem
+        room = ""
+        day = ""
+        match = re.match(r"^(\d+)_(\d{8})$", stem)
+        if match:
+            room, day = match.group(1), match.group(2)
+        else:
+            match = re.match(r"^(\d+)_", stem)
+            room = match.group(1) if match else ""
+            try:
+                stat = safe.stat()
+                import time as _time
+                day = _time.strftime("%Y%m%d", _time.localtime(stat.st_mtime))
+            except OSError:
+                day = ""
+        display = (f"{day[:4]}-{day[4:6]}-{day[6:]}" if len(day) == 8 and day.isdigit()
+                   else stem)
+        entries.append({"path": safe, "id": safe.name, "room": room,
+                        "date": day, "display": display})
+    entries.sort(key=lambda item: (item["date"], item["id"]))
+    return entries
+
+
+def _live_events(root: Path) -> list[dict]:
+    folder = root / "记录数据"
+    if folder.is_symlink() or not folder.is_dir():
+        return []
+    events = []
+    for path in sorted(folder.glob("*.csv"), key=lambda p: p.name):
+        header, rows = _read_csv_table(root, path)
+        if not header:
+            continue
+        index = {name: i for i, name in enumerate(header) if name}
+
+        def cell(row, name, fallback):
+            i = index.get(name, fallback)
+            return str(row[i]).strip() if 0 <= i < len(row) and row[i] is not None else ""
+
+        for row in rows:
+            when = cell(row, "时间", 0)
+            action = cell(row, "动作", 4)
+            if not when and not action:
+                continue
+            raw_time = when.replace("T", " ")
+            events.append({
+                "time": raw_time[:19],
+                "platform": cell(row, "平台", 1),
+                "account": cell(row, "主播名称", 2),
+                "room": cell(row, "房间号", 3),
+                "action": action or "事件",
+                "detail": _clean_event_detail(cell(row, "详情", 5)),
+            })
+    events.sort(key=lambda item: item["time"])
+    return events
+
+
+def _event_timeline(events: list[dict], limit: int = 12) -> dict:
+    ordered = sorted(events, key=lambda item: item["time"], reverse=True)
+    items = [{"time": item["time"], "action": item["action"],
+              "account": item["account"], "detail": item["detail"]}
+             for item in ordered[:limit]]
+    return {"title": "录制事件", "total": len(ordered), "items": items}
+
+
+def _record_event_counts(events: list[dict]) -> tuple[list[str], list[int]]:
+    counts: dict[str, int] = {}
+    for event in events:
+        day = event["time"][:10]
+        if len(day) == 10:
+            counts[day] = counts.get(day, 0) + 1
+    days = sorted(counts)
+    return days, [counts[day] for day in days]
+
+
+def _live_record_index(root: Path) -> dict:
+    accounts = []
+    real_accounts = 0
+    for platform_dir in sorted(root.iterdir(), key=lambda p: p.name):
+        if (platform_dir.name.startswith(".") or platform_dir.is_symlink()
+                or not platform_dir.is_dir() or platform_dir.name == "记录数据"):
+            continue
+        for account_dir in sorted(platform_dir.iterdir(), key=lambda p: p.name):
+            if (account_dir.name.startswith(".") or account_dir.is_symlink()
+                    or not account_dir.is_dir()):
+                continue
+            entries = _live_stats_entries(account_dir, root)
+            if not entries:
+                continue
+            dates = [entry["display"] for entry in entries]
+            accounts.append({
+                "id": f"{platform_dir.name}/{account_dir.name}",
+                "name": account_dir.name,
+                "platform": platform_dir.name,
+                "platform_label": platform_dir.name,
+                "meta": f"{platform_dir.name} · {len(entries)} 场统计 · {dates[0]}～{dates[-1]}",
+            })
+            real_accounts += 1
+    events = _live_events(root)
+    if events:
+        accounts.append({
+            "id": "__events__", "name": "全部录制事件",
+            "platform": "events", "platform_label": "直播录制",
+            "meta": f"直播录制 · {len(events)} 条事件 · "
+                    f"{events[0]['time'][:10]}～{events[-1]['time'][:10]}",
+        })
+    if not accounts:
+        raise ValueError("未找到直播弹幕统计或录制事件数据")
+    order = {name: i for i, name in enumerate(_LIVE_PLATFORM_ORDER)}
+    accounts.sort(key=lambda a: (order.get(a.get("platform", ""), 50), a.get("name", "")))
+    return {
+        "category": "直播/录制",
+        "profile": "live_record_stats",
+        "title": PREVIEW_TITLES["live_record_stats"],
+        "subtitle": f"数据来源：直播弹幕统计与录制事件 CSV（只读） · "
+                    f"{real_accounts} 个主播 · {len(events)} 条事件",
+        "accounts": accounts,
+        "default_account": accounts[0]["id"],
+        "empty_text": "该场次暂无可绘制的数值趋势\n在线人数 / 点赞数 / 粉丝数 / 累计观看为空或全程无变化",
+    }
+
+
+def _live_record_account(cat: str, account_id: str, root: Path, session_id=None) -> dict:
+    if account_id == "__events__":
+        events = _live_events(root)
+        if not events:
+            raise ValueError("暂无录制事件数据")
+        charts = []
+        days, counts = _record_event_counts(events)
+        spec = _build_single_spec("每日事件数", "条", days, counts, count_unit="天")
+        if spec:
+            charts.append({"id": "event_days", "name": "每日事件", "spec": spec})
+        action_counts = {}
+        for event in events:
+            action_counts[event["action"]] = action_counts.get(event["action"], 0) + 1
+        summary = [{"label": "总事件数", "value": f"{len(events)} 条"}]
+        for action, label in (("开播", "开播"), ("开始录制", "开始录制"),
+                              ("停止录制", "停止录制"), ("关播", "关播")):
+            if action_counts.get(action):
+                summary.append({"label": label, "value": f"{action_counts[action]} 次"})
+        summary.append({"label": "最近事件", "value": events[-1]["time"][5:16]})
+        account = {"id": account_id, "name": "全部录制事件", "platform": "events",
+                   "platform_label": "直播录制"}
+        meta = (f"数据来源：记录数据 CSV（只读） · {len(events)} 条事件 · "
+                f"{events[0]['time'][:10]}～{events[-1]['time'][:10]}")
+        payload = _empty_payload(account, summary, meta, "暂无录制事件")
+        payload["charts"] = _chart_list(charts)
+        payload["timeline"] = _event_timeline(events)
+        return payload
+    parts = account_id.split("/")
+    if len(parts) != 2:
+        raise ValueError("直播录制账号标识无效")
+    platform_name, account_name = parts
+    account_dir = _child_dir(root, platform_name, account_name)
+    entries = _live_stats_entries(account_dir, root)
+    if not entries:
+        raise ValueError("该账号暂无弹幕统计场次")
+    sessions = [{
+        "id": entry["id"],
+        "name": entry["display"],
+        "meta": f"{platform_name} · 房间 {entry['room'] or '-'} · {entry['id']}",
+    } for entry in entries]
+    selected = next((entry for entry in entries if entry["id"] == session_id), entries[-1])
+    header, rows = _read_csv_table(root, selected["path"])
+    if not header:
+        raise ValueError("该场次弹幕统计文件不可读")
+    index = {name: i for i, name in enumerate(header) if name}
+    fields = [("在线人数", "在线人数", "人"), ("点赞数", "点赞数", "次"),
+              ("粉丝数", "粉丝数", "人"), ("累计观看", "累计观看", "人")]
+    times = []
+    series = {field: [] for field, _label, _unit in fields}
+    for row in rows:
+        def cell(name, fallback=0):
+            i = index.get(name, fallback)
+            return row[i] if 0 <= i < len(row) and row[i] is not None else ""
+        when = str(cell("时间", 0)).strip()
+        if not when:
+            continue
+        times.append(when)
+        for field, _label, _unit in fields:
+            if field in index:
+                idx = index[field]
+                value = row[idx] if 0 <= idx < len(row) and row[idx] is not None else ""
+            else:
+                value = ""
+            series[field].append(value)
+    if not times:
+        raise ValueError("该场次暂无弹幕统计数据")
+    charts = []
+    for field, label, unit in fields:
+        spec = _build_single_spec(label, unit, times, series[field], count_unit="条记录")
+        if spec:
+            charts.append({"id": field, "name": label, "spec": spec})
+    summary = []
+
+    def _max_value(field):
+        vals = [v for v in (_number(raw) for raw in series[field]) if v is not None]
+        return max(vals) if vals else None
+
+    def _last_value(field):
+        for raw in reversed(series[field]):
+            value = _number(raw)
+            if value is not None:
+                return value
+        return None
+
+    if _max_value("在线人数") is not None:
+        summary.append({"label": "峰值在线", "value": _fmt_kpi(_max_value("在线人数"))})
+    if _last_value("点赞数") is not None:
+        summary.append({"label": "最新点赞", "value": _fmt_kpi(_last_value("点赞数"))})
+    if _last_value("累计观看") is not None:
+        summary.append({"label": "最新累计观看", "value": _fmt_kpi(_last_value("累计观看"))})
+    summary.extend([
+        {"label": "采样条数", "value": f"{len(times):,} 条"},
+        {"label": "场次日期", "value": selected["display"]},
+    ])
+    events = _live_events(root)
+    rooms = {entry["room"] for entry in entries if entry["room"]}
+    matched = [event for event in events
+               if (event["room"] and event["room"] in rooms)
+               or event["account"] == account_name]
+    timeline = None
+    if matched:
+        days, counts = _record_event_counts(matched)
+        spec = _build_single_spec("录制事件（按日期）", "条", days, counts, count_unit="天")
+        if spec:
+            charts.append({"id": "record_events", "name": "录制事件", "spec": spec})
+        timeline = _event_timeline(matched)
+    account = {"id": account_id, "name": account_name, "platform": platform_name,
+               "platform_label": platform_name}
+    meta = (f"数据来源：弹幕统计 CSV（只读） · 选中场次 {selected['display']} · "
+            f"{len(times):,} 条采样")
+    payload = _empty_payload(
+        account, summary, meta,
+        "该场次暂无可绘制的数值趋势\n在线人数 / 点赞数 / 粉丝数 / 累计观看为空或全程无变化")
+    payload["charts"] = _chart_list(charts)
+    payload["sessions"] = sessions
+    payload["selected_session"] = selected["id"]
+    if timeline is not None:
+        payload["timeline"] = timeline
+    return payload
+
+
+# ==================== 站点监控数据 ====================
+
+def _site_monitor_index(root: Path) -> dict:
+    db = _safe_file(root, root / "访问统计.db")
+    if db is None:
+        raise ValueError("未找到站点访问统计数据库（访问统计.db）")
+    with closing(_connect_ro(db)) as conn:
+        rows = conn.execute(
+            "SELECT scope, COUNT(*), MIN(stat_date), MAX(stat_date) FROM snapshots "
+            "WHERE COALESCE(scope, '') <> '' GROUP BY scope").fetchall()
+    accounts = []
+    for scope, count, dmin, dmax in rows:
+        scope = str(scope)
+        accounts.append({
+            "id": scope,
+            "name": _SITE_SCOPE_LABELS.get(scope, scope),
+            "platform": "site_monitor", "platform_label": "",
+            "meta": f"{int(count)} 天快照 · {dmin or '-'}～{dmax or '-'}",
+        })
+    if not accounts:
+        raise ValueError("站点访问统计数据库暂无快照")
+    order = {name: i for i, name in enumerate(_SITE_SCOPE_ORDER)}
+    accounts.sort(key=lambda a: (order.get(a["id"], 20), a["id"]))
+    return {
+        "category": "站点监控数据",
+        "profile": "site_monitor",
+        "title": PREVIEW_TITLES["site_monitor"],
+        "subtitle": f"数据来源：访问统计.db（只读） · {len(accounts)} 个统计范围",
+        "selector_label": "统计范围",
+        "accounts": accounts,
+        "default_account": accounts[0]["id"],
+        "empty_text": "该统计范围暂无可绘制的趋势\n快照不足或访客 / 浏览量 / 在线人数全程无变化",
+    }
+
+
+def _site_monitor_account(cat: str, scope: str, root: Path) -> dict:
+    db = _safe_file(root, root / "访问统计.db")
+    if db is None:
+        raise ValueError("未找到站点访问统计数据库（访问统计.db）")
+    with closing(_connect_ro(db)) as conn:
+        rows = conn.execute(
+            "SELECT stat_date, visitors, sessions, pageviews, online FROM snapshots "
+            "WHERE scope = ? ORDER BY stat_date LIMIT ?", (scope, _MAX_ROWS)).fetchall()
+    if not rows:
+        raise ValueError("该统计范围暂无快照")
+    by_date = {}
+    for day, visitors, sessions, pageviews, online in rows:
+        key = str(day or "").strip()
+        if key:
+            by_date[key] = (visitors, sessions, pageviews, online)
+    dates = sorted(by_date)
+    if not dates:
+        raise ValueError("该统计范围暂无有效统计日期")
+    charts = []
+    for field, label, unit in (("visitors", "访客数", "人"), ("sessions", "会话数", "次"),
+                               ("pageviews", "浏览量", "次"), ("online", "在线人数", "人")):
+        idx = {"visitors": 0, "sessions": 1, "pageviews": 2, "online": 3}[field]
+        values = [by_date[day][idx] for day in dates]
+        spec = _build_single_spec(label, unit, dates, values, count_unit="天")
+        if spec:
+            charts.append({"id": field, "name": label, "spec": spec})
+    latest = by_date[dates[-1]]
+    summary = [
+        {"label": "最新访客", "value": _fmt_kpi(latest[0])},
+        {"label": "最新浏览量", "value": _fmt_kpi(latest[2])},
+        {"label": "最新在线", "value": _fmt_kpi(latest[3])},
+        {"label": "快照天数", "value": f"{len(dates)} 天"},
+        {"label": "最近统计", "value": dates[-1]},
+    ]
+    label = _SITE_SCOPE_LABELS.get(scope, scope)
+    account = {"id": scope, "name": label, "platform": "site_monitor", "platform_label": ""}
+    meta = f"数据来源：访问统计.db（只读） · {len(rows)} 条快照 · 最近 {dates[-1]}"
+    payload = _empty_payload(account, summary, meta,
+                             "该统计范围暂无可绘制的趋势\n快照不足或访客 / 浏览量 / 在线人数全程无变化")
+    payload["charts"] = _chart_list(charts)
+    return payload
+
+
 # ==================== 对外入口 ====================
 
 def _build_index(cat: str, profile: str, base: Path) -> dict:
@@ -906,10 +1309,15 @@ def _build_index(cat: str, profile: str, base: Path) -> dict:
         return _netease_index(base)
     if profile == "weibo_super":
         return _weibo_index(base)
+    if profile == "live_record_stats":
+        return _live_record_index(base)
+    if profile == "site_monitor":
+        return _site_monitor_index(base)
     raise ValueError("该目录不支持数据预览")
 
 
-def _build_account(cat: str, profile: str, base: Path, account_id: str) -> dict:
+def _build_account(cat: str, profile: str, base: Path, account_id: str,
+                   session_id=None) -> dict:
     if profile in ("web_accounts", "music_accounts"):
         return _history_account(cat, account_id, base, profile)
     if profile == "fan_groups":
@@ -920,6 +1328,10 @@ def _build_account(cat: str, profile: str, base: Path, account_id: str) -> dict:
         return _netease_account(cat, account_id, base)
     if profile == "weibo_super":
         return _weibo_account(cat, account_id, base)
+    if profile == "live_record_stats":
+        return _live_record_account(cat, account_id, base, session_id)
+    if profile == "site_monitor":
+        return _site_monitor_account(cat, account_id, base)
     raise ValueError("该目录不支持数据预览")
 
 
@@ -931,7 +1343,8 @@ def load_preview_index(cat: str, root=None) -> dict:
     return _cached_preview("index", cat, base, None, lambda: _build_index(cat, profile, base))
 
 
-def load_preview_account(cat: str, account_id: str, root=None) -> dict:
+def load_preview_account(cat: str, account_id: str, root=None, *,
+                         session_id=None) -> dict:
     profile = profile_for_category(cat)
     if not profile:
         raise ValueError("该目录不支持数据预览")
@@ -939,5 +1352,8 @@ def load_preview_account(cat: str, account_id: str, root=None) -> dict:
     account_id = str(account_id or "").strip()
     if not account_id:
         raise ValueError("未选择账号")
-    return _cached_preview("account", cat, base, account_id,
-                           lambda: _build_account(cat, profile, base, account_id))
+    session_id = str(session_id or "").strip() or None
+    return _cached_preview(
+        "account", cat, base, account_id,
+        lambda: _build_account(cat, profile, base, account_id, session_id),
+        session_id=session_id)
