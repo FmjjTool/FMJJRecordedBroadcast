@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """资产库数据型目录的只读预览聚合（L3）。
 
-只读取 download 下六个账号追踪目录中的既有数据库、JSON 与 xlsx，
-返回账号列表和可直接交给图表控件的 DTO；不写文件、不连接网络、不依赖 Qt。
+只读取 download 下账号追踪、直播/录制、站点监控与腾讯文档数据目录中的
+既有数据库、CSV、JSON 与 xlsx，返回账号/场次/标签页数据与图表 DTO；
+不写文件、不连接网络、不依赖 Qt。
 """
 from __future__ import annotations
 
@@ -29,6 +30,7 @@ CATEGORY_PROFILES = {
     "账号追踪/微博超话": "weibo_super",
     "直播/录制": "live_record_stats",
     "站点监控数据": "site_monitor",
+    "腾讯文档数据": "tcdoc_data",
 }
 
 PREVIEW_TITLES = {
@@ -40,6 +42,7 @@ PREVIEW_TITLES = {
     "weibo_super": "微博超话",
     "live_record_stats": "直播录制数据",
     "site_monitor": "站点监控数据",
+    "tcdoc_data": "腾讯文档数据",
 }
 
 PLATFORM_LABELS = {
@@ -59,6 +62,7 @@ PLATFORM_LABELS = {
 _MAX_JSON_BYTES = 8 * 1024 * 1024
 _MAX_XLSX_BYTES = 16 * 1024 * 1024
 _MAX_DB_BYTES = 64 * 1024 * 1024
+_MAX_TABLES_DB_BYTES = 128 * 1024 * 1024
 _MAX_ROWS = 8000
 _MAX_CHART_POINTS = 8000
 _MAX_CSV_BYTES = 4 * 1024 * 1024
@@ -183,10 +187,10 @@ def _safe_file(root: Path, path: Path) -> Path | None:
         return None
 
 
-def _connect_ro(path: Path) -> sqlite3.Connection:
+def _connect_ro(path: Path, *, max_bytes: int = _MAX_DB_BYTES) -> sqlite3.Connection:
     if path.is_symlink() or not path.is_file():
         raise ValueError("数据库文件不存在")
-    if path.stat().st_size > _MAX_DB_BYTES:
+    if path.stat().st_size > max_bytes:
         raise ValueError("数据库文件超过预览上限")
     return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
 
@@ -1032,12 +1036,14 @@ def _live_events(root: Path) -> list[dict]:
     return events
 
 
-def _event_timeline(events: list[dict], limit: int = 12) -> dict:
+def _event_timeline(events: list[dict], limit: int = 12, *,
+                    title: str = "录制事件", total: int | None = None) -> dict:
     ordered = sorted(events, key=lambda item: item["time"], reverse=True)
     items = [{"time": item["time"], "action": item["action"],
               "account": item["account"], "detail": item["detail"]}
              for item in ordered[:limit]]
-    return {"title": "录制事件", "total": len(ordered), "items": items}
+    return {"title": title, "total": len(ordered) if total is None else int(total),
+            "items": items}
 
 
 def _record_event_counts(events: list[dict]) -> tuple[list[str], list[int]]:
@@ -1296,6 +1302,483 @@ def _site_monitor_account(cat: str, scope: str, root: Path) -> dict:
     return payload
 
 
+# ==================== 腾讯文档数据 ====================
+
+_TCDOC_DOC_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_TCDOC_TABS = ("docs", "tables")
+
+
+def _tcdoc_db_path(root: Path, name: str) -> Path | None:
+    return _safe_file(root, root / name)
+
+
+def _tcdoc_clip(raw: Any, limit: int = 120) -> str:
+    text = " ".join(str(raw or "").split())
+    if not text:
+        return ""
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
+def _short_axis_label(raw: Any, limit: int = 10) -> str:
+    text = " ".join(str(raw or "").split())
+    if len(text) <= limit:
+        return text
+    return text[:max(1, limit - 1)] + "…"
+
+
+def _tcdoc_docs(root: Path) -> dict[str, dict]:
+    """汇总本地腾讯文档各库中出现的文档与计数（只读，不读取正文与成员信息）。"""
+    docs: dict[str, dict] = {}
+
+    def entry(key) -> dict | None:
+        key = str(key or "").strip()
+        if not key:
+            return None
+        return docs.setdefault(key, {
+            "id": key, "title": "", "pages": 0, "chars": 0, "page_fetched": "",
+            "page_changes": 0, "page_change_at": "",
+            "member_unique": 0, "member_total": 0, "member_rows": 0, "member_fetched": "",
+            "rev_total": 0, "rev_fetched": "",
+            "daily_days": 0, "daily_latest": "",
+            "sheets": 0, "table_rows": 0, "table_fetched": "",
+        })
+
+    db = _tcdoc_db_path(root, "members.db")
+    if db is not None:
+        try:
+            with closing(_connect_ro(db)) as conn:
+                for key, title, records, unique, fetched in conn.execute(
+                        "SELECT doc_key, title, total_records, unique_users, fetched_at "
+                        "FROM member_meta"):
+                    item = entry(key)
+                    if item is None:
+                        continue
+                    if title and not item["title"]:
+                        item["title"] = str(title)
+                    item["member_total"] = int(records or 0)
+                    item["member_unique"] = int(unique or 0)
+                    item["member_fetched"] = str(fetched or "")
+                for key, active, total in conn.execute(
+                        "SELECT doc_key, SUM(CASE WHEN active = 1 THEN 1 ELSE 0 END), "
+                        "COUNT(*) FROM members GROUP BY doc_key"):
+                    item = entry(key)
+                    if item is None:
+                        continue
+                    if not item["member_unique"]:
+                        item["member_unique"] = int(active or 0)
+                    item["member_rows"] = int(total or 0)
+        except sqlite3.Error:
+            pass
+
+    db = _tcdoc_db_path(root, "revisions.db")
+    if db is not None:
+        try:
+            with closing(_connect_ro(db)) as conn:
+                for key, title, total, fetched in conn.execute(
+                        "SELECT doc_key, title, total, fetched_at FROM revision_meta"):
+                    item = entry(key)
+                    if item is None:
+                        continue
+                    if title and not item["title"]:
+                        item["title"] = str(title)
+                    item["rev_total"] = int(total or 0)
+                    item["rev_fetched"] = str(fetched or "")
+        except sqlite3.Error:
+            pass
+
+    db = _tcdoc_db_path(root, "pages.db")
+    if db is not None:
+        try:
+            with closing(_connect_ro(db)) as conn:
+                for key, count, chars, fetched in conn.execute(
+                        "SELECT doc_key, COUNT(*), COALESCE(SUM(LENGTH(content)), 0), "
+                        "MAX(fetched_at) FROM pages GROUP BY doc_key"):
+                    item = entry(key)
+                    if item is None:
+                        continue
+                    item["pages"] = int(count or 0)
+                    item["chars"] = int(chars or 0)
+                    item["page_fetched"] = str(fetched or "")
+                for key, count, last in conn.execute(
+                        "SELECT doc_key, COUNT(*), MAX(ts) FROM page_changes GROUP BY doc_key"):
+                    item = entry(key)
+                    if item is None:
+                        continue
+                    item["page_changes"] = int(count or 0)
+                    item["page_change_at"] = str(last or "")
+        except sqlite3.Error:
+            pass
+
+    db = _tcdoc_db_path(root, "tcdoc.db")
+    if db is not None:
+        try:
+            with closing(_connect_ro(db)) as conn:
+                for key, days, latest in conn.execute(
+                        "SELECT doc_key, COUNT(DISTINCT date), MAX(date) FROM daily "
+                        "WHERE COALESCE(date, '') <> '' GROUP BY doc_key"):
+                    item = entry(key)
+                    if item is None:
+                        continue
+                    item["daily_days"] = int(days or 0)
+                    item["daily_latest"] = str(latest or "")
+        except sqlite3.Error:
+            pass
+
+    db = _tcdoc_db_path(root, "tables.db")
+    if db is not None:
+        try:
+            with closing(_connect_ro(db, max_bytes=_MAX_TABLES_DB_BYTES)) as conn:
+                for key, count, rows, fetched in conn.execute(
+                        "SELECT doc_key, COUNT(*), COALESCE(SUM(COALESCE(n_rows, 0)), 0), "
+                        "MAX(fetched_at) FROM sheets GROUP BY doc_key"):
+                    item = entry(key)
+                    if item is None:
+                        continue
+                    item["sheets"] = int(count or 0)
+                    item["table_rows"] = int(rows or 0)
+                    item["table_fetched"] = str(fetched or "")
+                for key, updated in conn.execute(
+                        "SELECT doc_key, updated_at FROM doc_meta "
+                        "WHERE COALESCE(updated_at, '') <> ''"):
+                    item = entry(key)
+                    if item is None:
+                        continue
+                    if str(updated) > item["table_fetched"]:
+                        item["table_fetched"] = str(updated)
+        except sqlite3.Error:
+            pass
+    return docs
+
+
+def _tcdoc_index(root: Path) -> dict:
+    docs = _tcdoc_docs(root)
+    if not docs:
+        raise ValueError("未找到腾讯文档存档数据库")
+    accounts = []
+    for key, info in docs.items():
+        parts = []
+        if info["pages"]:
+            parts.append(f"正文 {info['pages']} 页")
+        if info["sheets"]:
+            parts.append(f"工作表 {info['sheets']} 张")
+        if info["member_unique"]:
+            parts.append(f"成员 {_fmt_kpi(info['member_unique'])} 人")
+        if info["rev_total"]:
+            parts.append(f"修订 {_fmt_kpi(info['rev_total'])} 条")
+        if not parts and info["daily_days"]:
+            parts.append(f"报表 {info['daily_days']} 天")
+        latest = max((value for value in (
+            info["page_fetched"], info["page_change_at"], info["member_fetched"],
+            info["rev_fetched"], info["daily_latest"], info["table_fetched"],
+        ) if value), default="")
+        if latest:
+            parts.append(f"最近 {_time_label(latest)}")
+        weight = (info["table_rows"] * 2 + info["member_unique"] * 3
+                  + info["pages"] * 5 + info["rev_total"])
+        accounts.append({
+            "id": key, "name": info["title"] or key,
+            "platform": "tcdoc", "platform_label": "",
+            "meta": " · ".join(parts) or "腾讯文档本地存档",
+            "_weight": weight,
+        })
+    accounts.sort(key=lambda a: (-int(a.get("_weight") or 0), str(a.get("name") or "")))
+    for item in accounts:
+        item.pop("_weight", None)
+    return {
+        "category": "腾讯文档数据",
+        "profile": "tcdoc_data",
+        "title": PREVIEW_TITLES["tcdoc_data"],
+        "subtitle": f"数据来源：本地腾讯文档存档数据库（只读） · {len(accounts)} 个文档",
+        "selector_label": "文档",
+        "tabs": [{"id": "docs", "name": "文档"}, {"id": "tables", "name": "表格"}],
+        "default_tab": "docs",
+        "accounts": accounts,
+        "default_account": accounts[0]["id"],
+        "empty_text": "该文档暂无可绘制的趋势\n本地尚未同步对应数据或指标全程无变化",
+    }
+
+
+def _tcdoc_docs_payload(doc_key: str, title: str, root: Path) -> dict:
+    charts: list[dict] = []
+    summary: list[dict] = []
+    sources: list[str] = []
+    latest_parts: list[str] = []
+    timeline = None
+
+    # 浏览量 / 成员报表（tcdoc.db daily，按日期取最后一条快照）
+    db = _tcdoc_db_path(root, "tcdoc.db")
+    if db is not None:
+        try:
+            with closing(_connect_ro(db)) as conn:
+                rows = conn.execute(
+                    "SELECT date, ts, views, members, views_delta, members_delta "
+                    "FROM daily WHERE doc_key=? AND COALESCE(date, '') <> '' "
+                    "ORDER BY date, ts, id LIMIT ?", (doc_key, _MAX_ROWS)).fetchall()
+        except sqlite3.Error:
+            rows = []
+        by_date = {}
+        for day, _ts, views, members, views_delta, members_delta in rows:
+            key = str(day or "").strip()
+            if key:
+                by_date[key] = (views, members, views_delta, members_delta)
+        dates = sorted(by_date)
+        if dates:
+            sources.append("tcdoc.db")
+            for idx, (field, label, unit) in enumerate((
+                    (0, "浏览量趋势", "次"), (1, "成员数趋势", "人"),
+                    (2, "每日浏览增量", "次"), (3, "每日成员增量", "人"))):
+                values = [by_date[day][idx] for day in dates]
+                spec = _build_single_spec(label, unit, dates, values, count_unit="天")
+                if spec:
+                    charts.append({"id": field, "name": label, "spec": spec})
+            latest_row = by_date[dates[-1]]
+            if latest_row[0] not in (None, ""):
+                summary.append({"label": "最新浏览量", "value": _fmt_kpi(latest_row[0])})
+            if latest_row[1] not in (None, ""):
+                summary.append({"label": "最新成员数", "value": _fmt_kpi(latest_row[1])})
+            latest_parts.append(dates[-1])
+
+    # 正文存档与变更（pages.db）
+    db = _tcdoc_db_path(root, "pages.db")
+    if db is not None:
+        page_stat = (0, 0, "")
+        change_days: list[tuple] = []
+        change_total, change_last, recent_changes = 0, "", []
+        try:
+            with closing(_connect_ro(db)) as conn:
+                page_stat = conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(LENGTH(content)), 0), MAX(fetched_at) "
+                    "FROM pages WHERE doc_key=?", (doc_key,)).fetchone() or (0, 0, "")
+                change_days = conn.execute(
+                    "SELECT substr(ts, 1, 10) AS day, COUNT(*) FROM page_changes "
+                    "WHERE doc_key=? AND COALESCE(ts, '') <> '' "
+                    "GROUP BY day ORDER BY day LIMIT ?", (doc_key, _MAX_ROWS)).fetchall()
+                change_total, change_last = conn.execute(
+                    "SELECT COUNT(*), MAX(ts) FROM page_changes WHERE doc_key=?",
+                    (doc_key,)).fetchone() or (0, "")
+                recent_changes = conn.execute(
+                    "SELECT ts, kind, page_title, summary FROM page_changes "
+                    "WHERE doc_key=? ORDER BY id DESC LIMIT 12", (doc_key,)).fetchall()
+        except sqlite3.Error:
+            page_stat = (0, 0, "")
+            recent_changes = []
+        if int(page_stat[0] or 0) > 0:
+            sources.append("pages.db")
+            summary.append({"label": "正文页数", "value": f"{int(page_stat[0])} 篇"})
+            summary.append({"label": "正文字数",
+                            "value": f"{_fmt_kpi(int(page_stat[1] or 0))} 字"})
+            days = [str(day) for day, _count in change_days if day]
+            counts = [count for day, count in change_days if day]
+            if days:
+                spec = _build_single_spec("每日正文变更", "条", days, counts, count_unit="天")
+                if spec:
+                    charts.append({"id": "page_changes", "name": "每日正文变更", "spec": spec})
+            for value in (page_stat[2], change_last):
+                if value:
+                    latest_parts.append(str(value))
+            events = [{
+                "time": str(ts or ""), "action": str(kind or "变更"),
+                "account": str(page_title or ""),
+                "detail": _tcdoc_clip(summary_text) or "—",
+            } for ts, kind, page_title, summary_text in recent_changes]
+            if events:
+                timeline = _event_timeline(events, title="最近正文变更",
+                                           total=int(change_total or len(events)))
+
+    # 成员名单（members.db）
+    db = _tcdoc_db_path(root, "members.db")
+    if db is not None:
+        try:
+            with closing(_connect_ro(db)) as conn:
+                meta = conn.execute(
+                    "SELECT unique_users, total_records, fetched_at FROM member_meta "
+                    "WHERE doc_key=?", (doc_key,)).fetchone()
+                active = conn.execute(
+                    "SELECT COUNT(*) FROM members WHERE doc_key=? AND active=1",
+                    (doc_key,)).fetchone()[0]
+        except sqlite3.Error:
+            meta, active = None, 0
+        if meta is not None:
+            unique = int(meta[0] or 0) or int(active or 0)
+            if unique:
+                sources.append("members.db")
+                summary.append({"label": "成员名单", "value": f"{_fmt_kpi(unique)} 人"})
+            if meta[2]:
+                latest_parts.append(str(meta[2]))
+
+    # 修订记录（revisions.db）
+    db = _tcdoc_db_path(root, "revisions.db")
+    if db is not None:
+        try:
+            with closing(_connect_ro(db)) as conn:
+                meta = conn.execute(
+                    "SELECT total, fetched_at FROM revision_meta WHERE doc_key=?",
+                    (doc_key,)).fetchone()
+                day_rows = conn.execute(
+                    "SELECT date(ts_ms / 1000, 'unixepoch', '+8 hours') AS day, COUNT(*) "
+                    "FROM revision_rows WHERE doc_key=? AND COALESCE(ts_ms, 0) > 0 "
+                    "GROUP BY day HAVING day IS NOT NULL ORDER BY day LIMIT ?",
+                    (doc_key, _MAX_ROWS * 2)).fetchall()
+        except sqlite3.Error:
+            meta, day_rows = None, []
+        if meta is not None and int(meta[0] or 0) > 0:
+            sources.append("revisions.db")
+            summary.append({"label": "修订记录", "value": f"{_fmt_kpi(int(meta[0]))} 条"})
+            days = [str(day) for day, _count in day_rows if day]
+            counts = [int(count or 0) for day, count in day_rows if day]
+            if days:
+                spec = _build_single_spec("每日修订数", "条", days, counts, count_unit="天")
+                if spec:
+                    charts.append({"id": "revisions", "name": "每日修订数", "spec": spec})
+            if meta[1]:
+                latest_parts.append(str(meta[1]))
+
+    latest = max(latest_parts, default="")
+    if latest:
+        summary.append({"label": "最近更新", "value": _time_label(latest)})
+    account = {"id": doc_key, "name": title, "platform": "tcdoc", "platform_label": ""}
+    source_text = " / ".join(sources) + "（只读）" if sources else "本地腾讯文档存档（只读）"
+    meta = f"数据来源：{source_text} · 文档 {title}"
+    payload = _empty_payload(
+        account, summary, meta,
+        "该文档暂无可绘制的文档趋势\n本地尚未同步正文 / 报表 / 修订数据或指标无变化")
+    payload["charts"] = _chart_list(charts)
+    if timeline is not None:
+        payload["timeline"] = timeline
+    return payload
+
+
+def _tcdoc_tables_payload(doc_key: str, title: str, root: Path) -> dict:
+    sheets: list[tuple] = []
+    change_rows: list[tuple] = []
+    recent_changes: list[tuple] = []
+    img_rows: list[tuple] = []
+    doc_meta = None
+    change_total = 0
+    db = _tcdoc_db_path(root, "tables.db")
+    if db is not None:
+        try:
+            with closing(_connect_ro(db, max_bytes=_MAX_TABLES_DB_BYTES)) as conn:
+                sheets = conn.execute(
+                    "SELECT tab_name, n_rows, fetched_at FROM sheets WHERE doc_key=? "
+                    "ORDER BY tab_name", (doc_key,)).fetchall()
+                change_rows = conn.execute(
+                    "SELECT substr(ts, 1, 10) AS day, kind, COUNT(*) FROM changes "
+                    "WHERE doc_key=? AND COALESCE(ts, '') <> '' "
+                    "GROUP BY day, kind ORDER BY day LIMIT ?", (doc_key, _MAX_ROWS)).fetchall()
+                change_total = conn.execute(
+                    "SELECT COUNT(*) FROM changes WHERE doc_key=?", (doc_key,)).fetchone()[0]
+                recent_changes = conn.execute(
+                    "SELECT ts, kind, tab_name, summary FROM changes WHERE doc_key=? "
+                    "ORDER BY id DESC LIMIT 12", (doc_key,)).fetchall()
+                img_rows = conn.execute(
+                    "SELECT status, COUNT(*) FROM images WHERE doc_key=? GROUP BY status",
+                    (doc_key,)).fetchall()
+                doc_meta = conn.execute(
+                    "SELECT updated_at FROM doc_meta WHERE doc_key=?", (doc_key,)).fetchone()
+        except sqlite3.Error:
+            sheets, change_rows, recent_changes, img_rows, doc_meta = [], [], [], [], None
+            change_total = 0
+
+    account = {"id": doc_key, "name": title, "platform": "tcdoc", "platform_label": ""}
+    sheet_total = len(sheets)
+    if not sheet_total:
+        return _empty_payload(
+            account, [], f"数据来源：tables.db（只读） · 文档 {title} · 暂无表格数据",
+            "该文档暂无表格同步数据\n本地尚未同步该文档的工作表或表格数据")
+
+    row_total = sum(int(rows or 0) for _name, rows, _fetched in sheets)
+    sync_candidates = [str(fetched) for _name, _rows, fetched in sheets if fetched]
+    if doc_meta is not None and doc_meta[0]:
+        sync_candidates.append(str(doc_meta[0]))
+    latest_sync = max(sync_candidates, default="")
+
+    charts: list[dict] = []
+    by_day_kind: dict[str, dict[str, int]] = {}
+    all_days = set()
+    for day, kind, count in change_rows:
+        day = str(day or "").strip()
+        if not day:
+            continue
+        all_days.add(day)
+        bucket = by_day_kind.setdefault(day, {})
+        bucket[str(kind or "")] = bucket.get(str(kind or ""), 0) + int(count or 0)
+    if all_days:
+        days = sorted(all_days)
+        totals = [sum(by_day_kind[day].values()) for day in days]
+        spec = _build_single_spec("每日表格变更", "条", days, totals, count_unit="天")
+        if spec:
+            charts.append({"id": "table_changes", "name": "每日表格变更", "spec": spec})
+        for kind, chart_id, label in (("新增", "changes_add", "每日新增"),
+                                      ("修改", "changes_edit", "每日修改"),
+                                      ("删除", "changes_delete", "每日删除")):
+            if any(by_day_kind[day].get(kind) for day in days):
+                values = [by_day_kind[day].get(kind, 0) for day in days]
+                spec = _build_single_spec(label, "条", days, values, count_unit="天")
+                if spec:
+                    charts.append({"id": chart_id, "name": label, "spec": spec})
+    row_sheets = [(str(name or ""), int(rows or 0))
+                  for name, rows, _fetched in sheets if int(rows or 0) > 0]
+    if len(row_sheets) >= 2:
+        row_sheets.sort(key=lambda item: (item[1], item[0]))
+        labels = [_short_axis_label(name) for name, _rows in row_sheets]
+        values = [rows for _name, rows in row_sheets]
+        spec = _build_single_spec("工作表行数", "行", labels, values, count_unit="张工作表")
+        if spec:
+            spec["metrics"][0]["latest"] = _fmt_kpi(max(values))
+            spec["metrics"][0]["latest_label"] = "最大"
+            charts.append({"id": "sheet_rows", "name": "工作表行数", "spec": spec})
+
+    img_map = {str(status or ""): int(count or 0) for status, count in img_rows}
+    img_done = img_map.get("done", 0)
+    img_other = sum(count for status, count in img_map.items() if status != "done")
+    summary = [
+        {"label": "工作表", "value": f"{sheet_total} 张"},
+        {"label": "数据行", "value": f"{_fmt_kpi(row_total)} 行"},
+        {"label": "变更记录", "value": f"{_fmt_kpi(int(change_total or 0))} 条"},
+    ]
+    if img_done or img_other:
+        summary.append({"label": "已同步图片", "value": f"{_fmt_kpi(img_done)} 张"})
+        if img_other:
+            summary.append({"label": "待处理图片", "value": f"{_fmt_kpi(img_other)} 张"})
+    if latest_sync:
+        summary.append({"label": "最近同步", "value": _time_label(latest_sync)})
+
+    events = [{
+        "time": str(ts or ""), "action": str(kind or "变更"),
+        "account": str(tab_name or ""), "detail": _tcdoc_clip(text) or "—",
+    } for ts, kind, tab_name, text in recent_changes]
+    timeline = _event_timeline(events, title="最近表格变更",
+                               total=int(change_total or len(events))) if events else None
+    meta = f"数据来源：tables.db（只读） · 文档 {title} · {sheet_total} 张工作表 · {row_total:,} 行"
+    if latest_sync:
+        meta += f" · 最近同步 {_time_label(latest_sync)}"
+    payload = _empty_payload(
+        account, summary, meta,
+        "该文档暂无可绘制的表格趋势\n表格变更记录不足或指标全程无变化")
+    payload["charts"] = _chart_list(charts)
+    if timeline is not None:
+        payload["timeline"] = timeline
+    return payload
+
+
+def _tcdoc_account(cat: str, doc_key: str, root: Path, session_id=None) -> dict:
+    doc_key = str(doc_key or "").strip()
+    if not _TCDOC_DOC_KEY_RE.fullmatch(doc_key):
+        raise ValueError("文档标识无效")
+    docs = _tcdoc_docs(root)
+    if doc_key not in docs:
+        raise ValueError("该文档暂无本地存档")
+    info = docs[doc_key]
+    title = info["title"] or doc_key
+    mode = str(session_id or "").strip().lower()
+    if mode not in _TCDOC_TABS:
+        mode = "docs"
+    if mode == "tables":
+        return _tcdoc_tables_payload(doc_key, title, root)
+    return _tcdoc_docs_payload(doc_key, title, root)
+
+
 # ==================== 对外入口 ====================
 
 def _build_index(cat: str, profile: str, base: Path) -> dict:
@@ -1313,6 +1796,8 @@ def _build_index(cat: str, profile: str, base: Path) -> dict:
         return _live_record_index(base)
     if profile == "site_monitor":
         return _site_monitor_index(base)
+    if profile == "tcdoc_data":
+        return _tcdoc_index(base)
     raise ValueError("该目录不支持数据预览")
 
 
@@ -1332,6 +1817,8 @@ def _build_account(cat: str, profile: str, base: Path, account_id: str,
         return _live_record_account(cat, account_id, base, session_id)
     if profile == "site_monitor":
         return _site_monitor_account(cat, account_id, base)
+    if profile == "tcdoc_data":
+        return _tcdoc_account(cat, account_id, base, session_id)
     raise ValueError("该目录不支持数据预览")
 
 

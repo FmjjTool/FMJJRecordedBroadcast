@@ -213,10 +213,10 @@ def _asset_styles() -> str:
     QLabel#assetDataKpiLabel { color: palette(placeholder-text); font-size: 11px; background: transparent; }
     QLabel#assetDataKpiValue { color: palette(window-text); font-size: 22px; font-weight: bold; background: transparent; font-family: "Segoe UI", "Microsoft YaHei"; }
     QLabel#assetDataKpiValue[compact="true"] { font-size: 14px; }
-    QFrame#assetDataChartTabs { background: palette(alternate-base); border: none; border-radius: 6px; }
-    QFrame#assetDataChartTabs QPushButton { background: transparent; border: none; border-radius: 4px; padding: 4px 10px; color: palette(placeholder-text); font-size: 12px; }
-    QFrame#assetDataChartTabs QPushButton:hover { color: palette(window-text); }
-    QFrame#assetDataChartTabs QPushButton:checked { background: palette(base); border: 1px solid palette(shadow); color: palette(window-text); font-weight: bold; }
+    QFrame#assetDataChartTabs, QFrame#assetDataModeTabs { background: palette(alternate-base); border: none; border-radius: 6px; }
+    QFrame#assetDataChartTabs QPushButton, QFrame#assetDataModeTabs QPushButton { background: transparent; border: none; border-radius: 4px; padding: 4px 10px; color: palette(placeholder-text); font-size: 12px; }
+    QFrame#assetDataChartTabs QPushButton:hover, QFrame#assetDataModeTabs QPushButton:hover { color: palette(window-text); }
+    QFrame#assetDataChartTabs QPushButton:checked, QFrame#assetDataModeTabs QPushButton:checked { background: palette(base); border: 1px solid palette(shadow); color: palette(window-text); font-weight: bold; }
     QLabel#assetDataEmpty { color: palette(placeholder-text); font-size: 12px; padding: 16px; }
     QFrame#assetDataTimeline { background: palette(alternate-base); border: none; border-radius: 10px; }
     QLabel#assetTimelineTitle { color: palette(window-text); font-size: 12px; font-weight: bold; }
@@ -1031,7 +1031,8 @@ class _DanmakuStatsPreview(QWidget):
         p.setPen(line_color)
         p.drawText(QRectF(inner.left() + inner.width() * 0.5, inner.top(),
                           inner.width() * 0.5, 20),
-                   Qt.AlignRight | Qt.AlignVCenter, f"最新 {metric['latest']}")
+                   Qt.AlignRight | Qt.AlignVCenter,
+                   f"{metric.get('latest_label') or '最新'} {metric['latest']}")
         left = inner.left() + 52
         right = inner.right() - 6
         top = inner.top() + 28
@@ -3714,6 +3715,17 @@ class AssetPage(BasePage):
         header.addWidget(open_btn)
         v.addLayout(header)
 
+        tab_frame = QFrame()
+        tab_frame.setObjectName("assetDataModeTabs")
+        tab_outer = QVBoxLayout(tab_frame)
+        tab_outer.setContentsMargins(4, 4, 4, 4)
+        tab_outer.setSpacing(0)
+        tab_inner = QWidget()
+        tab_flow = _FlowLayout(tab_inner, spacing=4)
+        tab_outer.addWidget(tab_inner)
+        tab_frame.hide()
+        v.addWidget(tab_frame)
+
         account_row = QHBoxLayout()
         account_row.setSpacing(6)
         account_caption = _asset_label("账号", "assetDataMeta")
@@ -3766,7 +3778,8 @@ class AssetPage(BasePage):
             "account_meta": account_meta, "content_lay": content_lay, "content": content,
             "index": None, "accounts": {}, "account_id": "", "payload": None,
             "account_token": 0, "charts": [], "chart_buttons": {}, "chart_lay": None,
-            "meta_text": "",
+            "meta_text": "", "tab_frame": tab_frame, "tab_layout": tab_inner,
+            "tab_buttons": {}, "tab": "",
         }
         self._data_preview_ui = ui
         lay.addWidget(panel)
@@ -3836,8 +3849,9 @@ class AssetPage(BasePage):
             box = QVBoxLayout(frame)
             box.setContentsMargins(12, 10, 12, 10)
             box.setSpacing(6)
-            title = QLabel(f"录制事件（最近 {len(items)} / 共 {total} 条）"
-                           if total > len(items) else f"录制事件（共 {total} 条）")
+            timeline_title = str(timeline.get("title") or "录制事件")
+            title = QLabel(f"{timeline_title}（最近 {len(items)} / 共 {total} 条）"
+                           if total > len(items) else f"{timeline_title}（共 {total} 条）")
             title.setObjectName("assetTimelineTitle")
             box.addWidget(title)
             for item in items[:12]:
@@ -3971,6 +3985,8 @@ class AssetPage(BasePage):
             ui["account_token"] = int(ui.get("account_token") or 0) + 1
             token = ui["account_token"]
             session_id = str(session_id or "").strip() or None
+            if session_id is None and ui.get("tab"):
+                session_id = str(ui["tab"])
             acc = (ui.get("accounts") or {}).get(account_id) or {}
             ui["account_index_meta"] = str(acc.get("meta") or "")
             payload_cache = getattr(self, "_data_preview_payloads", None)
@@ -4057,6 +4073,53 @@ class AssetPage(BasePage):
             accounts = payload.get("accounts") or []
             ui["accounts"] = {str(acc.get("id")): acc for acc in accounts if acc.get("id")}
             state = self._data_preview_state.setdefault(cat, {})
+            tabs = [tab for tab in (payload.get("tabs") or [])
+                    if isinstance(tab, dict) and tab.get("id")]
+            tab_ids = [str(tab.get("id")) for tab in tabs]
+            if tabs:
+                saved_tab = str(state.get("tab") or "")
+                active_tab = saved_tab if saved_tab in tab_ids else str(payload.get("default_tab") or "")
+                if active_tab not in tab_ids:
+                    active_tab = tab_ids[0]
+                ui["tab"] = active_tab
+                ui["tab_buttons"] = {}
+                if tab_inner.layout() is not None:
+                    self._clear_layout(tab_inner.layout())
+
+                def on_tab_changed(tab_id):
+                    if not tab_id or tab_id == ui.get("tab"):
+                        return
+                    ui["tab"] = tab_id
+                    self._data_preview_state.setdefault(cat, {})["tab"] = tab_id
+                    for tid, button in (ui.get("tab_buttons") or {}).items():
+                        try:
+                            button.setChecked(tid == tab_id)
+                        except RuntimeError:
+                            pass
+                    account_id = ui.get("account_id") or ""
+                    if account_id:
+                        load_account(account_id, tab_id)
+
+                for tab in tabs:
+                    tid = str(tab.get("id"))
+                    button = QPushButton(str(tab.get("name") or tid))
+                    button.setCheckable(True)
+                    button.setAutoExclusive(True)
+                    button.setCursor(Qt.PointingHandCursor)
+                    button.setFocusPolicy(Qt.TabFocus)
+                    button.setChecked(tid == active_tab)
+                    button.clicked.connect(
+                        lambda _checked=False, tab_id=tid: on_tab_changed(tab_id))
+                    ui["tab_buttons"][tid] = button
+                    if tab_inner.layout() is not None:
+                        tab_inner.layout().addWidget(button)
+                if tab_inner.layout() is not None:
+                    tab_inner.layout().invalidate()
+                tab_frame.show()
+            else:
+                ui["tab"] = ""
+                ui["tab_buttons"] = {}
+                tab_frame.hide()
             saved = str(state.get("account") or "")
             ids = list(ui["accounts"].keys())
             selected = saved if saved in ui["accounts"] else (
@@ -4106,6 +4169,8 @@ class AssetPage(BasePage):
             ui["combo"].hide()
             ui["session_caption"].hide()
             ui["session_combo"].hide()
+            ui["tab"] = ""
+            ui["tab_frame"].hide()
             title_lbl.setText("数据预览")
             meta_lbl.setText("")
             account_meta.setText("")
