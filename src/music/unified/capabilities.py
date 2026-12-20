@@ -73,27 +73,27 @@ _MATRIX = {
     "qq": PlatformCapabilities(
         platform="qq", name=PLATFORM_NAMES["qq"], features=_ALL_FEATURES,
         qualities=tuple(o.value for o in _QUALITY_OPTIONS["qq"]),
-        notes="搜索/单曲/歌单/专辑/歌词复用现有抓取器；下载地址走原生 vkey（需当前 QQ 登录态）；榜单为新增协议适配，未做在线验证。",
+        notes="搜索/单曲/歌单/专辑/歌词复用现有抓取器；下载地址走原生 vkey，游客返回公开音质、部分歌曲需当前 QQ 登录态；榜单已于 2026-12-20 用真实游客接口验证。",
     ),
     "netease": PlatformCapabilities(
         platform="netease", name=PLATFORM_NAMES["netease"], features=_ALL_FEATURES,
         qualities=tuple(o.value for o in _QUALITY_OPTIONS["netease"]),
-        notes="搜索/单曲/专辑复用现有抓取器，歌单/专辑搜索与下载地址走现有网易云接口；下载地址按当前账号或游客权限返回；榜单目录为新增协议适配，未做在线验证。",
+        notes="搜索/单曲复用现有抓取器，歌单/专辑/专辑搜索与下载地址走现有网易云接口；下载地址按当前账号或游客权限返回；榜单与专辑详情已于 2026-12-20 用真实游客接口验证。",
     ),
     "kugou": PlatformCapabilities(
         platform="kugou", name=PLATFORM_NAMES["kugou"], features=_ALL_FEATURES,
         qualities=tuple(o.value for o in _QUALITY_OPTIONS["kugou"]),
-        notes="搜索/单曲/歌单/专辑/歌词复用现有抓取器，短链 mixsong 需联网解析；下载地址按现有通道与实际授权返回；榜单为新增协议适配，未做在线验证。",
+        notes="搜索/单曲/歌单/专辑/歌词复用现有抓取器，短链 mixsong 需联网解析；下载地址按现有通道与实际授权返回（游客多为 128k）；榜单已于 2026-12-20 用真实游客接口验证（公开 HTTP 端点、不带凭据）。",
     ),
     "kuwo": PlatformCapabilities(
         platform="kuwo", name=PLATFORM_NAMES["kuwo"], features=_ALL_FEATURES,
         qualities=tuple(o.value for o in _QUALITY_OPTIONS["kuwo"]),
-        notes="搜索/单曲/歌单/专辑/歌词复用现有抓取器；下载地址优先使用详情中平台已提供的授权直链，再走现有通道；榜单为新增协议适配，未做在线验证。",
+        notes="搜索/单曲/歌单/专辑/歌词复用现有抓取器；下载地址优先使用详情中平台已提供的授权直链，再走现有通道；榜单已于 2026-12-20 用真实游客接口验证。",
     ),
     "5sing": PlatformCapabilities(
         platform="5sing", name=PLATFORM_NAMES["5sing"], features=_NO_TOPLIST,
         qualities=tuple(o.value for o in _QUALITY_OPTIONS["5sing"]),
-        notes="搜索/单曲/歌单/歌词与下载地址复用现有抓取器；不提供专辑解析与歌曲榜单（与原页面能力一致）。",
+        notes="搜索/单曲/歌单/歌词与下载地址复用现有抓取器；共享曲库 hash 曲目下载走酷狗通道（游客态部分曲目需登录），原生 yc/fc/bz 可游客解析；不提供专辑解析与歌曲榜单（与原页面能力一致）。",
     ),
 }
 

@@ -97,13 +97,17 @@ def resolve_kugou_url(song: SongInfo, quality: str = "highest") -> KugouUrlDetai
         with get_client(timeout=15) as client:
             hashes = quality_hashes(song.song_id, metadata)
             if quality != "128k" and (quality == "highest" or quality not in hashes):
-                response = client.get("https://mobilecdn.kugou.com/api/v3/song/info",
-                                      params={"hash": song.song_id},
-                                      headers=headers, follow_redirects=False)
-                info = safe_json(response.text) if response.status_code == 200 and len(response.text) < 2_000_000 else {}
-                if isinstance(info, dict) and isinstance(info.get("data"), dict):
-                    detailed = quality_hashes(song.song_id, info["data"])
-                    hashes.update({key: value for key, value in detailed.items() if key != "128k"})
+                try:
+                    response = client.get("https://mobilecdn.kugou.com/api/v3/song/info",
+                                          params={"hash": song.song_id},
+                                          headers=headers, follow_redirects=False)
+                    info = safe_json(response.text) if response.status_code == 200 and len(response.text) < 2_000_000 else {}
+                    if isinstance(info, dict) and isinstance(info.get("data"), dict):
+                        detailed = quality_hashes(song.song_id, info["data"])
+                        hashes.update({key: value for key, value in detailed.items() if key != "128k"})
+                except Exception:
+                    # 该元数据刷新仅用于补全高档 hash；主机证书异常或网络失败时继续用已有 hash。
+                    pass
             levels = ["flac", "320k", "128k"] if quality == "highest" else [quality]
             for level in levels:
                 file_hash = hashes.get(level)

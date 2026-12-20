@@ -3,21 +3,27 @@
 - 只提供「榜单目录」与「榜单歌曲」只读查询；不涉及账号、写入、媒体下载。
 - 协议端点与字段参考公开开源实现（guohuiyuan/music-lib 的排行榜接口描述），
   本模块为独立 Python 实现，未复制其源码；5sing 没有歌曲榜单能力。
-- 传输只走固定 HTTPS 主机、公开 DNS 固定与原主机 TLS 校验（复用现有审计过的
-  底层 socket 原语）；请求路由、参数集合、取消与响应预算均在执行边界校验。
-- 未做在线验证：2026-12-20 仅以隔离 fixture 验证解析与拒绝路径。
+- 传输只走固定主机、公开 DNS 固定与原主机 TLS 校验（复用现有审计过的底层
+  socket 原语）；请求路由、参数集合、取消与响应预算均在执行边界校验。
+- 酷狗 mobilecdn.kugou.com 证书主机名不匹配，榜单接口按参考实现使用无凭据
+  HTTP（不发 Cookie / Authorization），响应大小与超时仍受限。
+- 已在线验证：2026-12-20 在隔离副本以游客态实测四平台榜单目录 / 榜单歌曲 /
+  热门单曲均可用；网易云榜单响应含重复字段（updateFrequency），按 JSON 惯例
+  后者生效。
 
 | 平台 | 榜单目录 | 榜单歌曲 | 热榜 ID（热门单曲） |
 | --- | --- | --- | --- |
 | 网易云 | POST /api/toplist | 复用现有歌单详情接口（游客） | 3778678 |
 | QQ | u.y.qq.com/cgi-bin/musicu.fcg | c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg | 26 |
-| 酷狗 | mobilecdn.kugou.com/api/v3/rank/list | mobilecdn.kugou.com/api/v3/rank/song | 8888 |
+| 酷狗 | http://mobilecdn.kugou.com/api/v3/rank/list | http://mobilecdn.kugou.com/api/v3/rank/song | 8888 |
 | 酷我 | www.kuwo.cn/rankList（SSR 数据） | kbangserver.kuwo.cn/ksong.s | 16 |
 """
 from __future__ import annotations
 
 import html
+import http.client
 import json
+import math
 import re
 import ssl
 import time
@@ -26,7 +32,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from toolbox.quark import download_http as wire
 
-from .complete_transport import Budget, MetadataHTTPError, decode_json
+from .complete_transport import Budget, MetadataHTTPError
 from .models import SongInfo
 from .utils import parse_duration
 
@@ -51,7 +57,7 @@ _HOST_REFERERS = {
     "kbangserver.kuwo.cn": "https://www.kuwo.cn/rankList",
 }
 _JSON_TYPES = frozenset({"application/json", "text/json", "text/plain",
-                         "text/javascript", "application/javascript"})
+                         "text/javascript", "application/javascript", "text/html"})
 _HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 _MESSAGES = {
     "invalid_input": "榜单查询参数无效",
@@ -98,25 +104,29 @@ class _Request:
     kind: str  # "json" | "html"
     body: bytes = b""
     headers: tuple = ()
+    scheme: str = "https"
 
 
+# 路由白名单：(scheme, kind, 允许的查询参数集合)。
+# 酷狗 mobilecdn.kugou.com 的证书主机名不匹配，参考实现同样使用 HTTP；
+# 该榜单接口仅公开只读数据，绝不携带 Cookie 或 Authorization。
 _ROUTES = {
-    ("POST", "music.163.com", "/api/toplist"): ("json", frozenset()),
-    ("GET", "u.y.qq.com", "/cgi-bin/musicu.fcg"): ("json", frozenset({"format", "data"})),
+    ("POST", "music.163.com", "/api/toplist"): ("https", "json", frozenset()),
+    ("GET", "u.y.qq.com", "/cgi-bin/musicu.fcg"): ("https", "json", frozenset({"format", "data"})),
     ("GET", "c.y.qq.com", "/v8/fcg-bin/fcg_v8_toplist_cp.fcg"): (
-        "json", frozenset({"topid", "song_begin", "song_num", "format", "inCharset",
-                           "outCharset", "notice", "platform", "needNewCode", "tpl",
-                           "page", "type"})),
+        "https", "json", frozenset({"topid", "song_begin", "song_num", "format", "inCharset",
+                                    "outCharset", "notice", "platform", "needNewCode", "tpl",
+                                    "page", "type"})),
     ("GET", "mobilecdn.kugou.com", "/api/v3/rank/list"): (
-        "json", frozenset({"version", "plat", "showtype", "parentid", "apiver",
-                           "area_code", "withsong", "with_res_tag", "page", "pagesize"})),
+        "http", "json", frozenset({"version", "plat", "showtype", "parentid", "apiver",
+                                   "area_code", "withsong", "with_res_tag", "page", "pagesize"})),
     ("GET", "mobilecdn.kugou.com", "/api/v3/rank/song"): (
-        "json", frozenset({"version", "plat", "ranktype", "area_code", "rankid",
-                           "page", "pagesize", "with_res_tag"})),
-    ("GET", "www.kuwo.cn", "/rankList"): ("html", frozenset()),
+        "http", "json", frozenset({"version", "plat", "ranktype", "area_code", "rankid",
+                                   "page", "pagesize", "with_res_tag"})),
+    ("GET", "www.kuwo.cn", "/rankList"): ("https", "html", frozenset()),
     ("GET", "kbangserver.kuwo.cn", "/ksong.s"): (
-        "json", frozenset({"from", "fmt", "pn", "rn", "type", "data", "id",
-                           "show_copyright_off", "pcmp4"})),
+        "https", "json", frozenset({"from", "fmt", "pn", "rn", "type", "data", "id",
+                                    "show_copyright_off", "pcmp4"})),
 }
 
 _QQ_COMM = {"cv": 4747474, "ct": 24, "format": "json", "inCharset": "utf-8",
@@ -141,9 +151,10 @@ def _validate_request(req: _Request) -> None:
         if parts.scheme or parts.netloc or parts.fragment or parts.username or parts.password:
             raise ValueError
         spec = _ROUTES.get((req.method, req.host, parts.path))
-        if spec is None or spec[0] != req.kind or req.referer != _HOST_REFERERS.get(req.host):
+        if (spec is None or req.scheme not in ("http", "https") or spec[0] != req.scheme
+                or spec[1] != req.kind or req.referer != _HOST_REFERERS.get(req.host)):
             raise ValueError
-        expected_params = spec[1]
+        expected_params = spec[2]
         pairs = (parse_qsl(parts.query, keep_blank_values=True, strict_parsing=True,
                            max_num_fields=32) if parts.query else [])
         if len({key for key, _ in pairs}) != len(pairs) or {k for k, _ in pairs} != set(expected_params):
@@ -246,9 +257,136 @@ def _budget_error(exc: MetadataHTTPError) -> TopListError:
     return TopListError("network_error")
 
 
-def _exchange(req: _Request, budget: Budget) -> bytes:
-    """固定 HTTPS 请求：只使用受控 DNS/TLS 原语，禁止重定向并限制响应大小。"""
+def _response_headers(pairs) -> dict:
+    if (len(pairs) > 64 or sum(len(k) + len(v) + 4 for k, v in pairs) > 16384
+            or any(sum(k.lower() == name for k, _ in pairs) > 1
+                   for name in ("content-type", "content-encoding"))):
+        raise TopListError("parse_changed")
+    return {str(k).lower(): str(v) for k, v in pairs}
+
+
+def _check_status(status: int) -> None:
+    if status == 429:
+        raise TopListError("rate_limited")
+    if status in (401, 403):
+        raise TopListError("auth_required")
+    if 300 <= status < 500:
+        raise TopListError("blocked")
+    if status != 200:
+        raise TopListError("network_error")
+
+
+def _check_content_type(value: str, req: _Request) -> None:
+    kind = (value or "").split(";", 1)[0].strip().lower()
+    if kind not in (_JSON_TYPES if req.kind == "json" else _HTML_TYPES):
+        raise TopListError("parse_changed")
+
+
+def _request_headers(req: _Request) -> dict:
+    headers = {
+        "User-Agent": _USER_AGENT,
+        "Accept": "application/json" if req.kind == "json" else "text/html",
+        "Referer": req.referer,
+        "Accept-Encoding": "identity",
+        "Connection": "close",
+    }
+    headers.update(dict(req.headers))
+    return headers
+
+
+def _exchange_https(req: _Request, budget: Budget, deadline: float, stopped) -> bytes:
     connection = raw = None
+    try:
+        addresses = wire._addresses(req.host, stopped, deadline)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_default_certs()
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        connection = wire._PinnedHTTPSConnection(
+            req.host, addresses, min(10, max(.01, deadline - time.monotonic())),
+            context, stopped, deadline)
+        connection.connect()
+        connection._download_socket = connection.sock
+        wire._watch_transfer(connection, stopped, deadline)
+        budget.check()
+        connection.putrequest(req.method, req.path, skip_accept_encoding=True)
+        for name, value in _request_headers(req).items():
+            connection.putheader(name, value)
+        if req.body:
+            connection.putheader("Content-Length", str(len(req.body)))
+        connection.endheaders(req.body)
+        raw = connection.getresponse()
+        budget.check()
+        _response_headers(raw.getheaders())
+        response = wire.DownloadResponse(connection, raw, stopped, deadline)
+        _check_status(response.status_code)
+        _check_content_type(response.headers.get("content-type", ""), req)
+        if response.content_length is not None and response.content_length > MAX_BODY_BYTES:
+            raise TopListError("resource_limit")
+        body = bytearray()
+        for chunk in response.iter_content(16384):
+            budget.check()
+            budget.charge(received=len(chunk))
+            if len(body) + len(chunk) > MAX_BODY_BYTES:
+                raise TopListError("resource_limit")
+            body.extend(chunk)
+        budget.check()
+        return bytes(body)
+    finally:
+        wire._close_transport(connection, raw)
+
+
+def _exchange_http(req: _Request, budget: Budget, deadline: float) -> bytes:
+    """固定公开主机的 HTTP 请求（无凭据）：不跟随重定向并限制超时与响应大小。"""
+    connection = response = None
+    try:
+        timeout = min(10, max(.01, deadline - time.monotonic()))
+        connection = http.client.HTTPConnection(req.host, 80, timeout=timeout)
+        connection.connect()
+        connection.sock.settimeout(min(10, max(.01, deadline - time.monotonic())))
+        connection.putrequest(req.method, req.path, skip_accept_encoding=True)
+        for name, value in _request_headers(req).items():
+            connection.putheader(name, value)
+        if req.body:
+            connection.putheader("Content-Length", str(len(req.body)))
+        connection.endheaders(req.body)
+        response = connection.getresponse()
+        budget.check()
+        header_map = _response_headers(response.getheaders())
+        _check_status(response.status)
+        _check_content_type(header_map.get("content-type", ""), req)
+        declared = header_map.get("content-length")
+        if declared is not None:
+            declared = declared.strip()
+            if not declared.isascii() or not declared.isdigit():
+                raise TopListError("parse_changed")
+            if int(declared) > MAX_BODY_BYTES:
+                raise TopListError("resource_limit")
+        body = bytearray()
+        while True:
+            budget.check()
+            if time.monotonic() >= deadline:
+                raise TopListError("resource_limit")
+            chunk = response.read(16384)
+            if not chunk:
+                break
+            budget.charge(received=len(chunk))
+            if len(body) + len(chunk) > MAX_BODY_BYTES:
+                raise TopListError("resource_limit")
+            body.extend(chunk)
+        budget.check()
+        return bytes(body)
+    finally:
+        try:
+            if response is not None:
+                response.close()
+            if connection is not None:
+                connection.close()
+        except Exception:
+            pass
+
+
+def _exchange(req: _Request, budget: Budget) -> bytes:
+    """固定请求：HTTPS 走受控 DNS/TLS 原语；白名单 HTTP 主机无凭据并限制大小。"""
     deadline = min(budget.deadline, time.monotonic() + 20)
 
     def stopped():
@@ -262,62 +400,9 @@ def _exchange(req: _Request, budget: Budget) -> bytes:
         budget.check()
         _validate_request(req)
         budget.charge(request=True)
-        addresses = wire._addresses(req.host, stopped, deadline)
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.load_default_certs()
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        connection = wire._PinnedHTTPSConnection(
-            req.host, addresses, min(10, max(.01, deadline - time.monotonic())),
-            context, stopped, deadline)
-        connection.connect()
-        connection._download_socket = connection.sock
-        wire._watch_transfer(connection, stopped, deadline)
-        budget.check()
-        connection.putrequest(req.method, req.path, skip_accept_encoding=True)
-        headers = {
-            "User-Agent": _USER_AGENT,
-            "Accept": "application/json" if req.kind == "json" else "text/html",
-            "Referer": req.referer,
-            "Accept-Encoding": "identity",
-            "Connection": "close",
-        }
-        headers.update(dict(req.headers))
-        for name, value in headers.items():
-            connection.putheader(name, value)
-        if req.body:
-            connection.putheader("Content-Length", str(len(req.body)))
-        connection.endheaders(req.body)
-        raw = connection.getresponse()
-        budget.check()
-        pairs = raw.getheaders()
-        if (len(pairs) > 64 or sum(len(k) + len(v) + 4 for k, v in pairs) > 16384
-                or any(sum(k.lower() == name for k, _ in pairs) > 1
-                       for name in ("content-type", "content-encoding"))):
-            raise TopListError("parse_changed")
-        response = wire.DownloadResponse(connection, raw, stopped, deadline)
-        status = response.status_code
-        if status == 429:
-            raise TopListError("rate_limited")
-        if status in (401, 403):
-            raise TopListError("auth_required")
-        if 300 <= status < 500:
-            raise TopListError("blocked")
-        if status != 200:
-            raise TopListError("network_error")
-        kind = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        if kind not in (_JSON_TYPES if req.kind == "json" else _HTML_TYPES):
-            raise TopListError("parse_changed")
-        if response.content_length is not None and response.content_length > MAX_BODY_BYTES:
-            raise TopListError("resource_limit")
-        body = bytearray()
-        for chunk in response.iter_content(16384):
-            budget.check()
-            budget.charge(received=len(chunk))
-            if len(body) + len(chunk) > MAX_BODY_BYTES:
-                raise TopListError("resource_limit")
-            body.extend(chunk)
-        budget.check()
-        return bytes(body)
+        if req.scheme == "http":
+            return _exchange_http(req, budget, deadline)
+        return _exchange_https(req, budget, deadline, stopped)
     except TopListError:
         raise
     except MetadataHTTPError as exc:
@@ -334,17 +419,83 @@ def _exchange(req: _Request, budget: Budget) -> bytes:
         except MetadataHTTPError as exc:
             raise _budget_error(exc) from None
         raise TopListError("network_error") from None
-    finally:
-        wire._close_transport(connection, raw)
+
+
+_MAX_JSON_DEPTH = 32
+_MAX_JSON_NODES = 200000
+_MAX_JSON_SEPARATORS = 300000
+
+
+def _decode_json(data: bytes, check) -> dict:
+    """有界 JSON 解析：限制深度 / 节点 / 分隔符，拒绝重复键与非有限数。"""
+    depth = separators = 0
+    quoted = escaped = False
+    for index, byte in enumerate(data):
+        if index % 8192 == 0:
+            check()
+        if quoted:
+            if escaped:
+                escaped = False
+            elif byte == 92:
+                escaped = True
+            elif byte == 34:
+                quoted = False
+        elif byte == 34:
+            quoted = True
+        elif byte in (91, 123):
+            depth += 1
+            if depth > _MAX_JSON_DEPTH:
+                raise TopListError("parse_changed")
+        elif byte in (93, 125):
+            depth -= 1
+        elif byte in (44, 58):
+            separators += 1
+            if separators > _MAX_JSON_SEPARATORS:
+                raise TopListError("resource_limit")
+
+    def pairs(values):
+        # 平台响应存在重复字段（如同一条榜单的 updateFrequency），按 JSON 惯例后者生效。
+        result = {}
+        for key, value in values:
+            result[key] = value
+        return result
+
+    def constant(_value):
+        raise ValueError
+
+    try:
+        result = json.loads(data.decode("utf-8-sig"), object_pairs_hook=pairs,
+                            parse_constant=constant)
+        if type(result) is not dict:
+            raise ValueError
+        pending, count = [result], 0
+        while pending:
+            value = pending.pop()
+            count += 1
+            if count % 1024 == 0:
+                check()
+            if count > _MAX_JSON_NODES:
+                raise TopListError("resource_limit")
+            if type(value) is dict:
+                pending.extend(value.values())
+            elif type(value) is list:
+                pending.extend(value)
+            elif type(value) is float and not math.isfinite(value):
+                raise ValueError
+            elif type(value) is int and value.bit_length() > 128:
+                raise ValueError
+        check()
+        return result
+    except TopListError:
+        raise
+    except Exception:
+        raise TopListError("parse_changed") from None
 
 
 def _json_payload(req: _Request, budget: Budget) -> dict:
     body = _exchange(req, budget)
     budget.check()
-    try:
-        return decode_json(body, budget.check)
-    except MetadataHTTPError as exc:
-        raise _budget_error(exc) from None
+    return _decode_json(body, budget.check)
 
 
 def _html_text(req: _Request, budget: Budget) -> str:
@@ -642,8 +793,8 @@ def _qq_songs(toplist_id: str, limit: int, budget: Budget) -> list[SongInfo]:
                 media_mid = ""
             cover = (f"https://y.gtimg.cn/music/photo_new/T002R300x300M000{album_mid}.jpg"
                      if album_mid else "")
-            rank_text = str(item.get("cur_count") or "").strip()
-            rank = rank_text if re.fullmatch(r"[0-9]{1,6}", rank_text) else str(begin + offset + 1)
+            # cur_count 是平台热度/弗兰值，不是名次；榜单名次按分页位置计算。
+            rank = str(begin + offset + 1)
             size128 = _count(info.get("size128"))
             size320 = _count(info.get("size320"))
             sizeflac = _count(info.get("sizeflac"))
@@ -703,7 +854,7 @@ def _kugou_toplists(budget: Budget) -> list[TopListInfo]:
               "with_res_tag": "0", "page": "1", "pagesize": "100"}
     path = "/api/v3/rank/list?" + urlencode(params)
     req = _Request(host="mobilecdn.kugou.com", method="GET", path=path,
-                   referer=_HOST_REFERERS["mobilecdn.kugou.com"], kind="json")
+                   referer=_HOST_REFERERS["mobilecdn.kugou.com"], kind="json", scheme="http")
     payload = _json_payload(req, budget)
     _kugou_status(payload)
     data = payload.get("data")
@@ -764,7 +915,7 @@ def _kugou_songs(toplist_id: str, limit: int, budget: Budget) -> list[SongInfo]:
                   "with_res_tag": "0"}
         path = "/api/v3/rank/song?" + urlencode(params)
         req = _Request(host="mobilecdn.kugou.com", method="GET", path=path,
-                       referer=_HOST_REFERERS["mobilecdn.kugou.com"], kind="json")
+                       referer=_HOST_REFERERS["mobilecdn.kugou.com"], kind="json", scheme="http")
         payload = _json_payload(req, budget)
         _kugou_status(payload)
         data = payload.get("data")

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from urllib.parse import parse_qs, urlsplit
 
 from ..downloader import normalize_quality, resolve_download_url as _resolve_download_url
@@ -298,6 +299,18 @@ class FiveSingProvider(_ScraperProvider):
     album_supported = False
     toplist_supported = False
 
+    def parse_song(self, text: str) -> SongInfo:
+        """5sing 分享链接 /m/detail/<hash>.html 由本层补齐解析。"""
+        value = _v.text(text, label="歌曲链接或 ID")
+        sid = self.extract_song_id(value)
+        if not sid:
+            match = re.search(r"5sing\.kugou\.com/(?:m/)?detail/([a-fA-F0-9]{32})\.html", value)
+            if match:
+                sid = match.group(1)
+        if not sid:
+            raise UnifiedMusicError("invalid_input", "请输入正确的歌曲链接或 ID")
+        return self.get_song(sid)
+
 
 # ---------------------------------------------------------------------------
 # 网易云：搜索/单曲/专辑走现有 NeteaseScraper；歌单、专辑搜索与歌曲地址走
@@ -310,6 +323,10 @@ class _NeteaseAPI:
     def playlist_detail(self, playlist_id: str, cookies: dict) -> dict:
         from netease import playlist_detail
         return playlist_detail(int(playlist_id), cookies)
+
+    def album_detail(self, album_id: str, cookies: dict) -> dict:
+        from netease import album_detail
+        return album_detail(int(album_id), cookies)
 
     def search_album(self, keyword: str, cookies: dict, limit: int) -> list:
         from netease import search_album
@@ -434,6 +451,62 @@ def _netease_playlist(data, playlist_id: str) -> PlaylistInfo:
     )
 
 
+def _netease_album(data, album_id: str) -> AlbumInfo:
+    if not isinstance(data, dict):
+        raise UnifiedMusicError("parse_changed")
+    raw_name = data.get("name")
+    if raw_name is not None and not isinstance(raw_name, str):
+        raise UnifiedMusicError("parse_changed")
+    name = (raw_name or "").strip()
+    rows = data.get("songs")
+    if rows is None:
+        rows = []
+    if not isinstance(rows, list) or len(rows) > 10000:
+        raise UnifiedMusicError("parse_changed")
+    songs: list[SongInfo] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            raise UnifiedMusicError("parse_changed")
+        raw_id = item.get("id")
+        if type(raw_id) not in (int, str) or not str(raw_id).isdigit() or int(str(raw_id)) <= 0:
+            continue
+        sid = str(raw_id)
+        title = item.get("name") if isinstance(item.get("name"), str) else ""
+        songs.append(SongInfo(
+            song_id=sid, song_name=title, title=title,
+            singer=_singer_text(item.get("artists")),
+            album_name=item.get("album") if isinstance(item.get("album"), str) else name,
+            album_id=album_id,
+            duration=parse_duration(item.get("duration", 0)),
+            cover_url=item.get("picUrl") if isinstance(item.get("picUrl"), str) else "",
+            platform="netease", platform_name=PLATFORM_NAMES["netease"],
+            url=f"https://music.163.com/song?id={sid}",
+        ))
+    if not name and not songs:
+        raise UnifiedMusicError("not_found")
+    publish_time = data.get("publishTime")
+    publish_time = publish_time if type(publish_time) is int and publish_time > 0 else 0
+    release_date = ""
+    if publish_time:
+        try:
+            release_date = datetime.fromtimestamp(publish_time / 1000).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            release_date = ""
+    size = data.get("size")
+    song_count = size if type(size) is int and size >= 0 else len(songs)
+    singer = _singer_text(data.get("artist")) or next((s.singer for s in songs if s.singer), "")
+    return AlbumInfo(
+        album_id=str(data.get("id") or album_id), album_name=name, title=name,
+        singer=singer,
+        release_date=release_date, publish_time=publish_time,
+        description=data.get("description") if isinstance(data.get("description"), str) else "",
+        cover_url=data.get("coverImgUrl") if isinstance(data.get("coverImgUrl"), str) else "",
+        song_count=song_count, songs=songs,
+        platform="netease", platform_name=PLATFORM_NAMES["netease"],
+        url=f"https://music.163.com/album?id={album_id}",
+    )
+
+
 class NeteaseProvider(_ScraperProvider):
     platform = "netease"
     platform_name = PLATFORM_NAMES["netease"]
@@ -488,6 +561,17 @@ class NeteaseProvider(_ScraperProvider):
     def parse_album(self, text: str) -> AlbumInfo:
         value = _v.text(text, label="专辑链接或 ID")
         return self.get_album(_netease_route_id("album", value))
+
+    def get_album(self, album_id: str) -> AlbumInfo:
+        aid = _v.album_id(self.platform, album_id)
+        cookies = self._cookies()
+        try:
+            data = self._api.album_detail(aid, cookies)
+        except UnifiedMusicError:
+            raise
+        except Exception as exc:
+            raise _api_error(exc) from None
+        return _netease_album(data, aid)
 
     def search_albums(self, keyword: str, limit: int = 30) -> list[AlbumInfo]:
         kw = _v.keyword(keyword)
