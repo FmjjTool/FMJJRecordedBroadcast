@@ -1143,7 +1143,7 @@ class Anchor:
               "notify_rec_stop", "notify_online", "selected", "error",
               # 账号配置里的「用于直播录制」：记住该主播属于哪个统一账号，
               # 取消勾选时按它精确移除；老数据没有这两个字段也能正常加载。
-              "account_id", "url")
+              "account_id", "url", "referer")
 
     def __init__(self, **kw):
         self.platform = kw.get("platform") or "douyin"
@@ -1176,6 +1176,7 @@ class Anchor:
         self.error = kw.get("error") or ""
         self.account_id = kw.get("account_id") or ""
         self.url = kw.get("url") or ""
+        self.referer = kw.get("referer") or ""
         # 待开播主播（room 暂时为空，靠账号主页解析补号）的重解析时间点
         self._resolve_at = float(kw.get("_resolve_at") or 0)
 
@@ -1347,7 +1348,7 @@ def fetch_bili(room, qn=10000):
     }
 
 
-def fetch_info(platform, room, quality=""):
+def fetch_info(platform, room, quality="", referer=""):
     try:
         if platform == "bili":
             qn = 10000
@@ -1357,14 +1358,14 @@ def fetch_info(platform, room, quality=""):
         if platform == "douyin":
             return fetch_douyin(room, quality)
         from toolbox import live_stream
-        return live_stream.fetch(platform, room, quality)
+        return live_stream.fetch(platform, room, quality, referer=referer)
     except Exception as e:  # noqa: BLE001
         return {"live": False, "error": "抖音取流失败" if platform == "douyin" else str(e),
                 "stream": "", "title": "",
                 "name": "", "online": "", "cover": "", "qualities": {}}
 
 
-def fetch_status(platform, room):
+def fetch_status(platform, room, referer=""):
     """监控只检测开关播，不反复获取流地址/画质。查询失败不视为下播。"""
     try:
         if platform == "bili":
@@ -1377,7 +1378,7 @@ def fetch_status(platform, room):
             field, live_value, online_field = "status", 2, "online"
         else:
             from toolbox import live_stream
-            return live_stream.fetch_status(platform, room)
+            return live_stream.fetch_status(platform, room, referer=referer)
         if info.get("error") or field not in info:
             return {"error": info.get("error") or "房间状态缺失"}
         result = {"live": int(info[field]) == live_value, "status": info[field],
@@ -1915,7 +1916,8 @@ class RecordManager:
         if (a.platform == "douyin" and a.monitoring and not a.recording
                 and self._auto_record(a) and self._wants_danmaku()):
             status_only = True
-        info = fetch_status(a.platform, a.room) if status_only else fetch_info(a.platform, a.room, a.quality)
+        info = (fetch_status(a.platform, a.room, getattr(a, "referer", "")) if status_only
+                else fetch_info(a.platform, a.room, a.quality, getattr(a, "referer", "")))
         with self._lock:
             if not self._intent_current(a, intent) or not self._monitor_current(monitor):
                 # 检测期间用户清除了状态：这批结果已经过期，不能再写回
@@ -2017,7 +2019,7 @@ class RecordManager:
                     self._stop_owned(a, None, key=key)
 
     def _start_video(self, a, info, intent, check, auto, early):
-        info = info or fetch_info(a.platform, a.room, a.quality)
+        info = info or fetch_info(a.platform, a.room, a.quality, getattr(a, "referer", ""))
         info = self._verify_quality(a, info, lambda: not self._intent_current(a, intent, auto=auto))
         if check is not None:
             check()
@@ -2117,7 +2119,7 @@ class RecordManager:
 
             seg_min, seg_mb, stop_min = self._record_params(a)
             headers = {"User-Agent": UA,
-                       "Referer": PLATFORMS[a.platform]["referer"]}
+                       "Referer": getattr(a, "referer", "") or PLATFORMS[a.platform]["referer"]}
             mode = self.settings.get("mode") or "下载流"
             if audio_only or info.get("is_hls") or fmt == "ts":
                 # 音频录制 / HLS / TS 输出都只能走 ffmpeg（下载流只写 FLV）
@@ -2134,7 +2136,7 @@ class RecordManager:
                 kind = "ff"
             else:
                 def refresh():
-                    fresh = fetch_info(a.platform, a.room, a.quality)
+                    fresh = fetch_info(a.platform, a.room, a.quality, getattr(a, "referer", ""))
                     if session and fresh.get("stream"):
                         fresh = self._verify_quality(a, fresh, task._stop.is_set)
                         check_douyin_url(fresh["stream"])

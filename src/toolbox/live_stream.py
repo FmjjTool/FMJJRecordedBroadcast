@@ -514,16 +514,25 @@ def _custom_page_candidates(text: str):
     return found
 
 
-def _custom_probe(url: str, _depth: int = 0):
+def _custom_referer(value, fallback: str) -> str:
+    ref = str(value or "").strip()
+    if (not ref.startswith(("http://", "https://")) or len(ref) > 2048
+            or any(ord(ch) < 32 or ord(ch) >= 127 for ch in ref)):
+        return fallback
+    return ref
+
+
+def _custom_probe(url: str, _depth: int = 0, referer: str = ""):
     """探测自定义源：校验公网目标、限制重定向，判断 HLS/FLV/TS 或网页内嵌流。"""
     current = _custom_url(url)
     if not current or current != str(url or "").strip():
         raise _CustomProbeError("无法识别直播源链接（仅支持 http/https 公网地址）")
     import httpx
-    headers = {"User-Agent": UA, "Referer": "%s://%s/" % (urlsplit(current).scheme,
-                                                          urlsplit(current).netloc)}
+    fallback_ref = "%s://%s/" % (urlsplit(current).scheme, urlsplit(current).netloc)
+    headers = {"User-Agent": UA, "Referer": _custom_referer(referer, fallback_ref)}
     candidates: list[str] = []
     login_hint = False
+    page_url = ""
     try:
         with httpx.Client(trust_env=False, timeout=10.0, follow_redirects=False) as client:
             for _hop in range(4):
@@ -568,6 +577,7 @@ def _custom_probe(url: str, _depth: int = 0):
                         candidates = _custom_page_candidates(page_text)
                         login_hint = any(k in page_text for k in (
                             "请登录后观看", "登录后观看", "立即登录"))
+                        page_url = current
                         break
                     if is_html:
                         raise _CustomProbeError("该地址是网页而不是直播流，请填写直接 m3u8/FLV/TS 链接")
@@ -582,7 +592,7 @@ def _custom_probe(url: str, _depth: int = 0):
     last_error = ""
     for candidate in candidates[:3]:
         try:
-            return _custom_probe(candidate, _depth=_depth + 1)
+            return _custom_probe(candidate, _depth=_depth + 1, referer=page_url)
         except _CustomProbeError as exc:
             last_error = str(exc)
     if login_hint:
@@ -592,12 +602,12 @@ def _custom_probe(url: str, _depth: int = 0):
     raise _CustomProbeError("该地址是网页而不是直播流，请填写直接 m3u8/FLV/TS 链接")
 
 
-def _fetch_custom(room: str, quality: str):
+def _fetch_custom(room: str, quality: str, referer: str = ""):
     url = _custom_url(room)
     if not url:
         return _info(status=None, error="无法识别直播源链接（仅支持 http/https 公网地址）")
     try:
-        final_url, is_hls = _custom_probe(url)
+        final_url, is_hls = _custom_probe(url, referer=referer)
     except _CustomProbeError as exc:
         return _info(status=None, error=str(exc))
     host = (urlsplit(final_url).hostname or "").lower()
@@ -610,7 +620,7 @@ def _fetch_custom(room: str, quality: str):
 
 # ==================== 统一入口 ====================
 
-def fetch(platform: str, room, quality: str = "") -> dict:
+def fetch(platform: str, room, quality: str = "", referer: str = "") -> dict:
     """读取直播间信息与直播流；结构同 live_record.fetch_douyin/fetch_bili。"""
     if platform not in SPECS:
         return _info(status=None, error="不支持的平台")
@@ -622,7 +632,7 @@ def fetch(platform: str, room, quality: str = "") -> dict:
         # 本机投屏 worker 端口随重启变化，不跨请求缓存取流结果
         return dict(_fetch_cctv(room, quality))
 
-    key = (platform, room, str(quality or ""))
+    key = (platform, room, str(quality or ""), str(referer or "") if platform == "custom" else "")
     now = time.monotonic()
     with _CACHE_LOCK:
         hit = _CACHE.get(key)
@@ -645,7 +655,7 @@ def fetch(platform: str, room, quality: str = "") -> dict:
         elif platform == "weibo":
             info = _fetch_weibo_http(room, quality)
         elif platform == "custom":
-            info = _fetch_custom(room, quality)
+            info = _fetch_custom(room, quality, referer)
         if info is None:
             info = _fetch_with_browser(platform, room, quality)
         _remember(key, info)
@@ -654,7 +664,7 @@ def fetch(platform: str, room, quality: str = "") -> dict:
         lock.release()
 
 
-def fetch_status(platform: str, room) -> dict:
+def fetch_status(platform: str, room, referer: str = "") -> dict:
     if platform == "cctv":
         # 监控轮询只走央视网 HTTP 状态接口，不启动投屏 worker
         parsed = parse_room(platform, room)
@@ -662,7 +672,7 @@ def fetch_status(platform: str, room) -> dict:
             return {"error": "无法识别 CCTV 频道"}
         info = _fetch_cctv_status(parsed)
     else:
-        info = fetch(platform, room)
+        info = fetch(platform, room, referer=referer)
     if info.get("status") is None:
         return {"error": info.get("error") or "房间状态读取失败"}
     return {"live": bool(info.get("live")), "status": info.get("status"),
