@@ -1070,6 +1070,7 @@ class FfmpegRecorder:
                 if self._out is not None:
                     try:
                         self._out.write(chunk)
+                        self._out.flush()
                         self._written += len(chunk)
                         if self._quality:
                             self._observe(chunk)
@@ -2504,23 +2505,25 @@ class RecordManager:
         return (self._task_info.get(a.key) or {}).get("out") or ""
 
     def bytes_written(self, a):
-        """当前录制任务已写入字节数；优先任务计数，退回文件实际大小。"""
+        """当前录制任务已写入字节数；优先实际文件大小，退回任务计数。"""
         task = self._tasks.get(a.key)
         if task is None:
             return 0
+        # 界面显示以磁盘上的实际文件为准，避免管道缓冲导致“流大小”
+        # 与资源管理器/播放器看到的大小不一致。
+        try:
+            path = task.output_of()
+            if path and os.path.isfile(path):
+                size = int(os.path.getsize(path))
+                if size > 0:
+                    return size
+        except (OSError, TypeError, ValueError):
+            pass
         try:
             written = int(task.bytes_written() or 0)
         except Exception:
             written = 0
-        if written > 0:
-            return written
-        try:
-            path = task.output_of()
-            if path and os.path.isfile(path):
-                return int(os.path.getsize(path))
-        except (OSError, TypeError, ValueError):
-            pass
-        return 0
+        return max(0, written)
 
     def active_count(self):
         return sum(1 for a in self.anchors if a.recording and self.is_recording(a))

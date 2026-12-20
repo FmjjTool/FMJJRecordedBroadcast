@@ -1453,6 +1453,14 @@ class PlatformPane(QWidget):
         if not url:
             self._log("辅助窗口未捕获到直播流地址", "warn")
             return False
+        if anchor.recording:
+            # 切换直播源必须先结束旧任务，避免两个码流同时写文件或续写到旧文件。
+            self._log("切换直播源前停止当前录制…", "info")
+            if self.manager.stop_record(
+                    anchor, reason="切换直播源", keep_intent=True) is not True:
+                self._log("当前录制收尾未确认，已取消切换直播源", "warn")
+                return False
+            self.model.refresh_all()
         old_room = str(anchor.room or "").strip()
         if old_room and not _is_media_url(old_room):
             anchor.page_url = old_room
@@ -2981,14 +2989,7 @@ class LiveRecordWindow(QMainWindow):
             self.toast("直播预览尚未完成收尾，请稍后重试关闭", "warning")
             event.ignore()
             return
-        managers_closed = True
-        for p in self.panes.values():
-            try:
-                if p.manager.shutdown() is not True:
-                    managers_closed = False
-            except Exception:
-                managers_closed = False
-        if not managers_closed:
+        if not self._shutdown_managers_with_progress(self):
             self.toast("直播录制尚未完成收尾，请稍后重试关闭", "warning")
             event.ignore()
             return
@@ -3005,19 +3006,55 @@ class LiveRecordWindow(QMainWindow):
         if not all(previews_closed):
             self.toast("直播预览尚未完成收尾，请稍后重试关闭", "warning")
             return False
-        managers_closed = True
-        for p in self.panes.values():
-            try:
-                if p.manager.shutdown() is not True:
-                    managers_closed = False
-            except Exception:
-                managers_closed = False
-        if not managers_closed:
+        if not self._shutdown_managers_with_progress(self):
             self.toast("直播录制尚未完成收尾，请稍后重试关闭", "warning")
             return False
         self._timer.stop()
         self.save_state()
         return True
+
+    def _shutdown_managers_with_progress(self, parent=None):
+        """关闭前逐个关闭平台管理器，并显示平台/进度，避免无反馈等待。"""
+        panes = list(self.panes.items())
+        if not panes:
+            return True
+        dlg = QProgressDialog("正在停止录制并收尾…", "", 0, len(panes), parent or self)
+        dlg.setWindowTitle("收尾进度")
+        dlg.setCancelButton(None)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.show()
+        QApplication.processEvents()
+        import threading
+        state = {"stopped": True, "done": 0,
+                 "text": "正在停止录制并收尾…"}
+        for index, (_key, pane) in enumerate(panes, 1):
+            pane.manager.stop_monitor()
+
+        def work():
+            for index, (_key, pane) in enumerate(panes, 1):
+                state["text"] = "正在收尾 %s（%d/%d）…" % (
+                    pane.pinfo.get("name", pane.platform), index, len(panes))
+                try:
+                    if pane.manager.shutdown() is not True:
+                        state["stopped"] = False
+                except Exception:
+                    state["stopped"] = False
+                state["done"] = index
+
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        while worker.is_alive():
+            dlg.setValue(state["done"])
+            dlg.setLabelText(state["text"])
+            QApplication.processEvents()
+            time.sleep(0.05)
+        worker.join(timeout=1)
+        dlg.setValue(len(panes))
+        dlg.close()
+        return state["stopped"]
 
     # ==================== 关闭前收尾（停止录制 → 打包） ====================
     # ---------- 账号配置「用于直播录制」 ----------
@@ -3148,25 +3185,34 @@ class LiveRecordWindow(QMainWindow):
         QApplication.processEvents()
 
         # 停止各平台任务可能等待 ffmpeg 收尾，放到后台执行并保持进度框可响应，
-        # 否则关闭窗口时整块界面会像卡死一样。
+        # 否则关闭窗口时整块界面会像卡死一样。进度框显示当前正在停止的平台。
         import threading
-        state = {"stopped": True}
+        panes = list(self.panes.items())
+        state = {"stopped": True, "done": 0, "text": "正在停止录制…"}
 
         def stop_work():
-            for pane in self.panes.values():
+            for index, (_key, pane) in enumerate(panes, 1):
+                state["text"] = "正在停止 %s（%d/%d）…" % (
+                    pane.pinfo.get("name", pane.platform), index, len(panes))
                 try:
                     pane.manager.stop_monitor()
                     if pane.manager.stop_all() is not True:
                         state["stopped"] = False
                 except Exception:
                     state["stopped"] = False
+                state["done"] = index
 
+        dlg.setMaximum(max(1, len(panes)))
         worker = threading.Thread(target=stop_work, daemon=True)
         worker.start()
         while worker.is_alive():
+            dlg.setValue(state["done"])
+            dlg.setLabelText(state["text"])
             QApplication.processEvents()
             time.sleep(0.05)
         worker.join(timeout=1)
+        dlg.setMaximum(total)
+        dlg.setValue(0)
         for pane in self.panes.values():
             pane.model.refresh_all()
         if not state["stopped"]:
