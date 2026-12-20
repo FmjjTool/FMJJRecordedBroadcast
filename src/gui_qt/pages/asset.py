@@ -57,6 +57,7 @@ from toolbox.asset_records import (
 from toolbox.asset_video import resolve_video_source
 from toolbox.asset_query import CollectedRecordReader
 from toolbox.asset_scan import append_scan_cache, scan_assets
+from toolbox.asset_data_views import profile_for_category as _data_preview_profile
 from toolbox.config_manager import load_convert_config, save_convert_config
 from toolbox.utils import PLATFORM_CN, platform_cn
 
@@ -203,6 +204,19 @@ def _asset_styles() -> str:
     QLabel#assetRowSummary { color: palette(link); font-size: 11px; }
     QLabel#assetIconTile { background: palette(alternate-base); border: none; border-radius: 8px; }
     QLabel#assetViewSummary { color: palette(placeholder-text); font-size: 11px; background: transparent; padding: 0 2px; }
+    QFrame#assetDataPanel { background: palette(base); border: 1px solid palette(shadow); border-radius: 12px; }
+    QLabel#assetDataTitle { color: palette(window-text); font-size: 15px; font-weight: bold; }
+    QLabel#assetDataMeta { color: palette(placeholder-text); font-size: 11px; }
+    QLabel#assetDataAccountValue { color: palette(window-text); font-size: 12px; font-weight: bold; }
+    QFrame#assetDataKpi { background: palette(alternate-base); border: none; border-radius: 10px; }
+    QLabel#assetDataKpiLabel { color: palette(placeholder-text); font-size: 11px; background: transparent; }
+    QLabel#assetDataKpiValue { color: palette(window-text); font-size: 22px; font-weight: bold; background: transparent; font-family: "Segoe UI", "Microsoft YaHei"; }
+    QLabel#assetDataKpiValue[compact="true"] { font-size: 14px; }
+    QFrame#assetDataChartTabs { background: palette(alternate-base); border: none; border-radius: 6px; }
+    QFrame#assetDataChartTabs QPushButton { background: transparent; border: none; border-radius: 4px; padding: 4px 10px; color: palette(placeholder-text); font-size: 12px; }
+    QFrame#assetDataChartTabs QPushButton:hover { color: palette(window-text); }
+    QFrame#assetDataChartTabs QPushButton:checked { background: palette(base); border: 1px solid palette(shadow); color: palette(window-text); font-weight: bold; }
+    QLabel#assetDataEmpty { color: palette(placeholder-text); font-size: 12px; padding: 16px; }
     QLabel#assetBadge, QWidget#assetRow QLabel#assetBadge { color: palette(link); background: palette(alternate-base); border: none; border-radius: 5px; padding: 3px 7px; font-size: 11px; }
     QLabel#assetThumbnail, QWidget#assetRow QLabel#assetThumbnail { background: palette(alternate-base); color: palette(placeholder-text); border: none; border-radius: 8px; font-size: 12px; }
     QPushButton#assetPrimary { background: palette(highlight); color: palette(highlighted-text); border: 1px solid palette(highlight); padding: 6px 12px; border-radius: 7px; }
@@ -685,12 +699,17 @@ def _stat_number(raw):
     return None
 
 
-def _fmt_stat_axis(value):
+def _fmt_stat_axis(value, span=0.0):
     v = float(value)
+    span = abs(float(span or 0.0))
     if abs(v) >= 1e8:
-        return f"{v / 1e8:.1f}亿".replace(".0亿", "亿")
+        digits = 2 if span and span < abs(v) * 0.02 else 1
+        return f"{v / 1e8:.{digits}f}".rstrip("0").rstrip(".") + "亿"
     if abs(v) >= 1e6:
-        return f"{v / 1e4:.1f}万".replace(".0万", "万")
+        digits = 2 if span and span < abs(v) * 0.02 else 1
+        return f"{v / 1e4:.{digits}f}".rstrip("0").rstrip(".") + "万"
+    if abs(v) < 100 and abs(v - round(v)) > 1e-9:
+        return f"{v:.1f}"
     return f"{int(round(v)):,}"
 
 
@@ -990,7 +1009,8 @@ class _DanmakuStatsPreview(QWidget):
             tick_val = high - (high - low) * i / 2
             p.setPen(muted)
             p.drawText(QRectF(inner.left(), gy - 9, left - inner.left() - 4, 18),
-                       Qt.AlignRight | Qt.AlignVCenter, _fmt_stat_axis(tick_val))
+                       Qt.AlignRight | Qt.AlignVCenter,
+                       _fmt_stat_axis(tick_val, high - low))
         n = max(1, len(self._times))
         pts = []
         for row_i, val in metric["points"]:
@@ -1021,14 +1041,14 @@ class _DanmakuStatsPreview(QWidget):
         p.setPen(muted)
         if self._times:
             t_start, t_end = self._times[0], self._times[-1]
-            p.drawText(QRectF(left, bottom + 3, 70, 16),
+            p.drawText(QRectF(left, bottom + 3, 84, 16),
                        Qt.AlignLeft | Qt.AlignVCenter, t_start)
             if t_end != t_start:
-                p.drawText(QRectF(right - 70, bottom + 3, 70, 16),
+                p.drawText(QRectF(right - 84, bottom + 3, 84, 16),
                            Qt.AlignRight | Qt.AlignVCenter, t_end)
-                if pw > 190:
+                if pw > 210 and len(self._times) >= 3:
                     mid = self._times[len(self._times) // 2]
-                    p.drawText(QRectF(left + pw / 2 - 35, bottom + 3, 70, 16),
+                    p.drawText(QRectF(left + pw / 2 - 48, bottom + 3, 96, 16),
                                Qt.AlignCenter, mid)
 
 
@@ -1157,6 +1177,10 @@ class AssetPage(BasePage):
         self._view_mode = "entries"     # entries=已获取条目 / files=下载目录文件清单
         self._plain_groups = []         # files 视图的数据源（按一次导出的产物聚合）
         self._plain_dir = ""            # files 视图对应的 download 子目录名
+        self._data_preview_ui = None
+        self._data_preview_cat = ""
+        self._data_preview_show_files = False
+        self._data_preview_state = {}
         self._loaded_view_scope = None
         self._loaded_view_items = []
         self._loaded_view_metadata = {}
@@ -1218,6 +1242,8 @@ class AssetPage(BasePage):
         for button in self.findChildren(QPushButton):
             if button.property("assetPreviewPlayIcon"):
                 button.setIcon(line_icon("play", theme.color("text"), 16))
+        for preview in self.findChildren(_DanmakuStatsPreview):
+            preview.update()
 
     def _on_tab_changed(self, idx: int):
         name = self.tabs.tabText(idx) if 0 <= idx < self.tabs.count() else ""
@@ -3591,8 +3617,325 @@ class AssetPage(BasePage):
             return kind[len("files:"):].rsplit(":", 1)[0]
         return ""
 
+    def _on_data_preview_files_toggled(self, checked):
+        self._data_preview_show_files = bool(checked)
+        if getattr(self, "_view_mode", "entries") == "files" and self._loaded_view_scope:
+            self._render_collected_batch_keep_scroll()
+
+    def _render_data_preview(self, lay, cat: str, groups):
+        """账号追踪类数据目录：账号切换 + 多指标图表快捷切换的只读工作台。"""
+        from toolbox.asset_data_views import load_preview_account as _load_account
+        from toolbox.asset_data_views import load_preview_index as _load_index
+
+        panel = QFrame()
+        panel.setObjectName("assetDataPanel")
+        panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        v = QVBoxLayout(panel)
+        v.setContentsMargins(12, 12, 12, 12)
+        v.setSpacing(10)
+
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        title_lbl = QLabel("数据预览")
+        title_lbl.setObjectName("assetDataTitle")
+        header.addWidget(title_lbl)
+        meta_lbl = QLabel("")
+        meta_lbl.setObjectName("assetDataMeta")
+        meta_lbl.setMinimumWidth(0)
+        meta_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        meta_lbl.setWordWrap(True)
+        header.addWidget(meta_lbl, 1)
+        files_cb = QCheckBox("原始文件")
+        files_cb.setChecked(bool(getattr(self, "_data_preview_show_files", False)))
+        files_cb.setToolTip(f"展开 {len(groups)} 个原始文件条目")
+        files_cb.toggled.connect(self._on_data_preview_files_toggled)
+        header.addWidget(files_cb)
+        open_btn = _asset_action("打开目录", lambda: self._open_media(self._plain_dir),
+                                 tip="在资源管理器中打开当前数据目录")
+        header.addWidget(open_btn)
+        v.addLayout(header)
+
+        account_row = QHBoxLayout()
+        account_row.setSpacing(6)
+        account_caption = _asset_label("账号", "assetDataMeta")
+        account_row.addWidget(account_caption)
+        combo = QComboBox()
+        combo.setObjectName("assetDataAccountCombo")
+        combo.setMinimumWidth(220)
+        combo.setMinimumContentsLength(8)
+        combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        combo.setFocusPolicy(Qt.StrongFocus)
+        combo.hide()
+        account_row.addWidget(combo)
+        account_value = QLabel("")
+        account_value.setObjectName("assetDataAccountValue")
+        account_value.setTextFormat(Qt.PlainText)
+        account_value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        account_row.addWidget(account_value)
+        account_row.addStretch(1)
+        v.addLayout(account_row)
+
+        account_meta = QLabel("")
+        account_meta.setObjectName("assetDataMeta")
+        account_meta.setMinimumWidth(0)
+        account_meta.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        account_meta.setWordWrap(True)
+        v.addWidget(account_meta)
+
+        content = QWidget()
+        content_lay = QVBoxLayout(content)
+        content_lay.setContentsMargins(0, 0, 0, 0)
+        content_lay.setSpacing(10)
+        v.addWidget(content)
+
+        ui = {
+            "cat": cat, "host": panel, "v": v, "title": title_lbl, "meta": meta_lbl,
+            "combo": combo, "account_caption": account_caption, "account_value": account_value,
+            "account_meta": account_meta, "content_lay": content_lay, "content": content,
+            "index": None, "accounts": {}, "account_id": "", "payload": None,
+            "account_token": 0, "charts": [], "chart_buttons": {}, "chart_lay": None,
+            "meta_text": "",
+        }
+        self._data_preview_ui = ui
+        lay.addWidget(panel)
+
+        def alive():
+            return (not getattr(self, "_disposed", False)
+                    and getattr(self, "_data_preview_ui", None) is ui)
+
+        def err_text(err):
+            text = str(err or "").strip()
+            if (not text or re.search(r"[A-Za-z]:[\\/]", text)
+                    or "Errno" in text or "Traceback" in text):
+                return "数据文件不可读或格式无效，请检查文件是否完整"
+            return text[:160]
+
+        def clear_content():
+            self._clear_layout(content_lay)
+
+        def loading(text="加载中…"):
+            clear_content()
+            label = QLabel(text)
+            label.setObjectName("assetDataEmpty")
+            label.setAlignment(Qt.AlignCenter)
+            content_lay.addWidget(label)
+
+        def show_error(err, retry):
+            clear_content()
+            label = QLabel(f"数据读取失败：{err_text(err)}")
+            label.setObjectName("assetDataEmpty")
+            label.setAlignment(Qt.AlignCenter)
+            label.setWordWrap(True)
+            content_lay.addWidget(label)
+            button = _asset_action("重试", retry, tip="重新读取当前账号的数据")
+            content_lay.addWidget(button, 0, Qt.AlignHCenter)
+
+        def select_chart(chart_id, persist=True):
+            charts = ui.get("charts") or []
+            if not charts:
+                return
+            chart = next((item for item in charts if item.get("id") == chart_id), charts[0])
+            ui["selected_chart"] = chart.get("id")
+            for cid, button in (ui.get("chart_buttons") or {}).items():
+                try:
+                    button.setChecked(cid == chart.get("id"))
+                except RuntimeError:
+                    pass
+            chart_lay = ui.get("chart_lay")
+            if chart_lay is None:
+                return
+            self._clear_layout(chart_lay)
+            preview = _DanmakuStatsPreview(chart.get("spec") or {})
+            chart_lay.addWidget(preview)
+            if persist:
+                state = self._data_preview_state.setdefault(cat, {})
+                state.setdefault("charts", {})[ui.get("account_id") or ""] = chart.get("id")
+            ui["meta_text"] = ui.get("account_meta_text") or ""
+
+        def render_payload(payload):
+            clear_content()
+            ui["payload"] = payload
+            account = payload.get("account") or {}
+            acc_meta = str(account.get("meta") or ui.get("account_index_meta") or "")
+            payload_meta = str(payload.get("meta") or "")
+            combined_meta = " · ".join(part for part in (acc_meta, payload_meta) if part)
+            ui["account_meta_text"] = combined_meta
+            account_meta.setText(combined_meta)
+            account_meta.setToolTip(combined_meta)
+            summary = payload.get("summary") or []
+            if summary:
+                holder = QWidget()
+                flow = _FlowLayout(holder, spacing=8)
+                for item in summary[:8]:
+                    card = QFrame()
+                    card.setObjectName("assetDataKpi")
+                    card.setFixedWidth(158)
+                    card.setFixedHeight(68)
+                    box = QVBoxLayout(card)
+                    box.setContentsMargins(10, 8, 10, 8)
+                    box.setSpacing(2)
+                    key = QLabel(str(item.get("label") or ""))
+                    key.setObjectName("assetDataKpiLabel")
+                    val_text = str(item.get("value") or "-")
+                    val = QLabel(val_text)
+                    val.setObjectName("assetDataKpiValue")
+                    val.setTextFormat(Qt.PlainText)
+                    if len(val_text) > 9:
+                        val.setProperty("compact", True)
+                    val.setToolTip(val_text)
+                    box.addWidget(key)
+                    box.addWidget(val)
+                    flow.addWidget(card)
+                content_lay.addWidget(holder)
+            charts = payload.get("charts") or []
+            ui["charts"] = charts
+            ui["chart_buttons"] = {}
+            if not charts:
+                empty = QLabel(payload.get("empty_text") or "暂无可绘制的数据")
+                empty.setObjectName("assetDataEmpty")
+                empty.setAlignment(Qt.AlignCenter)
+                empty.setWordWrap(True)
+                content_lay.addWidget(empty)
+                return
+            if len(charts) > 1:
+                tab_frame = QFrame()
+                tab_frame.setObjectName("assetDataChartTabs")
+                tab_outer = QVBoxLayout(tab_frame)
+                tab_outer.setContentsMargins(4, 4, 4, 4)
+                tab_outer.setSpacing(0)
+                tab_inner = QWidget()
+                tab_flow = _FlowLayout(tab_inner, spacing=4)
+                tab_outer.addWidget(tab_inner)
+                for chart in charts:
+                    button = QPushButton(str(chart.get("name") or ""))
+                    button.setCheckable(True)
+                    button.setAutoExclusive(True)
+                    button.setCursor(Qt.PointingHandCursor)
+                    button.setFocusPolicy(Qt.TabFocus)
+                    button.clicked.connect(
+                        lambda _checked=False, cid=chart.get("id"): select_chart(cid))
+                    tab_flow.addWidget(button)
+                    ui["chart_buttons"][chart.get("id")] = button
+                content_lay.addWidget(tab_frame)
+            chart_area = QWidget()
+            chart_lay = QVBoxLayout(chart_area)
+            chart_lay.setContentsMargins(0, 0, 0, 0)
+            chart_lay.setSpacing(0)
+            content_lay.addWidget(chart_area)
+            ui["chart_lay"] = chart_lay
+            state = self._data_preview_state.setdefault(cat, {})
+            saved = (state.get("charts") or {}).get(ui.get("account_id") or "")
+            ids = [chart.get("id") for chart in charts]
+            select_chart(saved if saved in ids else ids[0], persist=False)
+
+        def load_account(account_id):
+            ui["account_id"] = account_id
+            ui["account_token"] = int(ui.get("account_token") or 0) + 1
+            token = ui["account_token"]
+            loading()
+            acc = (ui.get("accounts") or {}).get(account_id) or {}
+            ui["account_index_meta"] = str(acc.get("meta") or "")
+            account_meta.setText(ui["account_index_meta"])
+
+            def work():
+                return _load_account(cat, account_id)
+
+            def done(payload, err):
+                if not alive() or ui.get("account_token") != token:
+                    return
+                if err:
+                    show_error(err, lambda a=account_id: load_account(a))
+                    return
+                payload = dict(payload or {})
+                account = payload.get("account") or {}
+                if ui.get("account_index_meta"):
+                    account = dict(account)
+                    account.setdefault("meta", ui["account_index_meta"])
+                payload["account"] = account
+                render_payload(payload)
+
+            run_bg(work, done)
+
+        def on_account_changed(index):
+            if index < 0:
+                return
+            account_id = combo.itemData(index)
+            if not account_id:
+                return
+            state = self._data_preview_state.setdefault(cat, {})
+            state["account"] = account_id
+            acc = (ui.get("accounts") or {}).get(account_id) or {}
+            combo.setToolTip(str(acc.get("meta") or ""))
+            load_account(account_id)
+
+        combo.currentIndexChanged.connect(on_account_changed)
+
+        def done_index(payload, err):
+            if not alive():
+                return
+            if err:
+                show_error(err, start)
+                return
+            payload = dict(payload or {})
+            ui["index"] = payload
+            title_lbl.setText(str(payload.get("title") or "数据预览"))
+            meta_lbl.setText(str(payload.get("subtitle") or ""))
+            accounts = payload.get("accounts") or []
+            ui["accounts"] = {str(acc.get("id")): acc for acc in accounts if acc.get("id")}
+            state = self._data_preview_state.setdefault(cat, {})
+            saved = str(state.get("account") or "")
+            ids = list(ui["accounts"].keys())
+            selected = saved if saved in ui["accounts"] else (
+                str(payload.get("default_account") or "") if payload.get("default_account") in ui["accounts"]
+                else (ids[0] if ids else ""))
+            if len(accounts) > 1:
+                combo.blockSignals(True)
+                combo.clear()
+                for acc in accounts:
+                    platform_label = str(acc.get("platform_label") or "")
+                    name = str(acc.get("name") or acc.get("id") or "")
+                    text = f"{platform_label} · {name}" if platform_label else name
+                    combo.addItem(text, acc.get("id"))
+                    idx = combo.count() - 1
+                    meta = str(acc.get("meta") or "")
+                    if meta:
+                        combo.setItemData(idx, meta, Qt.ToolTipRole)
+                target = combo.findData(selected)
+                combo.setCurrentIndex(target if target >= 0 else 0)
+                combo.blockSignals(False)
+                combo.show()
+                account_value.hide()
+                acc = (ui["accounts"].get(selected) or {})
+                combo.setToolTip(str(acc.get("meta") or ""))
+                state["account"] = selected
+                load_account(selected)
+            else:
+                combo.hide()
+                acc = ui["accounts"].get(selected) if selected else (accounts[0] if accounts else {})
+                acc = acc or {}
+                platform_label = str(acc.get("platform_label") or "")
+                name = str(acc.get("name") or acc.get("id") or "")
+                account_value.setText(f"{platform_label} · {name}" if platform_label else name)
+                account_value.setToolTip(str(acc.get("meta") or ""))
+                account_value.show()
+                state["account"] = selected or str(acc.get("id") or "")
+                ui["account_index_meta"] = str(acc.get("meta") or "")
+                if selected or acc.get("id"):
+                    load_account(str(acc.get("id") or selected))
+
+        def start():
+            loading("正在读取数据…")
+            ui["account_value"].hide()
+            ui["combo"].hide()
+            title_lbl.setText("数据预览")
+            meta_lbl.setText("")
+            account_meta.setText("")
+            run_bg(lambda: _load_index(cat), done_index)
+
+        start()
+
     def _render_files_batch(self, lay):
-        """download 分类目录：按目录类型采用网格或列表呈现聚合条目。"""
+        """download 分类目录：数据目录用可切换预览，其它按目录类型呈现聚合条目。"""
         groups = self._plain_groups
         if not groups:
             where = self._plain_dir
@@ -3603,7 +3946,17 @@ class AssetPage(BasePage):
             lay.addWidget(lbl)
             lay.addStretch(1)
             return
+        self._data_preview_ui = None
         cat = self._current_folder_category()
+        data_preview = _data_preview_profile(cat)
+        if data_preview:
+            if self._data_preview_cat != cat:
+                self._data_preview_cat = cat
+                self._data_preview_show_files = False
+            self._render_data_preview(lay, cat, groups)
+            if not self._data_preview_show_files:
+                lay.addStretch(1)
+                return
         profile = _folder_profile(cat)
         layout_kind, _icon_name, kind = profile
         total_files = sum(len(g.get("files") or []) for g in groups)
@@ -3611,7 +3964,10 @@ class AssetPage(BasePage):
         kind_label = {"product": "按商品聚合", "ticket": "按演出场次聚合",
                       "media": "按导出产物聚合", "article": "按文章/条目聚合",
                       "data": "按数据快照聚合"}.get(kind, "按导出产物聚合")
-        head = QLabel(f"{kind_label} · 共 {len(groups)} 个条目 · {total_files} 个文件 · {_fmt_size(total_size)}")
+        head_text = f"{kind_label} · 共 {len(groups)} 个条目 · {total_files} 个文件 · {_fmt_size(total_size)}"
+        if data_preview:
+            head_text = "原始文件 · " + head_text
+        head = QLabel(head_text)
         head.setObjectName("assetViewSummary")
         head.setToolTip(f"当前目录：{cat or self._plain_dir or 'download'}")
         lay.addWidget(head)
@@ -3949,17 +4305,22 @@ class AssetPage(BasePage):
         if not files:
             self.app.toast("该条目没有文件", "warning")
             return
-        _, _, kind = _folder_profile(self._current_folder_category())
-        doc_like = (
-            any(os.path.splitext(f.get("name") or "")[1].lower() in self._ARTICLE_DOC_EXTS
-                for f in files)
-            or (kind in ("article", "data")
-                and any(os.path.splitext(f.get("name") or "")[1].lower() in self._TEXT_PREVIEW_EXTS
-                        for f in files))
-        )
-        if kind in ("product", "ticket", "media"):
-            doc_like = any(os.path.splitext(f.get("name") or "")[1].lower() in self._ARTICLE_DOC_EXTS
-                           for f in files)
+        cat = self._current_folder_category()
+        _, _, kind = _folder_profile(cat)
+        has_docs = any(os.path.splitext(f.get("name") or "")[1].lower() in self._ARTICLE_DOC_EXTS
+                       for f in files)
+        if _data_preview_profile(cat):
+            # 数据目录在资源视图中已有账号/图表预览，单文件详情不再回退展示原始 JSON。
+            doc_like = has_docs
+        else:
+            doc_like = (
+                has_docs
+                or (kind in ("article", "data")
+                    and any(os.path.splitext(f.get("name") or "")[1].lower() in self._TEXT_PREVIEW_EXTS
+                            for f in files))
+            )
+            if kind in ("product", "ticket", "media"):
+                doc_like = has_docs
         articles = self._group_articles(g) if doc_like else []
         win = QDialog(self)
         win.setWindowTitle(f"详情 · {(g.get('title') or '')[:30]}")
