@@ -105,6 +105,24 @@ BROWSER_LOGIN_CONFIGS = {
 # 只在 127.0.0.1 随机调试端口读取 Cookie；其余平台保持 Playwright 路径。
 PLAIN_BROWSER_LOGIN_PLATFORMS = {"5sing"}
 
+# 需要保留 Cookie 域名作用域与 localStorage 的平台：扁平 Cookie 串会丢失
+# .weibo.com / .weibo.cn 这类域名区分，重新打开登录窗回种后页面仍显示未登录。
+# 这些平台登录窗打开时用 Playwright storage_state 恢复，保存时同步写加密快照。
+STORAGE_STATE_PLATFORMS = {
+    "kuaishou": ("kuaishou.com",),
+    "weibo": ("weibo.com", "weibo.cn"),
+}
+
+def _cookie_domain_priority(platform: str, cookie) -> int:
+    """同名 Cookie 跨域冲突时，采集侧实际访问的域排后成为主值。"""
+    dom = str((cookie or {}).get("domain") or "").lower().lstrip(".")
+    if platform == "weibo":
+        return 1 if dom.endswith("weibo.cn") else 0
+    if platform == "kuaishou":
+        return 1 if dom.endswith("kuaishou.com") else 0
+    return 0
+
+
 # 登录窗里"顺手抓昵称"的 JS（接口风控严、只有页面上下文问得到的平台）
 # 返回字符串；抓不到返回空串（不猜 DOM，免得把别人的昵称存进来）
 _NICK_FETCH_JS = {
@@ -768,7 +786,7 @@ class CookieManagerDialog(QDialog):
             return
         try:
             auth.set_cookie(plat, val.strip())
-            if plat == "kuaishou":
+            if plat in STORAGE_STATE_PLATFORMS:
                 try:
                     from toolbox.login_state_store import clear_state
                     clear_state(plat)
@@ -799,7 +817,7 @@ class CookieManagerDialog(QDialog):
                 # （否则清了 Cookie 但快照还在，采集侧仍认为已登录）
                 from toolbox.tcdoc import session as tc_session
                 tc_session.clear()
-            elif plat == "kuaishou":
+            elif plat in STORAGE_STATE_PLATFORMS:
                 try:
                     from toolbox.login_state_store import clear_state
                     clear_state(plat)
@@ -963,7 +981,7 @@ class CookieManagerDialog(QDialog):
             if plat == "douyin":
                 from toolbox.douyin_cookie_capture import replace_douyin_capture_jar
                 cookies = replace_douyin_capture_jar(current, cookies)
-            for cookie in cookies:
+            for cookie in sorted(cookies, key=lambda c: _cookie_domain_priority(plat, c)):
                 name, value = cookie.get("name"), cookie.get("value")
                 if name and value:
                     previous = current.get(name)
@@ -1191,7 +1209,11 @@ class CookieManagerDialog(QDialog):
 
         state = {"stop": threading.Event(), "hwnd": 0, "overlay": False,
                  "box_open": False, "reload": threading.Event(),
-                 "session": None, "hide_gen": 0}
+                 "session": None, "hide_gen": 0,
+                 "capture_wake": threading.Event(),
+                 "capture_requested": False,
+                 "capture_done": threading.Event(),
+                 "worker_alive": False}
 
         def _window_rect(hwnd):
             """窗口屏幕矩形 (l, t, r, b)；失败返回 None。"""
@@ -1515,6 +1537,7 @@ class CookieManagerDialog(QDialog):
             if plain_browser:
                 _plain_worker()
                 return
+            state["worker_alive"] = True
             try:
                 before = set(_enum_browser_windows())  # 快照必须在 launch 前
                 with sync_playwright() as p:
@@ -1526,11 +1549,17 @@ class CookieManagerDialog(QDialog):
                         "--no-proxy-server",
                         "--disable-blink-features=AutomationControlled"])
                     login_state = None
-                    if plat == "kuaishou":
+                    if plat in STORAGE_STATE_PLATFORMS:
                         try:
                             from toolbox.login_state_store import load_state
                             login_state = load_state(plat)
                         except Exception:
+                            login_state = None
+                        # 快照里没有登录票据（旧快照/保存到登录前状态/已过期）时不用它，
+                        # 回落到扁平 Cookie 回种，避免恢复出一份未登录的上下文。
+                        keys = set(auth_keys) | ({"passToken"} if plat == "kuaishou" else set())
+                        from toolbox.login_state_store import has_live_cookie
+                        if login_state and not has_live_cookie(login_state, keys):
                             login_state = None
                     ctx_options = {
                         "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1559,9 +1588,8 @@ class CookieManagerDialog(QDialog):
                     from toolbox.douyin_cookie_capture import browser_seed_cookie
                     stored = ("" if plat == "tcdoc" else browser_seed_cookie(
                         plat, lambda: auth.get_cookie(plat)))
-                    if plat == "kuaishou":
-                        # 快手登录态优先由 storage_state 恢复；没有快照时保持干净
-                        # 上下文，不把旧扁平票塞进登录窗口，避免干扰重新登录。
+                    if login_state:
+                        # storage_state 已带域名作用域与 localStorage，不再用扁平串重复回种
                         stored = ""
                     if stored and plat == "douyin":
                         from toolbox.douyin_cookie_capture import browser_cookie_items
@@ -1576,12 +1604,21 @@ class CookieManagerDialog(QDialog):
                     elif stored:
                         from urllib.parse import urlparse
                         h = urlparse(url).hostname or ""
-                        dom = "." + h.split(".", 1)[1] if h.count(".") >= 2 else h
+                        if plat == "weibo":
+                            # 微博登录页在 passport.weibo.com，采集侧用 m.weibo.cn：
+                            # 扁平串没有域名信息，同时回种到两个可注册域。
+                            domains = (".weibo.com", ".weibo.cn")
+                        elif plat == "kuaishou":
+                            domains = (".kuaishou.com",)
+                        else:
+                            domains = ("." + h.split(".", 1)[1]
+                                       if h.count(".") >= 2 else h,)
                         for pair in stored.split(";"):
                             n, eq, val = pair.strip().partition("=")
                             if n and eq:
-                                ctx.add_cookies([{"name": n, "value": val,
-                                                  "domain": dom, "path": "/"}])
+                                for dom in domains:
+                                    ctx.add_cookies([{"name": n, "value": val,
+                                                      "domain": dom, "path": "/"}])
                                 jar[n] = val
                     page = ctx.new_page()
                     # 先贴进登录框、再导航：窗口一出现就嵌入，页面在自己的窗口里
@@ -1607,8 +1644,20 @@ class CookieManagerDialog(QDialog):
                     nick_tries = 0  # 昵称抓取次数（接口风控严，只在登录窗里问得到）
                     poll_i = 0
                     while not state["stop"].is_set():
-                        time.sleep(1.5)
+                        # 保存前可由主线程提前唤醒，立即刷新 storage_state 后再落盘
+                        state["capture_wake"].wait(1.5)
+                        state["capture_wake"].clear()
                         poll_i += 1
+                        if state["reload"].is_set():
+                            state["reload"].clear()
+                            try:  # 白屏/卡死的救急重载，失败保留现状
+                                page.reload(wait_until="domcontentloaded",
+                                            timeout=45000)
+                            except Exception:
+                                pass
+                            continue
+                        force_capture = bool(state.get("capture_requested"))
+                        state["capture_requested"] = False
                         # 见到登录票据后再问、6s 一次、最多 12 次（登录往往要等一会儿）
                         if (plat in _NICK_FETCH_JS and nick_tries < 12
                                 and poll_i % 4 == 0 and _looks_logged_in(plat, jar)):
@@ -1620,14 +1669,6 @@ class CookieManagerDialog(QDialog):
                             if isinstance(got, str) and got.strip():
                                 _save_nick(plat, jar.get("userId") or "", got)
                                 nick_tries = 99  # 拿到了就不再问
-                        if state["reload"].is_set():
-                            state["reload"].clear()
-                            try:  # 白屏/卡死的救急重载，失败保留现状
-                                page.reload(wait_until="domcontentloaded",
-                                            timeout=45000)
-                            except Exception:
-                                pass
-                            continue
                         try:
                             captured_cookies = ctx.cookies()
                             _replace_capture(captured_cookies)
@@ -1640,18 +1681,22 @@ class CookieManagerDialog(QDialog):
                                         ctx, state.get("storage_state"), cookies=captured_cookies)
                                 except Exception:
                                     pass
-                            elif plat == "kuaishou" and poll_i % 4 == 0:
+                            elif plat in STORAGE_STATE_PLATFORMS and (
+                                    poll_i % 4 == 0 or force_capture):
                                 try:
                                     from toolbox.login_state_store import capture_state
                                     state["storage_state"] = capture_state(
                                         ctx, state.get("storage_state"),
                                         cookies=captured_cookies,
-                                        domains=("kuaishou.com",))
+                                        domains=STORAGE_STATE_PLATFORMS[plat])
                                 except Exception:
                                     pass
                             post_to_main(_refresh_cap)
                         except Exception:
                             break
+                        finally:
+                            if force_capture:
+                                state["capture_done"].set()
             except Exception as e:
                 def _fail(msg=str(e)):
                     _set_host_hint("浏览器启动失败，请改用「输入」手动粘贴 Cookie")
@@ -1660,6 +1705,8 @@ class CookieManagerDialog(QDialog):
                                   f"浏览器启动失败：\n{msg}\n\n可改用「输入」手动粘贴 Cookie",
                                   on_ok=dlg.close)
                 post_to_main(_fail)
+            finally:
+                state["worker_alive"] = False
 
         def _pop_out():
             """⌨ 保底：浏览器恢复普通独立窗口（不再贴合对话框，可随意拖动缩放）。"""
@@ -1705,6 +1752,7 @@ class CookieManagerDialog(QDialog):
 
         def _cleanup():
             state["stop"].set()
+            state["capture_wake"].set()  # 唤醒轮询线程立即退出
             state["overlay"] = False
             session = state.get("session")
             if session is not None:
@@ -1784,9 +1832,22 @@ class CookieManagerDialog(QDialog):
             b.finished.connect(_done)
             b.show()
 
+        def _fresh_storage_state():
+            """保存前唤醒 worker 立即重取一次 storage_state，避免保存到登录前快照。"""
+            if plat not in STORAGE_STATE_PLATFORMS or not state.get("worker_alive"):
+                return
+            done = state.get("capture_done")
+            if done is None:
+                return
+            done.clear()
+            state["capture_requested"] = True
+            state["capture_wake"].set()
+            done.wait(3.0)
+
         def _do_save():
             if state["stop"].is_set():
                 return
+            _fresh_storage_state()
             capture_jar, capture_alts = _capture_snapshot()
             if not capture_jar:
                 _info_box(QMessageBox.Warning, "无 Cookie",
@@ -1799,6 +1860,7 @@ class CookieManagerDialog(QDialog):
                           else "") or _jar_str(capture_jar)
             if plat == "douyin":
                 from toolbox.douyin_cookie_capture import save_cookie_capture
+            state_saved = True
             try:
                 if plat == "douyin":
                     save_cookie_capture(
@@ -1813,14 +1875,14 @@ class CookieManagerDialog(QDialog):
                     # Playwright storage_state（采集侧直接用它开浏览器）
                     from toolbox.tcdoc import session as tc_session
                     tc_session.save_state_snapshot(state.get("storage_state"))
-                elif plat == "kuaishou":
-                    # 快手登录态保存到加密 storage_state，下次打开浏览器直接恢复
-                    # cookies + localStorage；失败不阻断扁平 Cookie 保存。
+                elif plat in STORAGE_STATE_PLATFORMS:
+                    # 快手 / 微博登录态保存到加密 storage_state，下次打开浏览器直接恢复
+                    # cookies（含域名作用域）+ localStorage；保存失败要提示，不能静默。
                     try:
                         from toolbox.login_state_store import save_state
-                        save_state(plat, state.get("storage_state"))
+                        state_saved = bool(save_state(plat, state.get("storage_state")))
                     except Exception:
-                        pass
+                        state_saved = False
                 self._whoami_cache.pop(plat, None)
                 from toolbox import account_health
                 account_health.forget_platform_login(plat)  # 登录态变了，账号卡片重算
@@ -1828,6 +1890,10 @@ class CookieManagerDialog(QDialog):
                 self._notify()
             except Exception as e:
                 _info_box(QMessageBox.Critical, "保存失败", f"Cookie 写入失败：\n{e}")
+                return
+            if not state_saved:
+                _info_box(QMessageBox.Warning, "登录态快照未保存",
+                          "登录 Cookie 已保存，但完整登录态快照未能保存；下次打开登录窗口可能需要重新登录。请保持窗口打开后重试。")
                 return
             dlg.close()
 

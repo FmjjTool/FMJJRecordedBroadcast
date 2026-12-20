@@ -171,6 +171,30 @@ def clear_state(platform: str) -> bool:
     return True
 
 
+def has_live_cookie(state, names, *, now: float | None = None) -> bool:
+    """storage_state 中是否存在未过期的指定名称 Cookie（只判断，不返回值）。"""
+    if not isinstance(state, dict):
+        return False
+    cookies = state.get("cookies")
+    if not isinstance(cookies, list) or not isinstance(names, (set, frozenset, tuple, list)):
+        return False
+    wanted = {str(name) for name in names if name}
+    if not wanted:
+        return False
+    moment = time.time() if now is None else now
+    for cookie in cookies:
+        if not isinstance(cookie, dict) or not cookie.get("value"):
+            continue
+        if str(cookie.get("name")) not in wanted:
+            continue
+        expires = cookie.get("expires")
+        if isinstance(expires, (int, float)) and not isinstance(expires, bool) \
+                and 0 < expires < moment:
+            continue
+        return True
+    return False
+
+
 def _allowed_origin(value, domains) -> str:
     try:
         url = urlsplit(str(value or ""))
