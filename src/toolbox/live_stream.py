@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""直播流解析：快手 / 微博 / 小红书 / 网易云（LOOK 直播）/ CCTV（央视直播）。
+"""直播流解析：快手 / 微博 / 小红书 / 网易云（LOOK 直播）。
 
 与 toolbox/live_record.py 的 fetch_douyin / fetch_bili 返回同一结构，
 由 live_record.fetch_info / fetch_status 统一分发。
@@ -8,8 +8,6 @@
 - 快手：游客 HTTP livedetail（自动生成 did）优先，拿不到再转浏览器嗅探。
 - 微博：带已保存登录态的直播页 HTTP 优先，拿不到再转浏览器嗅探。
 - 小红书 / 网易云：网页接口依赖动态签名或登录，直接浏览器嗅探页面自身请求。
-- CCTV：央视频网页端匿名播放器优先取 1080P（蓝光）；失败或手动选 720P/576P 时
-  走央视网公开接口 liveHtml5.do，无需登录。
 浏览器嗅探只捕获页面已经发出的 m3u8/flv 请求与 JSON 响应，不伪造登录态；
 登录态只来自统一管理接口 auth.get_cookie(platform)，读取后即用即弃。
 
@@ -19,7 +17,6 @@
 | 微博 | 支持 | 页面 + 浏览器 | 已存登录态更稳 | 需能打开直播页 |
 | 小红书 | 支持 | 浏览器 | 已存登录态 | 签名动态生成，游客可能被拦 |
 | 网易云 | 支持 | 浏览器 | 游客 / 已存登录态 | 以 LOOK 直播页为准 |
-| CCTV | 支持 | 浏览器 + HTTP 接口 | 无需登录 | 最高 1080P，仅公开频道，无弹幕 |
 
 自动化测试只覆盖纯解析函数；真实取流属于平台联调，需用户明确要求后手工验证。
 """
@@ -38,65 +35,6 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
 
 KUAISHOU_API = "https://live.kuaishou.com/live_api/liveroom/livedetail"
-CCTV_API = "https://vdn.live.cntv.cn/api2/liveHtml5.do"
-
-# 央视公开直播频道（tv.cctv.com/live 列出的频道，附常见数字别名）
-CCTV_CHANNELS = {
-    "cctv1": "CCTV-1 综合",
-    "cctv2": "CCTV-2 财经",
-    "cctv3": "CCTV-3 综艺",
-    "cctv4": "CCTV-4 中文国际（亚洲）",
-    "cctv5": "CCTV-5 体育",
-    "cctv5plus": "CCTV-5+ 体育赛事",
-    "cctv6": "CCTV-6 电影",
-    "cctv7": "CCTV-7 国防军事",
-    "cctv8": "CCTV-8 电视剧",
-    "cctvjilu": "CCTV-9 纪录",
-    "cctv10": "CCTV-10 科教",
-    "cctv11": "CCTV-11 戏曲",
-    "cctv12": "CCTV-12 社会与法",
-    "cctv13": "CCTV-13 新闻",
-    "cctvchild": "CCTV-14 少儿",
-    "cctv15": "CCTV-15 音乐",
-    "cctv16": "CCTV-16 奥林匹克",
-    "cctv17": "CCTV-17 农业农村",
-    "cctvamerica": "CCTV-4 中文国际（美洲）",
-    "cctveurope": "CCTV-4 中文国际（欧洲）",
-}
-CCTV_ALIASES = {
-    "cctv9": "cctvjilu",
-    "cctv14": "cctvchild",
-    "cctv5+": "cctv5plus",
-    "cctv5p": "cctv5plus",
-}
-CCTV_QUALITIES = (("hls1", "高清 720P"), ("hls2", "标清 576P"))
-# 央视频网页端频道 pid：匿名网页播放器可拿 1080P（蓝光），取不到时回退央视网 720P
-CCTV_YSP_PIDS = {
-    "cctv1": "600001859",
-    "cctv2": "600001800",
-    "cctv3": "600001801",
-    "cctv4": "600001814",
-    "cctv5": "600001818",
-    "cctv5plus": "600001817",
-    "cctv6": "600108442",
-    "cctv7": "600004092",
-    "cctv8": "600001803",
-    "cctvjilu": "600004078",
-    "cctv10": "600001805",
-    "cctv11": "600001806",
-    "cctv12": "600001807",
-    "cctv13": "600001811",
-    "cctvchild": "600001809",
-    "cctv15": "600001815",
-    "cctv16": "600098637",
-    "cctv17": "600001810",
-}
-CCTV_YSP_QUALITY = ("ysp_fhd", "蓝光 1080P")
-CCTV_YSP_URL = "https://www.yangshipin.cn/tv/home?pid={pid}"
-_CCTV_MEDIA_HOSTS = (
-    "myqcloud.com", "wscdns.com", "bdydns.com", "myalicdn.com", "kcdnvip.com",
-    "cntv.cn", "cctv.com", "cctv.cn",
-)
 
 # 缓存：直播中 25 秒、未开播 75 秒、失败 10 秒，避免监控循环反复开浏览器
 CACHE_TTL_LIVE = 25.0
@@ -139,13 +77,6 @@ SPECS = {
         "url": "https://look.163.com/live?id={room}",
         "cookie_domains": (".163.com", ".music.163.com"),
         "hint": "如 123456789 / https://look.163.com/live?id=123456789（支持 h5.look.163.com / h5.iplay.163.com 分享链接；云音乐主页无公开房间号）",
-    },
-    "cctv": {
-        "name": "CCTV直播",
-        "referer": "https://tv.cctv.com/",
-        "url": "https://tv.cctv.com/live/{room}/",
-        "cookie_domains": (),
-        "hint": "频道名，如 cctv1 / cctv2 / cctv13 / cctv5plus（或 https://tv.cctv.com/live/cctv1/；cctv9 / cctv14 可用 cctvjilu / cctvchild）",
     },
 }
 
@@ -224,28 +155,11 @@ def _netease_room_no(text) -> str:
     return ""
 
 
-def _cctv_channel(text) -> str:
-    """CCTV 频道名 / 直播页链接 → 规范频道键（如 cctv1 / cctvjilu）。"""
-    s = str(text or "").strip().lower()
-    if not s:
-        return ""
-    m = re.search(r"cctv\.(?:com|cn)/live/([0-9a-z+_-]{2,24})", s)
-    if m:
-        s = m.group(1)
-    elif "://" in s or any(ch in s for ch in "/?#"):
-        return ""
-    s = re.sub(r"[\s_\-]+", "", s)
-    s = CCTV_ALIASES.get(s, s)
-    return s if s in CCTV_CHANNELS else ""
-
-
 def parse_room(platform: str, text) -> str:
     """从房间号或直播间链接提取房间 ID；识别不了返回空串。"""
     s = str(text or "").strip()
     if not s:
         return ""
-    if platform == "cctv":
-        return _cctv_channel(s)
     if platform == "kuaishou":
         m = (re.search(r"live\.kuaishou\.com/u/([0-9A-Za-z_\-]+)", s)
              or re.search(r"kuaishou\.com/(?:profile|u)/([0-9A-Za-z_\-]+)", s))
@@ -470,8 +384,6 @@ def fetch(platform: str, room, quality: str = "") -> dict:
                 info = _fetch_kuaishou_http(room, quality)
         elif platform == "weibo":
             info = _fetch_weibo_http(room, quality)
-        elif platform == "cctv":
-            info = _fetch_cctv(room, quality)
         if info is None:
             info = _fetch_with_browser(platform, room, quality)
         _remember(key, info)
@@ -481,14 +393,7 @@ def fetch(platform: str, room, quality: str = "") -> dict:
 
 
 def fetch_status(platform: str, room) -> dict:
-    if platform == "cctv":
-        # 监控轮询只走央视网 HTTP 状态接口，不启动浏览器取 1080P 票据
-        parsed = parse_room(platform, room)
-        if not parsed:
-            return {"error": "无法识别 CCTV 频道"}
-        info = _fetch_cctv_http(parsed, "")
-    else:
-        info = fetch(platform, room)
+    info = fetch(platform, room)
     if info.get("status") is None:
         return {"error": info.get("error") or "房间状态读取失败"}
     return {"live": bool(info.get("live")), "status": info.get("status"),
@@ -753,188 +658,6 @@ def _fetch_weibo_http(room: str, quality: str):
         if meta["ended"]:
             return _info(live=False, status=0, title=meta["title"], name=meta["name"])
     return None
-
-
-# ==================== CCTV（央视直播） ====================
-
-def _cctv_video_data(text):
-    """解析 liveHtml5.do 的 `var html5VideoData = '{...}';` 响应。"""
-    match = re.search(r"html5VideoData\s*=\s*'(.*?)';", str(text or ""), re.S)
-    if not match:
-        return None
-    raw = match.group(1)
-    for candidate in (raw, raw.replace("\\'", "'")):
-        data = _json_or_none(candidate)
-        if isinstance(data, dict):
-            return data
-    return None
-
-
-def _cctv_media_url(value) -> str:
-    """只接受央视接口返回的已知 CDN HTTPS/HTTP 媒体地址。"""
-    url = str(value or "").strip()
-    if (not url or len(url) > 4096
-            or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in url)
-            or "\\" in url or "#" in url):
-        return ""
-    try:
-        parts = urlsplit(url)
-        port = parts.port
-    except ValueError:
-        return ""
-    host = (parts.hostname or "").lower()
-    if (parts.scheme not in ("http", "https") or not host
-            or parts.username is not None or parts.password is not None
-            or port not in (None, 80 if parts.scheme == "http" else 443)):
-        return ""
-    if not any(host == suffix or host.endswith("." + suffix)
-               for suffix in _CCTV_MEDIA_HOSTS):
-        return ""
-    return url
-
-
-def _fetch_cctv_ysp(channel: str, label: str):
-    """央视频网页端取 1080P（蓝光）直播流；失败返回 None 由调用方回退央视网。"""
-    pid = CCTV_YSP_PIDS.get(channel)
-    if not pid:
-        return None
-    try:
-        from toolbox.browser_process import sync_playwright
-        from toolbox.browser import launch as pw_launch
-    except Exception:  # noqa: BLE001 - 浏览器组件不可用时回退 HTTP 源
-        return None
-
-    urls: list[str] = []
-
-    def add_url(value):
-        url = _cctv_media_url(value)
-        if url and url not in urls:
-            urls.append(url)
-
-    def on_response(resp):
-        try:
-            resp_url = resp.url or ""
-            if "get_live_info" in resp_url:
-                data = resp.json()
-                root = data.get("data") if isinstance(data.get("data"), dict) else data
-                if isinstance(root, dict):
-                    add_url(root.get("playurl"))
-                    for item in root.get("backurl_list") or []:
-                        if isinstance(item, dict):
-                            add_url(item.get("url"))
-            elif "ysp.cctv.cn" in resp_url and ".m3u8" in resp_url.lower():
-                add_url(resp_url)
-        except Exception:  # noqa: BLE001 - 单个响应异常不影响整体
-            pass
-
-    try:
-        with sync_playwright() as pw:
-            browser = pw_launch(
-                pw, headless=True,
-                args=["--disable-blink-features=AutomationControlled",
-                      "--no-sandbox", "--disable-dev-shm-usage", "--mute-audio"])
-            try:
-                context = browser.new_context(
-                    user_agent=UA, locale="zh-CN",
-                    viewport={"width": 1280, "height": 800})
-                page = context.new_page()
-                page.on("response", on_response)
-                try:
-                    page.goto(CCTV_YSP_URL.format(pid=pid),
-                              wait_until="domcontentloaded", timeout=BROWSER_TIMEOUT_MS)
-                except Exception:  # noqa: BLE001 - 超时也继续读已捕获响应
-                    pass
-                started = time.monotonic()
-                clicked = False
-                while time.monotonic() - started < 14.0:
-                    if urls:
-                        break
-                    elapsed = time.monotonic() - started
-                    if not clicked and elapsed >= 4.0:
-                        clicked = True
-                        for sel in ("[class*='play']", ".xgplayer-start"):
-                            try:
-                                el = page.query_selector(sel)
-                                if el is not None:
-                                    el.click(timeout=800)
-                                    break
-                            except Exception:
-                                continue
-                    try:
-                        page.wait_for_timeout(400)
-                    except Exception:
-                        break
-            finally:
-                browser.close()
-    except Exception:  # noqa: BLE001 - 浏览器启动/导航失败回退 HTTP 源
-        return None
-
-    if not urls:
-        return None
-    key, name = CCTV_YSP_QUALITY
-    qualities = {name: key}
-    for hkey, hname in CCTV_QUALITIES:
-        qualities.setdefault(hname, hkey)
-    return _info(
-        live=True, status=1, title=label, name=label, online=0, cover="",
-        stream=urls[0], quality=name, quality_key=key,
-        qualities=qualities, is_hls=True,
-    )
-
-
-def _fetch_cctv(room: str, quality: str):
-    channel = room
-    label = CCTV_CHANNELS.get(channel) or channel
-    wanted = str(quality or "").strip()
-    lower = wanted.lower()
-    # 手动选央视网 720P/576P 时直接走 HTTP，不启动浏览器
-    http_only = lower in ("hls1", "hls2", "高清 720p", "标清 576p")
-    if not http_only:
-        ysp = _fetch_cctv_ysp(channel, label)
-        if ysp is not None:
-            return ysp
-    return _fetch_cctv_http(channel, quality)
-
-
-def _fetch_cctv_http(room: str, quality: str):
-    channel = room
-    label = CCTV_CHANNELS.get(channel) or channel
-    api_url = "%s?channel=pw://cctv_p2p_hd%s&client=html5" % (CCTV_API, channel)
-    headers = {"User-Agent": UA,
-               "Referer": "https://tv.cctv.com/live/%s/" % channel}
-    try:
-        resp = httpx_get(api_url, headers=headers, timeout=15)
-        text = resp.text
-    except Exception as exc:  # noqa: BLE001 - 网络失败按查询失败返回
-        return _info(status=None, error="CCTV 直播接口请求失败：%s" % _brief(exc))
-    data = _cctv_video_data(text)
-    if not data:
-        return _info(status=None, error="CCTV 直播接口返回无法解析")
-    if (str(data.get("ack") or "").lower() != "yes"
-            or _as_int(data.get("status")) != 1 or _as_int(data.get("play")) != 1):
-        return _info(live=False, status=0, title=label, name=label,
-                     error="该 CCTV 频道当前没有直播信号")
-    hls = data.get("hls_url") if isinstance(data.get("hls_url"), dict) else {}
-    entries = []
-    for key, name in CCTV_QUALITIES:
-        url = _cctv_media_url(hls.get(key))
-        if url:
-            entries.append({"key": key, "name": name, "url": url})
-    if not entries:
-        return _info(live=False, status=0, title=label, name=label,
-                     error="未找到可用的 CCTV 直播流")
-    chosen = entries[0]
-    wanted = str(quality or "").strip()
-    if wanted:
-        for entry in entries:
-            if wanted == entry["key"] or wanted.lower() == entry["name"].lower():
-                chosen = entry
-                break
-    return _info(
-        live=True, status=1, title=label, name=label, online=0, cover="",
-        stream=chosen["url"], quality=chosen["name"], quality_key=chosen["key"],
-        qualities={entry["name"]: entry["key"] for entry in entries}, is_hls=True,
-    )
 
 
 # ==================== 浏览器嗅探 ====================

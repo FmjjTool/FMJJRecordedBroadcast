@@ -1,7 +1,8 @@
 """整场录制结束后的自动命名与上传编排（L3）。
 
-流程：标准命名（沿用命名投稿标题模板）→ 网盘增量上传（现有映射，云端保留
-本地相对路径）→ B站投稿（沿用命名投稿账户/分区/合集设置）。
+流程：标准命名（默认沿用命名投稿标题模板；非封茗囧菌主播按给出的主播名称命名）
+→ 网盘增量上传（现有映射，云端保留本地相对路径）→ B站投稿（沿用命名投稿
+账户/分区/合集设置）。
 
 只处理单文件场次；分段场次保留原样并提示在命名投稿页处理，避免自动生成
 不符合分P规则的名称。已处理场次按文件签名记录在
@@ -24,10 +25,12 @@ from .durable_io import atomic_write_json
 from .organize_engine import VIDEO_EXTS
 from .quark import backup as quark_backup
 from .quark import config as quark_config
+from .utils import sanitize_filename
 
 _STATE_LOCK = threading.RLock()
 _STATE_NAME = 'live_auto_upload.json'
 _PLATFORM = {'douyin': '抖子', 'bilibili': 'B站'}
+_DEFAULT_TITLE_PREFIX = '封茗囧菌'
 _BASE_TIME = re.compile(r'^(?P<name>.+)_(?P<ts>\d{8}-\d{6})$')
 _WAIT_STABLE_SECONDS = 31
 
@@ -69,7 +72,17 @@ def upload_settings():
     return {**BU.DEFAULTS, **upload}
 
 
-def build_title(platform, stem, date_compact):
+def _given_title(name):
+    """非封茗囧菌主播按给出的主播名称命名；封茗囧菌本人或空名称继续用模板。"""
+    given = sanitize_filename(str(name or '').strip(), 80, '', collapse_ws=False)
+    return given if given and _DEFAULT_TITLE_PREFIX not in given else ''
+
+
+def build_title(platform, stem, date_compact, name=''):
+    """生成自动命名标题：默认走命名投稿模板，非封茗囧菌主播按给出的名称命名。"""
+    given = _given_title(name)
+    if given:
+        return given
     values = {'日期': date_compact, '文件名': stem,
               '平台': _PLATFORM.get(platform, str(platform or '')),
               'P数': 1, '分P说明': ''}
@@ -89,11 +102,14 @@ def _timing(video):
     return moment.strftime('%Y%m%d'), moment.strftime('%H%M%S')
 
 
-def standard_target(video, title):
+def standard_target(video, title, *, preserve=False):
     date_compact, clock = _timing(video)
     date = '%s-%s-%s' % (date_compact[:4], date_compact[4:6], date_compact[6:8])
     when = '%s-%s-%s' % (clock[:2], clock[2:4], clock[4:6])
-    name = rename_engine.clean_special_chars(title) or '无标题'
+    if preserve:
+        name = sanitize_filename(title, 80, '无标题', collapse_ws=False)
+    else:
+        name = rename_engine.clean_special_chars(title) or '无标题'
     return video.parent / ('%s_%s_%s%s' % (date, when, name, video.suffix.lower()))
 
 
@@ -107,8 +123,8 @@ def _unique_target(target):
     raise AutoUploadError('目标文件名冲突，无法完成自动命名')
 
 
-def rename_session(video, title):
-    target = _unique_target(standard_target(video, title))
+def rename_session(video, title, *, preserve=False):
+    target = _unique_target(standard_target(video, title, preserve=preserve))
     if os.path.normcase(str(target)) == os.path.normcase(str(video)):
         return video
     names = sorted(item.name for item in video.parent.iterdir() if item.is_file())
@@ -171,7 +187,7 @@ def _record(keys, record):
         _save_state(state)
 
 
-def process_session(files, platform, *, manual=False, cancel=None, on_progress=None):
+def process_session(files, platform, *, manual=False, cancel=None, on_progress=None, name=''):
     """命名并上传一场录制；返回可展示的结果摘要。"""
     cancel = cancel or threading.Event()
     videos = [Path(path) for path in files
@@ -196,8 +212,8 @@ def process_session(files, platform, *, manual=False, cancel=None, on_progress=N
         if on_progress:
             on_progress('自动命名：读取命名投稿设置')
         date_compact = _timing(video)[0]
-        title = build_title(platform, video.stem, date_compact)
-        renamed = rename_session(video, title)
+        title = build_title(platform, video.stem, date_compact, name)
+        renamed = rename_session(video, title, preserve=bool(_given_title(name)))
         keys.append(signature(renamed))
         record['title'] = title
         record['video'] = str(renamed)
