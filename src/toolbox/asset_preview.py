@@ -120,7 +120,18 @@ def read_local_preview_image(path, max_bytes: int = _MAX_IMAGE_BYTES):
         return None
 
 
-def _decode_preview_image(source, cell: int) -> Image.Image:
+def _cell_dimensions(cell) -> tuple[int, int]:
+    if isinstance(cell, (tuple, list)):
+        width, height = int(cell[0]), int(cell[1])
+    else:
+        width = height = int(cell)
+    if width <= 0 or height <= 0 or width > 4096 or height > 4096:
+        raise ValueError("媒体预览尺寸无效")
+    return width, height
+
+
+def _decode_preview_image(source, cell) -> Image.Image:
+    target_w, target_h = _cell_dimensions(cell)
     with warnings.catch_warnings():
         warnings.simplefilter("error", Image.DecompressionBombWarning)
         with Image.open(source, formats=_SAFE_PREVIEW_FORMATS) as opened:
@@ -131,13 +142,13 @@ def _decode_preview_image(source, cell: int) -> Image.Image:
             opened.load()
             rgb = opened.convert("RGB")
             try:
-                return ImageOps.fit(rgb, (cell, cell), Image.LANCZOS,
+                return ImageOps.fit(rgb, (target_w, target_h), Image.LANCZOS,
                                     centering=(0.5, 0.5))
             finally:
                 rgb.close()
 
 
-def _load_local_preview(path, cell: int) -> Image.Image:
+def _load_local_preview(path, cell) -> Image.Image:
     raw, expected = _checked_media_file(path)
     try:
         with open(raw, "rb") as source:
@@ -153,8 +164,9 @@ def _load_local_preview(path, cell: int) -> Image.Image:
         raise OSError("媒体图片无法安全解码") from None
 
 
-def _video_cover(path: str, cell: int) -> Image.Image | None:
+def _video_cover(path: str, cell) -> Image.Image | None:
     """用 ffmpeg 抽视频第 1 秒帧；失败返回 None。"""
+    cell_w, cell_h = _cell_dimensions(cell)
     try:
         source, expected = _checked_local_file(
             path, _MAX_VIDEO_BYTES, "媒体视频超过安全大小限制")
@@ -184,8 +196,8 @@ def _video_cover(path: str, cell: int) -> Image.Image | None:
     args_base = ["-hide_banner", "-loglevel", "error", "-nostdin",
                  "-y", "-ss", "1", "-protocol_whitelist",
                  "file,pipe,fd", "-i", source, "-frames:v", "1",
-                 "-vf", f"scale={cell}:{cell}:force_original_aspect_ratio=increase,"
-                        f"crop={cell}:{cell}",
+                 "-vf", f"scale={cell_w}:{cell_h}:force_original_aspect_ratio=increase,"
+                        f"crop={cell_w}:{cell_h}",
                  "-f", "image2", "-c:v", "mjpeg", "-"]
     try:
         result = subprocess_guard.run(
@@ -286,13 +298,14 @@ def extract_image_preview_frame(path: str) -> bytes | None:
         return None
 
 
-def _placeholder(cell: int, palette: dict) -> Image.Image:
-    image = Image.new("RGB", (cell, cell), palette["surface_alt"])
+def _placeholder(cell, palette: dict) -> Image.Image:
+    cell_w, cell_h = _cell_dimensions(cell)
+    image = Image.new("RGB", (cell_w, cell_h), palette["surface_alt"])
     draw = ImageDraw.Draw(image)
     font = render.font(15)
     text = "视频"
     width = render.rich_text_width(text, font)
-    draw.text(((cell - width) / 2, cell / 2 - 10), text, font=font,
+    draw.text(((cell_w - width) / 2, cell_h / 2 - 10), text, font=font,
               fill=palette["muted"])
     return image
 
@@ -363,6 +376,33 @@ def _draw_stats_card(draw: ImageDraw.ImageDraw, item: dict, top: int,
     return top + height
 
 
+def _media_row_counts(count: int) -> list[int]:
+    """每行最多 3 项；多行时避免末尾只剩 1 项，保证每行都能铺满卡片宽度。"""
+    rows: list[int] = []
+    remaining = max(0, int(count))
+    while remaining > 0:
+        if remaining == 1:
+            rows.append(1)
+            remaining = 0
+        elif remaining == 2:
+            rows.append(2)
+            remaining = 0
+        elif remaining == 4:
+            rows.extend((2, 2))
+            remaining = 0
+        else:
+            rows.append(3)
+            remaining -= 3
+    return rows
+
+
+def _media_row_size(count: int, inner_w: int, gap: int) -> tuple[int, int]:
+    """单行槽位尺寸：多图用方形铺满整行，单图用 16:9 通栏。"""
+    width = (inner_w - gap * (count - 1)) // count
+    height = int(round(width * 9 / 16)) if count == 1 else width
+    return width, height
+
+
 def _media_card(item: dict, palette: dict) -> Image.Image | None:
     media_files = item.get("media_files") or []
     if not isinstance(media_files, (list, tuple)):
@@ -372,12 +412,13 @@ def _media_card(item: dict, palette: dict) -> Image.Image | None:
     if not media:
         return None
     inner_w = render.WIDTH - 2 * render.MARGIN - 2 * render.CARD_PADDING
-    columns = 3
     gap = 12
-    cell = (inner_w - gap * (columns - 1)) // columns
-    rows = (len(media) + columns - 1) // columns
+    row_counts = _media_row_counts(len(media))
+    row_sizes = [_media_row_size(count, inner_w, gap) for count in row_counts]
     title_h = 44
-    height = render.CARD_PADDING * 2 + title_h + rows * cell + (rows - 1) * gap
+    cells_h = (sum(height for _width, height in row_sizes)
+               + gap * (len(row_sizes) - 1))
+    height = render.CARD_PADDING * 2 + title_h + cells_h
     if height > _MAX_PREVIEW_HEIGHT - 1_000:
         raise ValueError("媒体数量过多，未生成预览图")
     card = Image.new("RGB", (render.WIDTH - 2 * render.MARGIN, height), palette["card"])
@@ -390,38 +431,40 @@ def _media_card(item: dict, palette: dict) -> Image.Image | None:
     videos = sum(1 for m in media if m.get("type") == "video")
     _draw_card_title(draw, inner_x, render.CARD_PADDING - 6,
                      _media_count_label(images, videos), palette)
-    total_w = columns * cell + (columns - 1) * gap
-    start_x = (card.width - total_w) // 2
-    y0 = render.CARD_PADDING + title_h
-    for index, item_media in enumerate(media):
-        image = None
-        try:
-            if item_media.get("type") == "video":
-                image = _video_cover(item_media.get("path", ""), cell) or _placeholder(cell, palette)
-            else:
-                image = _load_local_preview(item_media.get("path", ""), cell)
-            mask = Image.new("L", image.size, 0)
+    item_index = 0
+    row_y = render.CARD_PADDING + title_h
+    for count, (cell_w, cell_h) in zip(row_counts, row_sizes):
+        cell = (cell_w, cell_h)
+        row_w = count * cell_w + gap * (count - 1)
+        start_x = render.CARD_PADDING + (inner_w - row_w) // 2
+        for column in range(count):
+            item_media = media[item_index]
+            item_index += 1
+            image = None
             try:
-                ImageDraw.Draw(mask).rounded_rectangle(
-                    (0, 0, image.size[0], image.size[1]), radius=12, fill=255)
-                row, column = divmod(index, columns)
-                x = start_x + column * (cell + gap)
-                y = y0 + row * (cell + gap)
-                card.paste(image, (x, y), mask)
+                if item_media.get("type") == "video":
+                    image = _video_cover(item_media.get("path", ""), cell) or _placeholder(cell, palette)
+                else:
+                    image = _load_local_preview(item_media.get("path", ""), cell)
+                mask = Image.new("L", image.size, 0)
+                try:
+                    ImageDraw.Draw(mask).rounded_rectangle(
+                        (0, 0, image.size[0], image.size[1]), radius=12, fill=255)
+                    x = start_x + column * (cell_w + gap)
+                    card.paste(image, (x, row_y), mask)
+                finally:
+                    mask.close()
+            except Exception:
+                x = start_x + column * (cell_w + gap)
+                fallback = _placeholder(cell, palette)
+                try:
+                    card.paste(fallback, (x, row_y))
+                finally:
+                    fallback.close()
             finally:
-                mask.close()
-        except Exception:
-            row, column = divmod(index, columns)
-            x = start_x + column * (cell + gap)
-            y = y0 + row * (cell + gap)
-            fallback = _placeholder(cell, palette)
-            try:
-                card.paste(fallback, (x, y))
-            finally:
-                fallback.close()
-        finally:
-            if image is not None:
-                image.close()
+                if image is not None:
+                    image.close()
+        row_y += cell_h + gap
     return card
 
 
