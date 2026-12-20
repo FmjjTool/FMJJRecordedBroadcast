@@ -60,10 +60,11 @@ PLATFORMS = {
     "xiaohongshu": {"name": "小红书直播", "referer": "https://www.xiaohongshu.com/"},
     "netease": {"name": "网易云直播", "referer": "https://look.163.com/"},
     "cctv": {"name": "CCTV直播", "referer": "https://tv.cctv.com/"},
+    "custom": {"name": "自定义直播源", "referer": ""},
 }
 
-# 弹幕接入：B站/抖音走原生接口，快手/微博/小红书/网易云走页面消息通道；CCTV 无弹幕
-DANMAKU_PLATFORMS = tuple(key for key in PLATFORMS if key != "cctv")
+# 弹幕接入：B站/抖音走原生接口，快手/微博/小红书/网易云走页面消息通道；CCTV / 自定义源无弹幕
+DANMAKU_PLATFORMS = tuple(key for key in PLATFORMS if key not in ("cctv", "custom"))
 
 # 输出容器：抖音与新增平台默认 TS、B站默认 FLV（用户可在「录制设置 → 输出格式」里改）
 OUTPUT_FORMAT_AUTO = "自动（抖音 TS · B站 FLV）"
@@ -76,7 +77,7 @@ def resolve_format(platform, settings=None):
     为什么分平台默认：抖音 CDN 断流频繁、时间戳用的是服务器绝对时钟，FLV
     一旦拼接就会花屏，TS 天然能容忍（每个 PES 自带 PTS，可任意拼接）；B站
     FLV 直连稳定、时间戳从 0 起，写 FLV 可以直接落盘、断点续录代价最小。
-    快手/微博/小红书/网易云/CCTV 以 HLS 为主，只能走 ffmpeg 转封装到 TS。
+    快手/微博/小红书/网易云/CCTV/自定义源以 HLS/FLV 为主，只能走 ffmpeg 转封装到 TS。
     """
     v = str((settings or {}).get("output_format") or OUTPUT_FORMAT_AUTO)
     if v.startswith("TS"):
@@ -1208,8 +1209,8 @@ class Anchor:
 
 # 直播录制平台 → 统一账户管理层使用的平台键
 _LOGIN_KEYS = {"bili": "bilibili"}
-# 无需登录的平台（公开直播源）
-_NO_LOGIN_PLATFORMS = frozenset({"cctv"})
+# 无需登录的平台（公开直播源 / 自定义源）
+_NO_LOGIN_PLATFORMS = frozenset({"cctv", "custom"})
 
 
 def needs_login(platform: str) -> bool:

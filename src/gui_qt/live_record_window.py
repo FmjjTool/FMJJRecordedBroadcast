@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""直播录制 · 二级界面（抖音 / B站 / 快手 / 微博 / 小红书 / 网易云 / CCTV）。
+"""直播录制 · 二级界面（抖音 / B站 / 快手 / 微博 / 小红书 / 网易云 / CCTV / 自定义直播源）。
 
 界面结构对齐参考项目「江湖录播」（D:/PythonApps/Python版全量/ui/main_window.py）：
   两行工具栏（添加主播 / 批量导入 / 批量修改 / 开启监控录制 / 一键停止 /
@@ -75,6 +75,7 @@ QUALITY_PRESETS = {
     "xiaohongshu": [("自动（最高可用）", "")],
     "netease": [("自动（最高可用）", "")],
     "cctv": [("自动（最高可用）", "")],
+    "custom": [("自动（最高可用）", "")],
 }
 
 
@@ -1141,6 +1142,9 @@ class PlatformPane(QWidget):
             self.win.toast("请先选择主播", "warning")
             return
         a = items[0]
+        if a.platform == "custom":
+            self.win.toast("自定义直播源暂不支持预览，可直接录制", "warning")
+            return
         if not self.preview.start(a.platform, a.room, a.quality):
             self.win.toast("直播预览无法安全启动或上次尚未收尾，请稍后重试", "warning")
 
@@ -1398,6 +1402,12 @@ class AddAnchorDialog(QDialog):
         self.btn_ok.clicked.connect(self._resolve)
         row.addWidget(self.btn_ok)
         lay.addLayout(row)
+        self.ed_name = None
+        if platform == "custom":
+            lay.addWidget(QLabel("名称（可选，用于文件名和列表显示）："))
+            self.ed_name = QLineEdit()
+            self.ed_name.setPlaceholderText("如 四川卫视")
+            lay.addWidget(self.ed_name)
 
         self.info = QPlainTextEdit()
         self.info.setReadOnly(True)
@@ -1460,7 +1470,10 @@ class AddAnchorDialog(QDialog):
     def _resolve(self):
         room = _parse_room(self.platform, self.edit.text())
         if not room:
-            self.info.setPlainText("无法识别房间号：请粘贴直播间链接或直接填数字房间号")
+            if self.platform == "custom":
+                self.info.setPlainText("无法识别直播源链接：请粘贴 http/https 公网 HLS/FLV 地址")
+            else:
+                self.info.setPlainText("无法识别房间号：请粘贴直播间链接或直接填数字房间号")
             return
         self.edit.setText(room)
         self.btn_ok.setEnabled(False)
@@ -1488,6 +1501,8 @@ class AddAnchorDialog(QDialog):
         if i >= 0:
             self.cb_q.setCurrentIndex(i)
         self.cb_q.blockSignals(False)
+        if self.platform == "custom" and self.ed_name is not None and not self.ed_name.text().strip():
+            self.ed_name.setText(str(info.get("name") or ""))
         self.info.setPlainText(
             "识别成功：\n"
             f"  房间号：{room}\n"
@@ -1501,10 +1516,19 @@ class AddAnchorDialog(QDialog):
     def _ok(self):
         room = _parse_room(self.platform, self.edit.text())
         if not room:
-            self.info.setPlainText("请先填写房间号/链接")
+            self.info.setPlainText("请先填写直播源链接" if self.platform == "custom"
+                                   else "请先填写房间号/链接")
             return
+        name = ""
+        if self.platform == "custom":
+            from urllib.parse import urlsplit
+            name = (self.ed_name.text().strip() if self.ed_name is not None else "")
+            if not name:
+                name = (urlsplit(room).hostname or "自定义源").lower()
         if self.anchor is None or self.anchor.room != room:
-            self.anchor = LR.Anchor(platform=self.platform, room=room)
+            self.anchor = LR.Anchor(platform=self.platform, room=room, name=name)
+        elif self.platform == "custom" and name:
+            self.anchor.name = name
         self.anchor.monitoring = self.ck_mon.isChecked()
         self.anchor._want_record = self.ck_rec.isChecked()
         self.anchor.quality = str(self.cb_q.currentData() or "")
@@ -2252,7 +2276,7 @@ def collect_activity(panes) -> dict:
 
 
 class LiveRecordWindow(QMainWindow):
-    """直播录制二级界面：底部切换七个平台，各平台列表互不影响。"""
+    """直播录制二级界面：底部切换八个平台，各平台列表互不影响。"""
 
     def __init__(self, app=None, platform="douyin", room="", embedded=False):
         super().__init__()
@@ -2267,7 +2291,7 @@ class LiveRecordWindow(QMainWindow):
         self.state = LR.load_state() or {}
         # 记下启动时是否真读到配置：读空时不允许把空主播列表写回磁盘（见 save_state）
         self._state_from_disk = bool(self.state)
-        self.setWindowTitle("直播录制 · 多平台（抖音 / B站 / 快手 / 微博 / 小红书 / 网易云 / CCTV）")
+        self.setWindowTitle("直播录制 · 多平台（抖音 / B站 / 快手 / 微博 / 小红书 / 网易云 / CCTV / 自定义源）")
         size = self.state.get("window") or [1360, 760]
         self.resize(int(size[0]), int(size[1]))
         if self.embedded:

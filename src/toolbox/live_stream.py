@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""直播流解析：快手 / 微博 / 小红书 / 网易云（LOOK 直播）/ CCTV（央视直播）。
+"""直播流解析：快手 / 微博 / 小红书 / 网易云（LOOK 直播）/ CCTV（央视直播）/ 自定义直播源。
 
 与 toolbox/live_record.py 的 fetch_douyin / fetch_bili 返回同一结构，
 由 live_record.fetch_info / fetch_status 统一分发。
@@ -9,6 +9,7 @@
 - 微博：带已保存登录态的直播页 HTTP 优先，拿不到再转浏览器嗅探。
 - 小红书 / 网易云：网页接口依赖动态签名或登录，直接浏览器嗅探页面自身请求。
 - CCTV：本机投屏 worker（开源央视频设备协议）取未加密高清流，无需登录。
+- 自定义直播源：校验并探测用户填写的公网 http/https HLS/FLV/TS 地址。
 浏览器嗅探只捕获页面已经发出的 m3u8/flv 请求与 JSON 响应，不伪造登录态；
 登录态只来自统一管理接口 auth.get_cookie(platform)，读取后即用即弃。
 
@@ -19,6 +20,7 @@
 | 小红书 | 支持 | 浏览器 | 已存登录态 | 签名动态生成，游客可能被拦 |
 | 网易云 | 支持 | 浏览器 | 游客 / 已存登录态 | 以 LOOK 直播页为准 |
 | CCTV | 支持 | 本地投屏 worker | 无需登录 | 18 个公开频道，无弹幕 |
+| 自定义源 | 支持 | HTTP 探测 | 无需登录 | 仅公网 http/https HLS/FLV/TS，无弹幕 |
 
 自动化测试只覆盖纯解析函数；真实取流属于平台联调，需用户明确要求后手工验证。
 """
@@ -26,12 +28,14 @@
 from __future__ import annotations
 
 import html
+import ipaddress
 import json
 import re
 import secrets
+import socket
 import threading
 import time
-from urllib.parse import parse_qsl, quote, urlsplit
+from urllib.parse import parse_qsl, quote, urljoin, urlsplit
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
@@ -116,6 +120,13 @@ SPECS = {
         "cookie_domains": (),
         "hint": "频道名，如 cctv1 / cctv4 / cctv13 / cctv5plus（或 https://tv.cctv.com/live/cctv1/；支持 cctv1–cctv17 与 cctv5plus）",
     },
+    "custom": {
+        "name": "自定义直播源",
+        "referer": "",
+        "url": "{room}",
+        "cookie_domains": (),
+        "hint": "填入官方直播源链接，如 https://example.com/live.m3u8（仅支持 http/https 公网 HLS/FLV/TS 地址）",
+    },
 }
 
 NEW_PLATFORMS = tuple(SPECS)
@@ -150,6 +161,8 @@ def live_url(platform: str, room: str) -> str:
     spec = SPECS.get(platform)
     if not spec:
         return ""
+    if platform == "custom":
+        return str(room or "").strip()
     return spec["url"].format(room=quote(str(room), safe=":"))
 
 
@@ -215,6 +228,8 @@ def parse_room(platform: str, text) -> str:
         return ""
     if platform == "cctv":
         return _cctv_channel(s)
+    if platform == "custom":
+        return _custom_url(s)
     if platform == "kuaishou":
         m = (re.search(r"live\.kuaishou\.com/u/([0-9A-Za-z_\-]+)", s)
              or re.search(r"kuaishou\.com/(?:profile|u)/([0-9A-Za-z_\-]+)", s))
@@ -406,6 +421,137 @@ def _brief(error) -> str:
     return re.sub(r"\s+", " ", str(error or "")).strip()[:200]
 
 
+# ==================== 自定义直播源 ====================
+
+_CUSTOM_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
+
+
+def _custom_url(text) -> str:
+    """提取并校验自定义直播源地址的语法（不做 DNS/网络访问）。"""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    m = _CUSTOM_URL_RE.search(s)
+    if not m:
+        return ""
+    url = m.group(0).rstrip("，。；;,)")
+    if (len(url) > 2048 or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in url)
+            or "\\" in url or "#" in url):
+        return ""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return ""
+    host = (parts.hostname or "").lower()
+    if (parts.scheme not in ("http", "https") or not host
+            or parts.username is not None or parts.password is not None
+            or port is not None and not (1 <= port <= 65535)):
+        return ""
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        return ""
+    try:
+        if not _custom_public_ip(ipaddress.ip_address(host)):
+            return ""
+    except ValueError:
+        pass
+    return url
+
+
+def _custom_public_ip(ip) -> bool:
+    return bool(ip.is_global and not (
+        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+        or ip.is_reserved or ip.is_unspecified))
+
+
+def _custom_host_ok(host: str, port: int | None) -> bool:
+    """只允许公网主机，拒绝本机/内网/链路本地与保留地址（防 SSRF）。"""
+    if (not host or host == "localhost"
+            or host.endswith((".localhost", ".local", ".internal"))):
+        return False
+    try:
+        return _custom_public_ip(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    from concurrent.futures import ThreadPoolExecutor
+
+    def lookup():
+        return socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            infos = pool.submit(lookup).result(timeout=3.0)
+    except Exception:  # noqa: BLE001 - DNS 失败/超时按不可用处理
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            if not _custom_public_ip(ipaddress.ip_address(info[4][0])):
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def _custom_probe(url: str):
+    """探测自定义源：校验公网目标、限制重定向，读取前 2KB 判断 HLS/FLV/TS。"""
+    current = _custom_url(url)
+    if not current or current != str(url or "").strip():
+        return None
+    import httpx
+    headers = {"User-Agent": UA, "Referer": "%s://%s/" % (urlsplit(current).scheme,
+                                                          urlsplit(current).netloc)}
+    try:
+        with httpx.Client(trust_env=False, timeout=10.0, follow_redirects=False) as client:
+            for _hop in range(4):
+                parts = urlsplit(current)
+                if not _custom_host_ok((parts.hostname or "").lower(), parts.port):
+                    return None
+                with client.stream("GET", current, headers=headers) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("location") or ""
+                        nxt = _custom_url(urljoin(current, loc)) if loc else ""
+                        if not nxt or nxt == current:
+                            return None
+                        current = nxt
+                        continue
+                    if resp.status_code != 200:
+                        return None
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    chunk = b""
+                    for part in resp.iter_bytes(2048):
+                        chunk += part
+                        if len(chunk) >= 2048:
+                            break
+                    text = chunk[:2048].decode("utf-8", "replace").lstrip("\ufeff").strip()
+                    if text.startswith("#EXTM3U"):
+                        return current, True
+                    if (chunk.startswith(b"FLV") or chunk[:1] == b"\x47"
+                            or "video/" in ctype or "flv" in ctype):
+                        return current, False
+                    return None
+    except Exception:  # noqa: BLE001 - 网络失败按不可用处理
+        return None
+    return None
+
+
+def _fetch_custom(room: str, quality: str):
+    url = _custom_url(room)
+    if not url:
+        return _info(status=None, error="无法识别直播源链接（仅支持 http/https 公网地址）")
+    probed = _custom_probe(url)
+    if not probed:
+        return _info(status=None, error="直播源不可用或返回内容不是 HLS/FLV/TS")
+    final_url, is_hls = probed
+    host = (urlsplit(final_url).hostname or "").lower()
+    return _info(
+        live=True, status=1, title=host, name=host, online=0, cover="",
+        stream=final_url, quality="自定义源", quality_key="custom",
+        qualities={}, is_hls=is_hls,
+    )
+
+
 # ==================== 统一入口 ====================
 
 def fetch(platform: str, room, quality: str = "") -> dict:
@@ -442,6 +588,8 @@ def fetch(platform: str, room, quality: str = "") -> dict:
                 info = _fetch_kuaishou_http(room, quality)
         elif platform == "weibo":
             info = _fetch_weibo_http(room, quality)
+        elif platform == "custom":
+            info = _fetch_custom(room, quality)
         if info is None:
             info = _fetch_with_browser(platform, room, quality)
         _remember(key, info)
