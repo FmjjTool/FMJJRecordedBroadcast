@@ -35,6 +35,7 @@ CATEGORY_PROFILES = {
     "腾讯文档数据": "tcdoc_data",
     "采集资料/作品弹幕": "work_danmaku",
     "采集资料/评论区": "comments_data",
+    "性能诊断": "performance_reports",
 }
 
 PREVIEW_TITLES = {
@@ -49,6 +50,7 @@ PREVIEW_TITLES = {
     "tcdoc_data": "腾讯文档数据",
     "work_danmaku": "作品弹幕",
     "comments_data": "评论区",
+    "performance_reports": "性能诊断",
 }
 
 PLATFORM_LABELS = {
@@ -2282,6 +2284,255 @@ def _comments_account(cat: str, account_id: str, root: Path) -> dict:
     return payload
 
 
+# ==================== 性能诊断报告 ====================
+
+_PERF_EVENT_LABELS = {
+    "worker": "后台任务",
+    "callback": "回调",
+    "page_preload": "页面预载",
+    "page_switch": "页面切换",
+    "ui_delay": "界面延迟",
+    "startup_phase": "启动阶段",
+    "mark": "手动标记",
+    "subprocess": "子进程",
+}
+
+
+def _fmt_bytes_text(raw: Any) -> str:
+    num = _number(raw)
+    if num is None:
+        return "-"
+    sign = "-" if num < 0 else ""
+    value = abs(num)
+    if value >= 1024 ** 3:
+        return f"{sign}{value / 1024 ** 3:.2f} GB"
+    if value >= 1024 ** 2:
+        return f"{sign}{value / 1024 ** 2:.1f} MB"
+    if value >= 1024:
+        return f"{sign}{value / 1024:.1f} KB"
+    return f"{sign}{value:.0f} B"
+
+
+def _fmt_elapsed_seconds(raw: Any) -> str:
+    num = _number(raw)
+    if num is None:
+        return "-"
+    value = max(0.0, float(num))
+    if value < 60:
+        return f"{value:.1f} 秒" if value < 10 else f"{value:.0f} 秒"
+    minutes, seconds = divmod(int(round(value)), 60)
+    if minutes < 60:
+        return f"{minutes} 分 {seconds:02d} 秒"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} 小时 {minutes:02d} 分"
+
+
+def _fmt_event_ms(raw: Any) -> str:
+    num = _number(raw)
+    if num is None:
+        return ""
+    if abs(num) >= 1000:
+        return f"{num / 1000:.2f} 秒"
+    if abs(num) >= 10:
+        return f"{num:.1f} ms"
+    return f"{num:.2f} ms"
+
+
+def _performance_report_files(root: Path) -> list[Path]:
+    files = []
+    try:
+        candidates = sorted(root.glob("*.json"), key=lambda p: p.name, reverse=True)
+    except OSError:
+        return files
+    for path in candidates:
+        if path.name.startswith("."):
+            continue
+        safe = _safe_file(root, path)
+        if safe is not None:
+            files.append(safe)
+    return files
+
+
+def _performance_index(root: Path) -> dict:
+    accounts = []
+    for path in _performance_report_files(root):
+        data = _read_json(path)
+        if not isinstance(data, dict):
+            continue
+        if not isinstance(data.get("samples"), list) and "started_at" not in data:
+            continue
+        samples = data.get("samples") if isinstance(data.get("samples"), list) else []
+        events = data.get("events") if isinstance(data.get("events"), list) else []
+        started = str(data.get("started_at") or "").strip()
+        stopped = str(data.get("stopped_at") or "").strip()
+        parts = [f"{len(samples)} 次采样", f"{len(events)} 条事件"]
+        if started:
+            parts.append(f"开始 {_time_label(started)}")
+        if data.get("active") is True:
+            parts.append("运行中")
+        elif stopped:
+            parts.append("已停止")
+        accounts.append({
+            "id": path.name,
+            "name": path.stem,
+            "platform": "performance",
+            "platform_label": "",
+            "meta": " · ".join(parts),
+            "_started": started or path.stem,
+            "_name": path.name,
+        })
+    if not accounts:
+        raise ValueError("未找到性能诊断报告")
+    accounts.sort(key=lambda item: (str(item.get("_started") or ""),
+                                    str(item.get("_name") or "")), reverse=True)
+    for item in accounts:
+        item.pop("_started", None)
+        item.pop("_name", None)
+    return {
+        "category": "性能诊断",
+        "profile": "performance_reports",
+        "title": PREVIEW_TITLES["performance_reports"],
+        "subtitle": f"数据来源：性能诊断报告 JSON（只读） · {len(accounts)} 份报告",
+        "selector_label": "报告",
+        "accounts": accounts,
+        "default_account": accounts[0]["id"],
+        "empty_text": "该报告暂无采样数据\n可能刚开始记录或报告未包含监控阶段",
+    }
+
+
+def _performance_account(cat: str, account_id: str, root: Path) -> dict:
+    if (not account_id or "/" in account_id or "\\" in account_id
+            or account_id in (".", "..") or not account_id.lower().endswith(".json")):
+        raise ValueError("性能诊断报告标识无效")
+    path = _safe_file(root, root / account_id)
+    if path is None:
+        raise ValueError("性能诊断报告不存在或不可读")
+    data = _read_json(path)
+    if not isinstance(data, dict):
+        raise ValueError("性能诊断报告内容不可读")
+    raw_samples = data.get("samples") if isinstance(data.get("samples"), list) else []
+    raw_events = data.get("events") if isinstance(data.get("events"), list) else []
+    sample_points = []
+    for raw in raw_samples[:_MAX_ROWS]:
+        if not isinstance(raw, dict):
+            continue
+        seconds = _number(raw.get("seconds"))
+        if seconds is None:
+            continue
+        sample_points.append((max(0.0, float(seconds)), raw))
+    sample_points.sort(key=lambda pair: pair[0])
+    events = [event for event in raw_events[:_MAX_ROWS] if isinstance(event, dict)]
+    latest = sample_points[-1][1] if sample_points else {}
+    times = [_format_clock(seconds) for seconds, _sample in sample_points]
+
+    def _series(field: str, scale: float = 1.0) -> list:
+        values = []
+        for _seconds, sample in sample_points:
+            value = _number(sample.get(field))
+            values.append(None if value is None else value * scale)
+        return values
+
+    charts = []
+    for chart_id, name, unit, values in (
+        ("rss", "工作集", "MB", _series("rss", 1 / (1024 * 1024))),
+        ("private", "私有提交", "MB", _series("private", 1 / (1024 * 1024))),
+        ("cpu", "CPU 使用率", "%", _series("cpu_one_core_percent")),
+        ("ui_lag", "界面延迟", "ms", _series("ui_lag_ms")),
+        ("python", "Python 分配", "MB", _series("python_bytes", 1 / (1024 * 1024))),
+    ):
+        spec = _build_single_spec(name, unit, times, values, count_unit="次采样")
+        if spec:
+            charts.append({"id": chart_id, "name": name, "spec": spec})
+
+    summary = [
+        {"label": "采样次数", "value": f"{len(sample_points)} 次"},
+        {"label": "采样时长",
+         "value": _fmt_elapsed_seconds(sample_points[-1][0]) if sample_points else "-"},
+    ]
+    if latest:
+        summary.append({"label": "最新工作集", "value": _fmt_bytes_text(latest.get("rss"))})
+        summary.append({"label": "最新私有提交", "value": _fmt_bytes_text(latest.get("private"))})
+    cpu_values = [value for value in _series("cpu_one_core_percent") if value is not None]
+    if cpu_values:
+        summary.append({"label": "峰值 CPU", "value": f"{max(cpu_values):.1f}%"})
+    lag_values = [value for value in _series("ui_lag_ms") if value is not None]
+    if lag_values:
+        summary.append({"label": "最高界面延迟", "value": f"{max(lag_values):.0f} ms"})
+    summary.append({"label": "事件数", "value": f"{len(events)} 条"})
+    failed_events = sum(1 for event in events if event.get("failed"))
+    if failed_events:
+        summary.append({"label": "失败事件", "value": f"{failed_events} 条"})
+
+    def _event_detail(event: dict) -> str:
+        parts = []
+        duration = _fmt_event_ms(event.get("duration_ms"))
+        if duration:
+            parts.append(f"耗时 {duration}")
+        lag = _number(event.get("lag_ms"))
+        if lag is not None:
+            parts.append(f"界面延迟 {lag:.0f} ms")
+        rss_delta = _number(event.get("rss_delta"))
+        if rss_delta:
+            parts.append(f"工作集 {_fmt_bytes_text(rss_delta)}")
+        private_delta = _number(event.get("private_delta"))
+        if private_delta:
+            parts.append(f"私有提交 {_fmt_bytes_text(private_delta)}")
+        if event.get("failed"):
+            parts.append("失败")
+        return " · ".join(parts) or "—"
+
+    timed_events = []
+    for event in raw_events[:_MAX_ROWS]:
+        if not isinstance(event, dict):
+            continue
+        seconds = _number(event.get("seconds"))
+        timed_events.append((seconds if seconds is not None else -1.0, event))
+    timed_events.sort(key=lambda pair: pair[0], reverse=True)
+    timeline = None
+    if timed_events:
+        items = []
+        for seconds, event in timed_events[:12]:
+            kind = str(event.get("kind") or "").strip()
+            action = _PERF_EVENT_LABELS.get(kind, kind[:4] or "事件")
+            items.append({
+                "time": f"{max(0.0, seconds):.2f} 秒" if seconds >= 0 else "—",
+                "action": action,
+                "account": str(event.get("label") or "").strip() or "—",
+                "detail": _event_detail(event),
+            })
+        timeline = {"title": "最近事件", "total": len(raw_events), "items": items}
+
+    started = str(data.get("started_at") or "").strip()
+    stopped = str(data.get("stopped_at") or "").strip()
+    if data.get("active") is True:
+        status = "运行中"
+    elif stopped:
+        status = "已停止"
+    else:
+        status = "已记录"
+    meta_parts = ["数据来源：性能诊断报告（只读）", status]
+    if started:
+        meta_parts.append(f"开始 {_time_label(started)}")
+    if stopped:
+        meta_parts.append(f"停止 {_time_label(stopped)}")
+    meta_parts.extend([f"{len(sample_points)} 次采样", f"{len(events)} 条事件"])
+    dropped_samples = int(_number(data.get("dropped_samples")) or 0)
+    dropped_events = int(_number(data.get("dropped_events")) or 0)
+    if dropped_samples or dropped_events:
+        meta_parts.append(f"丢弃 采样 {dropped_samples} / 事件 {dropped_events}")
+    meta = " · ".join(meta_parts)
+    account = {"id": account_id, "name": path.stem,
+               "platform": "performance", "platform_label": ""}
+    empty_text = ("该报告暂无采样数据\n可能刚开始记录或报告未包含监控阶段"
+                  if not sample_points else
+                  "该报告暂无可绘制的趋势\n采样点不足或各指标全程无变化")
+    payload = _empty_payload(account, summary, meta, empty_text)
+    payload["charts"] = _chart_list(charts)
+    if timeline is not None:
+        payload["timeline"] = timeline
+    return payload
+
+
 # ==================== 对外入口 ====================
 
 def _build_index(cat: str, profile: str, base: Path) -> dict:
@@ -2305,6 +2556,8 @@ def _build_index(cat: str, profile: str, base: Path) -> dict:
         return _work_danmaku_index(base)
     if profile == "comments_data":
         return _comments_index(base)
+    if profile == "performance_reports":
+        return _performance_index(base)
     raise ValueError("该目录不支持数据预览")
 
 
@@ -2330,6 +2583,8 @@ def _build_account(cat: str, profile: str, base: Path, account_id: str,
         return _work_danmaku_account(cat, account_id, base)
     if profile == "comments_data":
         return _comments_account(cat, account_id, base)
+    if profile == "performance_reports":
+        return _performance_account(cat, account_id, base)
     raise ValueError("该目录不支持数据预览")
 
 

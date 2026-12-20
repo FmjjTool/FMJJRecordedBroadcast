@@ -5241,7 +5241,7 @@ class AssetPage(BasePage):
         data_profile = _data_preview_profile(cat)
         if data_profile:
             # 数据目录在资源视图中已有账号/图表预览，单文件详情不再回退展示原始 JSON/CSV。
-            if data_profile in ("work_danmaku", "comments_data"):
+            if data_profile in ("work_danmaku", "comments_data", "performance_reports"):
                 doc_like = False
             else:
                 doc_like = has_docs or any(
