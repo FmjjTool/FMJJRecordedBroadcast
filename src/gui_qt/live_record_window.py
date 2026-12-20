@@ -40,6 +40,18 @@ from gui_qt.table_sort import install_callback, sort_key, sort_records
 
 A = Qt.AlignmentFlag
 
+# 状态栏平台标识：每个平台保留一个识别字，避免一行太长。
+STATUS_TAGS = {
+    "douyin": "抖",
+    "bili": "b",
+    "kuaishou": "快",
+    "weibo": "微",
+    "xiaohongshu": "红",
+    "netease": "网",
+    "cctv": "C",
+    "custom": "自",
+}
+
 # 列：(key, 标题, 宽, 对齐)
 COLUMNS = [
     ("selected", "选择", 36, A.AlignCenter),
@@ -2745,8 +2757,9 @@ class LiveRecordWindow(QMainWindow):
         parts = []
         for key, pane in self.panes.items():
             m = pane.manager
-            parts.append("%s %d 个（录 %d）" % (
-                LR.PLATFORMS[key]["name"], len(m.anchors), m.active_count()))
+            parts.append("%s：%d/%d" % (
+                STATUS_TAGS.get(key, LR.PLATFORMS[key]["name"][:1]),
+                len(m.anchors), m.active_count()))
         cur = self.pane.manager
         push_on = bool((cur.settings.get("push") or {}).get("enabled"))
         self.status_label.setText(
