@@ -159,6 +159,8 @@ _FOLDER_STANDALONE_ORDER = (
 )
 _FOLDER_GROUP_PREFIX = "\x00folder-group:"
 _FOLDER_INDENT = "\u3000"
+_GRID_GAP = 12
+_GRID_MIN_CARD = 200
 
 
 def _folder_profile(cat: str) -> tuple[str, str, str]:
@@ -2025,6 +2027,12 @@ class AssetPage(BasePage):
         if obj is getattr(self, "ov_table", None) and event.type() == QEvent.Resize:
             if not getattr(self, "_ov_manual_resize", False):
                 QTimer.singleShot(0, self._ov_fit_title_column)
+        elif event.type() == QEvent.Resize:
+            scroll = getattr(self, "collected_scroll", None)
+            if scroll is not None and obj is scroll.viewport():
+                timer = getattr(self, "_grid_resize_timer", None)
+                if timer is not None:
+                    timer.start()
         return super().eventFilter(obj, event)
 
     def _ov_reload_events(self):
@@ -2560,6 +2568,12 @@ class AssetPage(BasePage):
         toolbar.addWidget(batch_bar)
 
         self.collected_scroll, _, self.collected_layout = self._make_scroll()
+        self.collected_scroll.viewport().installEventFilter(self)
+        self._grid_resize_timer = QTimer(self)
+        self._grid_resize_timer.setSingleShot(True)
+        self._grid_resize_timer.setInterval(120)
+        self._grid_resize_timer.timeout.connect(self._relayout_files_grid)
+        self._grid_layout_key = None
         v.addWidget(self.collected_scroll, 1)
         # 初始读取由预载/首次显示触发，避免构造与 on_show 各扫描一次。
         return f
@@ -4226,16 +4240,74 @@ class AssetPage(BasePage):
             lay.addWidget(warn)
         visible = groups[start:min(start + BATCH, len(groups))]
         if layout_kind == "grid":
+            avail = self._grid_available_width()
+            cols, card_w = self._grid_metrics(avail)
+            self._grid_layout_key = (cols, card_w)
             holder = QWidget()
-            flow = _FlowLayout(holder, spacing=12)
-            for offset, group in enumerate(visible):
-                flow.addWidget(self._make_group_card(group, start + offset + 1, profile))
+            grid = QVBoxLayout(holder)
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setSpacing(_GRID_GAP)
+            for row_start in range(0, len(visible), cols):
+                row_items = visible[row_start:row_start + cols]
+                row = QHBoxLayout()
+                row.setContentsMargins(0, 0, 0, 0)
+                row.setSpacing(_GRID_GAP)
+                partial = len(row_items) < cols
+                if partial:
+                    row.addStretch(1)
+                for offset, group in enumerate(row_items):
+                    index = start + row_start + offset + 1
+                    row.addWidget(self._make_group_card(group, index, profile, card_w))
+                if partial:
+                    row.addStretch(1)
+                grid.addLayout(row)
             lay.addWidget(holder)
         else:
+            self._grid_layout_key = None
             for offset, group in enumerate(visible):
                 lay.addWidget(self._make_group_row(group, start + offset + 1, profile))
         lay.addWidget(self._make_pager(len(groups), page, total_pages))
         lay.addStretch(1)
+
+    def _grid_available_width(self) -> int:
+        """资源卡片网格可用宽度：优先取滚动视口宽度，未显示时按页面宽度估算。"""
+        scroll = getattr(self, "collected_scroll", None)
+        width = scroll.viewport().width() if scroll is not None else 0
+        if width <= 80:
+            width = max(240, self.width() - 48)
+        return int(width)
+
+    @staticmethod
+    def _grid_metrics(avail_width: int) -> tuple[int, int]:
+        """按可用宽度计算网格列数与卡片宽度，卡片均匀铺满整行不留右侧大块空白。"""
+        avail = max(1, int(avail_width or 0))
+        cols = max(1, (avail + _GRID_GAP) // (_GRID_MIN_CARD + _GRID_GAP))
+        card_w = max(120, (avail - _GRID_GAP * (cols - 1)) // cols)
+        return cols, card_w
+
+    def _relayout_files_grid(self):
+        """视口宽度变化后按新列数/卡片宽度重排网格卡片（保留滚动位置）。"""
+        if getattr(self, "_disposed", False):
+            return
+        if getattr(self, "_view_mode", "entries") != "files" or not self._loaded_view_scope:
+            return
+        if getattr(self, "_collected_rendering", False):
+            return
+        cat = self._current_folder_category()
+        if _data_preview_profile(cat) and not getattr(self, "_data_preview_show_files", False):
+            return
+        layout_kind, _icon, _kind = _folder_profile(cat)
+        if layout_kind != "grid":
+            return
+        if self._grid_available_width() <= 80:
+            return
+        scroll = getattr(self, "collected_scroll", None)
+        if scroll is None or scroll.viewport().width() <= 80:
+            return
+        key = self._grid_metrics(scroll.viewport().width())
+        if key == getattr(self, "_grid_layout_key", None):
+            return
+        self._render_collected_batch_keep_scroll()
 
     def _group_icon_tile(self, icon_name: str, width: int, height: int) -> QLabel:
         tile = QLabel()
@@ -4254,26 +4326,29 @@ class AssetPage(BasePage):
                  if g.get(key)]
         return " · ".join(parts) or f"{len(g.get('files') or [])} 个文件"
 
-    def _make_group_card(self, g, index, profile) -> QWidget:
+    def _make_group_card(self, g, index, profile, card_width=236) -> QWidget:
         """网格卡片：适合图片、视频、商品与演出等以视觉浏览为主的目录。"""
         layout_kind, icon_name, kind = profile
         files = g.get("files") or []
         root_dir = g.get("root_dir") or ""
+        card_w = max(180, int(card_width or 236))
+        thumb_w = max(120, card_w - 24)
+        thumb_h = max(68, round(thumb_w * 126 / 212))
+        card_h = 288 + (thumb_h - 126)
         card = _RowWidget(lambda g=g: self._show_group_detail(g),
                           lambda pos, g=g: self._group_menu(g, pos),
                           on_double=lambda g=g: self._open_group(g))
-        card.setFixedWidth(236)
-        card.setFixedHeight(288)
+        card.setFixedSize(card_w, card_h)
         v = QVBoxLayout(card)
         v.setContentsMargins(12, 12, 12, 12)
         v.setSpacing(8)
         thumb = _ThumbLabel(lambda g=g: self._open_group(g))
         thumb.setObjectName("assetThumbnail")
-        thumb.setFixedSize(212, 126)
+        thumb.setFixedSize(thumb_w, thumb_h)
         thumb.setAlignment(Qt.AlignCenter)
         thumb.setToolTip(f"双击打开目录（{len(files)} 个文件）")
         if g.get("cover"):
-            self._fill_group_cover(thumb, g["cover"], 212, 126)
+            self._fill_group_cover(thumb, g["cover"], thumb_w, thumb_h)
         else:
             tile = icon_name
             if kind in ("product", "ticket") and g.get("meta_title"):
