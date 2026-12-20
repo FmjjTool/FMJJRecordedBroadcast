@@ -134,6 +134,22 @@ def _helper_source_url(anchor):
     return room
 
 
+# 四川卫视普通频道页与同频道 4K 超高清 SDR 页（更高码率/分辨率）。
+SCTV_SD_PAGE = "https://www.sctv.com/channelLive/1016553"
+SCTV_4K_PAGE = "https://www.sctv.com/channelLive/1970689144638746626"
+
+
+def _sctv_4k_source(anchor):
+    """四川卫视普通频道主播 → 4K 超高清 SDR 频道页；不匹配返回空。"""
+    page = str(getattr(anchor, "page_url", "") or "").strip()
+    if not page:
+        room = str(getattr(anchor, "room", "") or "").strip()
+        page = room if not _is_media_url(room) else ""
+    if page.startswith(SCTV_SD_PAGE):
+        return SCTV_4K_PAGE
+    return ""
+
+
 class _AnchorItemDelegate(QStyledItemDelegate):
     """原生 delegate 绘制，只把勾选列的原生勾选框居中并去掉单元格焦点态。
 
@@ -805,6 +821,10 @@ class PlatformPane(QWidget):
         ad(self._act("当前主播_修改备注信息", self.on_edit_remark))
         if self.platform == "custom":
             ad(self._act("当前主播_辅助窗口抓流", self.on_helper_capture))
+            selected = self._selected()
+            if len(selected) == 1 and _sctv_4k_source(selected[0]):
+                ad(self._act("当前主播_抓取四川卫视4K频道",
+                             self.on_helper_capture_4k))
         menu.addSeparator()
         ad(self._act("当前主播_复制直播源", self.on_copy_stream))
         ad(self._act("当前主播_复制直播网址", self.on_copy_url))
@@ -1388,6 +1408,25 @@ class PlatformPane(QWidget):
         result, error = _run_capture_helper(self, source)
         if error:
             self._log("辅助窗口抓流失败：%s" % error, "warn")
+            return
+        self._apply_helper_result(a, source, result)
+
+    def on_helper_capture_4k(self):
+        """四川卫视普通频道 → 同频道 4K 超高清 SDR 源。"""
+        items = self._selected()
+        if len(items) != 1 or items[0].platform != "custom":
+            self.win.toast("请只选择一个自定义直播源主播", "warning")
+            return
+        a = items[0]
+        source = _sctv_4k_source(a)
+        if not source:
+            self.win.toast("该主播没有可用的四川卫视4K频道页", "warning")
+            return
+        a._helper_auto_tried = source
+        self._log("正在打开四川卫视4K超高清SDR频道，请登录并点击播放…", "info")
+        result, error = _run_capture_helper(self, source)
+        if error:
+            self._log("四川卫视4K频道抓流失败：%s" % error, "warn")
             return
         self._apply_helper_result(a, source, result)
 
