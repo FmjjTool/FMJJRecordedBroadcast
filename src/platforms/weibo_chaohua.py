@@ -83,7 +83,8 @@ def _invalid_response():
 
 
 # Cursor fields observed in moreInfo.params; only these may be echoed back.
-_CURSOR_KEYS = ("since_id", "page", "count", "max_id", "page_common_ext")
+_CURSOR_KEYS = ("since_id", "page", "count", "max_id", "page_common_ext",
+                "first_page_request_id")
 _CURSOR_ALLOWED = {"flowId", *_CURSOR_KEYS}
 
 
@@ -421,7 +422,7 @@ class ChaohuaClient:
 
     def _validate_cursor(self, key, value):
         """Validate one bounded cursor field before it can be sent back."""
-        if key in ("since_id", "page_common_ext"):
+        if key in ("since_id", "page_common_ext", "first_page_request_id"):
             valid = (type(value) is str and 1 <= len(value) <= 4096
                      and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value))
         elif key == "page":
