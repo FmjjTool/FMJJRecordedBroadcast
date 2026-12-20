@@ -88,7 +88,7 @@ _MATRIX = {
     "kuwo": PlatformCapabilities(
         platform="kuwo", name=PLATFORM_NAMES["kuwo"], features=_ALL_FEATURES,
         qualities=tuple(o.value for o in _QUALITY_OPTIONS["kuwo"]),
-        notes="搜索/单曲/歌单/专辑/歌词复用现有抓取器；下载地址最高可到 320kbps MP3（已实测下载），无损 FLAC 依赖的详情接口当前返回 301 暂不可获取；榜单已于 2026-12-20 用真实游客接口验证。",
+        notes="搜索/单曲/歌单/专辑/歌词复用现有抓取器；下载地址经 mobi 公开接口兜底支持 FLAC 无损（已实测真实下载）与 320kbps MP3，拒绝 mflac 等加密格式；榜单已于 2026-12-20 用真实游客接口验证。",
     ),
     "5sing": PlatformCapabilities(
         platform="5sing", name=PLATFORM_NAMES["5sing"], features=_NO_TOPLIST,

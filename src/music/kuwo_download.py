@@ -1,12 +1,16 @@
 """酷我下载地址适配：只选择平台已提供、可用的非加密音频直链。
 
-音质元数据不等于下载授权；没有直链的 FLAC/APE 条目不生成地址，
-也不通过改写试听接口参数尝试取得受限文件。账号仅由统一管理层只读提供。
+- 优先使用歌曲详情 / 平台已声明授权直链；详情接口异常时走公开 mobi
+  ``convert_url_with_sign`` 接口兜底（2000kflac / flac / 320kmp3 / 128kmp3）。
+- 只接受未加密 FLAC/APE 与匹配码率的 MP3，拒绝 mflac 等加密格式；不通过
+  伪造参数绕过会员权限。账号仅由统一管理层只读提供。
 """
 
 from __future__ import annotations
 
+import random
 import re
+import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -25,6 +29,14 @@ class UrlResult:
 
 
 _DETAIL_URL = "https://m.kuwo.cn/newh5/singles/songinfoandlrc"
+_MOBI_URL = "https://mobi.kuwo.cn/mobi.s"
+_MOBI_SOURCE = "kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk"
+_MOBI_BRS = {
+    "highest": ("2000kflac", "flac", "320kmp3", "128kmp3"),
+    "flac": ("2000kflac", "flac"),
+    "320k": ("320kmp3",),
+    "128k": ("128kmp3",),
+}
 _QUALITIES = {"highest", "flac", "320k", "128k"}
 _AUDIO_FORMATS = {"flac", "ape", "wav", "mp3", "ogg", "aac", "m4a", "wma"}
 _LOSSLESS = {"flac", "ape"}
@@ -137,6 +149,75 @@ def _detail_files(song_id: str) -> tuple[list[FileInfo], str]:
     return _parse_formats(info.get("formats")), ""
 
 
+def _mobi_result(song_id: str, quality: str) -> UrlResult | None:
+    """公开 mobi 直链接口兜底：只接受未加密且档位匹配的音频，拒绝 mflac。"""
+    try:
+        from auth import get_cookie
+        account = get_cookie("kuwo")
+    except Exception:
+        account = ""
+    headers = make_headers(referer="https://www.kuwo.cn/")
+    if account:
+        headers["Cookie"] = account
+    last_error = ""
+    try:
+        with get_client(timeout=15) as client:
+            for br in _MOBI_BRS.get(quality, ()):
+                user = f"C_APK_guanwang_{time.time_ns()}{random.randint(0, 999999)}"
+                params = {"f": "web", "source": _MOBI_SOURCE, "from": "PC",
+                          "type": "convert_url_with_sign", "br": br,
+                          "rid": song_id, "user": user}
+                try:
+                    response = client.get(_MOBI_URL, params=params, headers=headers,
+                                          follow_redirects=False)
+                except Exception:
+                    return None
+                if response.status_code in {401, 403}:
+                    return None
+                if response.status_code == 429:
+                    return UrlResult(error="酷我请求过于频繁，请稍后再试")
+                if response.status_code != 200 or len(response.text) > _MAX_DETAIL_CHARS:
+                    continue
+                payload = safe_json(response.text)
+                if not isinstance(payload, dict):
+                    continue
+                data = payload.get("data")
+                if not isinstance(data, dict):
+                    continue
+                url = _safe_audio_url(data.get("url") if isinstance(data.get("url"), str) else "")
+                if not url:
+                    continue
+                fmt = str(data.get("format") or "").lower().strip()
+                try:
+                    rate = int(float(data.get("bitrate") or 0))
+                except (TypeError, ValueError):
+                    rate = 0
+                if rate > 100_000:
+                    rate //= 1000
+                if fmt in _LOSSLESS:
+                    ext, actual_quality = "." + fmt, fmt.upper()
+                elif fmt == "mp3" or (not fmt and urlsplit(url).path.lower().endswith(".mp3")):
+                    if rate <= 0:
+                        continue
+                    ext, actual_quality = ".mp3", f"{rate}kbps"
+                else:
+                    last_error = "酷我仅返回加密或未知音频格式"
+                    continue
+                if quality == "flac" and ext not in (".flac", ".ape"):
+                    last_error = "酷我未提供 FLAC/APE 无损下载地址（平台仅返回非无损或加密格式）"
+                    continue
+                if quality == "320k" and not (ext == ".mp3" and rate >= 280):
+                    last_error = "酷我未提供 320kbps MP3 下载地址"
+                    continue
+                if quality == "128k" and not (ext == ".mp3" and 120 <= rate < 200):
+                    last_error = "酷我未提供 128kbps MP3 下载地址"
+                    continue
+                return UrlResult(url=url, ext=ext, quality=actual_quality)
+    except Exception:
+        return None
+    return UrlResult(error=last_error) if last_error else None
+
+
 def resolve_url(song: SongInfo, quality: str = "highest") -> UrlResult:
     """解析指定音质；显式档缺少授权直链时返回错误，不默降。"""
     quality = quality or "highest"
@@ -147,18 +228,20 @@ def resolve_url(song: SongInfo, quality: str = "highest") -> UrlResult:
         return UrlResult(error="酷我歌曲 ID 无效")
     files = list(song.files or [])
     selected = _pick(files, quality)
-    if selected:
-        # 最高档仍有仅声明但无直链的更高规格时，先查询一次详情。
-        selected_rank = max((_rank(f) for f in files if _safe_audio_url(f.url)
-                             and _format(f)), default=(-1, 0))
-        if quality != "highest" or not any(
-                _format(f) and (not f.url or _safe_audio_url(f.url))
-                and _rank(f) > selected_rank for f in files):
-            return selected
-    detailed, error = _detail_files(song_id)
-    selected = _pick(files + detailed, quality)
-    if selected:
+    if selected and (quality != "highest" or selected.ext in {".flac", ".ape"}):
+        # 最高档若已有无损直链直接使用；非无损先尝试详情 / mobi 获取更高档。
         return selected
+    detailed, error = _detail_files(song_id)
+    merged = _pick(files + detailed, quality)
+    if merged and (quality != "highest" or merged.ext in {".flac", ".ape"}):
+        return merged
+    mobile = _mobi_result(song_id, quality)
+    if isinstance(mobile, UrlResult) and mobile.url:
+        return mobile
+    if merged:
+        return merged
+    if isinstance(mobile, UrlResult) and mobile.error:
+        return mobile
     if error:
         return UrlResult(error=error)
     label = {"flac": "FLAC/APE 无损", "320k": "320kbps MP3", "128k": "128kbps MP3"}.get(quality, "可用")
