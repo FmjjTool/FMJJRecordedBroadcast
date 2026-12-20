@@ -17,6 +17,7 @@ giftCount、giftPrice、giftIcon。
 
 from __future__ import annotations
 
+import base64
 import gzip
 import json
 import queue
@@ -268,6 +269,84 @@ def _gift_count_from_content(content) -> int:
     return _as_int(match.group(2), 0) if match else 0
 
 
+# ==================== 小红书 apppush 帧 ====================
+
+def _xhs_apppush_items(payload) -> list[dict]:
+    """小红书 apppush WS 帧（base64 包装的 customData）→ 弹幕/礼物/进场/点赞/关注。"""
+    items, seen = [], set()
+    now = int(time.time() * 1000)
+
+    def handle(cd):
+        if not isinstance(cd, dict):
+            return
+        kind = str(cd.get("type") or "")
+        profile = cd.get("profile") if isinstance(cd.get("profile"), dict) else {}
+        item = None
+        if kind == "text":
+            name = _first_text(profile, ("nickname", "nick_name", "userName"))
+            content = _text_of(cd.get("desc"))
+            if content:
+                item = _item("弹幕", {"type": "XHS_TEXT", "ts": now,
+                                      "nickname": name, "content": content[:300]})
+        elif kind in ("audience_join_v2", "fansgroup_join_room_effect"):
+            user = profile or (cd.get("user_info") if isinstance(cd.get("user_info"), dict) else {})
+            name = _first_text(user, ("nickname", "nick_name"))
+            item = _item("进场", {"type": "XHS_JOIN", "ts": now,
+                                  "nickname": name, "content": "进入直播间"})
+        elif kind in ("gift_dock_and_effect", "gift_comment"):
+            sender = cd.get("send_user_info") if isinstance(cd.get("send_user_info"), dict) else {}
+            name = _first_text(sender, ("nick_name", "nickname"))
+            gift = cd.get("base_gift_info") if isinstance(cd.get("base_gift_info"), dict) else {}
+            gift_name = _first_text(gift, ("name",)) or "礼物"
+            action = cd.get("gift_action_info") if isinstance(cd.get("gift_action_info"), dict) else {}
+            count = _as_int(action.get("count") or action.get("comb_count") or 1, 1) or 1
+            item = _item("礼物", {"type": "XHS_GIFT", "ts": now, "nickname": name,
+                                  "content": f"送出 {gift_name} x{count}",
+                                  "giftName": gift_name, "giftCount": count,
+                                  "giftPrice": 0, "giftIcon": ""})
+        elif kind in ("praise", "light"):
+            name = _first_text(profile, ("nickname", "nick_name"))
+            item = _item("点赞", {"type": "XHS_LIKE", "ts": now,
+                                  "nickname": name, "content": "为主播点赞了"})
+        elif kind == "follow_emcee":
+            name = _first_text(profile, ("nickname", "nick_name"))
+            item = _item("关注", {"type": "XHS_FOLLOW", "ts": now,
+                                  "nickname": name, "content": "关注了主播"})
+        if item:
+            key = (item["name"], item["m"].get("nickname"), item["m"].get("content"))
+            if key not in seen:
+                seen.add(key)
+                items.append(item)
+
+    def walk(node):
+        if isinstance(node, dict):
+            raw = node.get("d")
+            if isinstance(raw, str) and len(raw) < 20000:
+                try:
+                    data = json.loads(base64.b64decode(raw).decode("utf-8"))
+                except Exception:
+                    data = None
+                if isinstance(data, dict):
+                    cd = data.get("customData")
+                    if isinstance(cd, str):
+                        try:
+                            cd = json.loads(cd)
+                        except Exception:
+                            cd = None
+                    if isinstance(cd, dict):
+                        handle(cd)
+            for value in node.values():
+                if isinstance(value, (dict, list)):
+                    walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                if isinstance(value, (dict, list)):
+                    walk(value)
+
+    walk(payload)
+    return items
+
+
 # ==================== 文本帧 ====================
 
 def normalize_text(platform, text) -> list[dict]:
@@ -276,6 +355,10 @@ def normalize_text(platform, text) -> list[dict]:
         return []
     obj = _json_or_none(payload)
     if obj is not None:
+        if platform == "xiaohongshu":
+            items = _xhs_apppush_items(obj)
+            if items:
+                return items
         return normalize_json(platform, obj)
     one_line = re.sub(r"\s+", " ", payload).strip()
     if len(one_line) > 500:
@@ -578,6 +661,10 @@ def _binary_interaction(strings: list[str]) -> list[dict]:
 
 def normalize_payload(platform, payload, is_binary=False) -> list[dict]:
     if isinstance(payload, (dict, list)):
+        if platform == "xiaohongshu":
+            items = _xhs_apppush_items(payload)
+            if items:
+                return items
         return normalize_json(platform, payload)
     if isinstance(payload, bytes) or is_binary:
         data = payload if isinstance(payload, bytes) else str(payload or "").encode(
