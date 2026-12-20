@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""直播流解析：快手 / 微博 / 小红书 / 网易云（LOOK 直播）。
+"""直播流解析：快手 / 微博 / 小红书 / 网易云（LOOK 直播）/ CCTV（央视直播）。
 
 与 toolbox/live_record.py 的 fetch_douyin / fetch_bili 返回同一结构，
 由 live_record.fetch_info / fetch_status 统一分发。
@@ -8,6 +8,7 @@
 - 快手：游客 HTTP livedetail（自动生成 did）优先，拿不到再转浏览器嗅探。
 - 微博：带已保存登录态的直播页 HTTP 优先，拿不到再转浏览器嗅探。
 - 小红书 / 网易云：网页接口依赖动态签名或登录，直接浏览器嗅探页面自身请求。
+- CCTV：公开接口 liveHtml5.do 直接返回 HLS（高清 720P / 标清 576P），无需登录。
 浏览器嗅探只捕获页面已经发出的 m3u8/flv 请求与 JSON 响应，不伪造登录态；
 登录态只来自统一管理接口 auth.get_cookie(platform)，读取后即用即弃。
 
@@ -17,6 +18,7 @@
 | 微博 | 支持 | 页面 + 浏览器 | 已存登录态更稳 | 需能打开直播页 |
 | 小红书 | 支持 | 浏览器 | 已存登录态 | 签名动态生成，游客可能被拦 |
 | 网易云 | 支持 | 浏览器 | 游客 / 已存登录态 | 以 LOOK 直播页为准 |
+| CCTV | 支持 | HTTP 接口 | 无需登录 | 仅公开频道，无弹幕 |
 
 自动化测试只覆盖纯解析函数；真实取流属于平台联调，需用户明确要求后手工验证。
 """
@@ -35,6 +37,42 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
 
 KUAISHOU_API = "https://live.kuaishou.com/live_api/liveroom/livedetail"
+CCTV_API = "https://vdn.live.cntv.cn/api2/liveHtml5.do"
+
+# 央视公开直播频道（tv.cctv.com/live 列出的频道，附常见数字别名）
+CCTV_CHANNELS = {
+    "cctv1": "CCTV-1 综合",
+    "cctv2": "CCTV-2 财经",
+    "cctv3": "CCTV-3 综艺",
+    "cctv4": "CCTV-4 中文国际（亚洲）",
+    "cctv5": "CCTV-5 体育",
+    "cctv5plus": "CCTV-5+ 体育赛事",
+    "cctv6": "CCTV-6 电影",
+    "cctv7": "CCTV-7 国防军事",
+    "cctv8": "CCTV-8 电视剧",
+    "cctvjilu": "CCTV-9 纪录",
+    "cctv10": "CCTV-10 科教",
+    "cctv11": "CCTV-11 戏曲",
+    "cctv12": "CCTV-12 社会与法",
+    "cctv13": "CCTV-13 新闻",
+    "cctvchild": "CCTV-14 少儿",
+    "cctv15": "CCTV-15 音乐",
+    "cctv16": "CCTV-16 奥林匹克",
+    "cctv17": "CCTV-17 农业农村",
+    "cctvamerica": "CCTV-4 中文国际（美洲）",
+    "cctveurope": "CCTV-4 中文国际（欧洲）",
+}
+CCTV_ALIASES = {
+    "cctv9": "cctvjilu",
+    "cctv14": "cctvchild",
+    "cctv5+": "cctv5plus",
+    "cctv5p": "cctv5plus",
+}
+CCTV_QUALITIES = (("hls1", "高清 720P"), ("hls2", "标清 576P"))
+_CCTV_MEDIA_HOSTS = (
+    "myqcloud.com", "wscdns.com", "bdydns.com", "myalicdn.com", "kcdnvip.com",
+    "cntv.cn", "cctv.com", "cctv.cn",
+)
 
 # 缓存：直播中 25 秒、未开播 75 秒、失败 10 秒，避免监控循环反复开浏览器
 CACHE_TTL_LIVE = 25.0
@@ -77,6 +115,13 @@ SPECS = {
         "url": "https://look.163.com/live?id={room}",
         "cookie_domains": (".163.com", ".music.163.com"),
         "hint": "如 123456789 / https://look.163.com/live?id=123456789（支持 h5.look.163.com / h5.iplay.163.com 分享链接；云音乐主页无公开房间号）",
+    },
+    "cctv": {
+        "name": "CCTV直播",
+        "referer": "https://tv.cctv.com/",
+        "url": "https://tv.cctv.com/live/{room}/",
+        "cookie_domains": (),
+        "hint": "频道名，如 cctv1 / cctv2 / cctv13 / cctv5plus（或 https://tv.cctv.com/live/cctv1/；cctv9 / cctv14 可用 cctvjilu / cctvchild）",
     },
 }
 
@@ -155,11 +200,28 @@ def _netease_room_no(text) -> str:
     return ""
 
 
+def _cctv_channel(text) -> str:
+    """CCTV 频道名 / 直播页链接 → 规范频道键（如 cctv1 / cctvjilu）。"""
+    s = str(text or "").strip().lower()
+    if not s:
+        return ""
+    m = re.search(r"cctv\.(?:com|cn)/live/([0-9a-z+_-]{2,24})", s)
+    if m:
+        s = m.group(1)
+    elif "://" in s or any(ch in s for ch in "/?#"):
+        return ""
+    s = re.sub(r"[\s_\-]+", "", s)
+    s = CCTV_ALIASES.get(s, s)
+    return s if s in CCTV_CHANNELS else ""
+
+
 def parse_room(platform: str, text) -> str:
     """从房间号或直播间链接提取房间 ID；识别不了返回空串。"""
     s = str(text or "").strip()
     if not s:
         return ""
+    if platform == "cctv":
+        return _cctv_channel(s)
     if platform == "kuaishou":
         m = (re.search(r"live\.kuaishou\.com/u/([0-9A-Za-z_\-]+)", s)
              or re.search(r"kuaishou\.com/(?:profile|u)/([0-9A-Za-z_\-]+)", s))
@@ -384,6 +446,8 @@ def fetch(platform: str, room, quality: str = "") -> dict:
                 info = _fetch_kuaishou_http(room, quality)
         elif platform == "weibo":
             info = _fetch_weibo_http(room, quality)
+        elif platform == "cctv":
+            info = _fetch_cctv(room, quality)
         if info is None:
             info = _fetch_with_browser(platform, room, quality)
         _remember(key, info)
@@ -660,7 +724,137 @@ def _fetch_weibo_http(room: str, quality: str):
     return None
 
 
+# ==================== CCTV（央视直播） ====================
+
+def _cctv_video_data(text):
+    """解析 liveHtml5.do 的 `var html5VideoData = '{...}';` 响应。"""
+    match = re.search(r"html5VideoData\s*=\s*'(.*?)';", str(text or ""), re.S)
+    if not match:
+        return None
+    raw = match.group(1)
+    for candidate in (raw, raw.replace("\\'", "'")):
+        data = _json_or_none(candidate)
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _cctv_media_url(value) -> str:
+    """只接受央视接口返回的已知 CDN HTTPS/HTTP 媒体地址。"""
+    url = str(value or "").strip()
+    if (not url or len(url) > 4096
+            or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in url)
+            or "\\" in url or "#" in url):
+        return ""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return ""
+    host = (parts.hostname or "").lower()
+    if (parts.scheme not in ("http", "https") or not host
+            or parts.username is not None or parts.password is not None
+            or port not in (None, 80 if parts.scheme == "http" else 443)):
+        return ""
+    if not any(host == suffix or host.endswith("." + suffix)
+               for suffix in _CCTV_MEDIA_HOSTS):
+        return ""
+    return url
+
+
+def _fetch_cctv(room: str, quality: str):
+    channel = room
+    label = CCTV_CHANNELS.get(channel) or channel
+    api_url = "%s?channel=pw://cctv_p2p_hd%s&client=html5" % (CCTV_API, channel)
+    headers = {"User-Agent": UA,
+               "Referer": "https://tv.cctv.com/live/%s/" % channel}
+    try:
+        resp = httpx_get(api_url, headers=headers, timeout=15)
+        text = resp.text
+    except Exception as exc:  # noqa: BLE001 - 网络失败按查询失败返回
+        return _info(status=None, error="CCTV 直播接口请求失败：%s" % _brief(exc))
+    data = _cctv_video_data(text)
+    if not data:
+        return _info(status=None, error="CCTV 直播接口返回无法解析")
+    if (str(data.get("ack") or "").lower() != "yes"
+            or _as_int(data.get("status")) != 1 or _as_int(data.get("play")) != 1):
+        return _info(live=False, status=0, title=label, name=label,
+                     error="该 CCTV 频道当前没有直播信号")
+    hls = data.get("hls_url") if isinstance(data.get("hls_url"), dict) else {}
+    entries = []
+    for key, name in CCTV_QUALITIES:
+        url = _cctv_media_url(hls.get(key))
+        if url:
+            entries.append({"key": key, "name": name, "url": url})
+    if not entries:
+        return _info(live=False, status=0, title=label, name=label,
+                     error="未找到可用的 CCTV 直播流")
+    chosen = entries[0]
+    wanted = str(quality or "").strip()
+    if wanted:
+        for entry in entries:
+            if wanted == entry["key"] or wanted.lower() == entry["name"].lower():
+                chosen = entry
+                break
+    return _info(
+        live=True, status=1, title=label, name=label, online=0, cover="",
+        stream=chosen["url"], quality=chosen["name"], quality_key=chosen["key"],
+        qualities={entry["name"]: entry["key"] for entry in entries}, is_hls=True,
+    )
+
+
 # ==================== 浏览器嗅探 ====================
+
+def _xhs_stream_entries(payload) -> list[dict]:
+    """小红书 pull_config → 清晰度档位（原画 / 1080P 高帧率 / 蓝光 / 高清等）。"""
+    if isinstance(payload, str):
+        payload = _json_or_none(payload)
+    if not isinstance(payload, dict):
+        return []
+    streams = payload.get("streams")
+    if not isinstance(streams, list):
+        return []
+    entries = []
+    for item in streams:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("master_url") or "").strip()
+        if not url.startswith(("http://", "https://")):
+            continue
+        name = str(item.get("quality_type_name") or "").strip()
+        if not name:
+            desc = item.get("quality_name_desc")
+            if isinstance(desc, dict):
+                name = " ".join(str(x) for x in (desc.get("main"), desc.get("tag")) if x)
+        quality_type = str(item.get("quality_type") or "").strip()
+        entries.append({
+            "name": name or quality_type or "未知",
+            "quality_type": quality_type,
+            "bitrate": _as_int(item.get("max_bitrate")),
+            "width": _as_int(item.get("width")),
+            "height": _as_int(item.get("height")),
+            "url": url,
+            "default": bool(item.get("default_stream")),
+        })
+    return entries
+
+
+def _xhs_pull_entries_from_text(text: str) -> list[dict]:
+    """从页面接口响应（current_room_info 等）提取小红书清晰度档位。"""
+    data = _json_or_none(text)
+    if not isinstance(data, dict):
+        return []
+    root = data.get("data") if isinstance(data.get("data"), dict) else data
+    if not isinstance(root, dict):
+        return []
+    room_info = root.get("room_info")
+    if not isinstance(room_info, dict):
+        return []
+    pull = room_info.get("pull_config")
+    if isinstance(pull, str):
+        pull = _json_or_none(pull)
+    return _xhs_stream_entries(pull) if isinstance(pull, dict) else []
+
 
 def _fetch_with_browser(platform: str, room: str, quality: str) -> dict:
     url = live_url(platform, room)
@@ -671,6 +865,7 @@ def _fetch_with_browser(platform: str, room: str, quality: str) -> dict:
         return _info(status=None, error="浏览器组件不可用：%s" % _brief(exc))
 
     media: list[str] = []
+    xhs_entries: list[dict] = []
     responses: list = []
     page_error = ""
     title = ""
@@ -724,9 +919,15 @@ def _fetch_with_browser(platform: str, room: str, quality: str) -> dict:
                         break
                 for resp in list(responses):
                     try:
-                        media.extend(extract_media_urls(resp.text()))
+                        resp_text = resp.text()
                     except Exception:
                         continue
+                    media.extend(extract_media_urls(resp_text))
+                    if platform == "xiaohongshu" and not xhs_entries:
+                        try:
+                            xhs_entries = _xhs_pull_entries_from_text(resp_text)
+                        except Exception:  # noqa: BLE001 - 单个响应解析失败不影响整体
+                            xhs_entries = []
                 try:
                     title = page.title() or ""
                 except Exception:
@@ -746,6 +947,25 @@ def _fetch_with_browser(platform: str, room: str, quality: str) -> dict:
     except Exception as exc:  # noqa: BLE001 - 浏览器启动/导航失败
         return _info(status=None, error="浏览器取流失败：%s" % _brief(exc))
 
+    if platform == "xiaohongshu" and xhs_entries:
+        ordered = sorted(xhs_entries, key=lambda e: (
+            -e["bitrate"], -((e["width"] or 0) * (e["height"] or 0))))
+        chosen = ordered[0]
+        wanted = str(quality or "").strip()
+        if wanted:
+            for entry in ordered:
+                if (wanted == entry["name"]
+                        or wanted.lower() == entry["quality_type"].lower()):
+                    chosen = entry
+                    break
+        qualities = {}
+        for entry in ordered:
+            qualities.setdefault(entry["name"], entry["name"])
+        meta = parse_page_text(title, body)
+        return _info(live=True, status=1, title=meta["title"], name=meta["name"],
+                     online=meta["online"], cover=cover, stream=chosen["url"],
+                     quality=chosen["name"], quality_key=chosen["quality_type"],
+                     qualities=qualities, is_hls=".m3u8" in chosen["url"].lower())
     best, ranked = pick_stream_url(media, quality)
     meta = parse_page_text(title, body)
     if best:

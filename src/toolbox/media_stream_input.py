@@ -41,6 +41,8 @@ _FAMILIES = (
     ('weibocdn.com', 'scdn.co', 'sina.com.cn', 'sina.com'),
     ('xhscdn.com', 'xiaohongshu.com'),
     ('126.net', '163.com', 'netease.com'),
+    ('myqcloud.com', 'wscdns.com', 'bdydns.com', 'myalicdn.com', 'kcdnvip.com',
+     'cntv.cn', 'cctv.com', 'cctv.cn'),
 )
 # Douyin currently emits this dedicated live-edge host family alongside the
 # older CDN families above. Keep the exception constrained to media pull hosts
@@ -59,7 +61,8 @@ _DOUYIN_DISPATCH_EDGE = re.compile(
     r'|rc[0-9]{1,6}[a-z]-[0-9]{1,4}\.jomodns\.com)\Z')
 _REFS = frozenset({'https://live.douyin.com/', 'https://live.bilibili.com/',
     'https://live.kuaishou.com/', 'https://weibo.com/',
-    'https://www.xiaohongshu.com/', 'https://look.163.com/'})
+    'https://www.xiaohongshu.com/', 'https://look.163.com/',
+    'https://tv.cctv.com/'})
 _TAGS = frozenset({'EXTM3U', 'EXT-X-VERSION', 'EXT-X-TARGETDURATION',
     'EXT-X-MEDIA-SEQUENCE', 'EXT-X-DISCONTINUITY-SEQUENCE', 'EXT-X-ENDLIST',
     'EXT-X-PLAYLIST-TYPE', 'EXT-X-I-FRAMES-ONLY', 'EXT-X-INDEPENDENT-SEGMENTS',

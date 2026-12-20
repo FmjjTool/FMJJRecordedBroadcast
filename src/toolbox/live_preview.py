@@ -21,7 +21,7 @@ from .utils import find_ffmpeg_exe
 _SECONDS = 86400
 _JOIN_SECONDS = 15
 _RETAINED = []
-_PLATFORMS = frozenset({'douyin', 'bili', 'kuaishou', 'weibo', 'xiaohongshu', 'netease'})
+_PLATFORMS = frozenset({'douyin', 'bili', 'kuaishou', 'weibo', 'xiaohongshu', 'netease', 'cctv'})
 
 
 class _PreviewSession:
