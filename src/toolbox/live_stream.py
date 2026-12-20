@@ -125,7 +125,7 @@ SPECS = {
         "referer": "",
         "url": "{room}",
         "cookie_domains": (),
-        "hint": "填入官方直播源链接，如 https://example.com/live.m3u8（仅支持 http/https 公网 HLS/FLV/TS 地址）",
+        "hint": "填入直接直播流地址（m3u8/FLV/TS），不能填网页链接；仅支持 http/https 公网地址",
     },
 }
 
@@ -494,56 +494,112 @@ def _custom_host_ok(host: str, port: int | None) -> bool:
     return True
 
 
-def _custom_probe(url: str):
-    """探测自定义源：校验公网目标、限制重定向，读取前 2KB 判断 HLS/FLV/TS。"""
+class _CustomProbeError(Exception):
+    """自定义源探测失败原因（面向用户的固定短提示）。"""
+
+
+_CUSTOM_PAGE_LIMIT = 512 * 1024
+
+
+def _custom_page_candidates(text: str):
+    """从网页内嵌 JSON/HTML 中提取候选直播流地址（最多 4 个）。"""
+    text = str(text or "").replace("\\/", "/")
+    found = []
+    for m in _MEDIA_RE.finditer(text):
+        url = _custom_url(m.group(0))
+        if url and url not in found:
+            found.append(url)
+        if len(found) >= 4:
+            break
+    return found
+
+
+def _custom_probe(url: str, _depth: int = 0):
+    """探测自定义源：校验公网目标、限制重定向，判断 HLS/FLV/TS 或网页内嵌流。"""
     current = _custom_url(url)
     if not current or current != str(url or "").strip():
-        return None
+        raise _CustomProbeError("无法识别直播源链接（仅支持 http/https 公网地址）")
     import httpx
     headers = {"User-Agent": UA, "Referer": "%s://%s/" % (urlsplit(current).scheme,
                                                           urlsplit(current).netloc)}
+    candidates: list[str] = []
+    login_hint = False
     try:
         with httpx.Client(trust_env=False, timeout=10.0, follow_redirects=False) as client:
             for _hop in range(4):
                 parts = urlsplit(current)
                 if not _custom_host_ok((parts.hostname or "").lower(), parts.port):
-                    return None
+                    raise _CustomProbeError("直播源地址不是公网地址")
                 with client.stream("GET", current, headers=headers) as resp:
-                    if resp.status_code in (301, 302, 303, 307, 308):
+                    status = resp.status_code
+                    if status in (301, 302, 303, 307, 308):
                         loc = resp.headers.get("location") or ""
                         nxt = _custom_url(urljoin(current, loc)) if loc else ""
                         if not nxt or nxt == current:
-                            return None
+                            raise _CustomProbeError("直播源重定向异常")
                         current = nxt
                         continue
-                    if resp.status_code != 200:
-                        return None
+                    if status in (401, 403):
+                        raise _CustomProbeError(
+                            "直播源拒绝访问（HTTP %d），可能需要登录或防盗链" % status)
+                    if status != 200:
+                        raise _CustomProbeError("直播源返回 HTTP %d" % status)
                     ctype = (resp.headers.get("content-type") or "").lower()
+                    stream_iter = resp.iter_bytes(4096)
                     chunk = b""
-                    for part in resp.iter_bytes(2048):
+                    for part in stream_iter:
                         chunk += part
-                        if len(chunk) >= 2048:
+                        if len(chunk) >= 4096:
                             break
-                    text = chunk[:2048].decode("utf-8", "replace").lstrip("\ufeff").strip()
+                    text = chunk[:4096].decode("utf-8", "replace").lstrip("\ufeff").strip()
                     if text.startswith("#EXTM3U"):
                         return current, True
                     if (chunk.startswith(b"FLV") or chunk[:1] == b"\x47"
                             or "video/" in ctype or "flv" in ctype):
                         return current, False
-                    return None
+                    is_html = "html" in ctype or text.lower().startswith(("<!doctype", "<html"))
+                    if is_html and _depth < 1:
+                        buf = bytearray(chunk)
+                        for part in stream_iter:
+                            buf.extend(part)
+                            if len(buf) >= _CUSTOM_PAGE_LIMIT:
+                                break
+                        page_text = bytes(buf[:_CUSTOM_PAGE_LIMIT]).decode("utf-8", "replace")
+                        candidates = _custom_page_candidates(page_text)
+                        login_hint = any(k in page_text for k in (
+                            "请登录后观看", "登录后观看", "立即登录"))
+                        break
+                    if is_html:
+                        raise _CustomProbeError("该地址是网页而不是直播流，请填写直接 m3u8/FLV/TS 链接")
+                    raise _CustomProbeError("返回内容不是 HLS/FLV/TS 直播流")
+            else:
+                raise _CustomProbeError("直播源重定向次数过多")
+    except _CustomProbeError:
+        raise
     except Exception:  # noqa: BLE001 - 网络失败按不可用处理
-        return None
-    return None
+        raise _CustomProbeError("直播源无法访问或网络超时") from None
+
+    last_error = ""
+    for candidate in candidates[:3]:
+        try:
+            return _custom_probe(candidate, _depth=_depth + 1)
+        except _CustomProbeError as exc:
+            last_error = str(exc)
+    if login_hint:
+        raise _CustomProbeError("该页面需要登录后观看，无法免登录取流；请填写登录后可访问的直接 m3u8/FLV 地址")
+    if candidates:
+        raise _CustomProbeError(last_error or "页面中的直播源不可用（可能需要登录或防盗链）")
+    raise _CustomProbeError("该地址是网页而不是直播流，请填写直接 m3u8/FLV/TS 链接")
 
 
 def _fetch_custom(room: str, quality: str):
     url = _custom_url(room)
     if not url:
         return _info(status=None, error="无法识别直播源链接（仅支持 http/https 公网地址）")
-    probed = _custom_probe(url)
-    if not probed:
-        return _info(status=None, error="直播源不可用或返回内容不是 HLS/FLV/TS")
-    final_url, is_hls = probed
+    try:
+        final_url, is_hls = _custom_probe(url)
+    except _CustomProbeError as exc:
+        return _info(status=None, error=str(exc))
     host = (urlsplit(final_url).hostname or "").lower()
     return _info(
         live=True, status=1, title=host, name=host, online=0, cover="",
