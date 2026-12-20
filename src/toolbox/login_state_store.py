@@ -94,7 +94,7 @@ def _clean_state(state) -> dict | None:
         name, value = cookie.get("name"), cookie.get("value")
         if not isinstance(name, str) or not isinstance(value, str):
             continue
-        if not name or len(name) > 256 or len(value) > 8192:
+        if not name or len(name) > 256 or len(value) > 65536:
             continue
         row = {key: cookie[key] for key in (
             "name", "value", "domain", "path", "expires", "httpOnly",

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import urllib.parse
 
 import requests
@@ -119,8 +120,16 @@ def _state_has_login(state) -> bool:
     cookies = state.get("cookies")
     if not isinstance(cookies, list):
         return False
-    names = {str(c.get("name")) for c in cookies
-             if isinstance(c, dict) and c.get("value")}
+    now = time.time()
+    names = set()
+    for c in cookies:
+        if not isinstance(c, dict) or not c.get("value"):
+            continue
+        expires = c.get("expires")
+        if (isinstance(expires, (int, float)) and not isinstance(expires, bool)
+                and 0 < expires < now):
+            continue
+        names.add(str(c.get("name")))
     return "userId" in names and bool(
         names & {"passToken", "kuaishou.server.web_st",
                  "kuaishou.server.webday7_st"})

@@ -38,7 +38,7 @@ BROWSER_LOGIN_CONFIGS = {
     # url 参数登录后跳回 m.weibo.cn（采集侧用的是 m 站接口与 SUB 票）
     "weibo": ("https://passport.weibo.com/sso/signin?entry=wapsso&source=wapsso"
               "&url=https%3A%2F%2Fm.weibo.cn%2F", "微博登录（软件内）", ("SUB",),
-              "扫码 / 手机验证码 / 账号密码登录（直达 passport 登录页）"),
+              "扫码 / 手机验证码 / 账号密码登录（已登录时打开微博首页）"),
     "douyin": ("https://www.douyin.com/", "抖音登录（软件内）",
                ("sessionid", "sessionid_ss"), ""),
     # AcFun：登录后种 acPasstoken（长期票）；acPlatform 游客也有，不能当判据，
@@ -1586,10 +1586,29 @@ class CookieManagerDialog(QDialog):
                     # 腾讯文档重新登录使用干净的临时上下文：扁平串已经丢失域信息，
                     # 回种到 .qq.com 会让旧票与扫码新票并存，干扰跨域登录跳转。
                     from toolbox.douyin_cookie_capture import browser_seed_cookie
+                    nav_url = url
+                    if plat == "weibo" and login_state:
+                        # passport 登录页本身是登录表单，不会因已登录而自动跳转；
+                        # 已有登录态时改开微博首页，能直接看到是否恢复成功。
+                        nav_url = "https://weibo.com/"
                     stored = ("" if plat == "tcdoc" else browser_seed_cookie(
                         plat, lambda: auth.get_cookie(plat)))
                     if login_state:
-                        # storage_state 已带域名作用域与 localStorage，不再用扁平串重复回种
+                        # storage_state 已带域名作用域与 localStorage；只补种扁平串中
+                        # 快照未覆盖的字段，保证 Cookie 完整注入。
+                        names = {str(c.get("name")) for c in (login_state.get("cookies") or [])
+                                 if isinstance(c, dict)}
+                        extra_domains = ((".weibo.com", ".weibo.cn") if plat == "weibo"
+                                         else (".kuaishou.com",))
+                        for pair in (stored or "").split(";"):
+                            n, eq, val = pair.strip().partition("=")
+                            if n and eq and n not in names:
+                                for dom in extra_domains:
+                                    try:
+                                        ctx.add_cookies([{"name": n, "value": val,
+                                                          "domain": dom, "path": "/"}])
+                                    except Exception:
+                                        pass
                         stored = ""
                     if stored and plat == "douyin":
                         from toolbox.douyin_cookie_capture import browser_cookie_items
@@ -1598,18 +1617,24 @@ class CookieManagerDialog(QDialog):
                         except ValueError:
                             seed_items = []
                         for item in seed_items:
-                            ctx.add_cookies([item])
+                            try:
+                                ctx.add_cookies([item])
+                            except Exception:
+                                continue
                             jar[item["name"]] = item["value"]
                         seeded_cookie_jar.update(jar)
                     elif stored:
                         from urllib.parse import urlparse
-                        h = urlparse(url).hostname or ""
+                        h = urlparse(nav_url).hostname or ""
                         if plat == "weibo":
                             # 微博登录页在 passport.weibo.com，采集侧用 m.weibo.cn：
                             # 扁平串没有域名信息，同时回种到两个可注册域。
                             domains = (".weibo.com", ".weibo.cn")
                         elif plat == "kuaishou":
                             domains = (".kuaishou.com",)
+                        elif h.count(".") == 1:
+                            # 如 115.com：补前导点，避免 host-only 漏掉子域
+                            domains = ("." + h,)
                         else:
                             domains = ("." + h.split(".", 1)[1]
                                        if h.count(".") >= 2 else h,)
@@ -1617,8 +1642,11 @@ class CookieManagerDialog(QDialog):
                             n, eq, val = pair.strip().partition("=")
                             if n and eq:
                                 for dom in domains:
-                                    ctx.add_cookies([{"name": n, "value": val,
-                                                      "domain": dom, "path": "/"}])
+                                    try:
+                                        ctx.add_cookies([{"name": n, "value": val,
+                                                          "domain": dom, "path": "/"}])
+                                    except Exception:
+                                        pass
                                 jar[n] = val
                     page = ctx.new_page()
                     # 先贴进登录框、再导航：窗口一出现就嵌入，页面在自己的窗口里
@@ -1630,7 +1658,7 @@ class CookieManagerDialog(QDialog):
                     # commit = 拿到响应头就返回（比 domcontentloaded 早得多），
                     # 慢页面不再把嵌入和 Cookie 捕获一起堵住
                     try:
-                        page.goto(url, wait_until="commit", timeout=45000)
+                        page.goto(nav_url, wait_until="commit", timeout=45000)
                     except Exception:
                         # 已贴进登录框：页面会自己慢加载，也可点「刷新」重试
                         if not hwnd:
