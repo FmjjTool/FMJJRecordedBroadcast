@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """资产库数据型目录的只读预览聚合（L3）。
 
-只读取 download 下账号追踪、直播/录制、站点监控与腾讯文档数据目录中的
-既有数据库、CSV、JSON 与 xlsx，返回账号/场次/标签页数据与图表 DTO；
-不写文件、不连接网络、不依赖 Qt。
+只读取 download 下账号追踪、直播/录制、站点监控、腾讯文档数据以及
+采集资料（作品弹幕、评论区）目录中的既有数据库、CSV、JSON、图片与 xlsx，
+返回账号/场次/标签页数据与图表 DTO；不写文件、不连接网络、不依赖 Qt。
 """
 from __future__ import annotations
 
 import csv
+import html as html_lib
 import io
 import json
 import math
@@ -18,6 +19,7 @@ import threading
 from collections import OrderedDict
 from contextlib import closing
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +33,8 @@ CATEGORY_PROFILES = {
     "直播/录制": "live_record_stats",
     "站点监控数据": "site_monitor",
     "腾讯文档数据": "tcdoc_data",
+    "采集资料/作品弹幕": "work_danmaku",
+    "采集资料/评论区": "comments_data",
 }
 
 PREVIEW_TITLES = {
@@ -43,6 +47,8 @@ PREVIEW_TITLES = {
     "live_record_stats": "直播录制数据",
     "site_monitor": "站点监控数据",
     "tcdoc_data": "腾讯文档数据",
+    "work_danmaku": "作品弹幕",
+    "comments_data": "评论区",
 }
 
 PLATFORM_LABELS = {
@@ -70,6 +76,7 @@ _PREVIEW_CACHE_MAX = 24
 _PREVIEW_CACHE_LOCK = threading.Lock()
 _PREVIEW_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
 _PREVIEW_SIGNATURE_SUFFIXES = (".db", ".db-wal", ".db-shm", ".json", ".xlsx")
+_IMAGE_SIGNATURE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
 
 _HISTORY_METRICS = {
     "web_accounts": [
@@ -124,7 +131,7 @@ def clear_preview_cache() -> None:
         _PREVIEW_CACHE.clear()
 
 
-def _tree_signature(root: Path) -> tuple:
+def _tree_signature(root: Path, suffixes=_PREVIEW_SIGNATURE_SUFFIXES) -> tuple:
     """用相关数据文件的路径/修改时间/大小生成轻量指纹，源数据变化时自动失效缓存。"""
     found = []
     stack = [root]
@@ -142,7 +149,7 @@ def _tree_signature(root: Path) -> tuple:
                             continue
                         if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                             continue
-                        if not name.lower().endswith(_PREVIEW_SIGNATURE_SUFFIXES):
+                        if not name.lower().endswith(suffixes):
                             continue
                         stat = entry.stat(follow_symlinks=False)
                         found.append((entry.path, stat.st_mtime_ns, stat.st_size))
@@ -155,11 +162,13 @@ def _tree_signature(root: Path) -> tuple:
 
 
 def _cached_preview(kind: str, cat: str, base: Path, account_id, builder,
-                    session_id=None) -> dict:
+                    session_id=None, *, include_images: bool = False) -> dict:
     key = (kind, cat, str(base.resolve()))
     if account_id is not None:
         key = key + (str(account_id), str(session_id or ""))
-    signature = _tree_signature(base)
+    suffixes = _PREVIEW_SIGNATURE_SUFFIXES + (
+        _IMAGE_SIGNATURE_SUFFIXES if include_images else ())
+    signature = _tree_signature(base, suffixes)
     with _PREVIEW_CACHE_LOCK:
         cached = _PREVIEW_CACHE.get(key)
         if cached is not None and cached[0] == signature:
@@ -205,6 +214,18 @@ def _read_json(path: Path) -> dict | None:
     except (OSError, ValueError, UnicodeError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _read_json_list(path: Path) -> list | None:
+    if path is None or not path.is_file() or path.is_symlink():
+        return None
+    try:
+        if path.stat().st_size > _MAX_JSON_BYTES:
+            return None
+        data = json.loads(path.read_bytes().decode("utf-8-sig"))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    return data if isinstance(data, list) else None
 
 
 def _number(raw: Any) -> float | None:
@@ -1779,6 +1800,471 @@ def _tcdoc_account(cat: str, doc_key: str, root: Path, session_id=None) -> dict:
     return _tcdoc_docs_payload(doc_key, title, root)
 
 
+# ==================== 采集资料：作品弹幕 / 评论区 ====================
+
+_PLATFORM_ORDER = {"微博": 0, "抖音": 1, "B站": 2, "快手": 3, "小红书": 4, "AcFun": 5}
+_DANMAKU_MODE_LABELS = {
+    1: "滚动", 2: "滚动", 3: "滚动", 4: "底部", 5: "顶部",
+    6: "逆向", 7: "高级", 8: "代码", 9: "BAS",
+}
+_WEIBO_MONTHS = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+_WEIBO_TIME_RE = re.compile(
+    r"^[A-Za-z]{3}\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})"
+    r"\s+([+-]\d{4})\s+(\d{4})$")
+
+
+def _format_clock(seconds: Any) -> str:
+    num = _number(seconds)
+    if num is None:
+        return "-"
+    sec = max(0, int(round(num)))
+    hours, rem = divmod(sec, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+def _iter_work_dirs(root: Path):
+    try:
+        platform_dirs = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return
+    for platform_dir in platform_dirs:
+        if (platform_dir.name.startswith(".") or platform_dir.is_symlink()
+                or not platform_dir.is_dir()):
+            continue
+        try:
+            platform_dir.resolve().relative_to(root.resolve())
+            work_dirs = sorted(platform_dir.iterdir(), key=lambda p: p.name)
+        except (OSError, ValueError):
+            continue
+        for work_dir in work_dirs:
+            if (work_dir.name.startswith(".") or work_dir.is_symlink()
+                    or not work_dir.is_dir()):
+                continue
+            try:
+                work_dir.resolve().relative_to(root.resolve())
+            except (OSError, ValueError):
+                continue
+            yield platform_dir.name, work_dir
+
+
+def _load_danmaku_file(root: Path, work_dir: Path) -> tuple[Path | None, dict | None]:
+    candidates: list[Path] = []
+    preferred = work_dir / f"弹幕_{work_dir.name}.json"
+    try:
+        for path in sorted(work_dir.glob("*.json"), key=lambda p: p.name):
+            if path == preferred:
+                continue
+            if path.is_file() and not path.is_symlink():
+                candidates.append(path)
+    except OSError:
+        pass
+    if preferred.is_file() and not preferred.is_symlink():
+        candidates.insert(0, preferred)
+    for path in candidates:
+        safe = _safe_file(root, path)
+        if safe is None:
+            continue
+        data = _read_json(safe)
+        if data is not None and isinstance(data.get("records"), list):
+            return safe, data
+    return None, None
+
+
+def _danmaku_records(data: dict) -> list[dict]:
+    records = []
+    for raw in (data.get("records") or [])[:_MAX_ROWS]:
+        if not isinstance(raw, dict):
+            continue
+        text = " ".join(str(raw.get("text") or "").split())
+        if not text:
+            continue
+        time_value = _number(raw.get("time"))
+        try:
+            mode_num = int(raw.get("mode") or 0)
+        except (TypeError, ValueError):
+            mode_num = 0
+        records.append({
+            "time": max(0.0, float(time_value)) if time_value is not None else 0.0,
+            "text": text,
+            "mode": _DANMAKU_MODE_LABELS.get(mode_num, "弹幕"),
+        })
+    records.sort(key=lambda item: item["time"])
+    return records
+
+
+def _work_danmaku_index(root: Path) -> dict:
+    accounts = []
+    for platform, work_dir in _iter_work_dirs(root):
+        _path, data = _load_danmaku_file(root, work_dir)
+        if data is None:
+            continue
+        records = _danmaku_records(data)
+        platform_name = str(data.get("platform") or platform).strip() or platform
+        video_id = str(data.get("video_id") or work_dir.name).strip() or work_dir.name
+        if records:
+            meta = (f"{platform_name} · {len(records)} 条弹幕 · "
+                    f"最晚 {_format_clock(records[-1]['time'])}")
+        else:
+            meta = f"{platform_name} · 0 条弹幕 · 暂无记录"
+        accounts.append({
+            "id": f"{platform}/{work_dir.name}",
+            "name": video_id,
+            "platform": platform,
+            "platform_label": platform_name,
+            "meta": meta,
+            "_count": len(records),
+        })
+    if not accounts:
+        raise ValueError("未找到作品弹幕数据")
+    accounts.sort(key=lambda a: (-int(a.get("_count") or 0), a["name"]))
+    for item in accounts:
+        item.pop("_count", None)
+    return {
+        "category": "采集资料/作品弹幕",
+        "profile": "work_danmaku",
+        "title": PREVIEW_TITLES["work_danmaku"],
+        "subtitle": f"数据来源：弹幕 JSON（只读） · {len(accounts)} 个作品",
+        "selector_label": "作品",
+        "accounts": accounts,
+        "default_account": accounts[0]["id"],
+        "empty_text": "该作品暂无弹幕记录\n可先在采集工具中采集作品弹幕后刷新",
+    }
+
+
+def _work_danmaku_account(cat: str, account_id: str, root: Path) -> dict:
+    parts = account_id.split("/")
+    if len(parts) != 2 or any(not part or part in (".", "..") for part in parts):
+        raise ValueError("作品弹幕标识无效")
+    work_dir = _child_dir(root, parts[0], parts[1])
+    _path, data = _load_danmaku_file(root, work_dir)
+    if data is None:
+        raise ValueError("该作品暂无可读的弹幕数据")
+    platform_name = str(data.get("platform") or parts[0]).strip() or parts[0]
+    video_id = str(data.get("video_id") or parts[1]).strip() or parts[1]
+    records = _danmaku_records(data)
+    summary = [{"label": "弹幕条数", "value": f"{len(records):,} 条"}]
+    charts = []
+    timeline = None
+    if records:
+        first_t = records[0]["time"]
+        last_t = records[-1]["time"]
+        summary.extend([
+            {"label": "覆盖时长", "value": _format_clock(last_t - first_t)},
+            {"label": "最后位置", "value": _format_clock(last_t)},
+            {"label": "平均密度",
+             "value": f"{len(records) / (last_t / 60):.1f} 条/分" if last_t > 0 else "-"},
+        ])
+        bucket = 60.0 if last_t >= 180 else 15.0
+        if last_t > 60 * 60 * 24:
+            bucket = max(60.0, last_t / 60.0)
+        bucket_count = int(last_t // bucket) + 1
+        if bucket_count > 60:
+            bucket = last_t / 60.0
+            bucket_count = int(last_t // bucket) + 1
+        counts = [0] * max(1, bucket_count)
+        for item in records:
+            index = min(len(counts) - 1, max(0, int(item["time"] // bucket)))
+            counts[index] += 1
+        labels = [_format_clock(index * bucket) for index in range(len(counts))]
+        spec = _build_single_spec("弹幕时间分布", "条", labels, counts,
+                                  count_unit="个时间段")
+        if spec:
+            charts.append({"id": "time_dist", "name": "弹幕时间分布", "spec": spec})
+        latest = list(reversed(records[-12:]))
+        timeline = {
+            "title": "最近弹幕",
+            "total": len(records),
+            "items": [{
+                "time": _format_clock(item["time"]),
+                "action": item["mode"],
+                "account": platform_name,
+                "detail": item["text"][:160] + ("…" if len(item["text"]) > 160 else ""),
+            } for item in latest],
+        }
+    account = {"id": account_id, "name": video_id,
+               "platform": platform_name, "platform_label": platform_name}
+    meta = f"数据来源：弹幕 JSON（只读） · {platform_name} · {video_id}"
+    empty_text = ("该作品暂无弹幕记录\n可先在采集工具中采集作品弹幕后刷新" if not records
+                  else "暂无可绘制的弹幕时间分布\n弹幕数量过少或各时段分布均匀")
+    payload = _empty_payload(account, summary, meta, empty_text)
+    payload["charts"] = _chart_list(charts)
+    if timeline is not None:
+        payload["timeline"] = timeline
+    return payload
+
+
+def _weibo_time_text(raw: Any) -> str:
+    text = " ".join(str(raw or "").split())
+    if not text:
+        return ""
+    match = _WEIBO_TIME_RE.match(text)
+    if match:
+        month = _WEIBO_MONTHS.get(match.group(1).title())
+        if month:
+            return (f"{int(match.group(7)):04d}-{month:02d}-{int(match.group(2)):02d} "
+                    f"{match.group(3)}:{match.group(4)}")
+    match = re.match(
+        r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?", text)
+    if match:
+        when = f"{int(match.group(1)):04d}-{int(match.group(2)):02d}-{int(match.group(3)):02d}"
+        if match.group(4) is not None:
+            when += f" {int(match.group(4)):02d}:{match.group(5)}"
+        return when
+    return ""
+
+
+def _unix_time_text(raw: Any) -> str:
+    num = _number(raw)
+    if num is None or num <= 0:
+        return ""
+    if num > 1e11:
+        num /= 1000.0
+    try:
+        return datetime.fromtimestamp(
+            num, timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _comment_text(raw: Any, limit: int = 200) -> str:
+    text = str(raw or "")
+    if not text:
+        return ""
+    # 微博表情是 <img alt="[表情]">：先保留 alt 文本，再移除其余 HTML 标签。
+    text = re.sub(r"<img\b[^>]*\balt\s*=\s*([\"'])(.*?)\1[^>]*>", r"\2",
+                  text, flags=re.I | re.S)
+    text = re.sub(r"<br\s*/?>", " ", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html_lib.unescape(text)
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[:max(1, limit - 1)] + "…"
+    return text
+
+
+def _comment_records(data: list) -> list[dict]:
+    items = []
+    for raw in data[:_MAX_ROWS]:
+        if not isinstance(raw, dict):
+            continue
+        user = raw.get("user") if isinstance(raw.get("user"), dict) else {}
+        text = _comment_text(raw.get("text") or raw.get("content") or raw.get("message"))
+        if not text:
+            continue
+        when = _weibo_time_text(raw.get("created_at")) if raw.get("created_at") else ""
+        if not when:
+            for key in ("create_time", "created_time", "timestamp", "time"):
+                value = raw.get(key)
+                if value in (None, ""):
+                    continue
+                when = _unix_time_text(value)
+                if not when and isinstance(value, str):
+                    when = _weibo_time_text(value)
+                if when:
+                    break
+        name = str(user.get("screen_name") or user.get("nickname") or user.get("name")
+                   or raw.get("author") or "").strip()
+        likes_raw = raw.get("like_count")
+        if likes_raw is None:
+            likes_raw = raw.get("digg_count")
+        if likes_raw is None:
+            likes_raw = raw.get("likes")
+        likes = _number(likes_raw)
+        author = bool(raw.get("is_mblog_author")) or name == "封茗囧菌"
+        items.append({
+            "text": text,
+            "time": when,
+            "user": name,
+            "likes": int(likes) if likes is not None and likes >= 0 else 0,
+            "has_likes": likes is not None,
+            "author": author,
+        })
+    items.sort(key=lambda item: item["time"], reverse=True)
+    return items
+
+
+def _count_files_bounded(root: Path, folder: Path, limit: int = 5000) -> int:
+    try:
+        folder.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return 0
+    total = 0
+    stack = [folder]
+    while stack and total < limit:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if total >= limit:
+                        break
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            child = Path(entry.path)
+                            child.resolve().relative_to(root.resolve())
+                            stack.append(child)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += 1
+                    except (OSError, ValueError):
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def _work_has_png(work_dir: Path) -> bool:
+    try:
+        with os.scandir(work_dir) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    if entry.name.lower().endswith(_IMAGE_SIGNATURE_SUFFIXES):
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        return False
+    return False
+
+
+def _comments_index(root: Path) -> dict:
+    accounts = []
+    for platform, work_dir in _iter_work_dirs(root):
+        json_path = _safe_file(root, work_dir / "comments.json")
+        data = _read_json_list(json_path) if json_path is not None else None
+        if json_path is not None and data is None:
+            continue
+        count = 0
+        latest = ""
+        if data:
+            items = _comment_records(data)
+            count = len(items)
+            latest = max((item["time"] for item in items if item["time"]), default="")
+        has_shot = _work_has_png(work_dir)
+        if not count and not has_shot:
+            continue
+        if count:
+            meta = f"{platform} · {count} 条评论"
+            if latest:
+                meta += f" · 最新 {latest[:10]}"
+        else:
+            meta = f"{platform} · 仅评论区截图，暂无结构化评论"
+        accounts.append({
+            "id": f"{platform}/{work_dir.name}",
+            "name": work_dir.name,
+            "platform": platform,
+            "platform_label": platform,
+            "meta": meta,
+            "_count": count,
+            "_order": _PLATFORM_ORDER.get(platform, 50),
+        })
+    if not accounts:
+        raise ValueError("未找到评论区数据")
+    accounts.sort(key=lambda a: (int(a["_order"]) if a.get("_order") is not None else 50,
+                                 -int(a.get("_count") or 0), a["name"]))
+    for item in accounts:
+        item.pop("_count", None)
+        item.pop("_order", None)
+    return {
+        "category": "采集资料/评论区",
+        "profile": "comments_data",
+        "title": PREVIEW_TITLES["comments_data"],
+        "subtitle": f"数据来源：comments.json 与评论配图（只读） · {len(accounts)} 个作品",
+        "selector_label": "作品",
+        "accounts": accounts,
+        "default_account": accounts[0]["id"],
+        "empty_text": "该作品暂无评论数据\n可能尚未采集评论，或评论已关闭",
+    }
+
+
+def _comments_account(cat: str, account_id: str, root: Path) -> dict:
+    parts = account_id.split("/")
+    if len(parts) != 2 or any(not part or part in (".", "..") for part in parts):
+        raise ValueError("评论区标识无效")
+    work_dir = _child_dir(root, parts[0], parts[1])
+    platform = parts[0]
+    json_path = _safe_file(root, work_dir / "comments.json")
+    data = _read_json_list(json_path) if json_path is not None else None
+    images_dir = work_dir / "images"
+    image_count = (0 if images_dir.is_symlink() or not images_dir.is_dir()
+                   else _count_files_bounded(root, images_dir))
+    if data is None:
+        if _work_has_png(work_dir):
+            account = {"id": account_id, "name": parts[1],
+                       "platform": platform, "platform_label": platform}
+            meta = f"数据来源：评论区截图（只读） · {platform} · 暂无结构化评论"
+            return _empty_payload(
+                account, [{"label": "评论条数", "value": "0 条"}], meta,
+                "该作品仅归档了评论区截图，暂无结构化评论数据\n"
+                "可勾选右上角「原始文件」查看截图")
+        raise ValueError("该作品暂无可读的评论数据")
+    items = _comment_records(data)
+    total_likes = sum(item["likes"] for item in items)
+    author_count = sum(1 for item in items if item["author"])
+    latest = items[0]["time"] if items else ""
+    summary = [
+        {"label": "评论条数", "value": f"{len(items):,} 条"},
+        {"label": "总点赞", "value": _fmt_kpi(total_likes)},
+        {"label": "作者回复", "value": f"{author_count} 条"},
+        {"label": "评论配图", "value": f"{image_count} 张"},
+    ]
+    if latest:
+        summary.append({"label": "最近评论", "value": latest[:16]})
+    charts = []
+    by_day: dict[str, int] = {}
+    by_hour = [0] * 24
+    for item in items:
+        when = item["time"]
+        if len(when) >= 10 and when[4] == "-":
+            day = when[:10]
+            by_day[day] = by_day.get(day, 0) + 1
+        if len(when) >= 13 and when[10] == " " and when[11:13].isdigit():
+            by_hour[int(when[11:13])] += 1
+    if by_day:
+        days = sorted(by_day)
+        labels = [_chart_time(day) for day in days]
+        counts = [by_day[day] for day in days]
+        spec = _build_single_spec("每日评论数", "条", labels, counts, count_unit="天")
+        if spec:
+            charts.append({"id": "daily", "name": "每日评论数", "spec": spec})
+    if items and any(by_hour):
+        labels = [f"{hour:02d}时" for hour in range(24)]
+        spec = _build_single_spec("评论时段分布", "条", labels, by_hour, count_unit="小时")
+        if spec:
+            charts.append({"id": "hourly", "name": "评论时段分布", "spec": spec})
+    timeline = None
+    if items:
+        latest_items = items[:12]
+        timeline = {
+            "title": "最近评论",
+            "total": len(items),
+            "items": [{
+                "time": item["time"] or "时间未知",
+                "action": "作者" if item["author"] else "评论",
+                "account": item["user"] or "匿名",
+                "detail": item["text"],
+            } for item in latest_items],
+        }
+    account = {"id": account_id, "name": parts[1],
+               "platform": platform, "platform_label": platform}
+    meta = f"数据来源：comments.json（只读） · {platform} · {len(items):,} 条评论"
+    if image_count:
+        meta += f" · {image_count} 张配图"
+    empty_text = ("该作品暂无评论数据\n可能尚未采集评论，或评论已关闭" if not items
+                  else "暂无可绘制的评论趋势\n评论数量不足或时间信息缺失")
+    payload = _empty_payload(account, summary, meta, empty_text)
+    payload["charts"] = _chart_list(charts)
+    if timeline is not None:
+        payload["timeline"] = timeline
+    return payload
+
+
 # ==================== 对外入口 ====================
 
 def _build_index(cat: str, profile: str, base: Path) -> dict:
@@ -1798,6 +2284,10 @@ def _build_index(cat: str, profile: str, base: Path) -> dict:
         return _site_monitor_index(base)
     if profile == "tcdoc_data":
         return _tcdoc_index(base)
+    if profile == "work_danmaku":
+        return _work_danmaku_index(base)
+    if profile == "comments_data":
+        return _comments_index(base)
     raise ValueError("该目录不支持数据预览")
 
 
@@ -1819,6 +2309,10 @@ def _build_account(cat: str, profile: str, base: Path, account_id: str,
         return _site_monitor_account(cat, account_id, base)
     if profile == "tcdoc_data":
         return _tcdoc_account(cat, account_id, base, session_id)
+    if profile == "work_danmaku":
+        return _work_danmaku_account(cat, account_id, base)
+    if profile == "comments_data":
+        return _comments_account(cat, account_id, base)
     raise ValueError("该目录不支持数据预览")
 
 
@@ -1843,4 +2337,5 @@ def load_preview_account(cat: str, account_id: str, root=None, *,
     return _cached_preview(
         "account", cat, base, account_id,
         lambda: _build_account(cat, profile, base, account_id, session_id),
-        session_id=session_id)
+        session_id=session_id,
+        include_images=(profile == "comments_data"))

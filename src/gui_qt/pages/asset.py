@@ -179,16 +179,20 @@ def _folder_profile(cat: str) -> tuple[str, str, str]:
     if cat in ("采集资料/公众号文章", "直播/总结", "腾讯文档数据"):
         return "list", "document", "article"
     if cat == "采集资料/评论区":
-        return "list", "message", "article"
+        return "list", "message", "data"
     if cat == "采集资料/作品弹幕":
         return "list", "message", "data"
     if cat.startswith("账号追踪/"):
         icon = "chart" if any(k in cat for k in ("抖音指数", "网易云乐迷团", "微博超话")) else "users"
         return "list", icon, "data"
+    if cat == "音乐/音乐信息":
+        return "list", "music", "music"
     if cat.startswith("音乐/"):
         return "list", "music", "article"
     if cat in ("站点监控数据", "性能诊断"):
         return "list", "chart", "data"
+    if cat == "本地资料站":
+        return "list", "folder", "site"
     return "list", "folder", "generic"
 
 
@@ -207,6 +211,8 @@ def _asset_styles() -> str:
     QLabel#assetRowSummary { color: palette(link); font-size: 11px; }
     QLabel#assetIconTile { background: palette(alternate-base); border: none; border-radius: 8px; }
     QLabel#assetViewSummary { color: palette(placeholder-text); font-size: 11px; background: transparent; padding: 0 2px; }
+    QFrame#assetEmptyState { background: palette(base); border: 1px solid palette(shadow); border-radius: 12px; }
+    QFrame#assetEmptyState QLabel { background: transparent; border: none; }
     QFrame#assetDataPanel { background: palette(base); border: 1px solid palette(shadow); border-radius: 12px; }
     QLabel#assetDataTitle { color: palette(window-text); font-size: 15px; font-weight: bold; }
     QLabel#assetDataMeta { color: palette(placeholder-text); font-size: 11px; }
@@ -796,6 +802,81 @@ def _read_json_snapshot(path, max_bytes=8_000_000):
     return obj if isinstance(obj, dict) else None
 
 
+_SITE_EXT_LABELS = {
+    ".py": "Python", ".js": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript",
+    ".ts": "TypeScript", ".tsx": "TypeScript", ".jsx": "JavaScript", ".vue": "Vue",
+    ".wxml": "WXML", ".wxss": "WXSS", ".json": "JSON", ".md": "Markdown",
+    ".html": "HTML", ".css": "CSS", ".scss": "SCSS", ".less": "LESS",
+    ".txt": "文本", ".yml": "YAML", ".yaml": "YAML", ".toml": "TOML", ".sh": "Shell",
+    ".png": "图片", ".jpg": "图片", ".jpeg": "图片", ".gif": "图片", ".svg": "图片",
+    ".webp": "图片", ".ico": "图片", ".bmp": "图片",
+}
+
+_EMPTY_DIR_TEXT = {
+    "性能诊断": ("暂无性能诊断数据", "运行性能诊断并导出后，报告会自动归档到 {path}。"),
+    "本地资料站": ("暂无本地资料站项目", "将网站或小程序项目目录放入 {path} 后点击刷新即可按项目浏览。"),
+    "采集资料/作品弹幕": ("暂无作品弹幕", "采集作品弹幕后会按平台和作品 ID 归档到 {path}。"),
+    "采集资料/评论区": ("暂无评论区数据", "采集评论区后会按平台和作品 ID 归档到 {path}。"),
+    "音乐/音乐信息": ("暂无音乐信息", "采集音乐信息后会按歌曲名归档到 {path}。"),
+}
+
+
+def _fmt_music_duration(raw) -> str:
+    try:
+        total = int(round(float(raw)))
+    except (TypeError, ValueError):
+        return "-"
+    if total < 0:
+        total = 0
+    hours, rem = divmod(total, 3600)
+    minutes, seconds = divmod(rem, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+
+def _read_text_snapshot(path, max_bytes=128 * 1024) -> str:
+    try:
+        if os.path.getsize(path) > max_bytes:
+            return ""
+        with open(path, "rb") as handle:
+            data = handle.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            return ""
+    except OSError:
+        return ""
+    for encoding in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _site_readme_summary(text: str) -> tuple[str, str]:
+    heading, desc = "", ""
+    in_code = False
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if line.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not line:
+            continue
+        match = re.match(r"^#{1,6}\s+(.+)$", line)
+        if match:
+            if not heading:
+                heading = match.group(1).strip()
+            continue
+        if line.startswith(("|", "-", "*", ">", "!", "[", "<")):
+            continue
+        cleaned = re.sub(r"[*_`]", "", line)
+        cleaned = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", cleaned)
+        cleaned = " ".join(cleaned.split())
+        if cleaned:
+            desc = cleaned[:240]
+            break
+    return heading, desc
+
+
 def _json_chart_spec(files):
     """识别抖音指数 / 网易云乐迷团 JSON 快照并生成图表 spec；不匹配返回 None。"""
     by_name = {f.get("name") or "": f for f in files if isinstance(f, dict)}
@@ -1238,6 +1319,7 @@ class AssetPage(BasePage):
         self._view_mode = "entries"     # entries=已获取条目 / files=下载目录文件清单
         self._plain_groups = []         # files 视图的数据源（按一次导出的产物聚合）
         self._plain_dir = ""            # files 视图对应的 download 子目录名
+        self._collected_view_error = ""  # 最近一次清单读取失败原因（仅用于空态区分，不展示原始路径）
         self._data_preview_ui = None
         self._data_preview_cat = ""
         self._data_preview_show_files = False
@@ -2885,8 +2967,24 @@ class AssetPage(BasePage):
         return candidates[0][1]
 
     def _attach_group_meta(self, groups, cat: str) -> None:
-        """给商品/票务聚合条目补摘要字段，供卡片与详情页直接展示。"""
+        """给商品/票务/音乐/项目聚合条目补摘要字段，供卡片与详情页直接展示。"""
         _, _, kind = _folder_profile(cat)
+        if kind == "music":
+            for g in groups:
+                try:
+                    self._attach_music_meta(g)
+                except Exception:
+                    continue
+            return
+        if kind == "site":
+            for g in groups:
+                try:
+                    self._attach_site_meta(g)
+                except Exception:
+                    continue
+            # 虚拟环境不是项目源码：排到项目之后，避免第一眼全是 .venv。
+            groups.sort(key=lambda g: 1 if g.get("site_is_venv") else 0)
+            return
         if kind not in ("product", "ticket"):
             return
         for g in groups:
@@ -2954,6 +3052,307 @@ class AssetPage(BasePage):
                         g["description"] = desc.strip()[:1200]
             except Exception:
                 continue
+
+    def _attach_music_meta(self, g) -> None:
+        files = g.get("files") or []
+        if self._music_song_meta(g, files):
+            return
+        self._music_playlist_meta(g, files)
+
+    @staticmethod
+    def _music_song_meta(g, files) -> bool:
+        """歌曲信息目录：解析 all_platforms_summary.json 生成歌曲摘要与结构化歌曲表。"""
+        summary_path = ""
+        for f in files:
+            if (f.get("name") or "") != "all_platforms_summary.json":
+                continue
+            path = f.get("path") or ""
+            rel_dir = (f.get("rel_dir") or "").replace("\\", "/")
+            if not path:
+                continue
+            if "translated" in rel_dir or not summary_path:
+                summary_path = path
+        if not summary_path:
+            return False
+        data = _read_json_snapshot(summary_path, max_bytes=4_000_000)
+        if not isinstance(data, dict):
+            return False
+        songs_raw = data.get("所有歌曲") if isinstance(data.get("所有歌曲"), list) else []
+        stats = data.get("各平台统计") if isinstance(data.get("各平台统计"), dict) else {}
+
+        def _count(raw):
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return 0
+
+        songs = []
+        singers = []
+        lyric_count = 0
+        for raw in songs_raw[:300]:
+            if not isinstance(raw, dict):
+                continue
+            name = str(raw.get("歌曲名") or raw.get("完整标题") or "").strip()
+            if not name:
+                continue
+            has_lyrics = bool(str(raw.get("歌词") or "").strip())
+            if has_lyrics:
+                lyric_count += 1
+            singer = str(raw.get("歌手") or "").strip()
+            if singer and singer not in singers:
+                singers.append(singer)
+            songs.append({
+                "name": name,
+                "singer": singer,
+                "platform": str(raw.get("平台") or "").strip() or "-",
+                "duration": _fmt_music_duration(raw.get("时长(秒)")),
+                "album": str(raw.get("专辑名") or "").strip() or "-",
+                "has_lyrics": has_lyrics,
+                "url": str(raw.get("URL链接") or "").strip(),
+            })
+        total_songs = max(_count(data.get("总歌曲数")), len(songs))
+        if total_songs <= 0 and songs:
+            total_songs = len(songs)
+        platform_text = " · ".join(
+            f"{name} {_count(value)}"
+            for name, value in sorted(stats.items(),
+                                      key=lambda kv: (-_count(kv[1]), str(kv[0]))))
+        captured = str(data.get("采集时间") or "").strip()
+        if captured and not g.get("date"):
+            day = captured[:10].replace("-", "")
+            if len(day) == 8 and day.isdigit():
+                g["date"] = day
+        g["counts_text"] = (f"歌曲 {total_songs} 首"
+                            + (f" · 平台 {len(stats)} 个" if stats else ""))
+        summary_lines = []
+        if singers:
+            summary_lines.append(f"{' / '.join(singers[:2])} · {total_songs} 首")
+        if platform_text:
+            summary_lines.append(platform_text)
+        g["summary"] = summary_lines[:2]
+        fields = []
+        if captured:
+            fields.append(("采集时间", captured))
+        fields.append(("歌曲条目", f"{total_songs} 首"))
+        if platform_text:
+            fields.append(("平台分布", platform_text))
+        if songs:
+            fields.append(("歌词覆盖", f"{lyric_count} / {len(songs)} 首"))
+        g["detail_fields"] = fields[:8]
+        if songs:
+            g["songs"] = songs
+            g["song_total"] = total_songs
+        return True
+
+    @staticmethod
+    def _music_playlist_meta(g, files) -> bool:
+        """歌曲合集目录：汇总最新歌单预览与执行结果，不再展示原始 JSON。"""
+        def _latest(prefix):
+            candidates = []
+            for f in files:
+                name = f.get("name") or ""
+                path = f.get("path") or ""
+                if name.startswith(prefix) and name.endswith(".json") and path:
+                    candidates.append((name, path))
+            candidates.sort(key=lambda pair: pair[0])
+            return candidates[-1] if candidates else None
+
+        preview = _latest("preview_")
+        result = _latest("result_")
+        if not preview and not result:
+            return False
+        plans = []
+        source = ""
+        created = ""
+        if preview:
+            data = _read_json_snapshot(preview[1], max_bytes=4_000_000)
+            if isinstance(data, dict):
+                created = str(data.get("created_at") or "").strip()
+                source = str(data.get("source") or "").strip()
+                for plan in (data.get("plans") or [])[:50]:
+                    if not isinstance(plan, dict):
+                        continue
+                    counts = plan.get("counts") if isinstance(plan.get("counts"), dict) else {}
+
+                    def _count(key, bucket=counts):
+                        try:
+                            return int(bucket.get(key) or 0)
+                        except (TypeError, ValueError):
+                            return 0
+
+                    plans.append({
+                        "platform": str(plan.get("platform_name") or plan.get("platform")
+                                        or "").strip() or "-",
+                        "matched": _count("matched"),
+                        "uncertain": _count("uncertain"),
+                        "missing": _count("missing"),
+                        "duplicate": _count("duplicate"),
+                        "playlist_name": str(plan.get("playlist_name") or "").strip(),
+                    })
+        result_created = ""
+        result_source = ""
+        result_fields = []
+        result_summary = ""
+        if result:
+            rdata = _read_json_snapshot(result[1], max_bytes=4_000_000)
+            if isinstance(rdata, dict):
+                result_created = str(rdata.get("created_at") or "").strip()
+                result_source = str(rdata.get("source") or "").strip()
+                source = source or result_source
+                total_added = total_skipped = total_failed = 0
+                per_platform = []
+                for item in (rdata.get("results") or [])[:50]:
+                    if not isinstance(item, dict):
+                        continue
+                    added = len(item.get("added") or [])
+                    skipped = len(item.get("skipped") or [])
+                    failed = len(item.get("failed") or [])
+                    total_added += added
+                    total_skipped += skipped
+                    total_failed += failed
+                    platform_name = str(item.get("platform_name") or item.get("platform")
+                                        or "").strip() or "-"
+                    line = f"{platform_name} +{added}"
+                    if skipped:
+                        line += f" 跳过 {skipped}"
+                    if failed:
+                        line += f" 失败 {failed}"
+                    per_platform.append(line)
+                result_summary = (f"新增 {total_added} · 跳过 {total_skipped} · 失败 {total_failed}")
+                if result_created:
+                    result_summary = f"{result_created[:16]} · " + result_summary
+                if per_platform:
+                    result_fields.append(("最近执行", " · ".join(per_platform[:4])))
+                writeback = rdata.get("writeback") if isinstance(rdata.get("writeback"), dict) else {}
+                if writeback.get("ok") is True:
+                    event = str(writeback.get("event") or "").strip()
+                    result_fields.append(("回填结果", f"已回填 {event}".strip()))
+        if plans:
+            total_matched = sum(p["matched"] for p in plans)
+            total_uncertain = sum(p["uncertain"] for p in plans)
+            total_missing = sum(p["missing"] for p in plans)
+            total_duplicate = sum(p["duplicate"] for p in plans)
+            g["plans"] = plans
+            g["counts_text"] = f"歌单方案 {len(plans)} 个 · 匹配 {total_matched} 首"
+            if not g.get("date") and created:
+                day = created[:10].replace("-", "")
+                if len(day) == 8 and day.isdigit():
+                    g["date"] = day
+            fields = []
+            if created:
+                fields.append(("最近预览", created))
+            if source:
+                fields.append(("来源", source))
+            fields.append(("方案统计",
+                           f"匹配 {total_matched} · 待确认 {total_uncertain} · "
+                           f"缺失 {total_missing} · 重复 {total_duplicate}"))
+            if result_summary:
+                fields.append(("执行统计", result_summary))
+            fields.extend(result_fields)
+            g["detail_fields"] = fields[:8]
+            summary_lines = []
+            if source:
+                summary_lines.append(source if len(source) <= 48 else source[:47] + "…")
+            if created:
+                summary_lines.append(f"最近生成 {created[:16]}")
+            g["summary"] = summary_lines
+            return True
+        if result_summary:
+            g["counts_text"] = "歌单任务记录"
+            if not g.get("date") and result_created:
+                day = result_created[:10].replace("-", "")
+                if len(day) == 8 and day.isdigit():
+                    g["date"] = day
+            fields = []
+            if source:
+                fields.append(("来源", source))
+            fields.append(("最近执行", result_summary))
+            fields.extend(result_fields)
+            g["detail_fields"] = fields[:8]
+            g["summary"] = [source[:48] if source else result_summary]
+            return True
+        return False
+
+    @staticmethod
+    def _attach_site_meta(g) -> None:
+        """本地资料站：区分 Python 虚拟环境与真实项目，提炼 README 摘要与文件构成。"""
+        files = g.get("files") or []
+        root_dir = g.get("root_dir") or ""
+        top_names = {f.get("name") or "" for f in files
+                     if root_dir and os.path.dirname(f.get("path") or "") == root_dir}
+        total = len(files)
+        if "pyvenv.cfg" in top_names:
+            g["site_is_venv"] = True
+            g["counts_text"] = f"Python 虚拟环境 · {total:,} 个文件"
+            g["summary"] = ["不是项目源码，由虚拟环境工具生成，可重建"]
+            g["detail_fields"] = [
+                ("类型", "Python 虚拟环境（不是项目源码）"),
+                ("文件数", f"{total:,} 个"),
+                ("说明", "由虚拟环境工具生成，用于隔离依赖；可忽略或删除后重建，不属于项目源码"),
+            ]
+            return
+        readme_path = ""
+        for f in files:
+            if root_dir and os.path.dirname(f.get("path") or "") != root_dir:
+                continue
+            if (f.get("name") or "").lower() in ("readme.md", "readme.txt", "readme"):
+                readme_path = f.get("path") or ""
+                break
+        heading, readme_desc = ("", "")
+        if readme_path:
+            heading, readme_desc = _site_readme_summary(_read_text_snapshot(readme_path))
+        req_text = ""
+        if "requirements.txt" in top_names:
+            for f in files:
+                if ((f.get("name") or "") == "requirements.txt"
+                        and os.path.dirname(f.get("path") or "") == root_dir):
+                    req_text = _read_text_snapshot(f.get("path") or "", 64 * 1024).lower()
+                    break
+        pkg_text = ""
+        if "package.json" in top_names:
+            for f in files:
+                if ((f.get("name") or "") == "package.json"
+                        and os.path.dirname(f.get("path") or "") == root_dir):
+                    pkg_text = _read_text_snapshot(f.get("path") or "", 64 * 1024).lower()
+                    break
+        has_wxml = any((f.get("name") or "").lower().endswith((".wxml", ".wxss"))
+                       for f in files)
+        heading_low = heading.lower()
+        if "app.json" in top_names and has_wxml:
+            project_type = "微信小程序前端"
+        elif "package.json" in top_names:
+            project_type = ("网站前端（Vue）" if ("vue" in pkg_text or "vue" in heading_low)
+                            else "前端项目")
+        elif "requirements.txt" in top_names or "pyproject.toml" in top_names:
+            if "fastapi" in req_text or "fastapi" in heading_low or "fastapi" in readme_desc.lower():
+                project_type = ("小程序后端（FastAPI）"
+                                if ("小程序" in heading or "小程序" in readme_desc)
+                                else "后端服务（FastAPI）")
+            else:
+                project_type = "Python 项目"
+        else:
+            project_type = "项目目录"
+        labels = {}
+        for f in files:
+            ext = os.path.splitext(f.get("name") or "")[1].lower()
+            label = _SITE_EXT_LABELS.get(ext, (ext[1:].upper() or "其他") if ext else "无扩展名")
+            labels[label] = labels.get(label, 0) + 1
+        stats_text = " · ".join(
+            f"{label} {count:,}"
+            for label, count in sorted(labels.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        ) or "-"
+        g["counts_text"] = f"{project_type} · {total:,} 个文件"
+        g["summary"] = [readme_desc or heading or f"主要文件：{stats_text}"]
+        fields = [
+            ("项目类型", project_type),
+            ("文件数", f"{total:,} 个"),
+            ("文件构成", stats_text),
+        ]
+        if heading:
+            fields.append(("README", heading))
+        g["detail_fields"] = fields[:8]
+        if readme_desc:
+            g["description"] = readme_desc
 
     def _scan_media_files(self, root, media_map):
         """递归扫描 root 下实际媒体文件，按 (date, title_key, subdir) 分组进 media_map。
@@ -3383,6 +3782,7 @@ class AssetPage(BasePage):
         self._collected_loading = True
         self._collected_request_scope = scope
         self._collected_pending = None
+        self._collected_view_error = ""
         self._reload_gen += 1
         gen = self._reload_gen
         same_view = scope == self._loaded_view_scope
@@ -3420,6 +3820,7 @@ class AssetPage(BasePage):
                 if gen != self._reload_gen or scope != self._collected_scope():
                     return
                 if err:
+                    self._collected_view_error = str(err or "unknown")
                     if same_view:
                         self._apply_collected_view(scope, self._loaded_view_items,
                                                    self._loaded_view_metadata, True)
@@ -3433,6 +3834,7 @@ class AssetPage(BasePage):
                         self.app.toast("资产清单更新失败，请点击刷新重试", "error")
                     return
                 items, metadata, from_cache = result
+                self._collected_view_error = ""
                 self._apply_collected_view(scope, items, metadata, keep_page)
                 self._collected_refreshed_at = time.monotonic()
                 if from_cache and self._collected_pending is None:
@@ -4195,17 +4597,35 @@ class AssetPage(BasePage):
     def _render_files_batch(self, lay):
         """download 分类目录：数据目录用可切换预览，其它按目录类型呈现聚合条目。"""
         groups = self._plain_groups
+        cat = self._current_folder_category()
+        where = self._plain_dir
+        where_disp = where if os.path.isabs(where) else f"download/{where}/"
         if not groups:
-            where = self._plain_dir
-            where_disp = where if os.path.isabs(where) else f"download/{where}/"
-            lbl = QLabel(f"（{where_disp} 里没有文件）")
-            lbl.setStyleSheet("color: palette(placeholder-text);")
-            lbl.setContentsMargins(8, 10, 8, 10)
-            lay.addWidget(lbl)
+            box = QFrame()
+            box.setObjectName("assetEmptyState")
+            box_v = QVBoxLayout(box)
+            box_v.setContentsMargins(16, 14, 16, 14)
+            box_v.setSpacing(4)
+            if getattr(self, "_collected_view_error", ""):
+                title = QLabel("目录读取失败")
+                title.setStyleSheet(
+                    f"color: {theme.color('danger')}; font-size: 14px; font-weight: bold;")
+                hint = QLabel("请点击上方「刷新」重试；若仍失败，请检查目录权限或文件是否被占用。")
+            else:
+                empty_title, empty_hint = _EMPTY_DIR_TEXT.get(
+                    cat, ("该目录暂无归档文件", "当前目录：{path}\n采集或导出后点击刷新即可显示。"))
+                title = QLabel(empty_title)
+                title.setStyleSheet(
+                    "color: palette(window-text); font-size: 14px; font-weight: bold;")
+                hint = QLabel(empty_hint.replace("{path}", where_disp))
+            hint.setStyleSheet("color: palette(placeholder-text);")
+            hint.setWordWrap(True)
+            box_v.addWidget(title)
+            box_v.addWidget(hint)
+            lay.addWidget(box)
             lay.addStretch(1)
             return
         self._data_preview_ui = None
-        cat = self._current_folder_category()
         data_preview = _data_preview_profile(cat)
         if data_preview:
             if self._data_preview_cat != cat:
@@ -4221,7 +4641,8 @@ class AssetPage(BasePage):
         total_size = sum(int(g.get("size") or 0) for g in groups)
         kind_label = {"product": "按商品聚合", "ticket": "按演出场次聚合",
                       "media": "按导出产物聚合", "article": "按文章/条目聚合",
-                      "data": "按数据快照聚合"}.get(kind, "按导出产物聚合")
+                      "data": "按数据快照聚合", "music": "按歌曲信息聚合",
+                      "site": "按项目目录聚合"}.get(kind, "按导出产物聚合")
         head_text = f"{kind_label} · 共 {len(groups)} 个条目 · {total_files} 个文件 · {_fmt_size(total_size)}"
         if data_preview:
             head_text = "原始文件 · " + head_text
@@ -4369,7 +4790,8 @@ class AssetPage(BasePage):
         title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         title_label.setToolTip(f"{title}\n\n{root_dir}\n单击查看内容 · 双击缩略图打开目录")
         v.addWidget(title_label)
-        summary = " · ".join(g.get("summary") or []) or self._group_counts_text(g)
+        summary = (" · ".join(g.get("summary") or [])
+                   or str(g.get("counts_text") or "") or self._group_counts_text(g))
         sum_lbl = _asset_label(summary, "assetRowSummary" if g.get("summary") else "assetMeta", elide=True)
         sum_lbl.setToolTip(summary)
         v.addWidget(sum_lbl)
@@ -4402,7 +4824,7 @@ class AssetPage(BasePage):
         h = QHBoxLayout(row)
         h.setContentsMargins(12, 12, 12, 12)
         h.setSpacing(12)
-        if g.get("cover"):
+        if g.get("cover") and kind != "site":
             thumb = _ThumbLabel(lambda g=g: self._open_group(g))
             thumb.setFixedSize(96, 64)
             thumb.setAlignment(Qt.AlignCenter)
@@ -4420,7 +4842,7 @@ class AssetPage(BasePage):
         title_label = _asset_label(title, "assetRowTitle", elide=True)
         title_label.setToolTip(f"{title}\n\n{root_dir}\n单击查看内容 · 双击打开目录")
         info.addWidget(title_label)
-        counts = self._group_counts_text(g)
+        counts = str(g.get("counts_text") or self._group_counts_text(g))
         stats = (f"#{index}  ·  {counts}  ·  日期 {g.get('date') or '-'}"
                  f"  ·  {_fmt_size(g.get('size', 0))}")
         stats_label = _asset_label(stats, "assetMeta", elide=True)
@@ -4582,9 +5004,9 @@ class AssetPage(BasePage):
     def _article_content(self, art):
         """一篇内容 → (标题, HTML)，在后台线程执行。"""
         docs = sorted(art.get("docs") or [],
-                      key=lambda f: {".md": 0, ".html": 1, ".htm": 1,
-                                     ".docx": 2}.get(
-                          os.path.splitext(f.get("name") or "")[1].lower(), 9))
+                      key=lambda f: {".md": 0, ".html": 1, ".htm": 1, ".docx": 2,
+                                     ".txt": 3, ".json": 9}.get(
+                          os.path.splitext(f.get("name") or "")[1].lower(), 5))
         if not docs:
             pdfs = [f for f in art.get("files") or []
                     if os.path.splitext(f.get("name") or "")[1].lower() == ".pdf"]
@@ -4618,6 +5040,76 @@ class AssetPage(BasePage):
                    + body + "</div>")
         return title, wrapper
 
+    def _add_music_detail_sections(self, layout, g):
+        """歌曲信息/歌曲合集详情：结构化歌曲与歌单方案表，替代原始 Markdown 表格。"""
+        songs = g.get("songs") or []
+        if songs:
+            total_songs = int(g.get("song_total") or len(songs))
+            header = QLabel(f"歌曲（{total_songs}）" if total_songs != len(songs)
+                            else f"歌曲（{len(songs)}）")
+            header.setStyleSheet("color: palette(placeholder-text); font-weight: bold;")
+            layout.addWidget(header)
+            shown = songs[:200]
+            table = QTableWidget(len(shown), 6)
+            table.setHorizontalHeaderLabels(["歌曲名", "歌手", "平台", "时长", "专辑", "歌词"])
+            table.setWordWrap(False)
+            table.setTextElideMode(Qt.ElideMiddle)
+            table.verticalHeader().setVisible(False)
+            table.verticalHeader().setDefaultSectionSize(32)
+            table.setEditTriggers(QTableWidget.NoEditTriggers)
+            table.setSelectionBehavior(QAbstractItemView.SelectRows)
+            table.setSelectionMode(QAbstractItemView.SingleSelection)
+            hdr = table.horizontalHeader()
+            hdr.setSectionResizeMode(0, QHeaderView.Stretch)
+            for col, width in ((1, 110), (2, 84), (3, 60), (4, 170), (5, 48)):
+                table.setColumnWidth(col, width)
+            for row, song in enumerate(shown):
+                values = (song.get("name") or "", song.get("singer") or "",
+                          song.get("platform") or "", song.get("duration") or "",
+                          song.get("album") or "", "有" if song.get("has_lyrics") else "无")
+                for col, text in enumerate(values):
+                    item = QTableWidgetItem(str(text))
+                    tip = f"{text}\n{song.get('url') or ''}".strip()
+                    item.setToolTip(tip)
+                    table.setItem(row, col, item)
+            table.setFixedHeight(min(300, max(96, 40 + len(shown) * 32)))
+            table_sort.install(table, skip_columns=())
+            layout.addWidget(table)
+            if len(shown) < total_songs:
+                note = QLabel(f"共 {total_songs} 首，仅列出前 {len(shown)} 首")
+                note.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
+                layout.addWidget(note)
+        plans = g.get("plans") or []
+        if plans:
+            header = QLabel(f"歌单方案（{len(plans)}）")
+            header.setStyleSheet("color: palette(placeholder-text); font-weight: bold;")
+            layout.addWidget(header)
+            shown_plans = plans[:50]
+            table = QTableWidget(len(shown_plans), 6)
+            table.setHorizontalHeaderLabels(["平台", "匹配", "待确认", "缺失", "重复", "歌单名"])
+            table.setWordWrap(False)
+            table.setTextElideMode(Qt.ElideMiddle)
+            table.verticalHeader().setVisible(False)
+            table.verticalHeader().setDefaultSectionSize(32)
+            table.setEditTriggers(QTableWidget.NoEditTriggers)
+            table.setSelectionBehavior(QAbstractItemView.SelectRows)
+            table.setSelectionMode(QAbstractItemView.SingleSelection)
+            hdr = table.horizontalHeader()
+            hdr.setSectionResizeMode(5, QHeaderView.Stretch)
+            for col, width in ((0, 110), (1, 56), (2, 64), (3, 56), (4, 56)):
+                table.setColumnWidth(col, width)
+            for row, plan in enumerate(shown_plans):
+                values = (plan.get("platform") or "-", plan.get("matched", 0),
+                          plan.get("uncertain", 0), plan.get("missing", 0),
+                          plan.get("duplicate", 0), plan.get("playlist_name") or "-")
+                for col, text in enumerate(values):
+                    item = QTableWidgetItem(str(text))
+                    item.setToolTip(str(text))
+                    table.setItem(row, col, item)
+            table.setFixedHeight(min(300, max(96, 40 + len(shown_plans) * 32)))
+            table_sort.install(table, skip_columns=())
+            layout.addWidget(table)
+
     def _show_group_detail(self, g):
         """目录聚合条目 → 二级内容弹窗（按目录类型展示摘要、正文、画廊与文件）。"""
         files = g.get("files") or []
@@ -4628,11 +5120,15 @@ class AssetPage(BasePage):
         _, _, kind = _folder_profile(cat)
         has_docs = any(os.path.splitext(f.get("name") or "")[1].lower() in self._ARTICLE_DOC_EXTS
                        for f in files)
-        if _data_preview_profile(cat):
+        data_profile = _data_preview_profile(cat)
+        if data_profile:
             # 数据目录在资源视图中已有账号/图表预览，单文件详情不再回退展示原始 JSON/CSV。
-            doc_like = has_docs or any(
-                os.path.splitext(f.get("name") or "")[1].lower() in (".log", ".txt")
-                for f in files)
+            if data_profile in ("work_danmaku", "comments_data"):
+                doc_like = False
+            else:
+                doc_like = has_docs or any(
+                    os.path.splitext(f.get("name") or "")[1].lower() in (".log", ".txt")
+                    for f in files)
         else:
             doc_like = (
                 has_docs
@@ -4640,8 +5136,8 @@ class AssetPage(BasePage):
                     and any(os.path.splitext(f.get("name") or "")[1].lower() in self._TEXT_PREVIEW_EXTS
                             for f in files))
             )
-            if kind in ("product", "ticket", "media"):
-                doc_like = has_docs
+            if kind in ("product", "ticket", "media", "music", "site"):
+                doc_like = False
         articles = self._group_articles(g) if doc_like else []
         win = QDialog(self)
         win.setWindowTitle(f"详情 · {(g.get('title') or '')[:30]}")
@@ -4671,6 +5167,9 @@ class AssetPage(BasePage):
             meta_text = (f"{g.get('date') or '-'} · {_fmt_size(g.get('size', 0))}"
                          f" · {len(articles)} 篇 / {len(files)} 个文件"
                          f" · 文档 {g.get('n_doc', 0)} 图片 {g.get('n_img', 0)} 视频 {g.get('n_vid', 0)}")
+        elif g.get("counts_text"):
+            meta_text = (f"{g.get('date') or '-'} · {_fmt_size(g.get('size', 0))}"
+                         f" · {len(files)} 个文件 · {g.get('counts_text')}")
         meta = QLabel(meta_text)
         meta.setStyleSheet("color: palette(placeholder-text); font-size: 12px;")
         meta.setWordWrap(True)
@@ -4728,6 +5227,9 @@ class AssetPage(BasePage):
             desc_lbl.setMinimumSize(1, 1)
             self._attach_copy_menu(desc_lbl, desc_text, "简介")
             v.addWidget(desc_lbl)
+
+        if kind == "music":
+            self._add_music_detail_sections(v, g)
 
         chart_spec = None
         for f in files:
@@ -4802,7 +5304,7 @@ class AssetPage(BasePage):
 
         media_files = [f for f in files
                        if f.get("type") in ("image", "video", "audio")]
-        if media_files:
+        if media_files and kind != "site":
             mh = QLabel(f"媒体（{len(media_files)}）")
             mh.setStyleSheet("color: palette(placeholder-text); font-weight: bold;")
             v.addWidget(mh)
@@ -4831,7 +5333,16 @@ class AssetPage(BasePage):
         fh = QLabel(f"文件（{len(files)}）")
         fh.setStyleSheet("color: palette(placeholder-text); font-weight: bold;")
         v.addWidget(fh)
-        fw = QTableWidget(len(files), 4)
+        if kind == "site" and len(files) > 200:
+            shown_files = files[:200]
+            note = QLabel(f"共 {len(files):,} 个文件，仅列出前 {len(shown_files)} 个；"
+                          "虚拟环境与依赖目录文件较多，可按「打开目录」查看全部")
+            note.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
+            note.setWordWrap(True)
+            v.addWidget(note)
+        else:
+            shown_files = files
+        fw = QTableWidget(len(shown_files), 4)
         fw.setHorizontalHeaderLabels(["名称", "类型", "大小", "所在目录"])
         fw.setWordWrap(False)
         fw.setTextElideMode(Qt.ElideMiddle)
@@ -4842,22 +5353,29 @@ class AssetPage(BasePage):
         fw.setSelectionMode(QAbstractItemView.SingleSelection)
         hdr = fw.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col, w in ((1, 60), (2, 90)):
+        for col, w in ((1, 96), (2, 90)):
             fw.setColumnWidth(col, w)
         type_cn = {"image": "图片", "video": "视频", "audio": "音频"}
-        for r, f in enumerate(files):
+
+        def _type_label(f):
+            if kind == "site":
+                ext = os.path.splitext(f.get("name") or "")[1].lower()
+                return _SITE_EXT_LABELS.get(ext, (ext[1:].upper() or "文件") if ext else "文件")
+            return type_cn.get(f.get("type"), "文档")
+
+        for r, f in enumerate(shown_files):
             rel_dir = f.get("rel_dir") or "(根目录)"
             for c, text in enumerate((f.get("name") or "",
-                                      type_cn.get(f.get("type"), "文档"),
+                                      _type_label(f),
                                       _fmt_size(f.get("size", 0)), rel_dir)):
                 it = QTableWidgetItem(str(text))
                 it.setToolTip(f.get("path") or "")
                 fw.setItem(r, c, it)
-        fw.setFixedHeight(min(300, max(96, 40 + len(files) * 32)))
+        fw.setFixedHeight(min(300, max(96, 40 + len(shown_files) * 32)))
         fw.doubleClicked.connect(
-            lambda idx, fl=files: self._open_media(fl[idx.row()]["path"]))
-        # 表头点击排序：行号与 files 一一对应，走记录模式
-        table_sort.install(fw, rows=files)
+            lambda idx, fl=shown_files: self._open_media(fl[idx.row()]["path"]))
+        # 表头点击排序：行号与 shown_files 一一对应，走记录模式
+        table_sort.install(fw, rows=shown_files)
         v.addWidget(fw)
         v.addStretch(1)
 

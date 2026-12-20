@@ -180,7 +180,8 @@ def load_dir_groups(root, limit_files: int = 20000, cat: str = "",
     # Directory depth changed, but product grouping is still category-relative.
     for key, name in EXPORT_CATEGORIES.items():
         if cat == name:
-            cat = LEGACY_EXPORT_CATEGORIES[key]
+            # 新分类（如「性能诊断」）没有旧布局映射，保持原显示名继续按默认规则聚合。
+            cat = LEGACY_EXPORT_CATEGORIES.get(key, name)
             break
     rule_kind, rule_depth = GROUP_RULES.get(cat, ("dir", 1))
     buckets, order = {}, []
