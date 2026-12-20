@@ -764,6 +764,8 @@ class PlatformPane(QWidget):
         menu.addSeparator()
         ad(self._act("当前主播_独立设置功能", self.on_anchor_settings))
         ad(self._act("当前主播_修改备注信息", self.on_edit_remark))
+        if self.platform == "custom":
+            ad(self._act("当前主播_辅助窗口抓流", self.on_helper_capture))
         menu.addSeparator()
         ad(self._act("当前主播_复制直播源", self.on_copy_stream))
         ad(self._act("当前主播_复制直播网址", self.on_copy_url))
@@ -1245,7 +1247,7 @@ class PlatformPane(QWidget):
         a = items[0]
 
         def work():
-            info = LR.fetch_info(a.platform, a.room, a.quality)
+            info = LR.fetch_info(a.platform, a.room, a.quality, getattr(a, "referer", ""))
             url = info.get("stream") or ""
             if url:
                 QApplication.clipboard().setText(url)
@@ -1259,6 +1261,28 @@ class PlatformPane(QWidget):
                 self.bridge.logged.emit("warn", "未取到直播源（未开播或被限制）")
 
         self._run_bg(work)
+
+    def on_helper_capture(self):
+        items = self._selected()
+        if len(items) != 1 or items[0].platform != "custom":
+            self.win.toast("请只选择一个自定义直播源主播", "warning")
+            return
+        a = items[0]
+        result, error = _run_capture_helper(self, a.room)
+        if error:
+            self._log("辅助窗口抓流失败：%s" % error, "warn")
+            return
+        url = str(result.get("url") or "")
+        if not url:
+            self._log("辅助窗口未捕获到直播流地址", "warn")
+            return
+        a.room = url
+        a.referer = str(result.get("referer") or "")
+        a.error = ""
+        self.save()
+        self.model.refresh_all()
+        self._log("已抓取直播流：%s" % url[:80], "ok")
+        self.on_check_selected()
 
     def on_copy_data(self):
         items = self._selected()
@@ -1376,6 +1400,48 @@ class PlatformPane(QWidget):
 
 # ==================== 对话框 ====================
 
+def _run_capture_helper(parent, url):
+    """打开可见辅助窗口；用户关闭窗口后返回 (result, error)。"""
+    import threading
+    from toolbox import custom_capture
+    cancel = threading.Event()
+    box = {}
+
+    def work():
+        try:
+            box["result"] = custom_capture.capture_stream(url, cancel=cancel)
+        except Exception as exc:  # noqa: BLE001 - 固定错误文案返回界面
+            box["error"] = str(exc)
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    dlg = QProgressDialog(
+        "辅助窗口已打开：请登录并点击播放，完成后关闭辅助窗口即可开始抓流…",
+        "取消", 0, 0, parent)
+    dlg.setWindowTitle("辅助窗口抓流")
+    dlg.setWindowModality(Qt.WindowModality.WindowModal)
+    dlg.setMinimumDuration(0)
+    dlg.setCancelButtonText("取消")
+    dlg.show()
+    while thread.is_alive():
+        QApplication.processEvents()
+        if dlg.wasCanceled():
+            cancel.set()
+            break
+        time.sleep(0.05)
+    thread.join(timeout=15)
+    dlg.close()
+    dlg.deleteLater()
+    if cancel.is_set():
+        return None, "已取消辅助窗口抓流"
+    if box.get("error"):
+        return None, str(box["error"])
+    result = box.get("result")
+    if not result or not result.get("url"):
+        return None, "未捕获到直播流地址"
+    return result, ""
+
+
 class AddAnchorDialog(QDialog):
     """添加主播：输入 → （可选）识别 → 确认。不识别也能直接添加。"""
 
@@ -1386,6 +1452,9 @@ class AddAnchorDialog(QDialog):
         self.platform = platform
         self.manager = manager
         self.anchor = None
+        self._captured_url = ""
+        self._captured_referer = ""
+        self._auto_helper_room = ""
         self.resolved.connect(self._after, Qt.ConnectionType.QueuedConnection)
         self.setWindowTitle("添加主播 · " + LR.PLATFORMS[platform]["name"])
         self.setMinimumWidth(640)
@@ -1413,6 +1482,12 @@ class AddAnchorDialog(QDialog):
         self.btn_ok = QPushButton("识别")
         self.btn_ok.clicked.connect(self._resolve)
         row.addWidget(self.btn_ok)
+        self.btn_helper = None
+        if platform == "custom":
+            self.btn_helper = QPushButton("辅助窗口抓流")
+            self.btn_helper.setToolTip("打开辅助浏览器窗口，登录/播放后关闭窗口自动抓取直播流")
+            self.btn_helper.clicked.connect(self._open_helper)
+            row.addWidget(self.btn_helper)
         lay.addLayout(row)
         self.ed_name = None
         if platform == "custom":
@@ -1490,9 +1565,11 @@ class AddAnchorDialog(QDialog):
         self.edit.setText(room)
         self.btn_ok.setEnabled(False)
         self.info.setPlainText("识别中…")
+        referer = (self._captured_referer
+                   if self.platform == "custom" and room == self._captured_url else "")
 
         def work():
-            info = LR.fetch_info(self.platform, room)
+            info = LR.fetch_info(self.platform, room, referer=referer)
             self.resolved.emit((room, info))
 
         import threading
@@ -1524,6 +1601,37 @@ class AddAnchorDialog(QDialog):
             f"  标题：{info.get('title') or '-'}\n"
             f"  可用清晰度：{' / '.join((info.get('qualities') or {}).keys()) or '未知'}\n"
             f"  取流：{'已获取' if info.get('stream') else (info.get('error') or '未开播')}")
+        err = str(info.get("error") or "")
+        if (self.platform == "custom" and not info.get("stream") and info.get("status") is None
+                and room != self._captured_url and self._auto_helper_room != room
+                and any(k in err for k in ("网页", "登录", "403", "拒绝访问"))):
+            self._auto_helper_room = room
+            QTimer.singleShot(0, self._open_helper)
+
+    def _open_helper(self):
+        if self.platform != "custom":
+            return
+        room = _parse_room("custom", self.edit.text())
+        if not room:
+            self.info.setPlainText("请先粘贴要打开的页面或直播源地址（http/https 公网地址）")
+            return
+        self.btn_ok.setEnabled(False)
+        if self.btn_helper is not None:
+            self.btn_helper.setEnabled(False)
+        self.info.setPlainText("辅助窗口已打开：请登录并点击播放，完成后关闭辅助窗口即可开始抓流…")
+        result, error = _run_capture_helper(self, room)
+        self.btn_ok.setEnabled(True)
+        if self.btn_helper is not None:
+            self.btn_helper.setEnabled(True)
+        if error:
+            self.info.setPlainText("辅助窗口抓流失败：%s" % error)
+            return
+        url = str(result.get("url") or "")
+        self.edit.setText(url)
+        self._captured_url = url
+        self._captured_referer = str(result.get("referer") or "")
+        self.info.setPlainText("已抓取到直播流地址，正在识别…")
+        self._resolve()
 
     def _ok(self):
         room = _parse_room(self.platform, self.edit.text())
@@ -1541,6 +1649,9 @@ class AddAnchorDialog(QDialog):
             self.anchor = LR.Anchor(platform=self.platform, room=room, name=name)
         elif self.platform == "custom" and name:
             self.anchor.name = name
+        if self.platform == "custom":
+            self.anchor.referer = (self._captured_referer
+                                   if room == self._captured_url else "")
         self.anchor.monitoring = self.ck_mon.isChecked()
         self.anchor._want_record = self.ck_rec.isChecked()
         self.anchor.quality = str(self.cb_q.currentData() or "")
