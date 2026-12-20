@@ -1586,13 +1586,15 @@ class CookieManagerDialog(QDialog):
                     # 腾讯文档重新登录使用干净的临时上下文：扁平串已经丢失域信息，
                     # 回种到 .qq.com 会让旧票与扫码新票并存，干扰跨域登录跳转。
                     from toolbox.douyin_cookie_capture import browser_seed_cookie
-                    nav_url = url
-                    if plat == "weibo" and login_state:
-                        # passport 登录页本身是登录表单，不会因已登录而自动跳转；
-                        # 已有登录态时改开微博首页，能直接看到是否恢复成功。
-                        nav_url = "https://weibo.com/"
-                    stored = ("" if plat == "tcdoc" else browser_seed_cookie(
+                    raw_stored = ("" if plat == "tcdoc" else browser_seed_cookie(
                         plat, lambda: auth.get_cookie(plat)))
+                    nav_url = url
+                    if plat == "weibo" and (
+                            login_state or any(k in raw_stored for k in auth_keys)):
+                        # passport 登录页本身是登录表单，不会因已登录而自动跳转；
+                        # 已有登录态时改开 m 站首页（采集侧同域），能直接看到是否恢复成功。
+                        nav_url = "https://m.weibo.cn/"
+                    stored = raw_stored
                     if login_state:
                         # storage_state 已带域名作用域与 localStorage；只补种扁平串中
                         # 快照未覆盖的字段，保证 Cookie 完整注入。

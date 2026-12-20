@@ -26,7 +26,7 @@
 
 - 快手与微博登录态需要保留 Cookie 域名作用域（微博同时有 `.weibo.com` 与 `.weibo.cn`，采集侧用 m.weibo.cn）与 localStorage；仅扁平 Cookie 串回种会丢失域名信息，重新打开登录窗后页面仍显示未登录。两平台在登录窗打开时用加密 `storage_state`（`config/browser_login_states.json`，与 Cookie 同一本机密钥）恢复，保存时同步写入；清除或手动输入时一并清除旧快照。
 - 保存前会唤醒登录窗轮询线程立即重取一次当前 storage_state，避免保存到登录前的旧快照；快照中登录票据缺失或已过期时不再使用它，回落到扁平 Cookie 按域名回种（微博同时回种 `.weibo.com` / `.weibo.cn`，快手回种 `.kuaishou.com`）。
-- 已有 storage_state 时还会补种扁平串里快照未覆盖的 Cookie 名称，保证完整注入；微博已有登录态时打开微博首页（`https://weibo.com/`）而不是 passport 登录表单页，方便直接确认恢复结果；未登录时仍直达 passport 登录页。
+- 已有 storage_state 时还会补种扁平串里快照未覆盖的 Cookie 名称，保证完整注入；微博已有登录态时打开 m 站首页（`https://m.weibo.cn/`，与采集同域）而不是 passport 登录表单页，方便直接确认恢复结果；未登录时仍直达 passport 登录页。
 - 快照保存失败会提示且不关闭登录窗，不把未保存当作成功；同名 Cookie 跨域冲突时，采集侧访问的域（微博 `.weibo.cn`、快手 `.kuaishou.com`）作为扁平串主值，另一域值作为备选保留；单段域名（如 `115.com`）按 `.115.com` 回种以覆盖子域。
 
 ## 抖音网媒统计（2026-12-03）
