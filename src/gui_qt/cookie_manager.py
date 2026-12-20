@@ -250,12 +250,32 @@ class _PageScroll(QScrollArea):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._sync_queued = False
         self.setWidgetResizable(False)
         self.setFrameShape(QFrame.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
     def setWidget(self, widget):
         super().setWidget(widget)
+        if widget is not None:
+            widget.installEventFilter(self)
+        self.sync_content()
+
+    def eventFilter(self, watched, event):
+        # 页签切换、列表重载、状态文字变化都会触发内容布局请求；
+        # 重新按当前实际内容计算高度，避免沿用旧内容留下的空白滚动区。
+        if watched is self.widget() and event.type() == QEvent.LayoutRequest:
+            self._queue_sync()
+        return super().eventFilter(watched, event)
+
+    def _queue_sync(self):
+        if self._sync_queued:
+            return
+        self._sync_queued = True
+        QTimer.singleShot(0, self, self._run_queued_sync)
+
+    def _run_queued_sync(self):
+        self._sync_queued = False
         self.sync_content()
 
     def sync_content(self):

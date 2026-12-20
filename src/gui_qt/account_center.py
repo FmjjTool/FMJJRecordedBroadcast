@@ -47,6 +47,25 @@ def _clear_unavailable(box: QCheckBox) -> None:
     box.setStyleSheet("")
 
 
+class _CurrentPageTabWidget(QTabWidget):
+    """期望高度只按当前页计算：未选中的另一类账号页不把整页高度顶大。"""
+
+    def _follow_current_page(self, base: QSize, metric) -> QSize:
+        current = self.currentWidget()
+        pages = [self.widget(i) for i in range(self.count()) if self.widget(i) is not None]
+        if current is None or not pages:
+            return base
+        tallest = max(metric(page).height() for page in pages)
+        return QSize(base.width(), base.height() - tallest + metric(current).height())
+
+    def sizeHint(self):
+        return self._follow_current_page(super().sizeHint(), lambda page: page.sizeHint())
+
+    def minimumSizeHint(self):
+        return self._follow_current_page(
+            super().minimumSizeHint(), lambda page: page.minimumSizeHint())
+
+
 class AccountCenterWidget(QWidget):
     changed = Signal(str)
 
@@ -107,7 +126,7 @@ class AccountCenterWidget(QWidget):
         # 避免「页内 + 页外」两条并排的滚动条，也避免列表高度把弹窗最小尺寸顶大。
         # 二级页签：视频账号 / 音乐账号，各自一个列表。
         # 列表卡片内的页签属于三级层级：用下划线式，不套全局卡片式页签外观。
-        self.acc_tabs = QTabWidget()
+        self.acc_tabs = _CurrentPageTabWidget()
         self.acc_tabs.setObjectName("accountTabs")
         self.acc_tabs.setStyleSheet(_ACCOUNT_TABS_QSS)
         self.acc_tabs.setDocumentMode(True)
