@@ -1,0 +1,114 @@
+"""五平台统一解析能力矩阵（L3，Qt-free，静态常量单一来源）。
+
+平台顺序沿用 ``music.ALL_PLATFORMS`` 的前五项：
+QQ音乐 / 网易云音乐 / 酷狗音乐 / 酷我音乐 / 5sing音乐。
+"""
+from __future__ import annotations
+
+from .models import PlatformCapabilities, QualityOption
+
+PLATFORMS = ("qq", "netease", "kugou", "kuwo", "5sing")
+
+PLATFORM_NAMES = {
+    "qq": "QQ音乐",
+    "netease": "网易云音乐",
+    "kugou": "酷狗音乐",
+    "kuwo": "酷我音乐",
+    "5sing": "5sing音乐",
+}
+
+# 统一能力字段（与 UnifiedMusic 对外方法一一对应）
+FEATURES = (
+    "search_songs",
+    "get_song",
+    "parse_song",
+    "get_lyric",
+    "parse_playlist",
+    "parse_album",
+    "search_albums",
+    "resolve_download_url",
+    "get_toplists",
+    "get_toplist_songs",
+    "get_hot_songs",
+)
+
+_ALL_FEATURES = frozenset(FEATURES)
+_NO_ALBUM = _ALL_FEATURES - {"parse_album", "search_albums"}
+_NO_TOPLIST = _NO_ALBUM - {"get_toplists", "get_toplist_songs", "get_hot_songs"}
+
+_QUALITY_OPTIONS = {
+    "qq": (
+        QualityOption("highest", "最高可用"),
+        QualityOption("flac", "无损 FLAC / APE"),
+        QualityOption("320k", "320k 高音质"),
+        QualityOption("128k", "128k 标准"),
+    ),
+    "netease": (
+        QualityOption("highest", "最高可用（超清母带）"),
+        QualityOption("flac", "无损 FLAC"),
+        QualityOption("320k", "320k 高音质"),
+        QualityOption("128k", "128k 标准"),
+    ),
+    "kugou": (
+        QualityOption("highest", "最高可用"),
+        QualityOption("flac", "无损 FLAC / APE"),
+        QualityOption("320k", "320k 高音质"),
+        QualityOption("128k", "128k 标准"),
+    ),
+    "kuwo": (
+        QualityOption("highest", "最高可用"),
+        QualityOption("flac", "无损 FLAC / APE"),
+        QualityOption("320k", "320k 高音质"),
+        QualityOption("128k", "128k 标准"),
+    ),
+    "5sing": (
+        QualityOption("highest", "最高可用"),
+        QualityOption("320k", "320k SQ"),
+        QualityOption("192k", "192k HQ"),
+        QualityOption("128k", "128k 标准"),
+    ),
+}
+
+_MATRIX = {
+    "qq": PlatformCapabilities(
+        platform="qq", name=PLATFORM_NAMES["qq"], features=_ALL_FEATURES,
+        qualities=tuple(o.value for o in _QUALITY_OPTIONS["qq"]),
+        notes="搜索/单曲/歌单/专辑/歌词复用现有抓取器；下载地址走原生 vkey（需当前 QQ 登录态）；榜单为新增协议适配，未做在线验证。",
+    ),
+    "netease": PlatformCapabilities(
+        platform="netease", name=PLATFORM_NAMES["netease"], features=_ALL_FEATURES,
+        qualities=tuple(o.value for o in _QUALITY_OPTIONS["netease"]),
+        notes="搜索/单曲/专辑复用现有抓取器，歌单/专辑搜索与下载地址走现有网易云接口；下载地址按当前账号或游客权限返回；榜单目录为新增协议适配，未做在线验证。",
+    ),
+    "kugou": PlatformCapabilities(
+        platform="kugou", name=PLATFORM_NAMES["kugou"], features=_ALL_FEATURES,
+        qualities=tuple(o.value for o in _QUALITY_OPTIONS["kugou"]),
+        notes="搜索/单曲/歌单/专辑/歌词复用现有抓取器，短链 mixsong 需联网解析；下载地址按现有通道与实际授权返回；榜单为新增协议适配，未做在线验证。",
+    ),
+    "kuwo": PlatformCapabilities(
+        platform="kuwo", name=PLATFORM_NAMES["kuwo"], features=_ALL_FEATURES,
+        qualities=tuple(o.value for o in _QUALITY_OPTIONS["kuwo"]),
+        notes="搜索/单曲/歌单/专辑/歌词复用现有抓取器；下载地址优先使用详情中平台已提供的授权直链，再走现有通道；榜单为新增协议适配，未做在线验证。",
+    ),
+    "5sing": PlatformCapabilities(
+        platform="5sing", name=PLATFORM_NAMES["5sing"], features=_NO_TOPLIST,
+        qualities=tuple(o.value for o in _QUALITY_OPTIONS["5sing"]),
+        notes="搜索/单曲/歌单/歌词与下载地址复用现有抓取器；不提供专辑解析与歌曲榜单（与原页面能力一致）。",
+    ),
+}
+
+
+def capability(platform: str) -> PlatformCapabilities:
+    if platform not in _MATRIX:
+        raise KeyError(platform)
+    return _MATRIX[platform]
+
+
+def capabilities() -> dict[str, PlatformCapabilities]:
+    return {name: _MATRIX[name] for name in PLATFORMS}
+
+
+def quality_options(platform: str) -> list[QualityOption]:
+    if platform not in _QUALITY_OPTIONS:
+        raise KeyError(platform)
+    return list(_QUALITY_OPTIONS[platform])

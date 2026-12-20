@@ -370,6 +370,48 @@ def download_song(song: SongInfo, out_dir: str, quality: str = "",
     return result
 
 
+@dataclass
+class DownloadUrlInfo:
+    """单曲下载直链解析结果（不下载媒体、不写文件、不修改账号）。"""
+    url: str = ""
+    ext: str = ""
+    quality: str = ""
+    is_preview: bool = False
+    via_platform: str = ""
+    referer: str = ""
+    error: str = ""
+
+
+def resolve_download_url(song: SongInfo, quality: str = "") -> DownloadUrlInfo:
+    """解析单曲的平台下载直链，复用 ``download_song`` 的通道与音质校验。
+
+    只做地址解析，不发起媒体下载、不落盘；错误信息为本地固定文案。
+    """
+    if not isinstance(song, SongInfo):
+        return DownloadUrlInfo(error="歌曲参数无效")
+    resolver = _RESOLVERS.get(song.platform)
+    if not resolver:
+        return DownloadUrlInfo(error=f"平台 {song.platform or '?'} 暂不支持下载")
+    if not song.song_id:
+        return DownloadUrlInfo(error="缺少歌曲 ID")
+    try:
+        quality = normalize_quality(quality)
+    except ValueError as exc:
+        return DownloadUrlInfo(error=str(exc))
+    got = resolver(song, quality)
+    if got.error:
+        return DownloadUrlInfo(error=got.error)
+    if not got.url:
+        return DownloadUrlInfo(error="平台未返回可下载的音频，请稍后重试")
+    if got.quality and not _quality_matches(quality, got.ext, got.quality):
+        return DownloadUrlInfo(error="平台未提供所选音质，请选择最高可用或其他档位")
+    return DownloadUrlInfo(
+        url=got.url, ext=got.ext, quality=got.quality, is_preview=bool(got.is_preview),
+        via_platform=getattr(got, "via_platform", ""),
+        referer=getattr(got, "referer", "") or _REFERERS.get(song.platform, ""),
+    )
+
+
 def quality_options(platform: str) -> list[tuple[str, str]]:
     """(值, 显示名) 列表。"""
     highest = [("highest", "最高可用")]
