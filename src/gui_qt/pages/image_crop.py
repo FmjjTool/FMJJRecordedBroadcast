@@ -20,10 +20,10 @@ from typing import Optional
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QPointF, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor, QFont, QIcon, QImage, QImageReader, QKeySequence, QPainter, QPalette, QPen, QPixmap,
-    QShortcut,
+    QShortcut, QTransform,
 )
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QApplication, QCheckBox, QDialog, QFileDialog, QFrame,
+    QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
     QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton, QSizePolicy, QSpinBox,
     QSplitter, QTextEdit, QToolTip, QVBoxLayout, QWidget,
@@ -59,12 +59,27 @@ MAGNIFIER_ZOOM_DEFAULT = 10
 MAGNIFIER_ZOOM_MIN = 2
 MAGNIFIER_ZOOM_MAX = 64
 EXPORT_QUALITY = 92               # JPEG/WebP 导出质量（PNG 无损）
-VALID_EXTS = (".png", ".jpg", ".jpeg", ".webp")
-FMT_BY_EXT = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
+CROP_MODE_NETWORK = "network"
+CROP_MODE_PRODUCT = "product"
+CROP_MODE_LABELS = {CROP_MODE_PRODUCT: "周边", CROP_MODE_NETWORK: "网图"}
+VALID_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+NETWORK_VALID_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+FMT_BY_EXT = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP",
+              ".bmp": "BMP"}
 _IMAGE_MAX_BYTES = 32 * 1024 * 1024
 _IMAGE_MAX_PIXELS = 20_000_000
 _IMAGE_MAX_DIMENSION = 40_000
-_IMAGE_FORMATS = {"jpeg", "jpg", "png", "webp"}
+_PRODUCT_MAX_BYTES = 256 * 1024 * 1024
+_PRODUCT_MAX_PIXELS = 120_000_000
+_PRODUCT_MAX_DIMENSION = 20_000
+_IMAGE_FORMATS = {"jpeg", "jpg", "png", "webp", "bmp"}
+_PRODUCT_ANALYZE_WIDTH = 700      # 周边识别分析宽度（原图按比例缩小检测）
+_PRODUCT_BG_DIFF = 24             # 周边识别：背景中位色差阈值
+_PRODUCT_ROW_RATIO = 0.004        # 周边识别：行列有效内容比例
+_PRODUCT_PADDING = 2              # 周边识别：四周保留像素
+_PRODUCT_INSET_RATIO = 0.022      # 周边识别：最终每边按对应维度内缩比例（去阴影/白边）
+_PRODUCT_RADIUS_RATIO = 0.057     # 周边识别：圆角矩形圆角半径占短边比例
+_PRODUCT_MULTI_MIN_RATIO = 0.18   # 周边识别：多图切分单段最小高度比例
 
 C_CANVAS_BG = QColor(30, 30, 35)        # 画布深底（深浅色主题下均固定）
 C_MASK = QColor(0, 0, 0, 140)           # 裁切区外遮罩
@@ -110,13 +125,25 @@ class ImageSlot:
     profile_pending: bool = False
     source_size: Optional[QSize] = None
     stamp: Optional[tuple] = None
+    product: bool = False                  # 周边模式导入，使用扫描件尺寸限额
+    angle: float = 0.0                     # 周边自动拉直角度（顺时针，度）
+    work_box: Optional["CropRect"] = None  # 拉直后工作图在旋转画布中的裁切框
+    work_size: Optional[QSize] = None      # 拉直后工作图尺寸
+    alpha_shape: Optional[tuple] = None    # ("rounded", rx, ry) / ("ellipse",) / ("full",)
+    parts: Optional[list] = None           # 多图切片（相对工作图坐标）
+    source_box: Optional["CropRect"] = None  # 多对象页中该对象的原始区域
+    auto_part: bool = False                # 自动拆分出的子图，导出不再追加 _cropped
 
     @property
     def width(self):
+        if self.work_size is not None:
+            return self.work_size.width()
         return self.source_size.width() if self.source_size is not None else self.image.width()
 
     @property
     def height(self):
+        if self.work_size is not None:
+            return self.work_size.height()
         return self.source_size.height() if self.source_size is not None else self.image.height()
 
 
@@ -134,7 +161,7 @@ def _image_stamp(path):
     return stat.st_mtime_ns, stat.st_size
 
 
-def _read_bounded_image(path, target_size=None):
+def _read_bounded_image(path, target_size=None, limits=None):
     """Read a stable local image with byte, format and pixel limits.
 
     The decoder receives an in-memory bounded payload so a malformed or replaced
@@ -142,6 +169,8 @@ def _read_bounded_image(path, target_size=None):
     Returns ``(image, source_size)`` where ``source_size`` is the metadata size
     before optional thumbnail scaling.
     """
+    max_bytes, max_pixels, max_dimension = limits or (
+        _IMAGE_MAX_BYTES, _IMAGE_MAX_PIXELS, _IMAGE_MAX_DIMENSION)
     try:
         source_path = os.fspath(path)
         info = os.lstat(source_path)
@@ -149,7 +178,7 @@ def _read_bounded_image(path, target_size=None):
         raise RuntimeError("图片文件不可用") from exc
     if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
             or getattr(info, "st_nlink", 1) != 1 or info.st_size <= 0
-            or info.st_size > _IMAGE_MAX_BYTES):
+            or info.st_size > max_bytes):
         raise RuntimeError("图片文件超过安全限制")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -162,11 +191,11 @@ def _read_bounded_image(path, target_size=None):
         expected = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
         if (not stat.S_ISREG(opened.st_mode) or getattr(opened, "st_nlink", 1) != 1
                 or identity != expected or opened.st_size <= 0
-                or opened.st_size > _IMAGE_MAX_BYTES):
+                or opened.st_size > max_bytes):
             raise RuntimeError("图片文件已发生变化")
         with os.fdopen(descriptor, "rb") as stream:
             descriptor = -1
-            data = stream.read(_IMAGE_MAX_BYTES + 1)
+            data = stream.read(max_bytes + 1)
         after = os.lstat(source_path)
         if ((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != identity
                 or len(data) != opened.st_size):
@@ -178,7 +207,7 @@ def _read_bounded_image(path, target_size=None):
     finally:
         if descriptor >= 0:
             os.close(descriptor)
-    if not 0 < len(data) <= _IMAGE_MAX_BYTES:
+    if not 0 < len(data) <= max_bytes:
         raise RuntimeError("图片文件超过安全限制")
 
     buffer = QBuffer()
@@ -193,9 +222,9 @@ def _read_bounded_image(path, target_size=None):
         source_size = reader.size()
         if (image_format not in _IMAGE_FORMATS or not source_size.isValid()
                 or source_size.width() <= 0 or source_size.height() <= 0
-                or source_size.width() > _IMAGE_MAX_DIMENSION
-                or source_size.height() > _IMAGE_MAX_DIMENSION
-                or source_size.width() * source_size.height() > _IMAGE_MAX_PIXELS):
+                or source_size.width() > max_dimension
+                or source_size.height() > max_dimension
+                or source_size.width() * source_size.height() > max_pixels):
             raise RuntimeError("图片尺寸或格式超过安全限制")
         if target_size is not None and (source_size.width() > target_size.width()
                                         or source_size.height() > target_size.height()):
@@ -205,29 +234,36 @@ def _read_bounded_image(path, target_size=None):
     finally:
         buffer.close()
     if (image.isNull() or image.width() <= 0 or image.height() <= 0
-            or image.width() * image.height() > _IMAGE_MAX_PIXELS):
+            or image.width() * image.height() > max_pixels):
         raise RuntimeError("图片解码失败或尺寸超过安全限制")
     return image, source_size
 
 
-def read_image_slot(path, sid=0):
+def _limits_for(product: bool):
+    return ((_PRODUCT_MAX_BYTES, _PRODUCT_MAX_PIXELS, _PRODUCT_MAX_DIMENSION)
+            if product else (_IMAGE_MAX_BYTES, _IMAGE_MAX_PIXELS, _IMAGE_MAX_DIMENSION))
+
+
+def read_image_slot(path, sid=0, product=False):
     """只读尺寸与小缩略图；导入一批图片时不保留本批所有原图。"""
     stamp = _image_stamp(path)
-    thumbnail, size = _read_bounded_image(path, QSize(160, 160))
+    limits = _limits_for(product)
+    thumbnail, size = _read_bounded_image(path, QSize(160, 160), limits=limits)
     if _image_stamp(path) != stamp:
         raise RuntimeError("图片已发生变化，请重新导入")
     crop = make_initial_crop(size.width(), size.height())
     return ImageSlot(sid=sid, path=path, name=os.path.basename(path),
                      ext=os.path.splitext(path)[1].lower(), image=thumbnail,
                      crop=crop, display_crop=crop.copy(), history=[crop.copy()],
-                     source_size=size, stamp=stamp)
+                     source_size=size, stamp=stamp, product=product)
 
 
 def read_original(slot):
     """原图只在当前编辑/逐张导出时读取，禁止把旧坐标套到已变化的文件上。"""
     if slot.stamp is not None and _image_stamp(slot.path) != slot.stamp:
         raise RuntimeError("原图已发生变化，请重新导入后再裁切")
-    image, source_size = _read_bounded_image(slot.path)
+    image, source_size = _read_bounded_image(
+        slot.path, limits=_limits_for(slot.product))
     if slot.source_size is not None and source_size != slot.source_size:
         raise RuntimeError("原图尺寸已发生变化，请重新导入后再裁切")
     if slot.stamp is not None and _image_stamp(slot.path) != slot.stamp:
@@ -437,6 +473,800 @@ def find_content_bounds(img: QImage) -> Optional[CropRect]:
     if right - left < MIN_CROP_SIZE or bottom - top < MIN_CROP_SIZE:
         return None
     return clamp_crop(CropRect(top, bottom, left, right), w, h)
+
+
+# ==================== 周边扫描件自动裁出与拉直 ====================
+def _rgb_array(image: QImage):
+    """QImage → RGB int16 数组（仅分析小图，避免复制整幅原图）。"""
+    rgba = image.convertToFormat(QImage.Format_RGBA8888)
+    w, h = rgba.width(), rgba.height()
+    stride = rgba.bytesPerLine()
+    data = rgba.constBits()
+    arr = _np.frombuffer(data, dtype=_np.uint8, count=stride * h)
+    return arr.reshape(h, stride)[:, :w * 4].reshape(h, w, 4)[:, :, :3].astype(_np.int16)
+
+
+def _product_mask(image: QImage):
+    """按逐行/逐列边缘中位色估计背景，返回缩放后的商品掩码与缩放比。"""
+    if _np is None:
+        return None, 1.0
+    w, h = image.width(), image.height()
+    scale = min(1.0, _PRODUCT_ANALYZE_WIDTH / max(1, w))
+    sw = max(2, int(w * scale))
+    sh = max(2, int(h * scale))
+    small = image.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    arr = _rgb_array(small)
+    edge_w = max(2, sw // 80)
+    edge_h = max(2, sh // 80)
+    left = _np.median(arr[:, :edge_w], axis=1)
+    right = _np.median(arr[:, -edge_w:], axis=1)
+    row_bg = (left + right) / 2
+    top = _np.median(arr[:edge_h, :], axis=0)
+    bottom = _np.median(arr[-edge_h:, :], axis=0)
+    col_bg = (top + bottom) / 2
+    diff = _np.minimum(_np.abs(arr - row_bg[:, None, :]).max(axis=2),
+                       _np.abs(arr - col_bg[None, :, :]).max(axis=2))
+    mask = diff > _PRODUCT_BG_DIFF
+    row_ratio = mask.mean(axis=1)
+    col_ratio = mask.mean(axis=0)
+    rows = _np.where(row_ratio > _PRODUCT_ROW_RATIO)[0]
+    cols = _np.where(col_ratio > _PRODUCT_ROW_RATIO)[0]
+    if not len(rows) or not len(cols):
+        return None, scale
+    trimmed = _np.zeros_like(mask)
+    trimmed[rows.min():rows.max() + 1, cols.min():cols.max() + 1] = \
+        mask[rows.min():rows.max() + 1, cols.min():cols.max() + 1]
+    return trimmed, scale
+
+
+# ---- 颜色突变边界线定位（紧贴卡片边缘，排除白边与阴影） ----
+_EDGE_ANALYZE_WIDTH = 800         # 边界分析缩放宽度
+_EDGE_SLOPE_RANGE = 0.06          # 首轮直线斜率搜索范围
+_EDGE_RESIDUAL_RANGE = 0.016      # 拉直后残余斜率搜索范围
+_EDGE_SLOPE_STEP = 0.005          # 斜率步长
+_EDGE_MIN_SCORE = 1.2             # 沿线梯度累加最低得分
+_EDGE_MIN_SUPPORT = 0.30          # 同号梯度点最低支撑比例
+_EDGE_VERIFY_GAP = 4              # 两侧色差检测的取样间距（分析尺度像素）
+_EDGE_VERIFY_DIFF = 16.0          # 两侧色差阈值
+_EDGE_VERIFY_PASS = 0.55          # 两侧色差检测最低通过比例
+_EDGE_CLUSTER = 16                # 同一物理边候选簇的间距（分析尺度像素）
+_EDGE_FULL_GUARD = 0.96           # 检测框接近满幅时视为满版扫描，交给原掩码逻辑
+
+
+def _edge_small_array(image: QImage):
+    """缩到分析宽度，返回 (RGB float32 数组, 缩放比)。"""
+    w, h = image.width(), image.height()
+    scale = min(1.0, _EDGE_ANALYZE_WIDTH / max(1, w))
+    sw = max(2, int(round(w * scale)))
+    sh = max(2, int(round(h * scale)))
+    small = image.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    return _rgb_array(small).astype(_np.float32), scale
+
+
+def _signed_gradients(arr):
+    """各通道带符号中心差分梯度。"""
+    gx = _np.zeros_like(arr)
+    gy = _np.zeros_like(arr)
+    gx[:, 1:-1] = (arr[:, 2:] - arr[:, :-2]) * 0.5
+    gy[1:-1, :] = (arr[2:, :] - arr[:-2, :]) * 0.5
+    return gx, gy
+
+
+def _line_score_table(gx, gy, vertical, slopes):
+    """对每个斜率，沿线累加带符号梯度（颜色突变点位同向叠加），返回 [(a, score, support)]。
+
+    竖直线 x = a*(y-h/2)+b；水平线 y = a*(x-w/2)+b；score[b] = max_c |Σ 梯度| / 有效行数。
+    """
+    h, w = gx.shape[:2]
+    tables = []
+    rows = _np.arange(h, dtype=_np.int32)
+    cols = _np.arange(w, dtype=_np.int32)
+    for a in slopes:
+        if vertical:
+            offsets = _np.round(a * (rows - h / 2.0)).astype(_np.int32)
+            idx = cols[None, :] + offsets[:, None]           # (h, w)
+            valid = (idx >= 0) & (idx < w)
+            vals = gx[rows[:, None], _np.clip(idx, 0, w - 1)]  # (h, w, 3)
+            vals = _np.where(valid[:, :, None], vals, 0.0)
+            sums = vals.sum(axis=0)                          # (w, 3)
+            cnt = _np.maximum(valid.sum(axis=0), 1)
+            abs_sums = _np.abs(sums)
+            ch = abs_sums.argmax(axis=1)                     # (w,)
+            score = abs_sums[cols, ch] / cnt
+            sign = _np.sign(sums[cols, ch])
+            picked = vals[rows[:, None], cols[None, :], ch[None, :]]
+            sup = ((_np.sign(picked) == sign[None, :])
+                   & (_np.abs(picked) > 0.8)).sum(axis=0) / cnt
+        else:
+            offsets = _np.round(a * (cols - w / 2.0)).astype(_np.int32)
+            idx = rows[None, :] + offsets[:, None]           # (w, h)
+            valid = (idx >= 0) & (idx < h)
+            vals = gy[_np.clip(idx, 0, h - 1), cols[:, None]]  # (w, h, 3)
+            vals = _np.where(valid[:, :, None], vals, 0.0)
+            sums = vals.sum(axis=0)                          # (h, 3)
+            cnt = _np.maximum(valid.sum(axis=0), 1)
+            abs_sums = _np.abs(sums)
+            ch = abs_sums.argmax(axis=1)                     # (h,)
+            score = abs_sums[rows, ch] / cnt
+            sign = _np.sign(sums[rows, ch])
+            picked = vals[cols[:, None], rows[None, :], ch[None, :]]
+            sup = ((_np.sign(picked) == sign[None, :])
+                   & (_np.abs(picked) > 0.8)).sum(axis=0) / cnt
+        tables.append((float(a), score, sup))
+    return tables
+
+
+def _verify_edge_line(arr, a, b, vertical):
+    """沿候选直线均匀取样，比较线两侧像素颜色差是否足够大。"""
+    h, w = arr.shape[:2]
+    gap = _EDGE_VERIFY_GAP
+    n = 200
+    if vertical:
+        ys = _np.linspace(h * 0.06, h * 0.94, n)
+        xs = _np.round(a * (ys - h / 2.0) + b).astype(_np.int32)
+        yi = _np.round(ys).astype(_np.int32)
+        ok = ((xs >= gap + 1) & (xs < w - gap - 1)
+              & (yi >= gap + 1) & (yi < h - gap - 1))
+        if int(ok.sum()) < 40:
+            return 0.0
+        yi, xs = yi[ok], xs[ok]
+        diff = _np.abs(arr[yi, xs - gap] - arr[yi, xs + gap]).max(axis=1)
+    else:
+        xs = _np.linspace(w * 0.06, w * 0.94, n)
+        ys = _np.round(a * (xs - w / 2.0) + b).astype(_np.int32)
+        xi = _np.round(xs).astype(_np.int32)
+        ok = ((ys >= gap + 1) & (ys < h - gap - 1)
+              & (xi >= gap + 1) & (xi < w - gap - 1))
+        if int(ok.sum()) < 40:
+            return 0.0
+        xi, ys = xi[ok], ys[ok]
+        diff = _np.abs(arr[ys - gap, xi] - arr[ys + gap, xi]).max(axis=1)
+    return float((diff > _EDGE_VERIFY_DIFF).mean())
+
+
+def _line_band_is_shadow(arr, a, b, vertical, side, inward=True):
+    """沿直线取样，判断内侧/外侧窄带是否呈阴影特征（暗且低饱和）。"""
+    h, w = arr.shape[:2]
+    n = 120
+    offs = _np.array([2, 4, 6, 8, 10], dtype=_np.int32)
+    if vertical:
+        ys = _np.linspace(h * 0.12, h * 0.88, n)
+        xs = a * (ys - h / 2.0) + b
+        yi = _np.round(ys).astype(_np.int32)
+        xi = _np.round(xs).astype(_np.int32)
+        ok = (xi >= 30) & (xi < w - 30) & (yi >= 2) & (yi < h - 2)
+        if int(ok.sum()) < 20:
+            return False
+        yi, xi = yi[ok], xi[ok]
+        direction = 1 if ((side == 'left') == inward) else -1
+        xs_s = xi[:, None] + offs[None, :] * direction
+        ys_s = _np.repeat(yi[:, None], len(offs), axis=1)
+        px = arr[ys_s, _np.clip(xs_s, 0, w - 1)]
+    else:
+        xs = _np.linspace(w * 0.12, w * 0.88, n)
+        ys = a * (xs - w / 2.0) + b
+        xi = _np.round(xs).astype(_np.int32)
+        yi = _np.round(ys).astype(_np.int32)
+        ok = (yi >= 30) & (yi < h - 30) & (xi >= 2) & (xi < w - 2)
+        if int(ok.sum()) < 20:
+            return False
+        xi, yi = xi[ok], yi[ok]
+        direction = 1 if ((side == 'top') == inward) else -1
+        ys_s = yi[:, None] + offs[None, :] * direction
+        xs_s = _np.repeat(xi[:, None], len(offs), axis=1)
+        px = arr[_np.clip(ys_s, 0, h - 1), xs_s]
+    mx = px.max(axis=2)
+    mn = px.min(axis=2)
+    sat = (mx - mn) / _np.maximum(mx, 1.0)
+    shadow_like = (mx < 130) & (sat < 0.22)
+    return float(shadow_like.mean()) >= 0.55
+
+
+def _detect_edge_lines(image: QImage, slopes):
+    """颜色突变点位 → 线段累加 → 每边取最大边界并校验，返回 (sides, angle, scale)。"""
+    arr, scale = _edge_small_array(image)
+    h, w = arr.shape[:2]
+    gx, gy = _signed_gradients(arr)
+    sides = {'left': None, 'right': None, 'top': None, 'bottom': None}
+    for vertical in (True, False):
+        tables = _line_score_table(gx, gy, vertical, slopes)
+        limit = w if vertical else h
+        cands = []
+        for a, score, sup in tables:
+            for i in range(4, limit - 4):
+                if score[i] < score[i - 1] or score[i] < score[i + 1]:
+                    continue
+                if sup[i] < _EDGE_MIN_SUPPORT or score[i] < _EDGE_MIN_SCORE:
+                    continue
+                if i < limit * 0.02 or i > limit * 0.98:
+                    continue
+                passed = _verify_edge_line(arr, a, i, vertical)
+                if passed < _EDGE_VERIFY_PASS:
+                    continue
+                cands.append((i, float(score[i]), float(sup[i]), float(a), passed))
+        for name in (('left', 'right') if vertical else ('top', 'bottom')):
+            is_low = name in ('left', 'top')
+            sub = [c for c in cands if (c[0] < limit * 0.5) == is_low]
+            if not sub:
+                continue
+            sub.sort(key=lambda t: -t[1])
+            best = sub[0]
+            cluster = [c for c in sub if c[1] >= best[1] * 0.5
+                       and abs(c[0] - best[0]) < _EDGE_CLUSTER]
+            pick = (min(cluster, key=lambda t: t[0]) if is_low
+                    else max(cluster, key=lambda t: t[0]))
+            # 阴影修正：若外沿内侧紧贴一条暗而低饱和的阴影带，则向内推进到阴影内沿（卡片真实边缘）
+            if _line_band_is_shadow(arr, pick[3], pick[0], vertical, name, inward=True):
+                step = 1 if is_low else -1
+                reach = max(6, int(round(70 * scale)))
+                inner = [c for c in sub
+                         if 0 < (c[0] - pick[0]) * step <= reach
+                         and c[1] >= pick[1] * 0.25
+                         and _line_band_is_shadow(arr, c[3], c[0], vertical, name, inward=False)
+                         and not _line_band_is_shadow(arr, c[3], c[0], vertical, name, inward=True)]
+                if inner:
+                    pick = max(inner, key=lambda c: (c[0] - pick[0]) * step)
+            sides[name] = pick
+    angle = 0.0
+    angles = []
+    for name, pick in sides.items():
+        if pick is None:
+            continue
+        a = pick[3]
+        deg = math.degrees(math.atan(a))
+        angles.append((deg if name in ('left', 'right') else -deg, pick[1]))
+    if angles:
+        # 得分平方加权：强边（卡片外沿）主导角度，弱边/内部图案不拉偏
+        total = sum(weight * weight for _, weight in angles)
+        if total:
+            angle = sum(deg * weight * weight for deg, weight in angles) / total
+        if abs(angle) < 0.15:
+            angle = 0.0
+    return sides, angle, scale
+
+
+def _detect_edge_bounds(image: QImage, full_guard: float = None):
+    """紧贴卡片边缘的边界框：返回 (CropRect, 角度)；检测不完整时返回 (None, 0.0)。"""
+    if _np is None:
+        return None, 0.0
+    sides, angle, scale = _detect_edge_lines(
+        image, _np.arange(-_EDGE_SLOPE_RANGE, _EDGE_SLOPE_RANGE + 1e-9, _EDGE_SLOPE_STEP))
+    rotated = image
+    final, scale_final = sides, scale
+    max_spread = 1.8
+    if abs(angle) >= 0.15:
+        rotated = rotate_to_level(image, angle)
+        final, _residual, scale_final = _detect_edge_lines(
+            rotated, _np.arange(-_EDGE_RESIDUAL_RANGE, _EDGE_RESIDUAL_RANGE + 1e-9,
+                                _EDGE_SLOPE_STEP))
+        max_spread = 2.6
+    if not all(final.get(k) is not None for k in ('left', 'right', 'top', 'bottom')):
+        return None, 0.0
+    # 规整性二次检查：四边斜率应指向同一个旋转角，偏差过大说明拼出的不是同一个规整外框
+    degs = []
+    for name in ('left', 'right'):
+        if final.get(name) is not None:
+            degs.append(math.degrees(math.atan(final[name][3])))
+    for name in ('top', 'bottom'):
+        if final.get(name) is not None:
+            degs.append(-math.degrees(math.atan(final[name][3])))
+    if degs and max(degs) - min(degs) > max_spread:
+        return None, 0.0
+    inv = 1.0 / scale_final
+    box = CropRect(int(round(final['top'][0] * inv)), int(round(final['bottom'][0] * inv)),
+                   int(round(final['left'][0] * inv)), int(round(final['right'][0] * inv)))
+    box = clamp_crop(box, rotated.width(), rotated.height())
+    if box.width < 32 or box.height < 32:
+        return None, 0.0
+    guard = _EDGE_FULL_GUARD if full_guard is None else full_guard
+    if (box.width >= rotated.width() * guard
+            and box.height >= rotated.height() * guard):
+        return None, 0.0
+    return box, (angle if abs(angle) >= 0.15 else 0.0)
+
+
+def find_product_bounds(img: QImage) -> Optional[CropRect]:
+    """识别浅色背景上的周边商品外边界；无有效商品区域返回 None。"""
+    mask, scale = _product_mask(img)
+    if mask is None:
+        return None
+    ys, xs = _np.where(mask)
+    if len(xs) < 100:
+        return None
+    inv = 1.0 / scale
+    return clamp_crop(CropRect(
+        max(0, int(ys.min() * inv)), min(img.height(), int((ys.max() + 1) * inv)),
+        max(0, int(xs.min() * inv)), min(img.width(), int((xs.max() + 1) * inv))),
+        img.width(), img.height())
+
+
+def _product_hull(points):
+    pts = sorted(set(map(tuple, points)))
+    if len(pts) <= 2:
+        return _np.array(pts, dtype=float)
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    return _np.array(lower[:-1] + upper[:-1], dtype=float)
+
+
+def find_product_angle(img: QImage, bounds: Optional[CropRect] = None) -> float:
+    """返回周边商品的最小外接矩形倾角（顺时针，度）；圆形/不规则商品返回 0。"""
+    if _np is None:
+        return 0.0
+    work = img
+    if bounds is not None and bounds.width > 0 and bounds.height > 0:
+        work = img.copy(QRect(bounds.left, bounds.top, bounds.width, bounds.height))
+    mask, _scale = _product_mask(work)
+    if mask is None:
+        return 0.0
+    ys, xs = _np.where(mask)
+    if len(xs) < 200:
+        return 0.0
+    bw = xs.max() - xs.min() + 1
+    bh = ys.max() - ys.min() + 1
+    fill = len(xs) / max(1, bw * bh)
+    # 圆形吧唧/包装等不规则物品不旋转，避免把完整商品转歪
+    if fill < 0.86 and 0.75 <= bw / max(1, bh) <= 1.33:
+        return 0.0
+    step = max(1, len(xs) // 5000)
+    hull = _product_hull(_np.column_stack([xs[::step], ys[::step]]).astype(float))
+    best_area, best_deg = None, 0.0
+    for deg in _np.arange(-8, 8.001, 0.2):
+        t = math.radians(float(deg))
+        c, s = math.cos(t), math.sin(t)
+        x = hull[:, 0] * c - hull[:, 1] * s
+        y = hull[:, 0] * s + hull[:, 1] * c
+        area = float((x.max() - x.min()) * (y.max() - y.min()))
+        if best_area is None or area < best_area:
+            best_area, best_deg = area, float(deg)
+    return best_deg
+
+
+def _border_fill_color(img: QImage) -> QColor:
+    """取四边像素中位色作为旋转画布底色，避免纯白画布与纸面之间形成假边界。"""
+    if _np is None:
+        return QColor(Qt.white)
+    small = img.scaled(64, 64, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    rgb = _rgb_array(small)
+    edges = _np.concatenate([rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]], axis=0)
+    med = _np.median(edges, axis=0)
+    return QColor(int(round(float(med[0]))), int(round(float(med[1]))), int(round(float(med[2]))))
+
+
+def rotate_to_level(img: QImage, angle: float) -> QImage:
+    """围绕中心旋转并用纸面底色扩展画布；角度小于 0.01° 时不复制。"""
+    if abs(angle) < 0.01:
+        return img
+    w, h = img.width(), img.height()
+    mapped = QTransform().rotate(angle).mapRect(QRectF(0, 0, w, h))
+    canvas = QImage(max(1, math.ceil(mapped.width())), max(1, math.ceil(mapped.height())),
+                    QImage.Format_RGB32)
+    canvas.fill(_border_fill_color(img))
+    painter = QPainter(canvas)
+    try:
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        painter.translate(-mapped.left(), -mapped.top())
+        painter.translate(w / 2, h / 2)
+        painter.rotate(angle)
+        painter.translate(-w / 2, -h / 2)
+        painter.drawImage(0, 0, img)
+    finally:
+        painter.end()
+    return canvas
+
+
+def _circle_focus_box(work: QImage) -> Optional[CropRect]:
+    """检查是否为圆形商品（高饱和或深色主体、四角留空），返回相对工作图的圆形框。"""
+    if _np is None:
+        return None
+    w, h = work.width(), work.height()
+    scale = min(1.0, _PRODUCT_ANALYZE_WIDTH / max(1, w))
+    sw, sh = max(2, int(w * scale)), max(2, int(h * scale))
+    small = work.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    arr = _rgb_array(small).astype(_np.float32)
+    mx = arr.max(axis=2)
+    mn = arr.min(axis=2)
+    sat = (mx - mn) / _np.maximum(mx, 1.0)
+    # 徽章本体的深色图案/外沿：外圈透明塑料袋与浅灰阴影明显更亮，不进入掩码
+    mask = mx < 110
+    ys, xs = _np.where(mask)
+    if len(xs) < 200:
+        return None
+    bw = int(xs.max() - xs.min() + 1)
+    bh = int(ys.max() - ys.min() + 1)
+    aspect = bw / max(1, bh)
+    fill = len(xs) / max(1, bw * bh)
+    if not (0.90 <= aspect <= 1.10 and fill >= 0.12
+            and bw >= sw * 0.30 and bh >= sh * 0.30):
+        return None
+    # 四角检查：圆形商品的外接矩形四角应基本为空；方形卡片四角有内容，不能判成圆形
+    y0, y1, x0, x1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
+    cw, ch = max(1, int(bw * 0.14)), max(1, int(bh * 0.14))
+    corners = (mask[y0:y0 + ch, x0:x0 + cw].mean() + mask[y0:y0 + ch, x1 - cw:x1].mean()
+               + mask[y1 - ch:y1, x0:x0 + cw].mean() + mask[y1 - ch:y1, x1 - cw:x1].mean()) / 4
+    if corners > 0.12:
+        return None
+    pad = max(1, int(round(max(bw, bh) * 0.004)))
+    x0 = max(0, int(round((xs.min() - pad) / scale)))
+    y0 = max(0, int(round((ys.min() - pad) / scale)))
+    x1 = min(w, int(round((xs.max() + 1 + pad) / scale)))
+    y1 = min(h, int(round((ys.max() + 1 + pad) / scale)))
+    if x1 - x0 <= 0 or y1 - y0 <= 0:
+        return None
+    return CropRect(y0, y1, x0, x1)
+
+
+def _product_shape(work: QImage, full_bleed: bool):
+    """返回 (形状描述, 需要聚焦裁切的圆形框)。"""
+    if full_bleed:
+        return ("full",), None
+    focus = _circle_focus_box(work)
+    if focus is not None:
+        return ("ellipse",), focus
+    radius = max(2, int(round(min(work.width(), work.height()) * _PRODUCT_RADIUS_RATIO)))
+    return ("rounded", radius, radius), None
+
+
+def _apply_product_alpha(image: QImage, shape) -> QImage:
+    """按圆角矩形/圆形裁出透明背景；full 形状保持不透明。"""
+    if not shape or shape[0] == "full":
+        return image
+    w, h = image.width(), image.height()
+    alpha = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+    alpha.fill(Qt.transparent)
+    painter = QPainter(alpha)
+    try:
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(Qt.white)
+        if shape[0] == "ellipse":
+            painter.drawEllipse(QRectF(0, 0, w, h))
+        else:
+            painter.drawRoundedRect(QRectF(-1, -1, w + 2, h + 2), float(shape[1]), float(shape[2]))
+    finally:
+        painter.end()
+    result = image.convertToFormat(QImage.Format_ARGB32)
+    painter = QPainter(result)
+    try:
+        painter.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+        painter.drawImage(0, 0, alpha)
+    finally:
+        painter.end()
+    return result
+
+
+def find_product_parts(work: QImage) -> list:
+    """识别一张图内沿纵向重复的多个商品；仅强重复（至少 2 个重复峰）才切分。"""
+    whole = CropRect(0, work.height(), 0, work.width())
+    if _np is None or work.height() < 120:
+        return [whole]
+    w, h = work.width(), work.height()
+    scale = min(1.0, 500 / max(1, w))
+    sw, sh = max(2, int(w * scale)), max(2, int(h * scale))
+    small = work.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    gray = _rgb_array(small).astype(_np.float32).mean(axis=2)
+    height, width = gray.shape
+    template_h = max(30, int(height * 0.18))
+    if height - template_h < 20:
+        return [whole]
+    x0, x1 = int(width * 0.10), int(width * 0.90)
+    template = gray[:template_h, x0:x1]
+    template = template - template.mean()
+    norm = float(_np.linalg.norm(template))
+    if not norm:
+        return [whole]
+    scored = []
+    for top in range(0, height - template_h):
+        segment = gray[top:top + template_h, x0:x1]
+        segment = segment - segment.mean()
+        denominator = norm * float(_np.linalg.norm(segment))
+        score = float((template * segment).sum() / denominator) if denominator else 0.0
+        scored.append((score, top))
+    scored.sort(reverse=True)
+    peaks = []
+    min_gap = max(30, int(height * 0.10))
+    for score, top in scored:
+        if score < 0.55:
+            break
+        if all(abs(top - other) > min_gap for other in peaks):
+            peaks.append(top)
+    peaks = sorted(top for top in peaks if top > height * 0.08)
+    if len(peaks) < 2 or len(peaks) > 4:
+        return [whole]
+    gaps = [peaks[index + 1] - peaks[index] for index in range(len(peaks) - 1)]
+    if gaps and max(gaps) > min(gaps) * 1.25:
+        return [whole]
+    boundaries = [0] + peaks + [height]
+    parts = []
+    for index in range(len(boundaries) - 1):
+        top = int(round(boundaries[index] / scale))
+        bottom = int(round(boundaries[index + 1] / scale))
+        if bottom - top < h * _PRODUCT_MULTI_MIN_RATIO:
+            return [whole]
+        parts.append(CropRect(top, bottom, 0, w))
+    return parts
+
+
+def find_object_regions(image: QImage) -> list:
+    """找出纯色/双色背景（白纸、蓝垫）上相互分离的多个对象，返回原图坐标区域。"""
+    if _np is None:
+        return []
+    from PIL import Image as PILImage, ImageFilter as PILImageFilter
+    w, h = image.width(), image.height()
+    scale = min(1.0, _PRODUCT_ANALYZE_WIDTH / max(1, w))
+    sw = max(2, int(round(w * scale)))
+    sh = max(2, int(round(h * scale)))
+    small = image.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    arr = _rgb_array(small).astype(_np.float32)
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    mx = arr.max(axis=2)
+    mn = arr.min(axis=2)
+    sat = (mx - mn) / _np.maximum(mx, 1.0)
+    # 蓝垫：高饱和蓝色；白纸：高亮低饱和。二者都可能是背景
+    mat_like = (b - r > 35) & (g - r > 25) & (sat > 0.30)
+    paper_like = (mx > 232) & (sat < 0.07)
+    # 与图像边界连通的纸面 = 外围扫描台；被蓝垫/物体隔开的纸面（垫上的白纸/白卡）算前景
+    fg = ~(mat_like | paper_like)
+    seen = _np.zeros_like(paper_like, dtype=bool)
+    stack = []
+    for x in range(sw):
+        for y in (0, sh - 1):
+            if paper_like[y, x] and not seen[y, x]:
+                seen[y, x] = True
+                stack.append((y, x))
+    for y in range(sh):
+        for x in (0, sw - 1):
+            if paper_like[y, x] and not seen[y, x]:
+                seen[y, x] = True
+                stack.append((y, x))
+    while stack:
+        cy, cx = stack.pop()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < sh and 0 <= nx < sw and paper_like[ny, nx] and not seen[ny, nx]:
+                seen[ny, nx] = True
+                stack.append((ny, nx))
+    fg |= paper_like & ~seen
+    # 开运算去噪
+    pil = PILImage.fromarray((fg * 255).astype(_np.uint8))
+    pil = pil.filter(PILImageFilter.MinFilter(3)).filter(PILImageFilter.MaxFilter(3))
+    fg = _np.asarray(pil) > 128
+    # 填洞：从边界对背景洪泛，未到达的背景即物体内部空洞
+    bg = ~fg
+    reach = _np.zeros_like(bg, dtype=bool)
+    stack = []
+    for x in range(sw):
+        for y in (0, sh - 1):
+            if bg[y, x] and not reach[y, x]:
+                reach[y, x] = True
+                stack.append((y, x))
+    for y in range(sh):
+        for x in (0, sw - 1):
+            if bg[y, x] and not reach[y, x]:
+                reach[y, x] = True
+                stack.append((y, x))
+    while stack:
+        cy, cx = stack.pop()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < sh and 0 <= nx < sw and bg[ny, nx] and not reach[ny, nx]:
+                reach[ny, nx] = True
+                stack.append((ny, nx))
+    fg = fg | (bg & ~reach)
+    # 连通域
+    total = sw * sh
+    seen2 = _np.zeros_like(fg, dtype=bool)
+    boxes = []
+    for y in range(sh):
+        row = fg[y]
+        for x in range(sw):
+            if not row[x] or seen2[y, x]:
+                continue
+            queue = [(y, x)]
+            seen2[y, x] = True
+            min_x = max_x = x
+            min_y = max_y = y
+            area = 0
+            while queue:
+                cy, cx = queue.pop()
+                area += 1
+                if cx < min_x:
+                    min_x = cx
+                if cx > max_x:
+                    max_x = cx
+                if cy < min_y:
+                    min_y = cy
+                if cy > max_y:
+                    max_y = cy
+                for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                    if 0 <= ny < sh and 0 <= nx < sw and fg[ny, nx] and not seen2[ny, nx]:
+                        seen2[ny, nx] = True
+                        queue.append((ny, nx))
+            if area < total * 0.004:
+                continue
+            # 贴着扫描边、又细又长的扫描仪边条不算商品
+            if ((min_x <= 1 or max_x >= sw - 2) and (max_x - min_x + 1) < sw * 0.03) or \
+                    ((min_y <= 1 or max_y >= sh - 2) and (max_y - min_y + 1) < sh * 0.03):
+                continue
+            boxes.append([min_x, min_y, max_x + 1, max_y + 1, area])
+    if not boxes:
+        return []
+    # 合并 bbox 重叠或紧邻的碎片（同一张纸被图案切碎的情况）
+    gap = min(sw, sh) * 0.004
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                a, b = boxes[i], boxes[j]
+                if (a[0] - gap <= b[2] and b[0] - gap <= a[2]
+                        and a[1] - gap <= b[3] and b[1] - gap <= a[3]):
+                    boxes[i] = [min(a[0], b[0]), min(a[1], b[1]),
+                                max(a[2], b[2]), max(a[3], b[3]), a[4] + b[4]]
+                    boxes.pop(j)
+                    merged = True
+                    break
+            if merged:
+                break
+    # 被更大组件 bbox 完全包住的小块（物体内部的花纹/文字）不算独立商品
+    boxes.sort(key=lambda box: box[4], reverse=True)
+    kept = []
+    for box in boxes:
+        if any(box[0] >= k[0] and box[1] >= k[1] and box[2] <= k[2] and box[3] <= k[3]
+               for k in kept):
+            continue
+        kept.append(box)
+    boxes = [box for box in kept if box[4] >= total * 0.008]
+    if not boxes:
+        return []
+    inv = 1.0 / scale
+    return [clamp_crop(CropRect(
+        max(0, int(box[1] * inv)), min(image.height(), int(box[3] * inv)),
+        max(0, int(box[0] * inv)), min(image.width(), int(box[2] * inv))),
+        image.width(), image.height()) for box in boxes]
+
+
+def _piece_shape(part: CropRect, shape):
+    if shape and shape[0] == "full":
+        return ("full",)
+    if shape and shape[0] == "ellipse":
+        return ("ellipse",)
+    radius = max(2, int(round(min(part.width, part.height) * 0.03)))
+    return ("rounded", radius, radius)
+
+
+def rectify_page(image: QImage) -> list:
+    """周边页级识别：优先拆出多张独立商品，再逐件拉直、透明化。"""
+    regions = find_object_regions(image)
+    if not regions:
+        return []
+    pieces = []
+
+    def collect(result, source_box=None):
+        if result is None:
+            return
+        work, angle, box, parts, shape = result
+        for part in (parts if len(parts) > 1 else [None]):
+            if part is None:
+                piece_work, piece_box, piece_shape = work, box, shape
+            else:
+                piece_work = work.copy(QRect(part.left, part.top, part.width, part.height))
+                piece_box = CropRect(box.top + part.top, box.top + part.bottom,
+                                     box.left + part.left, box.left + part.right)
+                piece_shape = _piece_shape(part, shape)
+            pieces.append(dict(work=piece_work, angle=angle, work_box=piece_box,
+                               shape=piece_shape, source_box=source_box))
+
+    if len(regions) == 1:
+        collect(rectify_product(image))
+        return pieces
+    for region in regions:
+        margin = max(6, int(round(max(region.width, region.height) * 0.02)))
+        box = clamp_crop(CropRect(region.top - margin, region.bottom + margin,
+                                  region.left - margin, region.right + margin),
+                         image.width(), image.height())
+        region_image = image.copy(QRect(box.left, box.top, box.width, box.height))
+        collect(rectify_product(region_image, allow_full_bleed=False), box)
+    return pieces
+
+
+def rectify_product(img: QImage, *, allow_full_bleed: bool = True):
+    """识别周边边界并拉直，返回 (透明工作图, 角度, 工作框, 多图切片, 形状)。"""
+    rough = find_product_bounds(img)
+    edge_box, edge_angle = None, 0.0
+    # 粗检外框已接近满幅（满版扫描/纯图稿）时不走紧边定位，保持整幅不透明输出
+    full_scan = (rough is not None
+                 and rough.width >= img.width() * _EDGE_FULL_GUARD
+                 and rough.height >= img.height() * _EDGE_FULL_GUARD)
+    if not full_scan:
+        edge_box, edge_angle = _detect_edge_bounds(
+            img, _EDGE_FULL_GUARD if allow_full_bleed else 1.02)
+        if edge_box is not None and rough is not None and (
+                edge_box.width * edge_box.height < rough.width * rough.height * 0.55
+                or edge_box.width < rough.width * 0.6
+                or edge_box.height < rough.height * 0.6):
+            # 边界框需覆盖粗检外框的大部分，避免只框到内部某一小块图案
+            edge_box = None
+    if edge_box is not None:
+        # 颜色突变边界线定位：紧贴卡片边缘，无需再按比例内缩
+        rotated = rotate_to_level(img, edge_angle) if abs(edge_angle) >= 0.01 else img
+        box = edge_box
+        core = box
+        angle = edge_angle
+    else:
+        bounds = rough
+        if bounds is None:
+            return None
+        angle = find_product_angle(img, bounds)
+        if abs(angle) < 0.15:
+            angle = 0.0
+        rotated = rotate_to_level(img, angle)
+        box = find_product_bounds(rotated) if angle else bounds
+        if box is None:
+            box = CropRect(0, rotated.height(), 0, rotated.width())
+        inset_x = max(0, int(round(box.width * _PRODUCT_INSET_RATIO)))
+        inset_y = max(0, int(round(box.height * _PRODUCT_INSET_RATIO)))
+        core = CropRect(box.top + inset_y, box.bottom - inset_y,
+                        box.left + inset_x, box.right - inset_x)
+    if core.width <= 0 or core.height <= 0:
+        return None
+    full_bleed = (allow_full_bleed
+                  and box.width >= rotated.width() * 0.98
+                  and box.height >= rotated.height() * 0.98)
+    work = rotated.copy(QRect(core.left, core.top, core.width, core.height))
+    shape, focus = _product_shape(work, full_bleed)
+    if focus is not None:
+        work = work.copy(QRect(focus.left, focus.top, focus.width, focus.height))
+        core = CropRect(core.top + focus.top, core.top + focus.bottom,
+                        core.left + focus.left, core.left + focus.right)
+    parts = [CropRect(0, work.height(), 0, work.width())]
+    work = _apply_product_alpha(work, shape)
+    return work, angle, core, parts, shape
+
+
+def read_working_image(slot: ImageSlot) -> QImage:
+    """读取槽位用于编辑/导出的工作图：有周边拉直记录时重新生成同样结果。"""
+    image = read_original(slot)
+    if slot.source_box is not None:
+        source = slot.source_box
+        if source.width <= 0 or source.height <= 0:
+            return image
+        image = image.copy(QRect(source.left, source.top, source.width, source.height))
+    if slot.work_box is None:
+        return image
+    rotated = rotate_to_level(image, slot.angle)
+    box = slot.work_box
+    if box.width <= 0 or box.height <= 0:
+        return rotated
+    work = rotated.copy(QRect(box.left, box.top, box.width, box.height))
+    if slot.alpha_shape:
+        work = _apply_product_alpha(work, slot.alpha_shape)
+    if slot.work_size is not None and work.size() != slot.work_size:
+        raise RuntimeError("拉直结果与自动对齐记录不一致，请重新自动对齐")
+    return work
+
+
+def working_cache_key(slot: ImageSlot):
+    box = slot.work_box
+    source = slot.source_box
+    if box is None:
+        return (slot.path, slot.stamp, None)
+    parts = tuple((p.top, p.bottom, p.left, p.right) for p in slot.parts) if slot.parts else None
+    shape = tuple(slot.alpha_shape) if slot.alpha_shape else None
+    source_key = ((source.top, source.bottom, source.left, source.right)
+                  if source is not None else None)
+    return (slot.path, slot.stamp, round(float(slot.angle), 4),
+            box.top, box.bottom, box.left, box.right, shape, parts, source_key)
 
 
 def save_cropped(image: QImage, crop: CropRect, out_path: str, *,
@@ -936,19 +1766,34 @@ class CropInputDialog(QDialog):
 
 # ==================== 页面 ====================
 class ImageCropPage(BasePage):
-    SESSION_FIELDS = ("_session_slots", "_active", "_slot_seq")
+    SESSION_FIELDS = ("_session_slots", "_active", "_slot_seq", "_crop_mode")
 
     def prepare_session_state(self):
         self._session_slots = [dict(sid=s.sid, path=s.path, crop=s.crop.copy(),
                                     display_crop=s.display_crop.copy(), history=s.history,
-                                    history_index=s.history_index, stamp=s.stamp) for s in self._slots]
+                                    history_index=s.history_index, stamp=s.stamp,
+                                    product=s.product, angle=s.angle,
+                                    work_box=s.work_box.copy() if s.work_box else None,
+                                    work_size=QSize(s.work_size) if s.work_size else None,
+                                    alpha_shape=s.alpha_shape,
+                                    parts=[p.copy() for p in s.parts] if s.parts else None,
+                                    source_box=s.source_box.copy() if s.source_box else None,
+                                    auto_part=s.auto_part)
+                               for s in self._slots]
 
     def restore_session_data(self):
         records = getattr(self, "_session_slots", [])
         active = self._active
+        mode = getattr(self, "_crop_mode", CROP_MODE_NETWORK)
+        if mode not in CROP_MODE_LABELS:
+            mode = CROP_MODE_NETWORK
+        self._crop_mode = mode
+        self._sync_mode_combo()
+        self._apply_mode_ui()
 
         def work():
-            return [(r, read_image_slot(r["path"], r["sid"])) for r in records]
+            return [(r, read_image_slot(r["path"], r["sid"], product=bool(r.get("product"))))
+                    for r in records]
 
         def done(result, err):
             if err:
@@ -960,6 +1805,13 @@ class ImageCropPage(BasePage):
                     continue
                 slot.crop, slot.display_crop = r["crop"], r["display_crop"]
                 slot.history, slot.history_index = r["history"], r["history_index"]
+                slot.angle = float(r.get("angle") or 0.0)
+                slot.work_box = r.get("work_box")
+                slot.work_size = r.get("work_size")
+                slot.alpha_shape = r.get("alpha_shape")
+                slot.parts = r.get("parts")
+                slot.source_box = r.get("source_box")
+                slot.auto_part = bool(r.get("auto_part"))
                 self._slots.append(slot)
             self._rebuild_list()
             if self._slots:
@@ -974,6 +1826,7 @@ class ImageCropPage(BasePage):
         self._slots: list[ImageSlot] = []
         self._active = -1
         self._slot_seq = 0
+        self._crop_mode = CROP_MODE_NETWORK
         self.fine_mode = True
         self.snap_mode = True
         self.magnifier_zoom = MAGNIFIER_ZOOM_DEFAULT
@@ -990,6 +1843,8 @@ class ImageCropPage(BasePage):
 
         self._build_ui()
         self._bind_shortcuts()
+        self._sync_mode_combo()
+        self._apply_mode_ui()
         self._sync_ui()
 
     # ---------- UI ----------
@@ -1060,6 +1915,18 @@ class ImageCropPage(BasePage):
         self._register_icon(self.btn_redo, "redo")
         h.addWidget(self.btn_undo)
         h.addWidget(self.btn_redo)
+
+        h.addWidget(self._separator(vertical=True))
+        h.addWidget(self._caption("模式"))
+        self.mode_combo = QComboBox(bar)
+        self.mode_combo.setFixedWidth(92)
+        self.mode_combo.addItem("网图", CROP_MODE_NETWORK)
+        self.mode_combo.addItem("周边", CROP_MODE_PRODUCT)
+        self.mode_combo.setToolTip(
+            "网图：识别黑边/暗底内容边界；周边：识别扫描件白底商品边界并自动拉直，"
+            "导出 PNG")
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        h.addWidget(self.mode_combo)
 
         h.addWidget(self._separator(vertical=True))
         h.addWidget(self._caption("放大镜"))
@@ -1136,6 +2003,7 @@ class ImageCropPage(BasePage):
 
         hint = self._caption("拖入图片/文件夹，双击导入图片/文件夹")
         hint.setWordWrap(True)
+        self.hint_label = hint
         v.addWidget(hint)
         return card
 
@@ -1195,7 +2063,7 @@ class ImageCropPage(BasePage):
         h.addWidget(self.btn_export)
         self.btn_batch = QPushButton("批量导出", bar)
         self.btn_batch.setProperty("variant", "primary")
-        self.btn_batch.setToolTip("全部图片按各自裁切区域导出到统一的图片裁切目录")
+        self.btn_batch.setToolTip("全部图片按各自裁切区域导出；周边模式统一导出 PNG")
         self.btn_batch.clicked.connect(self._batch_export)
         self._register_icon(self.btn_batch, "download", "primary")
         h.addWidget(self.btn_batch)
@@ -1218,8 +2086,10 @@ class ImageCropPage(BasePage):
         return None
 
     def _pick_files(self):
+        product = self._crop_mode == CROP_MODE_PRODUCT
         paths, _ = QFileDialog.getOpenFileNames(
             self, "选择图片", "",
+            "图片 (*.png *.jpg *.jpeg *.webp *.bmp);;所有文件 (*.*)" if product else
             "图片 (*.png *.jpg *.jpeg *.webp);;所有文件 (*.*)")
         if paths:
             self._load_paths(list(paths))
@@ -1237,17 +2107,20 @@ class ImageCropPage(BasePage):
         menu.popup(self.list_widget.viewport().mapToGlobal(position))
 
     def add_dropped_files(self, files: list):
-        imgs = [f for f in files if os.path.splitext(f)[1].lower() in VALID_EXTS]
+        imgs = [f for f in files if os.path.splitext(f)[1].lower() in self._valid_exts()]
         if not imgs:
-            self.app.toast("拖入的文件中没有受支持的图片格式（PNG/JPG/JPEG/WebP）", "warning")
+            self.app.toast("拖入的文件中没有受支持的图片格式（PNG/JPG/JPEG/WebP/BMP）"
+                           if self._crop_mode == CROP_MODE_PRODUCT else
+                           "拖入的文件中没有受支持的图片格式（PNG/JPG/JPEG/WebP）", "warning")
             return
         self._load_paths(imgs)
 
     def add_dropped_folder(self, path: str):
         if not os.path.isdir(path):
             return
+        exts = self._valid_exts()
         files = [os.path.join(path, f) for f in os.listdir(path)
-                 if os.path.splitext(f)[1].lower() in VALID_EXTS]
+                 if os.path.splitext(f)[1].lower() in exts]
         if not files:
             self.app.toast("该文件夹内没有图片文件", "warning")
             return
@@ -1259,13 +2132,14 @@ class ImageCropPage(BasePage):
         if not todo:
             self.app.toast("这些图片已在列表中", "info")
             return
+        product = self._crop_mode == CROP_MODE_PRODUCT
 
         def job():
             loaded = []
             failed = []
             for p in todo:
                 try:
-                    slot = read_image_slot(p)
+                    slot = read_image_slot(p, product=product)
                 except Exception:
                     failed.append(os.path.basename(p))
                     continue
@@ -1341,7 +2215,7 @@ class ImageCropPage(BasePage):
         if not (0 <= row < len(self._slots)):
             return
         removed = self._slots.pop(row)
-        self._originals.pop((removed.path, removed.stamp), None)
+        self._originals.clear()
         if self._active >= len(self._slots):
             self._active = len(self._slots) - 1
         self._rebuild_list()
@@ -1401,9 +2275,10 @@ class ImageCropPage(BasePage):
         def job():
             if slot.stamp is not None and _image_stamp(slot.path) != slot.stamp:
                 raise RuntimeError("原图已发生变化，请重新导入后再裁切")
-            image = self._originals.get((slot.path, slot.stamp))
+            key = working_cache_key(slot)
+            image = self._originals.get(key)
             if image is None:
-                image = read_original(slot)
+                image = read_working_image(slot)
             preview = (image.scaled(QSize(1600, 1600), Qt.KeepAspectRatio, Qt.SmoothTransformation)
                        if image.width() > 1600 or image.height() > 1600 else image)
             profiles = compute_edge_profiles(image.convertToFormat(QImage.Format_Grayscale8)) if want_profiles else None
@@ -1422,7 +2297,7 @@ class ImageCropPage(BasePage):
                 self.app.toast(str(err), "error")
             else:
                 image, preview, profiles = result
-                self._originals[(slot.path, slot.stamp)] = image
+                self._originals[working_cache_key(slot)] = image
                 self._active_original, self._active_preview = image, preview
                 if profiles is not None:
                     slot.profiles = profiles
@@ -1514,6 +2389,43 @@ class ImageCropPage(BasePage):
         self._sync_ui()
         self.canvas.update()
 
+    # ---------- 周边 / 网图模式 ----------
+    def _sync_mode_combo(self):
+        index = self.mode_combo.findData(self._crop_mode)
+        if index >= 0 and index != self.mode_combo.currentIndex():
+            self.mode_combo.blockSignals(True)
+            self.mode_combo.setCurrentIndex(index)
+            self.mode_combo.blockSignals(False)
+
+    def _on_mode_changed(self, index: int):
+        mode = self.mode_combo.itemData(index)
+        if mode not in CROP_MODE_LABELS or mode == self._crop_mode:
+            return
+        self._crop_mode = mode
+        self._apply_mode_ui()
+        self._sync_ui()
+        self.canvas.update()
+
+    def _valid_exts(self):
+        return VALID_EXTS if self._crop_mode == CROP_MODE_PRODUCT else NETWORK_VALID_EXTS
+
+    def _apply_mode_ui(self):
+        product = self._crop_mode == CROP_MODE_PRODUCT
+        self.btn_auto.setToolTip(
+            "识别周边商品边界并自动拉直（保持原始像素尺寸，导出 PNG）" if product
+            else "自动识别内容边界并裁掉黑边")
+        if self.hint_label is not None:
+            self.hint_label.setText(
+                "拖入周边扫描件/文件夹，双击导入；支持 PNG / JPG / JPEG / WebP / BMP"
+                if product else
+                "拖入图片/文件夹，双击导入；支持 PNG / JPG / JPEG / WebP")
+        if not self._slots:
+            self.status_label.setText(
+                "将周边扫描件拖入窗口，或双击左侧图片列表导入图片或文件夹"
+                "（BMP 导入后导出 PNG）" if product else
+                "将图片拖入窗口，或双击左侧图片列表导入图片或文件夹")
+            self.status_label.setToolTip(self.status_label.text())
+
     # ---------- 模式开关 ----------
     def _on_fine_toggled(self, checked: bool):
         self.fine_mode = checked
@@ -1545,10 +2457,13 @@ class ImageCropPage(BasePage):
         image = self._active_original
         if image is None:
             return
+        product = self._crop_mode == CROP_MODE_PRODUCT
         self._auto_running = True
         self.btn_auto.setEnabled(False)
 
         def job():
+            if product:
+                return rectify_page(read_original(slot))
             return find_content_bounds(image)
 
         def done(res, err):
@@ -1556,6 +2471,68 @@ class ImageCropPage(BasePage):
             self.btn_auto.setEnabled(True)
             if err:
                 self.app.toast(f"自动识别失败：{err}", "error")
+                return
+            if product:
+                pieces = res or []
+                if not pieces:
+                    self.app.toast("未检测到有效商品区域，请确认背景为浅色且商品完整", "warning")
+                    return
+
+                def apply_piece(target, piece):
+                    target.angle = piece["angle"]
+                    target.work_box = piece["work_box"]
+                    target.work_size = piece["work"].size()
+                    target.alpha_shape = piece["shape"]
+                    target.source_box = piece["source_box"]
+                    target.parts = None
+                    crop = CropRect(0, piece["work"].height(), 0, piece["work"].width())
+                    target.crop = crop
+                    target.display_crop = crop.copy()
+                    target.history = [crop.copy()]
+                    target.history_index = 0
+
+                if len(pieces) == 1:
+                    piece = pieces[0]
+                    apply_piece(slot, piece)
+                    self._active_original = piece["work"]
+                    self._active_preview = (
+                        piece["work"].scaled(QSize(1600, 1600), Qt.KeepAspectRatio,
+                                             Qt.SmoothTransformation)
+                        if piece["work"].width() > 1600 or piece["work"].height() > 1600
+                        else piece["work"])
+                    self.canvas.reset_interaction()
+                    self._sync_ui()
+                    self.canvas.update()
+                    count = 1
+                else:
+                    base = os.path.splitext(slot.name)[0] or "image"
+                    ext = slot.ext
+                    new_slots = []
+                    for index, piece in enumerate(pieces, 1):
+                        work = piece["work"]
+                        thumb = (work.scaled(QSize(160, 160), Qt.KeepAspectRatio,
+                                             Qt.SmoothTransformation)
+                                 if work.width() > 160 or work.height() > 160 else work)
+                        crop = CropRect(0, work.height(), 0, work.width())
+                        self._slot_seq += 1
+                        new_slots.append(ImageSlot(
+                            sid=self._slot_seq, path=slot.path,
+                            name=f"{base}_{index}{ext}", ext=ext, image=thumb,
+                            crop=crop, display_crop=crop.copy(), history=[crop.copy()],
+                            source_size=slot.source_size, stamp=slot.stamp, product=True,
+                            angle=piece["angle"], work_box=piece["work_box"],
+                            work_size=work.size(), alpha_shape=piece["shape"],
+                            source_box=piece["source_box"], auto_part=True))
+                    position = self._slots.index(slot)
+                    self._slots[position:position + 1] = new_slots
+                    self._active = position
+                    self._rebuild_list()
+                    self._select_slot(position)
+                    self._sync_ui()
+                    self.canvas.update()
+                    count = len(new_slots)
+                suffix = f"，检测到 {count} 张" if count > 1 else ""
+                self.app.toast(f"已裁出周边{suffix}", "success")
                 return
             if res is None:
                 self.app.toast("未检测到有效内容区域", "warning")
@@ -1581,20 +2558,45 @@ class ImageCropPage(BasePage):
         slot = self.active_slot()
         if slot is None:
             return
+        parts = slot.parts if slot.parts and len(slot.parts) > 1 else None
         crop = slot.crop
-        if crop.width <= 0 or crop.height <= 0:
+        if not parts and (crop.width <= 0 or crop.height <= 0):
             self.app.toast("裁切区域无效", "warning")
-            return
-        base = os.path.splitext(slot.name)[0] or "image"
-        default = os.path.join(os.path.dirname(slot.path), f"{base}_cropped{slot.ext}")
-        path, _ = QFileDialog.getSaveFileName(
-            self, "导出裁切图片", default,
-            "PNG (*.png);;JPEG (*.jpg);;WebP (*.webp)",
-            options=QFileDialog.DontConfirmOverwrite)
-        if not path:
             return
         image = self._active_original
         if image is None:
+            return
+        base = os.path.splitext(slot.name)[0] or "image"
+        to_png = self._crop_mode == CROP_MODE_PRODUCT or slot.ext == ".bmp"
+        out_ext = ".png" if to_png else slot.ext
+        filename = f"{base}_1{out_ext}" if parts else f"{base}_cropped{out_ext}"
+        default = os.path.join(os.path.dirname(slot.path), filename)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出裁切图片", default,
+            "PNG (*.png)" if to_png else "PNG (*.png);;JPEG (*.jpg);;WebP (*.webp)",
+            options=QFileDialog.DontConfirmOverwrite)
+        if not path:
+            return
+        if to_png and os.path.splitext(path)[1].lower() != ".png":
+            path = os.path.splitext(path)[0] + ".png"
+        if parts:
+            out_dir = os.path.dirname(path)
+            saved_list = []
+            try:
+                for index, part in enumerate(parts, 1):
+                    out_path = os.path.join(out_dir, f"{base}_{index}{out_ext}")
+                    with CropDestination(out_path, unique=True) as output:
+                        saved = save_cropped(image, part, out_path, destination=output)
+                    if saved:
+                        saved_list.append(saved)
+            except CropOutputError as exc:
+                self.app.toast(str(exc), "error")
+                return
+            if saved_list:
+                self.app.toast(
+                    f"导出成功：{len(saved_list)} 张 → {out_dir}", "success")
+            else:
+                self.app.toast("导出失败：图片保存出错", "error")
             return
         try:
             with CropDestination(path, unique=False) as output:
@@ -1626,7 +2628,7 @@ class ImageCropPage(BasePage):
         if slot is None:
             self.app.toast("请先导入图片", "warning")
             return
-        crop = slot.crop
+        crop = slot.parts[0] if slot.parts and len(slot.parts) > 1 else slot.crop
         if crop.width <= 0 or crop.height <= 0:
             self.app.toast("裁切区域无效", "warning")
             return
@@ -1637,7 +2639,8 @@ class ImageCropPage(BasePage):
             self.app.toast("复制失败：裁切结果为空", "error")
             return
         QApplication.clipboard().setImage(img)
-        self.app.toast(f"已复制到剪贴板（{img.width()}×{img.height()}）", "success")
+        note = "（多图第 1 张）" if slot.parts and len(slot.parts) > 1 else ""
+        self.app.toast(f"已复制到剪贴板（{img.width()}×{img.height()}）{note}", "success")
 
     def _batch_export(self):
         if self._batch_running:
@@ -1671,23 +2674,29 @@ class ImageCropPage(BasePage):
                     break
                 post_to_main(dlg.setValue, i)
                 post_to_main(dlg.setLabelText, f"{i + 1}/{total} · {slot.name}")
-                crop = slot.crop
-                if crop.width <= 0 or crop.height <= 0:
+                parts = slot.parts if slot.parts and len(slot.parts) > 1 else [slot.crop]
+                if any(part.width <= 0 or part.height <= 0 for part in parts):
                     fails.append(slot.name)
                     continue
                 base = os.path.splitext(slot.name)[0] or f"image_{i + 1}"
-                out = os.path.join(out_dir, f"{base}_cropped{slot.ext}")
+                out_ext = ".png" if self._crop_mode == CROP_MODE_PRODUCT or slot.ext == ".bmp" else slot.ext
                 try:
-                    image = read_original(slot)
+                    image = read_working_image(slot)
                     if cancel.is_set():
                         del image
                         break
-                    saved = save_cropped(image, crop, out, cancel=cancel)
-                    del image
-                    if saved:
+                    for index, part in enumerate(parts, 1):
+                        if cancel.is_set():
+                            break
+                        name = (f"{base}_{index}{out_ext}" if len(parts) > 1
+                                else f"{base}_cropped{out_ext}")
+                        out = os.path.join(out_dir, name)
+                        saved = save_cropped(image, part, out, cancel=cancel)
+                        if not saved:
+                            fails.append(slot.name)
+                            break
                         ok += 1
-                    else:
-                        fails.append(slot.name)
+                    del image
                 except CropExportCancelled:
                     break
                 except Exception:  # noqa: BLE001
@@ -1728,9 +2737,12 @@ class ImageCropPage(BasePage):
             self.btn_size.setText(f"{slot.crop.width} × {slot.crop.height} px")
             self.file_label.setText(slot.name)
             self.file_label.setToolTip(slot.path)
+            angle = f" · 拉直 {slot.angle:+.1f}°" if slot.work_box is not None else ""
+            multi = f" · 多图 {len(slot.parts)} 张" if slot.parts else ""
             self.status_label.setText(
                 self._load_error or (f"原图 {slot.width}×{slot.height} · "
-                f"裁切 {slot.crop.width}×{slot.crop.height}" + (" · 正在读取原图…" if not ready else "")))
+                f"裁切 {slot.crop.width}×{slot.crop.height}{angle}{multi}" +
+                (" · 正在读取原图…" if not ready else "")))
             self.status_label.setToolTip("拖动参考线裁切；Ctrl+Z 撤销，Ctrl+Y 重做，Shift 加速")
             for i in range(self.list_widget.count()):
                 if self.list_widget.item(i).data(Qt.UserRole) == slot.sid:
@@ -1740,6 +2752,8 @@ class ImageCropPage(BasePage):
             self.file_label.setText("")
             self.file_label.setToolTip("")
             self.status_label.setText(
-                "选择左侧图片开始裁切" if self._slots else
-                "将图片拖入窗口，或双击左侧图片列表导入图片或文件夹")
+                ("将周边扫描件拖入窗口，或双击左侧图片列表导入图片或文件夹"
+                 "（BMP 导入后导出 PNG）" if self._crop_mode == CROP_MODE_PRODUCT else
+                 "将图片拖入窗口，或双击左侧图片列表导入图片或文件夹") if not self._slots else
+                "选择左侧图片开始裁切")
             self.status_label.setToolTip(self.status_label.text())
