@@ -23,7 +23,7 @@ from PySide6.QtGui import (
     QShortcut, QTransform,
 )
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
+    QAbstractSpinBox, QApplication, QCheckBox, QDialog, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
     QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton, QSizePolicy, QSpinBox,
     QSplitter, QTextEdit, QToolTip, QVBoxLayout, QWidget,
@@ -1788,7 +1788,7 @@ class ImageCropPage(BasePage):
         if mode not in CROP_MODE_LABELS:
             mode = CROP_MODE_NETWORK
         self._crop_mode = mode
-        self._sync_mode_combo()
+        self._sync_mode_button()
         self._apply_mode_ui()
 
         def work():
@@ -1843,7 +1843,7 @@ class ImageCropPage(BasePage):
 
         self._build_ui()
         self._bind_shortcuts()
-        self._sync_mode_combo()
+        self._sync_mode_button()
         self._apply_mode_ui()
         self._sync_ui()
 
@@ -1918,15 +1918,12 @@ class ImageCropPage(BasePage):
 
         h.addWidget(self._separator(vertical=True))
         h.addWidget(self._caption("模式"))
-        self.mode_combo = QComboBox(bar)
-        self.mode_combo.setFixedWidth(92)
-        self.mode_combo.addItem("网图", CROP_MODE_NETWORK)
-        self.mode_combo.addItem("周边", CROP_MODE_PRODUCT)
-        self.mode_combo.setToolTip(
-            "网图：识别黑边/暗底内容边界；周边：识别扫描件白底商品边界并自动拉直，"
-            "导出 PNG")
-        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
-        h.addWidget(self.mode_combo)
+        self.btn_mode = QPushButton(CROP_MODE_LABELS[CROP_MODE_NETWORK], bar)
+        self.btn_mode.setProperty("variant", "secondary")
+        self.btn_mode.setFixedWidth(92)
+        self.btn_mode.setCursor(Qt.PointingHandCursor)
+        self.btn_mode.clicked.connect(self._toggle_mode)
+        h.addWidget(self.btn_mode)
 
         h.addWidget(self._separator(vertical=True))
         h.addWidget(self._caption("放大镜"))
@@ -2390,18 +2387,19 @@ class ImageCropPage(BasePage):
         self.canvas.update()
 
     # ---------- 周边 / 网图模式 ----------
-    def _sync_mode_combo(self):
-        index = self.mode_combo.findData(self._crop_mode)
-        if index >= 0 and index != self.mode_combo.currentIndex():
-            self.mode_combo.blockSignals(True)
-            self.mode_combo.setCurrentIndex(index)
-            self.mode_combo.blockSignals(False)
+    def _sync_mode_button(self):
+        product = self._crop_mode == CROP_MODE_PRODUCT
+        self.btn_mode.setText(CROP_MODE_LABELS[self._crop_mode])
+        self.btn_mode.setToolTip(
+            "当前：周边（点击切换到网图）\n识别扫描件商品边界并自动拉直，导出 PNG" if product
+            else "当前：网图（点击切换到周边）\n识别黑边/暗底内容边界")
 
-    def _on_mode_changed(self, index: int):
-        mode = self.mode_combo.itemData(index)
+    def _toggle_mode(self):
+        mode = CROP_MODE_NETWORK if self._crop_mode == CROP_MODE_PRODUCT else CROP_MODE_PRODUCT
         if mode not in CROP_MODE_LABELS or mode == self._crop_mode:
             return
         self._crop_mode = mode
+        self._sync_mode_button()
         self._apply_mode_ui()
         self._sync_ui()
         self.canvas.update()
