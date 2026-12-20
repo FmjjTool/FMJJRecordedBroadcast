@@ -48,6 +48,7 @@ ADD_DATA = [
     ("src/toolbox/share_codes", "toolbox/share_codes"),  # 资料分享图固定双二维码
     ("src/toolbox/_unlock_keys.json", "toolbox"),
     ("src/toolbox/bin", "toolbox/bin"),  # 内置 7-Zip（rar/7z/zip 解压与压缩）
+    ("src/toolbox/cctv_cast", "toolbox/cctv_cast"),  # CCTV 投屏取流 worker 与 vendor 引擎
     ("src/skills", "skills"),  # 内置 AI Skill（设置页「下载 Skill」导出用）
     ("src/gui_qt/assets", "gui_qt/assets"),  # 音乐标签页官方风格图标
     ("src/toolbox/webui/static", "toolbox/webui/static"),  # WebUI 独立前端

@@ -68,6 +68,20 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 - 用途：网盘下载完成后的可选解压，以及项目内的压缩包处理；发布包通过 `build.py`
   的 `ADD_DATA` 一并携带，未改变其授权条件。
 
+### 关于内置 CCTV 投屏取流引擎
+
+- 文件：`src/toolbox/cctv_cast/worker.py`、`pool.py`、`transport.py`、`quality.py`、
+  `vendor/ysp-live.py`、`vendor/UPSTREAM.json`，随 `build.py` 的 `ADD_DATA` 一并携带。
+- 来源：[akiralereal/iptv](https://github.com/akiralereal/iptv)（GPL-3.0）的
+  `extractors/yangshipin/cast/`；其中 `vendor/ysp-live.py` 上游为
+  [waastudios/ysptp-docker](https://github.com/waastudios/ysptp-docker) v9.5.0
+  （commit `b7c0fb3e6cc372c362ddf10caae39bf641ea81c2`），文件未修改，
+  SHA-256 `ca9fd3efb912c9dd45163acb17945aac242f1e4aac2cd0d26314271f5a4aa0fd`。
+- 许可证：**GPL-3.0**，与本项目 `LICENSE`（GPL-3.0）兼容，按原始许可使用。
+- 用途：录制 CCTV 公开频道时按需启动本机回环 worker，通过央视频设备协议获取未加密
+  投屏 HLS 流；不读取用户 Cookie/账户数据，匿名设备状态仅保存在 `config/cache/cctv_cast/`；
+  固定传 `--no-engine`，不启动其 Node 伴生引擎，不执行上游外部脚本。
+
 ---
 
 ## 二、外部程序（不在本仓库内分发）

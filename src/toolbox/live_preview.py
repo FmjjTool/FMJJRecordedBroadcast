@@ -21,7 +21,17 @@ from .utils import find_ffmpeg_exe
 _SECONDS = 86400
 _JOIN_SECONDS = 15
 _RETAINED = []
-_PLATFORMS = frozenset({'douyin', 'bili', 'kuaishou', 'weibo', 'xiaohongshu', 'netease'})
+_PLATFORMS = frozenset({'douyin', 'bili', 'kuaishou', 'weibo', 'xiaohongshu', 'netease', 'cctv'})
+
+
+class _LocalWorkerInput:
+    """受控的本机投屏 worker HLS 输入（地址已由 cctv_cast 校验）。"""
+
+    def __init__(self, url):
+        self.input_args = ['-protocol_whitelist', 'http,tcp', '-i', url]
+
+    def bind(self, owner):
+        return None
 
 
 class _PreviewSession:
@@ -112,12 +122,18 @@ class LivePreview:
             if not source:
                 self._emit(session, 'warn', '未开播或无法取得直播流，请稍后重试')
                 return
-            headers = None
-            if source.startswith(('http://', 'https://')):
-                headers = {'User-Agent': live_record.UA,
-                           'Referer': live_record.PLATFORMS[platform]['referer']}
-            source_input = session.inputs.enter_context(media_input(
-                source, headers=headers, timeout=_SECONDS, cancel=session.cancel.is_set))
+            if platform == 'cctv':
+                from .cctv_cast import service as cctv_cast
+                if not cctv_cast.is_local_stream_url(source):
+                    raise ProcessError('input')
+                source_input = _LocalWorkerInput(source)
+            else:
+                headers = None
+                if source.startswith(('http://', 'https://')):
+                    headers = {'User-Agent': live_record.UA,
+                               'Referer': live_record.PLATFORMS[platform]['referer']}
+                source_input = session.inputs.enter_context(media_input(
+                    source, headers=headers, timeout=_SECONDS, cancel=session.cancel.is_set))
             args = [preview, '-hide_banner', '-loglevel', 'error', '-nostats', '-autoexit',
                     '-window_title', '直播预览'] + source_input.input_args
             with session.lock:

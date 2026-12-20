@@ -32,6 +32,7 @@ _EARLY_ENTRY_SELECTORS = (
     "--wechat-unified-capture-worker",
     "--wechat-video-capture-worker",
     "--wechat-reading-detect-worker",
+    "--cctv-cast-worker",
     "--webui",
     "--tcdoc-collect",
     "--tracker-collect",
@@ -105,6 +106,12 @@ if "--wechat-reading-detect-worker" in sys.argv:
     from toolbox.wechat_capture_worker import main as _wechat_detect_main
 
     sys.exit(_wechat_detect_main())
+
+# CCTV 投屏取流工作进程：仅本机回环，父进程持有 stdin 管道保活。
+if "--cctv-cast-worker" in sys.argv:
+    from toolbox.cctv_cast.worker_entry import worker_main as _cctv_cast_main
+
+    sys.exit(_cctv_cast_main())
 
 # 普通入口统一记录；私有管道 worker 已提前分流，不改变其协议输出。
 try:

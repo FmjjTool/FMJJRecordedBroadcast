@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""直播录制 · 二级界面（抖音 / B站 / 快手 / 微博 / 小红书 / 网易云）。
+"""直播录制 · 二级界面（抖音 / B站 / 快手 / 微博 / 小红书 / 网易云 / CCTV）。
 
 界面结构对齐参考项目「江湖录播」（D:/PythonApps/Python版全量/ui/main_window.py）：
   两行工具栏（添加主播 / 批量导入 / 批量修改 / 开启监控录制 / 一键停止 /
@@ -74,6 +74,7 @@ QUALITY_PRESETS = {
     "weibo": [("自动（最高可用）", "")],
     "xiaohongshu": [("自动（最高可用）", "")],
     "netease": [("自动（最高可用）", "")],
+    "cctv": [("自动（最高可用）", "")],
 }
 
 
@@ -615,11 +616,14 @@ class PlatformPane(QWidget):
         """
         now = time.time()
         if self._login_state is None or now - self._login_checked >= 10:
-            try:
-                self._login_state = ("已登录" if LR.has_login(self.platform)
-                                     else "游客态")
-            except Exception:  # noqa: BLE001 - 状态读取失败不影响录制
-                self._login_state = "游客态"
+            if not LR.needs_login(self.platform):
+                self._login_state = "无需登录"
+            else:
+                try:
+                    self._login_state = ("已登录" if LR.has_login(self.platform)
+                                         else "游客态")
+                except Exception:  # noqa: BLE001 - 状态读取失败不影响录制
+                    self._login_state = "游客态"
             self._login_checked = now
         return self._login_state
 
@@ -2248,7 +2252,7 @@ def collect_activity(panes) -> dict:
 
 
 class LiveRecordWindow(QMainWindow):
-    """直播录制二级界面：底部切换六个平台，各平台列表互不影响。"""
+    """直播录制二级界面：底部切换七个平台，各平台列表互不影响。"""
 
     def __init__(self, app=None, platform="douyin", room="", embedded=False):
         super().__init__()
@@ -2263,7 +2267,7 @@ class LiveRecordWindow(QMainWindow):
         self.state = LR.load_state() or {}
         # 记下启动时是否真读到配置：读空时不允许把空主播列表写回磁盘（见 save_state）
         self._state_from_disk = bool(self.state)
-        self.setWindowTitle("直播录制 · 多平台（抖音 / B站 / 快手 / 微博 / 小红书 / 网易云）")
+        self.setWindowTitle("直播录制 · 多平台（抖音 / B站 / 快手 / 微博 / 小红书 / 网易云 / CCTV）")
         size = self.state.get("window") or [1360, 760]
         self.resize(int(size[0]), int(size[1]))
         if self.embedded:

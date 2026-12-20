@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""直播流解析：快手 / 微博 / 小红书 / 网易云（LOOK 直播）。
+"""直播流解析：快手 / 微博 / 小红书 / 网易云（LOOK 直播）/ CCTV（央视直播）。
 
 与 toolbox/live_record.py 的 fetch_douyin / fetch_bili 返回同一结构，
 由 live_record.fetch_info / fetch_status 统一分发。
@@ -8,6 +8,7 @@
 - 快手：游客 HTTP livedetail（自动生成 did）优先，拿不到再转浏览器嗅探。
 - 微博：带已保存登录态的直播页 HTTP 优先，拿不到再转浏览器嗅探。
 - 小红书 / 网易云：网页接口依赖动态签名或登录，直接浏览器嗅探页面自身请求。
+- CCTV：本机投屏 worker（开源央视频设备协议）取未加密高清流，无需登录。
 浏览器嗅探只捕获页面已经发出的 m3u8/flv 请求与 JSON 响应，不伪造登录态；
 登录态只来自统一管理接口 auth.get_cookie(platform)，读取后即用即弃。
 
@@ -17,6 +18,7 @@
 | 微博 | 支持 | 页面 + 浏览器 | 已存登录态更稳 | 需能打开直播页 |
 | 小红书 | 支持 | 浏览器 | 已存登录态 | 签名动态生成，游客可能被拦 |
 | 网易云 | 支持 | 浏览器 | 游客 / 已存登录态 | 以 LOOK 直播页为准 |
+| CCTV | 支持 | 本地投屏 worker | 无需登录 | 18 个公开频道，无弹幕 |
 
 自动化测试只覆盖纯解析函数；真实取流属于平台联调，需用户明确要求后手工验证。
 """
@@ -35,6 +37,35 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
 
 KUAISHOU_API = "https://live.kuaishou.com/live_api/liveroom/livedetail"
+CCTV_API = "https://vdn.live.cntv.cn/api2/liveHtml5.do"
+
+# 央视公开直播频道：频道键 → (显示名, 投屏 worker 频道键)
+CCTV_CHANNELS = {
+    "cctv1": ("CCTV-1 综合", "cctv1"),
+    "cctv2": ("CCTV-2 财经", "cctv2"),
+    "cctv3": ("CCTV-3 综艺", "cctv3"),
+    "cctv4": ("CCTV-4 中文国际（亚洲）", "cctv4"),
+    "cctv5": ("CCTV-5 体育", "cctv5"),
+    "cctv5plus": ("CCTV-5+ 体育赛事", "cctv5p"),
+    "cctv6": ("CCTV-6 电影", "cctv6"),
+    "cctv7": ("CCTV-7 国防军事", "cctv7"),
+    "cctv8": ("CCTV-8 电视剧", "cctv8"),
+    "cctvjilu": ("CCTV-9 纪录", "cctv9"),
+    "cctv10": ("CCTV-10 科教", "cctv10"),
+    "cctv11": ("CCTV-11 戏曲", "cctv11"),
+    "cctv12": ("CCTV-12 社会与法", "cctv12"),
+    "cctv13": ("CCTV-13 新闻", "cctv13"),
+    "cctvchild": ("CCTV-14 少儿", "cctv14"),
+    "cctv15": ("CCTV-15 音乐", "cctv15"),
+    "cctv16": ("CCTV-16 奥林匹克", "cctv16"),
+    "cctv17": ("CCTV-17 农业农村", "cctv17"),
+}
+CCTV_ALIASES = {
+    "cctv9": "cctvjilu",
+    "cctv14": "cctvchild",
+    "cctv5+": "cctv5plus",
+    "cctv5p": "cctv5plus",
+}
 
 # 缓存：直播中 25 秒、未开播 75 秒、失败 10 秒，避免监控循环反复开浏览器
 CACHE_TTL_LIVE = 25.0
@@ -77,6 +108,13 @@ SPECS = {
         "url": "https://look.163.com/live?id={room}",
         "cookie_domains": (".163.com", ".music.163.com"),
         "hint": "如 123456789 / https://look.163.com/live?id=123456789（支持 h5.look.163.com / h5.iplay.163.com 分享链接；云音乐主页无公开房间号）",
+    },
+    "cctv": {
+        "name": "CCTV直播",
+        "referer": "https://tv.cctv.com/",
+        "url": "https://tv.cctv.com/live/{room}/",
+        "cookie_domains": (),
+        "hint": "频道名，如 cctv1 / cctv4 / cctv13 / cctv5plus（或 https://tv.cctv.com/live/cctv1/；支持 cctv1–cctv17 与 cctv5plus）",
     },
 }
 
@@ -155,11 +193,28 @@ def _netease_room_no(text) -> str:
     return ""
 
 
+def _cctv_channel(text) -> str:
+    """CCTV 频道名 / 直播页链接 → 规范频道键（如 cctv1 / cctvjilu）。"""
+    s = str(text or "").strip().lower()
+    if not s:
+        return ""
+    m = re.search(r"cctv\.(?:com|cn)/live/([0-9a-z+_-]{2,24})", s)
+    if m:
+        s = m.group(1)
+    elif "://" in s or any(ch in s for ch in "/?#"):
+        return ""
+    s = re.sub(r"[\s_\-]+", "", s)
+    s = CCTV_ALIASES.get(s, s)
+    return s if s in CCTV_CHANNELS else ""
+
+
 def parse_room(platform: str, text) -> str:
     """从房间号或直播间链接提取房间 ID；识别不了返回空串。"""
     s = str(text or "").strip()
     if not s:
         return ""
+    if platform == "cctv":
+        return _cctv_channel(s)
     if platform == "kuaishou":
         m = (re.search(r"live\.kuaishou\.com/u/([0-9A-Za-z_\-]+)", s)
              or re.search(r"kuaishou\.com/(?:profile|u)/([0-9A-Za-z_\-]+)", s))
@@ -361,6 +416,9 @@ def fetch(platform: str, room, quality: str = "") -> dict:
     if not parsed:
         return _info(status=None, error="无法识别房间号，请填写直播间链接或房间号")
     room = parsed
+    if platform == "cctv":
+        # 本机投屏 worker 端口随重启变化，不跨请求缓存取流结果
+        return dict(_fetch_cctv(room, quality))
 
     key = (platform, room, str(quality or ""))
     now = time.monotonic()
@@ -393,7 +451,14 @@ def fetch(platform: str, room, quality: str = "") -> dict:
 
 
 def fetch_status(platform: str, room) -> dict:
-    info = fetch(platform, room)
+    if platform == "cctv":
+        # 监控轮询只走央视网 HTTP 状态接口，不启动投屏 worker
+        parsed = parse_room(platform, room)
+        if not parsed:
+            return {"error": "无法识别 CCTV 频道"}
+        info = _fetch_cctv_status(parsed)
+    else:
+        info = fetch(platform, room)
     if info.get("status") is None:
         return {"error": info.get("error") or "房间状态读取失败"}
     return {"live": bool(info.get("live")), "status": info.get("status"),
@@ -658,6 +723,61 @@ def _fetch_weibo_http(room: str, quality: str):
         if meta["ended"]:
             return _info(live=False, status=0, title=meta["title"], name=meta["name"])
     return None
+
+
+# ==================== CCTV（投屏取流） ====================
+
+def _cctv_video_data(text):
+    """解析 liveHtml5.do 的 `var html5VideoData = '{...}';` 响应（仅查状态）。"""
+    match = re.search(r"html5VideoData\s*=\s*'(.*?)';", str(text or ""), re.S)
+    if not match:
+        return None
+    raw = match.group(1)
+    for candidate in (raw, raw.replace("\\'", "'")):
+        data = _json_or_none(candidate)
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _cctv_status_http(channel: str):
+    label = (CCTV_CHANNELS.get(channel) or (channel, ""))[0]
+    api_url = "%s?channel=pw://cctv_p2p_hd%s&client=html5" % (CCTV_API, channel)
+    headers = {"User-Agent": UA,
+               "Referer": "https://tv.cctv.com/live/%s/" % channel}
+    try:
+        resp = httpx_get(api_url, headers=headers, timeout=15)
+        text = resp.text
+    except Exception as exc:  # noqa: BLE001 - 网络失败按查询失败返回
+        return _info(status=None, error="CCTV 直播状态查询失败：%s" % _brief(exc))
+    data = _cctv_video_data(text)
+    if not data:
+        return _info(status=None, error="CCTV 直播状态接口返回无法解析")
+    if (str(data.get("ack") or "").lower() != "yes"
+            or _as_int(data.get("status")) != 1 or _as_int(data.get("play")) != 1):
+        return _info(live=False, status=0, title=label, name=label,
+                     error="该 CCTV 频道当前没有直播信号")
+    return _info(live=True, status=1, title=label, name=label, online=0)
+
+
+def _fetch_cctv_status(channel: str):
+    return _cctv_status_http(channel)
+
+
+def _fetch_cctv(room: str, quality: str):
+    channel = room
+    label, slug = CCTV_CHANNELS.get(channel) or (channel, "")
+    if not slug:
+        return _info(status=None, error="无法识别 CCTV 频道")
+    try:
+        from toolbox.cctv_cast import service as cast
+        url = cast.stream_url(slug)
+    except Exception:  # noqa: BLE001 - 固定错误，不输出上游细节
+        return _info(status=None, error="CCTV 投屏取流失败，请稍后重试")
+    return _info(
+        live=True, status=1, title=label, name=label, online=0, cover="",
+        stream=url, quality="投屏高清", quality_key="cast", qualities={}, is_hls=True,
+    )
 
 
 # ==================== 浏览器嗅探 ====================
