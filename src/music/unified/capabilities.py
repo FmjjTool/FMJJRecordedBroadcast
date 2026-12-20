@@ -83,17 +83,17 @@ _MATRIX = {
     "kugou": PlatformCapabilities(
         platform="kugou", name=PLATFORM_NAMES["kugou"], features=_ALL_FEATURES,
         qualities=tuple(o.value for o in _QUALITY_OPTIONS["kugou"]),
-        notes="搜索/单曲/歌单/专辑/歌词复用现有抓取器，短链 mixsong 需联网解析；下载地址按现有通道与实际授权返回（游客多为 128k）；榜单已于 2026-12-20 用真实游客接口验证（公开 HTTP 端点、不带凭据）。",
+        notes="搜索/单曲/歌单/专辑/歌词复用现有抓取器，短链 mixsong 需联网解析；下载地址按现有通道与实际授权返回，高档 hash 走 trackercdn，免费 320/FLAC 已实测解析并下载，会员曲目按账号权限返回 auth_required（不绕过权限）；榜单已于 2026-12-20 用真实游客接口验证（公开 HTTP 端点、不带凭据）。",
     ),
     "kuwo": PlatformCapabilities(
         platform="kuwo", name=PLATFORM_NAMES["kuwo"], features=_ALL_FEATURES,
         qualities=tuple(o.value for o in _QUALITY_OPTIONS["kuwo"]),
-        notes="搜索/单曲/歌单/专辑/歌词复用现有抓取器；下载地址优先使用详情中平台已提供的授权直链，再走现有通道；榜单已于 2026-12-20 用真实游客接口验证。",
+        notes="搜索/单曲/歌单/专辑/歌词复用现有抓取器；下载地址最高可到 320kbps MP3（已实测下载），无损 FLAC 依赖的详情接口当前返回 301 暂不可获取；榜单已于 2026-12-20 用真实游客接口验证。",
     ),
     "5sing": PlatformCapabilities(
         platform="5sing", name=PLATFORM_NAMES["5sing"], features=_NO_TOPLIST,
         qualities=tuple(o.value for o in _QUALITY_OPTIONS["5sing"]),
-        notes="搜索/单曲/歌单/歌词与下载地址复用现有抓取器；共享曲库 hash 曲目下载走酷狗通道（游客态部分曲目需登录），原生 yc/fc/bz 可游客解析；不提供专辑解析与歌曲榜单（与原页面能力一致）。",
+        notes="搜索/单曲/歌单/歌词与下载地址复用现有抓取器；原生 yc/fc/bz 按平台提供 sq/hq/lq 档位（320kbps 已实测下载），共享曲库 hash 曲目走酷狗通道、需付费时返回 auth_required；不提供专辑解析与歌曲榜单（与原页面能力一致）。",
     ),
 }
 

@@ -1,10 +1,13 @@
 """酷狗文件音质适配：使用平台提供的各档 hash，保留实际返回音质。
 
-元数据缺少高档文件或平台拒绝授权时不构造 hash、不绕过权限。
+- 高档 hash 从 getSongInfo 的 extra 补全；m.kugou.com playInfo 对高档 hash
+  会回落基础文件，识别 hash 不匹配后改走 trackercdn 公开下载接口。
+- 元数据缺少高档文件或平台拒绝授权时不构造 hash、不绕过权限。
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -76,6 +79,45 @@ def stream_details(data: dict) -> KugouUrlDetails:
     return KugouUrlDetails(url=url, ext="." + ext, quality=quality, is_preview=preview)
 
 
+def _tracker_details(client, file_hash: str, account: str) -> KugouUrlDetails:
+    """trackercdn 下载接口：仅在 getSongInfo 未返回对应 hash 时兜底。"""
+    denied = KugouUrlDetails(error="酷狗未授权所选音质（需要登录、会员权限或歌曲不可用）")
+    key = hashlib.md5((file_hash + "kgcloudv2").encode()).hexdigest()
+    headers = make_headers(referer="https://www.kugou.com/")
+    if account:
+        headers["Cookie"] = account
+    try:
+        response = client.get(
+            "https://trackercdn.kugou.com/i/v2/",
+            params={"cdnBackup": "1", "behavior": "download", "pid": "1",
+                    "cmd": "21", "appid": "1001", "hash": file_hash, "key": key},
+            headers=headers, follow_redirects=False)
+    except Exception:
+        return denied
+    if response.status_code != 200 or len(response.text) > 2_000_000:
+        return denied
+    data = safe_json(response.text)
+    if not isinstance(data, dict) or data.get("errcode") not in (0, None):
+        return denied
+    raw_urls = data.get("url")
+    candidates = raw_urls if isinstance(raw_urls, list) else [raw_urls]
+    url = next((safe_audio_url(item) for item in candidates if safe_audio_url(item)), "")
+    if not url:
+        return denied
+    ext = str(data.get("extName") or "").lower().lstrip(".")
+    if not ext:
+        ext = urlsplit(url).path.rsplit(".", 1)[-1].lower()
+    if ext not in {"flac", "ape", "mp3", "m4a", "ogg", "wma", "wav"}:
+        return KugouUrlDetails(error="酷狗返回了不支持的音频格式")
+    try:
+        rate = float(data.get("bitRate") or data.get("bitrate") or 0)
+        rate = rate / 1000 if rate > 10000 else rate
+    except (ValueError, TypeError):
+        rate = 0
+    quality = ext.upper() if ext in {"flac", "ape"} else (f"{round(rate)}kbps" if rate else "")
+    return KugouUrlDetails(url=url, ext="." + ext, quality=quality)
+
+
 def resolve_kugou_url(song: SongInfo, quality: str = "highest") -> KugouUrlDetails:
     quality = quality or "highest"
     if quality not in {"highest", "flac", "320k", "128k"}:
@@ -98,15 +140,17 @@ def resolve_kugou_url(song: SongInfo, quality: str = "highest") -> KugouUrlDetai
             hashes = quality_hashes(song.song_id, metadata)
             if quality != "128k" and (quality == "highest" or quality not in hashes):
                 try:
-                    response = client.get("https://mobilecdn.kugou.com/api/v3/song/info",
-                                          params={"hash": song.song_id},
+                    response = client.get("https://m.kugou.com/app/i/getSongInfo.php",
+                                          params={"cmd": "playInfo", "hash": song.song_id},
                                           headers=headers, follow_redirects=False)
                     info = safe_json(response.text) if response.status_code == 200 and len(response.text) < 2_000_000 else {}
-                    if isinstance(info, dict) and isinstance(info.get("data"), dict):
-                        detailed = quality_hashes(song.song_id, info["data"])
+                    extra_info = (info.get("extra") if isinstance(info, dict)
+                                  and isinstance(info.get("extra"), dict) else None)
+                    if extra_info:
+                        detailed = quality_hashes(song.song_id, extra_info)
                         hashes.update({key: value for key, value in detailed.items() if key != "128k"})
                 except Exception:
-                    # 该元数据刷新仅用于补全高档 hash；主机证书异常或网络失败时继续用已有 hash。
+                    # 该元数据刷新仅用于补全高档 hash；网络失败时继续用已有 hash。
                     pass
             levels = ["flac", "320k", "128k"] if quality == "highest" else [quality]
             for level in levels:
@@ -122,8 +166,13 @@ def resolve_kugou_url(song: SongInfo, quality: str = "highest") -> KugouUrlDetai
                     continue
                 data = safe_json(response.text)
                 if not isinstance(data, dict):
-                    continue
-                got = stream_details(data)
+                    data = None
+                elif str(data.get("hash") or "").strip().lower() not in ("", file_hash.lower()):
+                    # 该接口收到高档 hash 时会回落基础文件，忽略回落并改走 trackercdn。
+                    data = None
+                got = stream_details(data) if isinstance(data, dict) else KugouUrlDetails()
+                if not got.url:
+                    got = _tracker_details(client, file_hash, account)
                 if got.url:
                     if level == "flac" and got.ext not in {".flac", ".ape"}:
                         continue
