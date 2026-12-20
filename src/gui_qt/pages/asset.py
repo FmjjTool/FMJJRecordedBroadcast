@@ -874,6 +874,39 @@ def _json_chart_spec(files):
     return None
 
 
+_MAX_PREVIEW_POINTS = 800
+_MAX_PREVIEW_METRICS = 5
+
+
+def _downsample_preview_points(points, limit=_MAX_PREVIEW_POINTS):
+    """折线绘制前按桶保留首尾与极值点；保留原始横轴索引，不改变时间跨度。"""
+    points = list(points or [])
+    if len(points) <= limit:
+        return points
+    ordered = sorted(points, key=lambda item: item[0])
+    bucket_count = max(1, (limit - 2) // 2)
+    n = len(ordered)
+    picked = {}
+    for bucket in range(bucket_count):
+        start = bucket * n // bucket_count
+        end = (bucket + 1) * n // bucket_count
+        chunk = ordered[start:end]
+        if not chunk:
+            continue
+        low = min(chunk, key=lambda item: (item[1], item[0]))
+        high = max(chunk, key=lambda item: (item[1], item[0]))
+        picked[low[0]] = low
+        picked[high[0]] = high
+    picked[ordered[0][0]] = ordered[0]
+    picked[ordered[-1][0]] = ordered[-1]
+    result = [picked[idx] for idx in sorted(picked)]
+    if len(result) > limit:
+        step = (len(result) - 1) / max(1, limit - 1)
+        indexes = sorted({round(i * step) for i in range(limit)} | {0, len(result) - 1})
+        result = [result[i] for i in indexes][:limit]
+    return result
+
+
 class _DanmakuStatsPreview(QWidget):
     """运营数据时间序列的快捷图表预览（每次绘制读取当前主题色板）。"""
 
@@ -885,8 +918,19 @@ class _DanmakuStatsPreview(QWidget):
         self._total = int(spec.get("total") or 0)
         self._truncated = bool(spec.get("truncated"))
         self._times = [str(t or "") for t in (spec.get("times") or [])]
-        self._metrics = list(spec.get("metrics") or [])
+        raw_metrics = list(spec.get("metrics") or [])
         self._notes = list(spec.get("notes") or [])
+        if len(raw_metrics) > _MAX_PREVIEW_METRICS:
+            self._notes.append(
+                f"仅显示前 {_MAX_PREVIEW_METRICS} 项指标（共 {len(raw_metrics)} 项）")
+            raw_metrics = raw_metrics[:_MAX_PREVIEW_METRICS]
+        processed = []
+        for metric in raw_metrics:
+            item = dict(metric) if isinstance(metric, dict) else {}
+            points = list(item.get("points") or [])
+            item["points"] = _downsample_preview_points(points, _MAX_PREVIEW_POINTS)
+            processed.append(item)
+        self._metrics = processed
         self._empty_text = str(spec.get("empty_text")
                                or "该条目暂无可绘制的数值趋势\n指标为空或全程无变化")
         self._cols = 2 if len(self._metrics) >= 2 else 1
@@ -1181,6 +1225,7 @@ class AssetPage(BasePage):
         self._data_preview_cat = ""
         self._data_preview_show_files = False
         self._data_preview_state = {}
+        self._data_preview_payloads = {}
         self._loaded_view_scope = None
         self._loaded_view_items = []
         self._loaded_view_metadata = {}
@@ -3832,10 +3877,21 @@ class AssetPage(BasePage):
             ui["account_id"] = account_id
             ui["account_token"] = int(ui.get("account_token") or 0) + 1
             token = ui["account_token"]
-            loading()
             acc = (ui.get("accounts") or {}).get(account_id) or {}
             ui["account_index_meta"] = str(acc.get("meta") or "")
-            account_meta.setText(ui["account_index_meta"])
+            payload_cache = getattr(self, "_data_preview_payloads", None)
+            if payload_cache is None:
+                payload_cache = self._data_preview_payloads = {}
+            cache_key = (cat, account_id)
+            cached = payload_cache.get(cache_key)
+            if cached is not None:
+                # 先秒开展示上次结果，同时后台按文件指纹复核；源数据变化时再重绘。
+                account_meta.setText(str((cached.get("account") or {}).get("meta")
+                                         or ui["account_index_meta"]))
+                render_payload(cached)
+            else:
+                loading()
+                account_meta.setText(ui["account_index_meta"])
 
             def work():
                 return _load_account(cat, account_id)
@@ -3844,7 +3900,8 @@ class AssetPage(BasePage):
                 if not alive() or ui.get("account_token") != token:
                     return
                 if err:
-                    show_error(err, lambda a=account_id: load_account(a))
+                    if cached is None:
+                        show_error(err, lambda a=account_id: load_account(a))
                     return
                 payload = dict(payload or {})
                 account = payload.get("account") or {}
@@ -3852,7 +3909,11 @@ class AssetPage(BasePage):
                     account = dict(account)
                     account.setdefault("meta", ui["account_index_meta"])
                 payload["account"] = account
-                render_payload(payload)
+                payload_cache[cache_key] = payload
+                while len(payload_cache) > 24:
+                    payload_cache.pop(next(iter(payload_cache)))
+                if cached is None or payload != cached:
+                    render_payload(payload)
 
             run_bg(work, done)
 

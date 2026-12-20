@@ -11,7 +11,10 @@ import math
 import os
 import re
 import sqlite3
+import threading
+from collections import OrderedDict
 from contextlib import closing
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +55,10 @@ _MAX_XLSX_BYTES = 16 * 1024 * 1024
 _MAX_DB_BYTES = 64 * 1024 * 1024
 _MAX_ROWS = 8000
 _MAX_CHART_POINTS = 3000
+_PREVIEW_CACHE_MAX = 24
+_PREVIEW_CACHE_LOCK = threading.Lock()
+_PREVIEW_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_PREVIEW_SIGNATURE_SUFFIXES = (".db", ".db-wal", ".db-shm", ".json", ".xlsx")
 
 _HISTORY_METRICS = {
     "web_accounts": [
@@ -98,6 +105,61 @@ def _resolve_root(cat: str, root=None) -> Path:
     if not path.is_dir() or path.is_symlink():
         raise ValueError("数据预览目录不存在或不可读")
     return path
+
+
+def clear_preview_cache() -> None:
+    """清空账号追踪数据预览的内存缓存（测试与外部需要强制刷新时调用）。"""
+    with _PREVIEW_CACHE_LOCK:
+        _PREVIEW_CACHE.clear()
+
+
+def _tree_signature(root: Path) -> tuple:
+    """用相关数据文件的路径/修改时间/大小生成轻量指纹，源数据变化时自动失效缓存。"""
+    found = []
+    stack = [root]
+    while stack and len(found) < 400:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name.startswith(".") or name == "_backups":
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                            continue
+                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                            continue
+                        if not name.lower().endswith(_PREVIEW_SIGNATURE_SUFFIXES):
+                            continue
+                        stat = entry.stat(follow_symlinks=False)
+                        found.append((entry.path, stat.st_mtime_ns, stat.st_size))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    found.sort()
+    return tuple(found)
+
+
+def _cached_preview(kind: str, cat: str, base: Path, account_id, builder) -> dict:
+    key = (kind, cat, str(base.resolve()))
+    if account_id is not None:
+        key = key + (str(account_id),)
+    signature = _tree_signature(base)
+    with _PREVIEW_CACHE_LOCK:
+        cached = _PREVIEW_CACHE.get(key)
+        if cached is not None and cached[0] == signature:
+            _PREVIEW_CACHE.move_to_end(key)
+            return deepcopy(cached[1])
+    payload = builder()
+    with _PREVIEW_CACHE_LOCK:
+        _PREVIEW_CACHE[key] = (signature, payload)
+        _PREVIEW_CACHE.move_to_end(key)
+        while len(_PREVIEW_CACHE) > _PREVIEW_CACHE_MAX:
+            _PREVIEW_CACHE.popitem(last=False)
+    return deepcopy(payload)
 
 
 def _safe_file(root: Path, path: Path) -> Path | None:
@@ -833,11 +895,7 @@ def _weibo_account(cat: str, account_id: str, root: Path) -> dict:
 
 # ==================== 对外入口 ====================
 
-def load_preview_index(cat: str, root=None) -> dict:
-    profile = profile_for_category(cat)
-    if not profile:
-        raise ValueError("该目录不支持数据预览")
-    base = _resolve_root(cat, root)
+def _build_index(cat: str, profile: str, base: Path) -> dict:
     if profile in ("web_accounts", "music_accounts"):
         return _history_index(base, profile)
     if profile == "fan_groups":
@@ -851,14 +909,7 @@ def load_preview_index(cat: str, root=None) -> dict:
     raise ValueError("该目录不支持数据预览")
 
 
-def load_preview_account(cat: str, account_id: str, root=None) -> dict:
-    profile = profile_for_category(cat)
-    if not profile:
-        raise ValueError("该目录不支持数据预览")
-    base = _resolve_root(cat, root)
-    account_id = str(account_id or "").strip()
-    if not account_id:
-        raise ValueError("未选择账号")
+def _build_account(cat: str, profile: str, base: Path, account_id: str) -> dict:
     if profile in ("web_accounts", "music_accounts"):
         return _history_account(cat, account_id, base, profile)
     if profile == "fan_groups":
@@ -870,3 +921,23 @@ def load_preview_account(cat: str, account_id: str, root=None) -> dict:
     if profile == "weibo_super":
         return _weibo_account(cat, account_id, base)
     raise ValueError("该目录不支持数据预览")
+
+
+def load_preview_index(cat: str, root=None) -> dict:
+    profile = profile_for_category(cat)
+    if not profile:
+        raise ValueError("该目录不支持数据预览")
+    base = _resolve_root(cat, root)
+    return _cached_preview("index", cat, base, None, lambda: _build_index(cat, profile, base))
+
+
+def load_preview_account(cat: str, account_id: str, root=None) -> dict:
+    profile = profile_for_category(cat)
+    if not profile:
+        raise ValueError("该目录不支持数据预览")
+    base = _resolve_root(cat, root)
+    account_id = str(account_id or "").strip()
+    if not account_id:
+        raise ValueError("未选择账号")
+    return _cached_preview("account", cat, base, account_id,
+                           lambda: _build_account(cat, profile, base, account_id))
