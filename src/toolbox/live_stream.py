@@ -8,7 +8,8 @@
 - 快手：游客 HTTP livedetail（自动生成 did）优先，拿不到再转浏览器嗅探。
 - 微博：带已保存登录态的直播页 HTTP 优先，拿不到再转浏览器嗅探。
 - 小红书 / 网易云：网页接口依赖动态签名或登录，直接浏览器嗅探页面自身请求。
-- CCTV：公开接口 liveHtml5.do 直接返回 HLS（高清 720P / 标清 576P），无需登录。
+- CCTV：央视频网页端匿名播放器优先取 1080P（蓝光）；失败或手动选 720P/576P 时
+  走央视网公开接口 liveHtml5.do，无需登录。
 浏览器嗅探只捕获页面已经发出的 m3u8/flv 请求与 JSON 响应，不伪造登录态；
 登录态只来自统一管理接口 auth.get_cookie(platform)，读取后即用即弃。
 
@@ -18,7 +19,7 @@
 | 微博 | 支持 | 页面 + 浏览器 | 已存登录态更稳 | 需能打开直播页 |
 | 小红书 | 支持 | 浏览器 | 已存登录态 | 签名动态生成，游客可能被拦 |
 | 网易云 | 支持 | 浏览器 | 游客 / 已存登录态 | 以 LOOK 直播页为准 |
-| CCTV | 支持 | HTTP 接口 | 无需登录 | 仅公开频道，无弹幕 |
+| CCTV | 支持 | 浏览器 + HTTP 接口 | 无需登录 | 最高 1080P，仅公开频道，无弹幕 |
 
 自动化测试只覆盖纯解析函数；真实取流属于平台联调，需用户明确要求后手工验证。
 """
@@ -69,6 +70,29 @@ CCTV_ALIASES = {
     "cctv5p": "cctv5plus",
 }
 CCTV_QUALITIES = (("hls1", "高清 720P"), ("hls2", "标清 576P"))
+# 央视频网页端频道 pid：匿名网页播放器可拿 1080P（蓝光），取不到时回退央视网 720P
+CCTV_YSP_PIDS = {
+    "cctv1": "600001859",
+    "cctv2": "600001800",
+    "cctv3": "600001801",
+    "cctv4": "600001814",
+    "cctv5": "600001818",
+    "cctv5plus": "600001817",
+    "cctv6": "600108442",
+    "cctv7": "600004092",
+    "cctv8": "600001803",
+    "cctvjilu": "600004078",
+    "cctv10": "600001805",
+    "cctv11": "600001806",
+    "cctv12": "600001807",
+    "cctv13": "600001811",
+    "cctvchild": "600001809",
+    "cctv15": "600001815",
+    "cctv16": "600098637",
+    "cctv17": "600001810",
+}
+CCTV_YSP_QUALITY = ("ysp_fhd", "蓝光 1080P")
+CCTV_YSP_URL = "https://www.yangshipin.cn/tv/home?pid={pid}"
 _CCTV_MEDIA_HOSTS = (
     "myqcloud.com", "wscdns.com", "bdydns.com", "myalicdn.com", "kcdnvip.com",
     "cntv.cn", "cctv.com", "cctv.cn",
@@ -457,7 +481,14 @@ def fetch(platform: str, room, quality: str = "") -> dict:
 
 
 def fetch_status(platform: str, room) -> dict:
-    info = fetch(platform, room)
+    if platform == "cctv":
+        # 监控轮询只走央视网 HTTP 状态接口，不启动浏览器取 1080P 票据
+        parsed = parse_room(platform, room)
+        if not parsed:
+            return {"error": "无法识别 CCTV 频道"}
+        info = _fetch_cctv_http(parsed, "")
+    else:
+        info = fetch(platform, room)
     if info.get("status") is None:
         return {"error": info.get("error") or "房间状态读取失败"}
     return {"live": bool(info.get("live")), "status": info.get("status"),
@@ -762,7 +793,110 @@ def _cctv_media_url(value) -> str:
     return url
 
 
+def _fetch_cctv_ysp(channel: str, label: str):
+    """央视频网页端取 1080P（蓝光）直播流；失败返回 None 由调用方回退央视网。"""
+    pid = CCTV_YSP_PIDS.get(channel)
+    if not pid:
+        return None
+    try:
+        from toolbox.browser_process import sync_playwright
+        from toolbox.browser import launch as pw_launch
+    except Exception:  # noqa: BLE001 - 浏览器组件不可用时回退 HTTP 源
+        return None
+
+    urls: list[str] = []
+
+    def add_url(value):
+        url = _cctv_media_url(value)
+        if url and url not in urls:
+            urls.append(url)
+
+    def on_response(resp):
+        try:
+            resp_url = resp.url or ""
+            if "get_live_info" in resp_url:
+                data = resp.json()
+                root = data.get("data") if isinstance(data.get("data"), dict) else data
+                if isinstance(root, dict):
+                    add_url(root.get("playurl"))
+                    for item in root.get("backurl_list") or []:
+                        if isinstance(item, dict):
+                            add_url(item.get("url"))
+            elif "ysp.cctv.cn" in resp_url and ".m3u8" in resp_url.lower():
+                add_url(resp_url)
+        except Exception:  # noqa: BLE001 - 单个响应异常不影响整体
+            pass
+
+    try:
+        with sync_playwright() as pw:
+            browser = pw_launch(
+                pw, headless=True,
+                args=["--disable-blink-features=AutomationControlled",
+                      "--no-sandbox", "--disable-dev-shm-usage", "--mute-audio"])
+            try:
+                context = browser.new_context(
+                    user_agent=UA, locale="zh-CN",
+                    viewport={"width": 1280, "height": 800})
+                page = context.new_page()
+                page.on("response", on_response)
+                try:
+                    page.goto(CCTV_YSP_URL.format(pid=pid),
+                              wait_until="domcontentloaded", timeout=BROWSER_TIMEOUT_MS)
+                except Exception:  # noqa: BLE001 - 超时也继续读已捕获响应
+                    pass
+                started = time.monotonic()
+                clicked = False
+                while time.monotonic() - started < 14.0:
+                    if urls:
+                        break
+                    elapsed = time.monotonic() - started
+                    if not clicked and elapsed >= 4.0:
+                        clicked = True
+                        for sel in ("[class*='play']", ".xgplayer-start"):
+                            try:
+                                el = page.query_selector(sel)
+                                if el is not None:
+                                    el.click(timeout=800)
+                                    break
+                            except Exception:
+                                continue
+                    try:
+                        page.wait_for_timeout(400)
+                    except Exception:
+                        break
+            finally:
+                browser.close()
+    except Exception:  # noqa: BLE001 - 浏览器启动/导航失败回退 HTTP 源
+        return None
+
+    if not urls:
+        return None
+    key, name = CCTV_YSP_QUALITY
+    qualities = {name: key}
+    for hkey, hname in CCTV_QUALITIES:
+        qualities.setdefault(hname, hkey)
+    return _info(
+        live=True, status=1, title=label, name=label, online=0, cover="",
+        stream=urls[0], quality=name, quality_key=key,
+        qualities=qualities, is_hls=True,
+    )
+
+
 def _fetch_cctv(room: str, quality: str):
+    channel = room
+    label = CCTV_CHANNELS.get(channel) or channel
+    wanted = str(quality or "").strip()
+    lower = wanted.lower()
+    # 手动选央视网 720P/576P 时直接走 HTTP，不启动浏览器
+    http_only = lower in ("hls1", "hls2", "高清 720p", "标清 576p")
+    if not http_only:
+        ysp = _fetch_cctv_ysp(channel, label)
+        if ysp is not None:
+            return ysp
+    return _fetch_cctv_http(channel, quality)
+
+
+def _fetch_cctv_http(room: str, quality: str):
     channel = room
     label = CCTV_CHANNELS.get(channel) or channel
     api_url = "%s?channel=pw://cctv_p2p_hd%s&client=html5" % (CCTV_API, channel)

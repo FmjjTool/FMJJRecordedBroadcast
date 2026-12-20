@@ -1846,7 +1846,8 @@ class RecordManager:
                 # 待开播主播本轮还没解析出房间号：等下一轮，别拿空号去请求
                 continue
             # 抖音周期检测保持匿名；开播后 start_record 再单次登录优先取流。
-            self.check_one(a, status_only=a.platform == "douyin" or (a.live and a.recording), monitor=monitor)
+            self.check_one(a, status_only=a.platform in ("douyin", "cctv")
+                       or (a.live and a.recording), monitor=monitor)
         if self._monitor_current(monitor):
             self.poll_finished()
 
