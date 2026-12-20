@@ -146,6 +146,7 @@ class AccountCenterWidget(QWidget):
         self.status_label = QLabel("")
         self.status_label.setProperty("role", "caption")
         self.status_label.setWordWrap(True)
+        self.status_label.setVisible(False)  # 空状态不占底部高度
         outer.addWidget(self.status_label)
 
     def _build_add_card(self) -> QWidget:
@@ -324,9 +325,9 @@ class AccountCenterWidget(QWidget):
         round_id = self._resolve_round
         if not targets:
             if force:
-                self.status_label.setText("直播间号已是最新")
+                self._set_status("直播间号已是最新")
             return
-        self.status_label.setText(f"正在自动获取直播间号 0/{len(targets)}…")
+        self._set_status(f"正在自动获取直播间号 0/{len(targets)}…")
 
         def work():
             post_to_main(self._on_resolve_progress, round_id, 1, len(targets))
@@ -342,7 +343,7 @@ class AccountCenterWidget(QWidget):
             if round_id != self._resolve_round:
                 return  # 期间又刷新过，这批结果已过期
             if err:
-                self.status_label.setText(f"直播间号自动获取失败：{err}")
+                self._set_status(f"直播间号自动获取失败：{err}")
                 return
             filled = pending = 0
             for aid, room, refresh in result or []:
@@ -362,14 +363,19 @@ class AccountCenterWidget(QWidget):
             msg = f"已自动获取 {filled} 个直播间号"
             if pending:
                 msg += f"；{pending} 个暂未取到（稍后会自动重试，也可点「刷新」）"
-            self.status_label.setText(msg)
+            self._set_status(msg)
 
         run_bg(work, finished)
 
     def _on_resolve_progress(self, round_id: int, index: int, total: int):
         if round_id != self._resolve_round:
             return
-        self.status_label.setText(f"正在自动获取直播间号 {index}/{total}…")
+        self._set_status(f"正在自动获取直播间号 {index}/{total}…")
+
+    def _set_status(self, text: str):
+        """状态行有文字才显示；空文本收起，避免页面底部留出空白。"""
+        self.status_label.setText(text)
+        self.status_label.setVisible(bool(text))
 
     @staticmethod
     def _clear_layout(layout):
@@ -636,7 +642,7 @@ class AccountCenterWidget(QWidget):
                     return
                 except Exception:
                     continue
-        self.status_label.setText(text)
+        self._set_status(text)
 
     def _on_url_changed(self, _text=""):
         platform = registry.platform_of(self.url_edit.text().strip())
