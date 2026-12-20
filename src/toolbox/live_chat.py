@@ -418,23 +418,136 @@ def parse_binary(platform, data) -> list[dict]:
             payload = value
     if not payload:
         payload = data
-    if compression == 1:
+    if compression in (1, 2):
         payload = _decompress(payload)
+    if payload_type == 310:
+        # SCWebFeedPush：弹幕/点赞/礼物/系统提示都在这个 feed 里；
+        # 只统计在线人数/点赞数的推送不含互动内容，不能当弹幕。
+        return _ks_feed_push(payload)
     strings = [text for text in _pb_strings(payload) if _is_textish(text)]
     if not strings:
         return []
-    if payload_type == 310:
-        return _binary_chat(strings)
     return _binary_interaction(strings)
 
 
-def _binary_chat(strings: list[str]) -> list[dict]:
-    content = strings[-1][:300]
-    nickname = strings[-2] if len(strings) > 1 else ""
-    if nickname == content:
-        nickname = ""
-    return [_item("弹幕", {"type": "KS_CHAT_MESSAGE", "ts": int(time.time() * 1000),
-                           "nickname": nickname, "content": content})]
+def _ks_text(chunk, limit=300) -> str:
+    if not chunk or len(chunk) > limit * 4:
+        return ""
+    try:
+        text = chunk.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    text = text.strip()
+    if not text or _URL_RE.match(text):
+        return ""
+    if any(ord(ch) < 32 and ch not in "\t\n\r" for ch in text):
+        return ""
+    printable = sum(1 for ch in text if ch.isprintable() or ch in "\t\n\r") / max(1, len(text))
+    if printable < 0.85:
+        return ""
+    return text[:limit]
+
+
+def _ks_user(blob) -> str:
+    """SimpleUserInfo：字段 2 为 userName。"""
+    for field, wire, value in _pb_fields(blob):
+        if wire == 2 and field == 2:
+            name = _ks_text(value, 64)
+            if name:
+                return name
+    return ""
+
+
+def _ks_feed_push(payload) -> list[dict]:
+    """解析快手 SCWebFeedPush（payloadType=310）的互动内容。"""
+    items = []
+    now = int(time.time() * 1000)
+    for field, wire, value in _pb_fields(payload):
+        if wire != 2:
+            continue
+        if field == 5:      # commentFeeds → WebCommentFeed
+            item = _ks_comment(value, now)
+        elif field == 7:    # comboCommentFeed → WebComboCommentFeed
+            item = _ks_combo_comment(value, now)
+        elif field == 8:    # likeFeeds → WebLikeFeed
+            item = _ks_like(value, now)
+        elif field == 9:    # giftFeeds → WebGiftFeed
+            item = _ks_gift(value, now)
+        elif field == 11:   # systemNoticeFeeds → WebSystemNoticeFeed
+            item = _ks_notice(value, now)
+        else:
+            item = None
+        if item:
+            items.append(item)
+    return items
+
+
+def _ks_comment(blob, now) -> dict | None:
+    user = content = ""
+    for field, wire, value in _pb_fields(blob):
+        if wire != 2:
+            continue
+        if field == 2:
+            user = _ks_user(value)
+        elif field == 3:
+            content = _ks_text(value)
+    if not content:
+        return None
+    return _item("弹幕", {"type": "KS_COMMENT_FEED", "ts": now,
+                         "nickname": user, "content": content})
+
+
+def _ks_combo_comment(blob, now) -> dict | None:
+    content = ""
+    count = 0
+    for field, wire, value in _pb_fields(blob):
+        if wire == 2 and field == 2:
+            content = _ks_text(value)
+        elif wire == 0 and field == 3:
+            count = int(value)
+    if not content:
+        return None
+    m = {"type": "KS_COMBO_COMMENT_FEED", "ts": now, "nickname": "", "content": content}
+    if count > 1:
+        m["comboCount"] = count
+    return _item("弹幕", m)
+
+
+def _ks_like(blob, now) -> dict | None:
+    user = ""
+    for field, wire, value in _pb_fields(blob):
+        if wire == 2 and field == 2:
+            user = _ks_user(value)
+    return _item("点赞", {"type": "KS_LIKE_FEED", "ts": now,
+                         "nickname": user, "content": "为主播点赞了"})
+
+
+def _ks_gift(blob, now) -> dict | None:
+    user = ""
+    count = 1
+    for field, wire, value in _pb_fields(blob):
+        if wire == 2 and field == 2:
+            user = _ks_user(value)
+        elif wire == 0 and field == 8:
+            count = int(value) or 1
+    return _item("礼物", {"type": "KS_GIFT_FEED", "ts": now, "nickname": user,
+                         "content": f"送出 礼物 x{count}", "giftName": "礼物",
+                         "giftCount": count, "giftPrice": 0, "giftIcon": ""})
+
+
+def _ks_notice(blob, now) -> dict | None:
+    user = content = ""
+    for field, wire, value in _pb_fields(blob):
+        if wire != 2:
+            continue
+        if field == 2:
+            user = _ks_user(value)
+        elif field == 4:
+            content = _ks_text(value)
+    if not content:
+        return None
+    return _item("弹幕", {"type": "KS_SYSTEM_NOTICE_FEED", "ts": now,
+                         "nickname": user, "content": content})
 
 
 def _binary_interaction(strings: list[str]) -> list[dict]:

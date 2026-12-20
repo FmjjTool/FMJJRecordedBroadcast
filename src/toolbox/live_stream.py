@@ -362,7 +362,7 @@ def fetch(platform: str, room, quality: str = "") -> dict:
         return _info(status=None, error="无法识别房间号，请填写直播间链接或房间号")
     room = parsed
 
-    key = (platform, room)
+    key = (platform, room, str(quality or ""))
     now = time.monotonic()
     with _CACHE_LOCK:
         hit = _CACHE.get(key)
@@ -379,7 +379,9 @@ def fetch(platform: str, room, quality: str = "") -> dict:
                 return dict(hit[1])
         info = None
         if platform == "kuaishou":
-            info = _fetch_kuaishou_http(room, quality)
+            info = _fetch_kuaishou_page(room, quality)
+            if info is None:
+                info = _fetch_kuaishou_http(room, quality)
         elif platform == "weibo":
             info = _fetch_weibo_http(room, quality)
         if info is None:
@@ -436,6 +438,161 @@ def _managed_cookie(platform: str) -> str:
 
 # ==================== 快手 / 微博 HTTP ====================
 
+def _as_int(value, default=0) -> int:
+    try:
+        return int(float(str(value).replace(",", "").strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_js_state(text: str, marker: str):
+    """从页面 JS 赋值（如 window.__INITIAL_STATE__={...}）中配平取出 JSON。"""
+    match = re.search(re.escape(marker) + r"\s*=\s*", str(text or ""))
+    if not match:
+        return None
+    start = str(text).find("{", match.end())
+    if start < 0:
+        return None
+    depth = 0
+    in_str = False
+    escaped = False
+    limit = min(len(text), start + 800000)
+    for pos in range(start, limit):
+        ch = text[pos]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    raw = text[start:pos + 1]
+                    for candidate in (
+                            raw,
+                            re.sub(r"(?<=[:,\[])\s*undefined(?=\s*[,}\]])", "null", raw)):
+                        try:
+                            return json.loads(candidate)
+                        except ValueError:
+                            continue
+                    return None
+    return None
+
+
+def _ks_play_entries(stream: dict) -> list[dict]:
+    """快手 playUrls（h264/hevc → adaptationSet.representation）→ 清晰度档位。"""
+    if not isinstance(stream, dict):
+        return []
+    play = stream.get("playUrls")
+    if not isinstance(play, dict):
+        return []
+    entries = []
+    for codec in ("h264", "hevc"):
+        node = play.get(codec)
+        if not isinstance(node, dict):
+            continue
+        reps = ((node.get("adaptationSet") or {}).get("representation") or [])
+        if not isinstance(reps, list):
+            continue
+        for rep in reps:
+            if not isinstance(rep, dict):
+                continue
+            url = str(rep.get("url") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                continue
+            name = str(rep.get("name") or rep.get("qualityType") or "").strip()
+            entries.append({
+                "name": name or "未知",
+                "quality_type": str(rep.get("qualityType") or "").strip(),
+                "bitrate": _as_int(rep.get("bitrate")),
+                "url": url,
+            })
+        if entries:
+            break
+    return entries
+
+
+def _ks_quality_choice(entries: list[dict], quality: str):
+    """按码率从高到低排序，并按名称 / qualityType 选中档位（默认最高）。"""
+    ordered = sorted(entries, key=lambda e: (-e["bitrate"], e["name"]))
+    chosen = ordered[0]
+    wanted = str(quality or "").strip()
+    if wanted:
+        for entry in ordered:
+            if wanted == entry["name"] or wanted.lower() == entry["quality_type"].lower():
+                chosen = entry
+                break
+    return chosen, ordered
+
+
+def _ks_qualities(ordered: list[dict]) -> dict:
+    out = {}
+    for entry in ordered:
+        out.setdefault(entry["name"], entry["name"])
+    return out
+
+
+def _fetch_kuaishou_page(room: str, quality: str):
+    """快手房间页内嵌 __INITIAL_STATE__ 直接取流与清晰度档位（不依赖验证码）。"""
+    headers = {"User-Agent": UA}
+    cookie = _managed_cookie("kuaishou")
+    if cookie:
+        headers["Cookie"] = cookie
+    try:
+        resp = httpx_get(live_url("kuaishou", room), headers=headers, timeout=15,
+                         follow_redirects=True)
+        text = resp.text
+    except Exception:  # noqa: BLE001 - 交回 HTTP / 浏览器嗅探
+        return None
+    if not text or "liveroom" not in text:
+        return None
+    state = _extract_js_state(text, "window.__INITIAL_STATE__")
+    liveroom = state.get("liveroom") if isinstance(state, dict) else None
+    if not isinstance(liveroom, dict):
+        return None
+    play_list = liveroom.get("playList")
+    if not isinstance(play_list, list):
+        return None
+    item = None
+    for cand in play_list:
+        if isinstance(cand, dict):
+            author = cand.get("author") if isinstance(cand.get("author"), dict) else {}
+            if str(author.get("id") or "") == str(room):
+                item = cand
+                break
+    if item is None:
+        item = next((c for c in play_list if isinstance(c, dict)), {})
+    stream = item.get("liveStream") if isinstance(item.get("liveStream"), dict) else {}
+    author = item.get("author") if isinstance(item.get("author"), dict) else {}
+    title_match = _TITLE_RE.search(text)
+    page_title = _clean_title(html.unescape(title_match.group(1))) if title_match else ""
+    entries = _ks_play_entries(stream)
+    if not entries:
+        living = item.get("isLiving")
+        if living is False:
+            return _info(live=False, status=0, title=page_title,
+                         name=str(author.get("name") or ""),
+                         cover=str(stream.get("poster") or ""))
+        return None
+    chosen, ordered = _ks_quality_choice(entries, quality)
+    return _info(
+        live=True, status=1,
+        title=_first_text(stream, ("caption", "title")) or page_title,
+        name=str(author.get("name") or ""),
+        online=_parse_count(stream.get("userCount")),
+        cover=str(stream.get("poster") or ""),
+        stream=chosen["url"], quality=chosen["name"], quality_key=chosen["quality_type"],
+        qualities=_ks_qualities(ordered), is_hls=".m3u8" in chosen["url"].lower(),
+    )
+
+
 def _fetch_kuaishou_http(room: str, quality: str):
     cookie = _managed_cookie("kuaishou") or ("did=web_" + secrets.token_hex(16))
     headers = {"User-Agent": UA, "Referer": live_url("kuaishou", room),
@@ -451,19 +608,24 @@ def _fetch_kuaishou_http(room: str, quality: str):
     if not isinstance(root, dict):
         return None
     stream = root.get("liveStream") if isinstance(root.get("liveStream"), dict) else {}
+    author = root.get("author") if isinstance(root.get("author"), dict) else {}
+    entries = _ks_play_entries(stream)
+    if entries:
+        chosen, ordered = _ks_quality_choice(entries, quality)
+        return _info(
+            live=True, status=1,
+            title=_first_text(stream, ("caption", "title")) or _first_text(root, ("caption", "title")),
+            name=_first_text(author, ("name", "principalName")) or _first_text(root, ("name",)),
+            online=_parse_count(stream.get("userCount") or root.get("userCount")),
+            cover=_first_text(stream, ("coverUrl", "cover")) or _first_text(author, ("avatar",)),
+            stream=chosen["url"], quality=chosen["name"], quality_key=chosen["quality_type"],
+            qualities=_ks_qualities(ordered), is_hls=".m3u8" in chosen["url"].lower(),
+        )
     urls = extract_media_urls(text)
-    for item in stream.get("playUrls") or []:
-        if isinstance(item, dict):
-            urls.extend(extract_media_urls(item.get("url") or ""))
-            reps = ((item.get("adaptationSet") or {}).get("representation") or [])
-            for rep in reps:
-                if isinstance(rep, dict):
-                    urls.extend(extract_media_urls(rep.get("url") or ""))
     best, ranked = pick_stream_url(urls, quality)
     confident = "liveStream" in root or "author" in root
     if not best and (not confident or stream.get("playUrls")):
         return None
-    author = root.get("author") if isinstance(root.get("author"), dict) else {}
     return _info(
         live=bool(best), status=1 if best else 0,
         title=_first_text(stream, ("caption", "title")) or _first_text(root, ("caption", "title")),
