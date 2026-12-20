@@ -1470,23 +1470,57 @@ class PlatformPane(QWidget):
 
 # ==================== 对话框 ====================
 
+def _show_capture_toast(parent, text):
+    """在宿主窗口右下角提示抓流状态。"""
+    candidates = [parent]
+    win = getattr(parent, "win", None)
+    if win is not None:
+        candidates.append(win)
+    try:
+        par = parent.parent()
+    except Exception:  # noqa: BLE001
+        par = None
+    if par is not None:
+        candidates.extend([par, getattr(par, "win", None)])
+    for target in candidates:
+        if target is None:
+            continue
+        fn = getattr(target, "toast", None)
+        if callable(fn):
+            try:
+                fn(text, "info")
+                return
+            except Exception:  # noqa: BLE001
+                continue
+
+
 def _run_capture_helper(parent, url):
-    """打开可见辅助窗口；用户关闭窗口后返回 (result, error)。"""
+    """打开可见辅助窗口；捕获到流或用户关闭窗口后返回 (result, error)。"""
     import threading
     from toolbox import custom_capture
     cancel = threading.Event()
     box = {}
+    shown = False
+
+    def notify_capture():
+        nonlocal shown
+        if shown:
+            return
+        shown = True
+        _show_capture_toast(parent, "正在抓流…")
 
     def work():
         try:
-            box["result"] = custom_capture.capture_stream(url, cancel=cancel)
+            box["result"] = custom_capture.capture_stream(
+                url, cancel=cancel,
+                on_status=lambda value: box.__setitem__("status", value))
         except Exception as exc:  # noqa: BLE001 - 固定错误文案返回界面
             box["error"] = str(exc)
 
     thread = threading.Thread(target=work, daemon=True)
     thread.start()
     dlg = QProgressDialog(
-        "辅助窗口已打开：请登录并点击播放，完成后关闭辅助窗口即可开始抓流…",
+        "辅助窗口已打开：请登录并点击播放，捕获到直播流后会自动关闭并开始抓流…",
         "取消", 0, 0, parent)
     dlg.setWindowTitle("辅助窗口抓流")
     dlg.setWindowModality(Qt.WindowModality.WindowModal)
@@ -1495,6 +1529,9 @@ def _run_capture_helper(parent, url):
     dlg.show()
     while thread.is_alive():
         QApplication.processEvents()
+        if box.get("status") == "closing" and not shown:
+            dlg.setLabelText("已捕获直播流，正在抓流…")
+            notify_capture()
         if dlg.wasCanceled():
             cancel.set()
             break
@@ -1509,6 +1546,7 @@ def _run_capture_helper(parent, url):
     result = box.get("result")
     if not result or not result.get("url"):
         return None, "未捕获到直播流地址"
+    notify_capture()
     return result, ""
 
 
