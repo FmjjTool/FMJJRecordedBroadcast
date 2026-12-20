@@ -89,10 +89,16 @@ class CctvCastService:
             argv = [sys.executable, "-B", str(main_py), flag, str(data_dir)]
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        startupinfo = None
+        if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+            startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
         proc = subprocess.Popen(
             argv, cwd=str(root), env=env, shell=False,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace",
+            startupinfo=startupinfo,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         box: dict[str, int] = {}
 
