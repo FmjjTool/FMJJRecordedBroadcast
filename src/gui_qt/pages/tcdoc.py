@@ -938,8 +938,14 @@ class TcDocPage(BasePage):
         self.maintenance_btn = QPushButton("文档维护")
         self.maintenance_btn.setCheckable(True)
         self.maintenance_btn.setToolTip(
-            "展开文档管理、采集版本、本地快照、图片补采、指标与自动维护设置")
+            "展开文档管理、采集版本、本地快照、图片补采与自动维护设置")
         row.addWidget(self.maintenance_btn)
+        self.collect_btn = QPushButton("采集指标")
+        self.collect_btn.setProperty("variant", "primary")
+        self.collect_btn.setToolTip(
+            "手动拉取全部文档的浏览量、成员数与已查看浏览人，写入指标历史和报表；不抓取表格内容")
+        self.collect_btn.clicked.connect(self._collect)
+        row.addWidget(self.collect_btn)
         cv.addWidget(header_bar)
 
         self.maintenance_panel = QWidget(card)
@@ -973,13 +979,6 @@ class TcDocPage(BasePage):
         self.dir_btn.setToolTip("打开 download/腾讯文档数据/（报表、表格、正文、图片、数据库与日志）")
         self.dir_btn.clicked.connect(self._open_data_dir)
         actions.addWidget(self.dir_btn)
-
-        self.collect_btn = QPushButton("采集指标")
-        self.collect_btn.setProperty("variant", "primary")
-        self.collect_btn.setToolTip(
-            "采集全部文档的浏览量、成员数与已查看浏览人，写入指标历史和报表；不抓取表格内容")
-        self.collect_btn.clicked.connect(self._collect)
-        actions.addWidget(self.collect_btn)
         maintenance_layout.addWidget(maintenance_actions)
 
         # 文档维护：原「文档管理」页签的添加 / 编辑 / 删除等入口并入顶部面板。
