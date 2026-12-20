@@ -840,6 +840,15 @@ def read_catalog(*, mode="summary", limit=1001, offset=0, previous=None):
     return _finish("read_metrics_catalog", options, result)
 
 
+def _writeback_log(message: str) -> None:
+    """管理后台写回结果写入任务日志；日志失败不影响指标采集回执。"""
+    try:
+        from . import job
+        job.log(message)
+    except Exception:
+        pass
+
+
 def _capture_local(docs, on_status=None, cancel=None, include_history=False):
     """本机库采集：抓取指标后直接写旧布局库，不要求账号主体。可逐篇取消。"""
     """本机库采集：抓取指标后直接写旧布局库，不要求账号主体。"""
@@ -873,6 +882,14 @@ def _capture_local(docs, on_status=None, cancel=None, include_history=False):
             "storage_mode": "legacy-unbound", "generation": "", "sequence": 0,
             "db": str(db_path), "json": "", "report": "", "report_error": "",
         })
+        try:
+            from . import dashboard_metrics
+            dashboard_metrics.sync_after_metrics_capture(
+                doc["key"], doc.get("name") or doc["key"],
+                sample["ok"], sample["views"], sample["members"],
+                log=_writeback_log)
+        except Exception:
+            pass  # 写回不改采集回执结构，也不阻断后续历史采集
         if include_history and cancel is not None and cancel():
             break
         if include_history and sample["ok"]:

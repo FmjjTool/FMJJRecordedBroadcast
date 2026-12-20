@@ -89,6 +89,14 @@ def _store_history_results(samples) -> list[dict]:
         results.append(result)
         state = "成功" if result["ok"] else "失败已留档"
         log(f"[{result['name']}] 指标采集{state}，完整采集代 {result['sequence']}")
+        try:
+            from . import dashboard_metrics
+            dashboard_metrics.sync_after_metrics_capture(
+                result.get("doc_key"), result.get("name") or result.get("doc_key"),
+                result.get("ok") is True, result.get("views"), result.get("members"),
+                log=log)
+        except Exception:
+            pass  # 写回失败只记录日志，不改变指标采集回执与主流程
     ok_n = sum(1 for item in results if item["ok"])
     log(f"历史采集结束：成功 {ok_n}，失败 {len(results)-ok_n}")
     http_api.check_job_identity()
