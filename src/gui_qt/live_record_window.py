@@ -594,8 +594,8 @@ class PlatformPane(QWidget):
         self._tbtn(bar2, "录制设置", self.on_settings)
         self._tbtn(bar2, "推送设置", self.on_push_settings)
         if self.platform == "custom":
-            self._tbtn(bar2, "4K频道", self.on_helper_capture_4k,
-                       "四川卫视普通频道切换 4K 超高清 SDR（需辅助窗口登录抓流）")
+            self._tbtn(bar2, "4K(1080p)", self.on_helper_capture_4k,
+                       "四川卫视「4K超高清SDR」频道（源站实际1920×1080/50fps约5.5Mbps，不是真4K；需辅助窗口登录抓流）")
         self._tbtn(bar2, "FLV / TS 修复", self.on_repair_flv,
                    "修复 FLV 标签与时间戳，或重封装 TS 跳过损坏数据包；保留原文件")
         self._tbtn(bar2, "写时间码", self.on_timecode,
@@ -642,8 +642,8 @@ class PlatformPane(QWidget):
         self._tbtn(bar2, "录制设置", self.on_settings)
         self._tbtn(bar2, "推送设置", self.on_push_settings)
         if self.platform == "custom":
-            self._tbtn(bar2, "4K频道", self.on_helper_capture_4k,
-                       "四川卫视普通频道切换 4K 超高清 SDR（需辅助窗口登录抓流）")
+            self._tbtn(bar2, "4K(1080p)", self.on_helper_capture_4k,
+                       "四川卫视「4K超高清SDR」频道（源站实际1920×1080/50fps约5.5Mbps，不是真4K；需辅助窗口登录抓流）")
         lay.addLayout(bar2)
 
         bar3 = QHBoxLayout()
@@ -780,7 +780,7 @@ class PlatformPane(QWidget):
         self.win.schedule_save()
 
     def _sample_rec_metrics(self):
-        """采样本页所有录制任务的累计字节与最近一秒流入速率。"""
+        """采样本页所有录制任务的累计字节与 5 秒滚动流入速率。"""
         now = time.monotonic()
         metrics = {}
         for anchor in self.manager.anchors:
@@ -788,14 +788,18 @@ class PlatformPane(QWidget):
                 self._speed_samples.pop(anchor.key, None)
                 continue
             size = self.manager.bytes_written(anchor)
-            previous = self._speed_samples.get(anchor.key)
-            speed = 0.0
-            if previous is not None:
-                previous_size, previous_at = previous
-                elapsed = now - previous_at
-                if elapsed > 0:
-                    speed = max(0.0, (size - previous_size) / elapsed)
-            self._speed_samples[anchor.key] = (size, now)
+            samples = list(self._speed_samples.get(anchor.key) or [])
+            samples.append((now, size))
+            cutoff = now - 5.0
+            samples = [item for item in samples if item[0] >= cutoff]
+            if len(samples) < 2:
+                speed = 0.0
+            else:
+                first_at, first_size = samples[0]
+                elapsed = samples[-1][0] - first_at
+                speed = max(0.0, (samples[-1][1] - first_size) / elapsed
+                            ) if elapsed > 0 else 0.0
+            self._speed_samples[anchor.key] = samples
             metrics[anchor.key] = (size, speed)
         alive = {anchor.key for anchor in self.manager.anchors if anchor.recording}
         for key in list(self._speed_samples):
@@ -1514,7 +1518,7 @@ class PlatformPane(QWidget):
             self.win.toast("该主播没有可用的四川卫视4K频道页", "warning")
             return
         a._helper_auto_tried = source
-        self._log("正在打开四川卫视4K超高清SDR频道，请登录并点击播放…", "info")
+        self._log("正在打开四川卫视「4K超高清SDR」频道（源站实际1080p50高码率，不是真4K），请登录并点击播放…", "info")
         result, error = _run_capture_helper(self, source)
         if error:
             self._log("四川卫视4K频道抓流失败：%s" % error, "warn")
