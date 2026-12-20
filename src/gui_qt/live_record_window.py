@@ -100,6 +100,28 @@ def _open_dir(path):
         pass
 
 
+_MEDIA_URL_SUFFIXES = (".m3u8", ".flv", ".ts")
+
+
+def _is_media_url(url):
+    """地址路径是否为直接媒体流（.m3u8/.flv/.ts）。"""
+    try:
+        from urllib.parse import urlsplit
+        path = (urlsplit(str(url or "").strip()).path or "").lower()
+    except ValueError:
+        return False
+    return path.endswith(_MEDIA_URL_SUFFIXES)
+
+
+def _helper_source_url(anchor):
+    """辅助窗口应打开的页面地址：直播流地址失效时回退保存的原始页面。"""
+    room = str(getattr(anchor, "room", "") or "").strip()
+    page = str(getattr(anchor, "page_url", "") or "").strip()
+    if page and (not room or _is_media_url(room)):
+        return page
+    return room
+
+
 class _AnchorItemDelegate(QStyledItemDelegate):
     """原生 delegate 绘制，只把勾选列的原生勾选框居中并去掉单元格焦点态。
 
@@ -376,6 +398,7 @@ class Bridge(QObject):
     record_state = Signal(object, bool)
     danmaku = Signal(str, str, str, object)
     preview_event = Signal(object, str, str)
+    helper_requested = Signal(object, str)
 
 
 class PlatformPane(QWidget):
@@ -394,9 +417,12 @@ class PlatformPane(QWidget):
         self.bridge.record_state.connect(self._on_record_state, Qt.ConnectionType.QueuedConnection)
         self.bridge.danmaku.connect(self._on_danmaku, Qt.ConnectionType.QueuedConnection)
         self.bridge.preview_event.connect(self._on_preview_event, Qt.ConnectionType.QueuedConnection)
+        self.bridge.helper_requested.connect(
+            self._on_helper_requested, Qt.ConnectionType.QueuedConnection)
         from toolbox.live_preview import LivePreview
         self.preview = LivePreview(on_event=self.bridge.preview_event.emit)
         self.overlays = {}
+        self._helper_active = False
         self._login_state = None
         self._login_checked = 0.0
 
@@ -405,7 +431,8 @@ class PlatformPane(QWidget):
                                         on_event=self.bridge.logged.emit,
                                         on_change=self.bridge.changed.emit,
                                         on_record_state=self.bridge.record_state.emit,
-                                        on_danmaku=self.bridge.danmaku.emit)
+                                        on_danmaku=self.bridge.danmaku.emit,
+                                        on_capture_error=self.bridge.helper_requested.emit)
         self.manager.load_dict(state)
         self.autoUpload.connect(self._on_auto_upload, Qt.ConnectionType.QueuedConnection)
         self.manager.set_session_complete(self.autoUpload.emit)
@@ -1262,27 +1289,70 @@ class PlatformPane(QWidget):
 
         self._run_bg(work)
 
+    def _on_helper_requested(self, anchor, error):
+        """监控/检测发现自定义源需要登录或防盗链时，自动打开辅助窗口一次。"""
+        if self.platform != "custom" or anchor is None or self._helper_active:
+            return
+        if not any(item is anchor for item in self.manager.anchors):
+            return
+        source = _helper_source_url(anchor)
+        if not source or _is_media_url(source):
+            return
+        if getattr(anchor, "_helper_auto_tried", "") == source:
+            return
+        anchor._helper_auto_tried = source
+        self._helper_active = True
+        try:
+            name = anchor.name or source
+            self._log("「%s」检测到需要登录或防盗链验证，正在打开辅助窗口…" % name, "info")
+            result, error = _run_capture_helper(self, source)
+            if error:
+                self._log("「%s」辅助窗口抓流未完成：%s；可右键「当前主播_辅助窗口抓流」重试"
+                          % (name, error), "warn")
+                return
+            self._apply_helper_result(anchor, source, result)
+        finally:
+            self._helper_active = False
+
+    def _apply_helper_result(self, anchor, source, result):
+        """把辅助窗口抓到的直播流地址与 Referer 写回主播并立即重新检测。"""
+        url = str((result or {}).get("url") or "")
+        if not url:
+            self._log("辅助窗口未捕获到直播流地址", "warn")
+            return False
+        old_room = str(anchor.room or "").strip()
+        if old_room and not _is_media_url(old_room):
+            anchor.page_url = old_room
+        elif source and not _is_media_url(source):
+            anchor.page_url = source
+        anchor.room = url
+        anchor.referer = str((result or {}).get("referer") or "")
+        anchor.error = ""
+        anchor._helper_auto_tried = source
+        self.save()
+        self.model.refresh_all()
+        from urllib.parse import urlsplit
+        host = (urlsplit(url).hostname or "自定义源").lower()
+        self._log("已抓取直播流（%s），正在重新检测…" % host, "ok")
+        self.on_check_selected([anchor])
+        return True
+
     def on_helper_capture(self):
         items = self._selected()
         if len(items) != 1 or items[0].platform != "custom":
             self.win.toast("请只选择一个自定义直播源主播", "warning")
             return
         a = items[0]
-        result, error = _run_capture_helper(self, a.room)
+        source = _helper_source_url(a)
+        if not source:
+            self.win.toast("该主播没有可打开的页面地址", "warning")
+            return
+        a._helper_auto_tried = source
+        result, error = _run_capture_helper(self, source)
         if error:
             self._log("辅助窗口抓流失败：%s" % error, "warn")
             return
-        url = str(result.get("url") or "")
-        if not url:
-            self._log("辅助窗口未捕获到直播流地址", "warn")
-            return
-        a.room = url
-        a.referer = str(result.get("referer") or "")
-        a.error = ""
-        self.save()
-        self.model.refresh_all()
-        self._log("已抓取直播流：%s" % url[:80], "ok")
-        self.on_check_selected()
+        self._apply_helper_result(a, source, result)
 
     def on_copy_data(self):
         items = self._selected()
@@ -1454,6 +1524,7 @@ class AddAnchorDialog(QDialog):
         self.anchor = None
         self._captured_url = ""
         self._captured_referer = ""
+        self._captured_page = ""
         self._auto_helper_room = ""
         self.resolved.connect(self._after, Qt.ConnectionType.QueuedConnection)
         self.setWindowTitle("添加主播 · " + LR.PLATFORMS[platform]["name"])
@@ -1630,6 +1701,7 @@ class AddAnchorDialog(QDialog):
         self.edit.setText(url)
         self._captured_url = url
         self._captured_referer = str(result.get("referer") or "")
+        self._captured_page = room if not _is_media_url(room) else ""
         self.info.setPlainText("已抓取到直播流地址，正在识别…")
         self._resolve()
 
@@ -1650,8 +1722,9 @@ class AddAnchorDialog(QDialog):
         elif self.platform == "custom" and name:
             self.anchor.name = name
         if self.platform == "custom":
-            self.anchor.referer = (self._captured_referer
-                                   if room == self._captured_url else "")
+            captured = room == self._captured_url
+            self.anchor.referer = self._captured_referer if captured else ""
+            self.anchor.page_url = self._captured_page if captured else ""
         self.anchor.monitoring = self.ck_mon.isChecked()
         self.anchor._want_record = self.ck_rec.isChecked()
         self.anchor.quality = str(self.cb_q.currentData() or "")

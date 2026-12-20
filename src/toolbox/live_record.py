@@ -1143,7 +1143,7 @@ class Anchor:
               "notify_rec_stop", "notify_online", "selected", "error",
               # 账号配置里的「用于直播录制」：记住该主播属于哪个统一账号，
               # 取消勾选时按它精确移除；老数据没有这两个字段也能正常加载。
-              "account_id", "url", "referer")
+              "account_id", "url", "referer", "page_url")
 
     def __init__(self, **kw):
         self.platform = kw.get("platform") or "douyin"
@@ -1177,6 +1177,7 @@ class Anchor:
         self.account_id = kw.get("account_id") or ""
         self.url = kw.get("url") or ""
         self.referer = kw.get("referer") or ""
+        self.page_url = kw.get("page_url") or ""   # 自定义源辅助窗口的原始页面地址
         # 待开播主播（room 暂时为空，靠账号主页解析补号）的重解析时间点
         self._resolve_at = float(kw.get("_resolve_at") or 0)
 
@@ -1505,7 +1506,7 @@ class RecordManager:
     """
 
     def __init__(self, platform, settings=None, on_event=None, on_change=None,
-                 on_record_state=None, on_danmaku=None):
+                 on_record_state=None, on_danmaku=None, on_capture_error=None):
         self.platform = platform
         self.settings = {**DEFAULT_SETTINGS, **(settings or {})}
         self.anchors = []
@@ -1513,6 +1514,7 @@ class RecordManager:
         self._on_change = on_change or (lambda: None)
         self._on_record_state = on_record_state or (lambda a, active: None)
         self._on_danmaku = on_danmaku or (lambda key, name, text, message: None)
+        self._on_capture_error = on_capture_error or (lambda a, error: None)
         self._tasks = {}       # key -> StreamDownloader / FfmpegRecorder
         self._task_info = {}   # key -> {"kind": "dl"/"ff", "out": path}
         self._danmaku = {}     # key -> DanmakuRecorder（含抖音取流中的预接入）
@@ -1899,6 +1901,17 @@ class RecordManager:
         return resolved
 
     # ---------- 单个主播检测 ----------
+    def _notify_capture_error(self, a, error):
+        """自定义源遇到网页/登录/403 错误时通知界面可打开辅助窗口。"""
+        if a.platform != "custom" or not error:
+            return
+        if not any(hint in str(error) for hint in ("网页", "登录", "403", "拒绝访问")):
+            return
+        try:
+            self._on_capture_error(a, str(error))
+        except Exception:  # noqa: BLE001 - 界面回调失败不影响检测
+            pass
+
     def check_one(self, a, status_only=False, *, intent=None, monitor=None):
         intent = intent if intent is not None else self.record_intent(a)
         if not self._intent_current(a, intent) or not self._monitor_current(monitor):
@@ -1930,6 +1943,10 @@ class RecordManager:
                 if a.error != prev_error:
                     operation = "开播检测" if status_only else "取流"
                     self.emit("「%s」%s失败：%s" % (a.name or a.room, operation, a.error), "warn")
+                if not status_only:
+                    # 监控/立即检测遇到网页/登录/403 时由界面决定是否弹出辅助窗口；
+                    # 正在录制时的状态查询失败不打断录制。
+                    self._notify_capture_error(a, a.error)
                 self.changed()
                 return
             if info.get("note") and info["note"] != getattr(a, "_note", ""):
