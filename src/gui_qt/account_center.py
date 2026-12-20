@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui_qt import table_sort, theme
-from gui_qt.common import post_to_main, run_bg
+from gui_qt.common import run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.row_widgets import GroupMultiSelect
 from toolbox import account_registry as registry
@@ -142,12 +142,6 @@ class AccountCenterWidget(QWidget):
             self.acc_tabs.addTab(page, "")
         lv.addWidget(self.acc_tabs)
         outer.addWidget(list_card)
-
-        self.status_label = QLabel("")
-        self.status_label.setProperty("role", "caption")
-        self.status_label.setWordWrap(True)
-        self.status_label.setVisible(False)  # 空状态不占底部高度
-        outer.addWidget(self.status_label)
 
     def _build_add_card(self) -> QWidget:
         card = QFrame()
@@ -325,12 +319,10 @@ class AccountCenterWidget(QWidget):
         round_id = self._resolve_round
         if not targets:
             if force:
-                self._set_status("直播间号已是最新")
+                self._toast("直播间号已是最新", "info")
             return
-        self._set_status(f"正在自动获取直播间号 0/{len(targets)}…")
 
         def work():
-            post_to_main(self._on_resolve_progress, round_id, 1, len(targets))
             # 抖音先走离线链路；离线拿不到时多个账号共用一个浏览器会话兜底
             results = live_rooms.resolve_many([(p, u) for _aid, p, u, _st in targets])
             done = []
@@ -343,7 +335,7 @@ class AccountCenterWidget(QWidget):
             if round_id != self._resolve_round:
                 return  # 期间又刷新过，这批结果已过期
             if err:
-                self._set_status(f"直播间号自动获取失败：{err}")
+                self._toast(f"直播间号自动获取失败：{err}", "warning")
                 return
             filled = pending = 0
             for aid, room, refresh in result or []:
@@ -360,22 +352,15 @@ class AccountCenterWidget(QWidget):
                 account = next((x for x in self._accounts if x["id"] == aid), None)
                 if account is not None and "live" in account["modules"]:
                     self._bind_live_anchor(aid, account, room)
-            msg = f"已自动获取 {filled} 个直播间号"
-            if pending:
-                msg += f"；{pending} 个暂未取到（稍后会自动重试，也可点「刷新」）"
-            self._set_status(msg)
+            if filled:
+                msg = f"已自动获取 {filled} 个直播间号"
+                if pending:
+                    msg += f"；{pending} 个暂未取到，可稍后点「刷新」重试"
+                self._toast(msg, "success")
+            elif pending:
+                self._toast(f"{pending} 个直播间号暂未取到，可稍后点「刷新」重试", "info")
 
         run_bg(work, finished)
-
-    def _on_resolve_progress(self, round_id: int, index: int, total: int):
-        if round_id != self._resolve_round:
-            return
-        self._set_status(f"正在自动获取直播间号 {index}/{total}…")
-
-    def _set_status(self, text: str):
-        """状态行有文字才显示；空文本收起，避免页面底部留出空白。"""
-        self.status_label.setText(text)
-        self.status_label.setVisible(bool(text))
 
     @staticmethod
     def _clear_layout(layout):
@@ -634,7 +619,14 @@ class AccountCenterWidget(QWidget):
     # ==================== 操作 ====================
 
     def _toast(self, text, level="info"):
-        for candidate in (self.app, self.parent(), self.window()):
+        """在当前窗口（账号与登录弹窗）右下角弹出提示，不占页面布局高度。"""
+        try:
+            from gui_qt.toast import show_toast
+            show_toast(self.window() or self, text, level)
+            return
+        except Exception:
+            pass
+        for candidate in (self.window(), self.parent(), self.app):
             handler = getattr(candidate, "toast", None)
             if callable(handler):
                 try:
@@ -642,7 +634,6 @@ class AccountCenterWidget(QWidget):
                     return
                 except Exception:
                     continue
-        self._set_status(text)
 
     def _on_url_changed(self, _text=""):
         platform = registry.platform_of(self.url_edit.text().strip())
