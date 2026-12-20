@@ -325,8 +325,8 @@ def configure_table_columns(view, *, minimums=None, fixed=None, stretch=None,
     header = _header_of(view)
     # 宽表保留可读列宽；其他表格沿用极窄窗口下的收缩行为。
     header.setMinimumSectionSize(_MIN_WIDTH if allow_horizontal_scroll else 1)
-    if allow_horizontal_scroll:
-        view.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+    view.setHorizontalScrollBarPolicy(
+        Qt.ScrollBarAsNeeded if allow_horizontal_scroll else Qt.ScrollBarAlwaysOff)
     controller = getattr(view, "_table_column_sizing", None)
     if controller is None:
         controller = _ConfiguredColumnSizing(view)

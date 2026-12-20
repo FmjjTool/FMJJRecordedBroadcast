@@ -985,6 +985,41 @@ def native_snapshot(name: str, *, deadline=None, is_cancelled=None) -> dict:
             "installation": _task_installation_fingerprint(root), "next_run": next_run}
 
 
+def native_statuses(names, *, deadline=None, is_cancelled=None) -> dict[str, dict]:
+    """Bounded read-only status / next-run lookup for whitelisted native targets.
+
+    Uses one list query per target and does not return definition fingerprints;
+    install / delete verification must keep using definition-bound native_snapshot.
+    """
+    if not isinstance(names, (list, tuple)) or len(names) > 128:
+        raise ValueError("原生计划任务列表无效")
+    owned = {value for key in TASK_NAMES for value in native_targets(key)}
+    checked = []
+    for name in names:
+        if type(name) is not str or name not in owned:
+            raise ValueError("未知的原生计划任务")
+        if name not in checked:
+            checked.append(name)
+    result = {}
+    for name in checked:
+        if is_cancelled is not None and is_cancelled():
+            result[name] = {"name": name, "state": "unknown", "next_run": "-",
+                            "error": "系统计划任务状态无法核实"}
+            continue
+        try:
+            data = _query_task(name, deadline=deadline, is_cancelled=is_cancelled)
+        except Exception:
+            result[name] = {"name": name, "state": "unknown", "next_run": "-",
+                            "error": "系统计划任务状态无法核实"}
+            continue
+        if not data:
+            result[name] = {"name": name, "state": "absent", "next_run": "-", "error": ""}
+            continue
+        next_run = str(data.get("Next Run Time") or data.get("下次运行时间") or "-")[:128]
+        result[name] = {"name": name, "state": "present", "next_run": next_run, "error": ""}
+    return result
+
+
 def delete_native(name: str, *, deadline=None, is_cancelled=None) -> bool:
     """Delete exactly one whitelisted native target; caller must verify absence."""
     if type(name) is not str or name not in {value for key in TASK_NAMES for value in native_targets(key)}:

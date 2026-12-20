@@ -24,6 +24,7 @@ from gui_qt.common import run_bg
 from gui_qt.pages.base import BasePage
 
 _COLS = ["任务", "用途", "计划", "状态", "下次运行", "上次采集", "操作"]
+_TASK_CACHE = {"tasks": None, "refreshed_at": 0.0}
 _RESULT_TEXT = {
     "success": "成功", "partial": "部分成功", "failed": "失败",
     "skipped": "跳过", "cancelled": "已取消", "busy": "未执行",
@@ -485,9 +486,8 @@ class TasksPage(BasePage):
         self.table.horizontalHeader().setStretchLastSection(False)
         table_columns.configure_table_columns(
             self.table,
-            minimums={0: 115, 1: 210, 2: 200, 3: 75, 4: 130, 5: 130},
-            fixed={0: 115, 2: 200, 3: 75, 4: 130, 5: 130, 6: 350},
-            stretch=[1],
+            minimums={0: 115, 1: 80, 2: 190, 3: 78, 4: 105, 5: 110},
+            fixed={6: 280},
             auto_fit=True,
             allow_horizontal_scroll=False)
         # 表头排序：数据只在单元格 / 按钮闭包里，最后一列是操作控件 → 跳过
@@ -500,7 +500,14 @@ class TasksPage(BasePage):
         self._testing: set[str] = set()
         self._test_buttons: dict[str, QPushButton] = {}
         self._quick_buttons: dict[str, QPushButton] = {}
-        self.refresh()
+        self._refreshed_at = 0.0
+        cached = _TASK_CACHE.get("tasks")
+        if cached:
+            self._tasks = [dict(item) for item in cached]
+            self._refreshed_at = float(_TASK_CACHE.get("refreshed_at") or 0.0)
+            self._render()
+        if not cached or time.monotonic() - self._refreshed_at > 8:
+            self.refresh()
 
     def on_show(self):
         if time.monotonic() - getattr(self, "_refreshed_at", 0) > 8:
@@ -525,6 +532,8 @@ class TasksPage(BasePage):
                 return
             self._tasks = tasks or []
             self._refreshed_at = time.monotonic()
+            _TASK_CACHE["tasks"] = [dict(item) for item in self._tasks]
+            _TASK_CACHE["refreshed_at"] = self._refreshed_at
             self._render()
 
         run_bg(work, done)

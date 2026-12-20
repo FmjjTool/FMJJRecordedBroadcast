@@ -182,22 +182,26 @@ def task_state() -> dict:
         except Exception:
             target_map[task_id] = scheduler.native_targets(task_id)
     deadline = time.monotonic() + 60
+    names = []
+    for task_id in _CFG_KEYS:
+        for name in target_map[task_id]:
+            if name not in names:
+                names.append(name)
     try:
         with scheduler.operation_scope(deadline=deadline):
-            for task_id in _CFG_KEYS:
-                for name in target_map[task_id]:
-                    try:
-                        item = scheduler.native_snapshot(name, deadline=deadline)
-                        native.append({"id": task_id, "name": name, "state": item["state"],
-                                       "next_run": item["next_run"], "error": ""})
-                    except Exception:
-                        native.append({"id": task_id, "name": name, "state": "unknown", "next_run": "-",
-                                       "error": "系统计划任务状态无法核实"})
+            statuses = scheduler.native_statuses(names, deadline=deadline)
     except Exception:
-        known = {item["name"] for item in native}
-        native.extend({"id": task_id, "name": name, "state": "unknown", "next_run": "-",
-                       "error": "系统计划任务状态无法核实"}
-                      for task_id in _CFG_KEYS for name in target_map[task_id] if name not in known)
+        statuses = {}
+    for task_id in _CFG_KEYS:
+        for name in target_map[task_id]:
+            item = statuses.get(name)
+            if item is None:
+                native.append({"id": task_id, "name": name, "state": "unknown",
+                               "next_run": "-", "error": "系统计划任务状态无法核实"})
+            else:
+                native.append({"id": task_id, "name": name, "state": item["state"],
+                               "next_run": item["next_run"],
+                               "error": item.get("error") or ""})
     try:
         last_results = task_run_store.load_all()
     except Exception:
