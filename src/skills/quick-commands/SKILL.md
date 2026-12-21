@@ -22,7 +22,7 @@ description: "项目 /短语与 skill 要点查询。只按现行原文生成简
 
 | 快捷短语 | 当前维护位置（src/skills/ 下） | 定位 |
 | --- | --- | --- |
-| `/约定` | [convention-skill/SKILL.md](../convention-skill/SKILL.md) | 现行 19 条约定与任务路由，含完整收尾后集中提交及本地云端检查入口 |
+| `/约定` | [convention-skill/SKILL.md](../convention-skill/SKILL.md) | 现行 19 条约定与任务路由，含完整收尾后集中提交、推送前合并为一次更新及本地云端检查入口 |
 | `/网络` | [convention-skill/references/git-workflow.md](../convention-skill/references/git-workflow.md) | 约定 1 的一键检查器用法与约定 15 的逐档网络、远端保护 |
 | `/管理入口` | [convention-skill/references/product-boundaries.md](../convention-skill/references/product-boundaries.md) | 约定 9—12、17；账户 / 任务 / 安装 / 备份入口 |
 | `/Cookie保护` | [cookie-data-protection/SKILL.md](../cookie-data-protection/SKILL.md) | 真实 Cookie 绝对保护 |
@@ -39,7 +39,7 @@ description: "项目 /短语与 skill 要点查询。只按现行原文生成简
 | `/腾讯文档` | [tcdoc-sync-scope/SKILL.md](../tcdoc-sync-scope/SKILL.md) | 现行「选中表」录入范围与写入门禁 |
 | `/总结文章` | [fengming-livestream-summary/SKILL.md](../fengming-livestream-summary/SKILL.md) | 文件门槛、全文纠错、重点筛选与固定模板 |
 | `/直播总结` | [fengming-livestream-summary/SKILL.md](../fengming-livestream-summary/SKILL.md) | 直播输入、重点提取与纯文本规范 |
-| `/更新发布` | [summarize-update/SKILL.md](../summarize-update/SKILL.md) | 总结 / 推送 / 完整发布动作区分 |
+| `/更新发布` | [summarize-update/SKILL.md](../summarize-update/SKILL.md) | 总结 / 推送 / 完整发布动作区分；推送前合并本地未推送提交为一次更新 |
 | `/双版本` | [summarize-update/references/release-editions.md](../summarize-update/references/release-editions.md) | 标准 / FULL 产物与验收 |
 | `/并行` | [convention-skill/references/coordination.md](../convention-skill/references/coordination.md) | 文件所有权 / WIP / 合回 |
 | `/测试` | [testing-quality-gates/SKILL.md](../testing-quality-gates/SKILL.md) | 风险对应的质量门禁与验证 |

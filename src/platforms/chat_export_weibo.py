@@ -26,7 +26,7 @@ from toolbox.utils import find_ffmpeg_exe
 from .chat_export_http import MediaStore, SafeHTTP
 
 API_HOST = "api.weibo.com"
-API_BASE = "https://api.weibo.com/chat"
+API_BASE = "https://api.weibo.com"
 MEDIA_HOST = "upload.api.weibo.com"
 HEADERS = {
     "Referer": "https://api.weibo.com/chat",
@@ -41,8 +41,10 @@ ALLOWED_PATHS = {
     "/webim/2/direct_messages/conversation.json",
     "/webim/2/direct_messages/show_batch.json",
 }
-_AUTH_CODES = {21315, 21327, 21332, 21326, 10006}
-_AUTH_HINTS = ("登录", "login", "cookie", "passport")
+_AUTH_CODES = {21301, 21315, 21327, 21332, 21326, 10006}
+_AUTH_HINTS = ("登录", "login", "cookie", "passport", "auth")
+_RATE_CODES = {10016, 10017, 10023}
+_RATE_HINTS = ("频繁", "频率", "过多", "限流", "rate", "quota", "too many")
 
 
 def _pause(seconds: float, should_stop) -> None:
@@ -56,27 +58,42 @@ def _pause(seconds: float, should_stop) -> None:
 def _check_payload(value: dict, stage: str) -> dict:
     if not isinstance(value, dict):
         raise ChatExportError("parse", stage=stage)
-    if value.get("error_code") or value.get("errno") not in (None, 0, "0", 100000, "100000"):
-        code = value.get("error_code")
+    if value.get("error_code") not in (None, 0, "0") or value.get("errno") not in (None, 0, "0", 100000, "100000"):
+        code = value.get("error_code") or value.get("errno")
         try:
-            is_auth = int(code) in _AUTH_CODES
+            code_int = int(code)
         except (TypeError, ValueError):
-            is_auth = False
+            code_int = None
         text = str(value.get("error") or value.get("msg") or "").lower()
-        if is_auth or any(hint in text for hint in _AUTH_HINTS):
+        if code_int in _AUTH_CODES or any(hint in text for hint in _AUTH_HINTS):
             raise ChatExportError("auth", stage=stage)
+        if code_int in _RATE_CODES or any(hint in text for hint in _RATE_HINTS):
+            raise ChatExportError("rate", stage=stage)
         raise ChatExportError("parse", stage=stage)
     return value
 
 
-def _api(http: SafeHTTP, path: str, parameters: dict | None = None) -> dict:
+def _api(http: SafeHTTP, path: str, parameters: dict | None = None, *, log=None) -> dict:
     if path not in ALLOWED_PATHS:
         raise ChatExportError("input")
     values = {"source": "209678993", "t": int(time.time() * 1000)}
     if parameters:
         values.update(parameters)
-    value = http.get_json(API_BASE + path, params=values, headers=HEADERS, stage=path)
-    return _check_payload(value, path)
+    last_error: ChatExportError | None = None
+    for attempt in range(3):
+        try:
+            value = http.get_json(API_BASE + path, params=values, headers=HEADERS, stage=path)
+            return _check_payload(value, path)
+        except ChatExportError as exc:
+            if exc.code not in ("rate", "network") or attempt == 2:
+                raise
+            last_error = exc
+            delay = 1.5 * (attempt + 1)
+            if log:
+                reason = "请求受限" if exc.code == "rate" else "网络异常"
+                log(f"  ! {reason}，{delay:.1f} 秒后重试（第 {attempt + 1}/3 次）")
+            _pause(delay, http.should_stop)
+    raise last_error or ChatExportError("network")
 
 
 def _show_batch(http: SafeHTTP, dmids: str) -> list:
@@ -327,56 +344,107 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
         use_previous = incremental and bool(previous)
         log(f"会话数：{len(contacts)}；{'增量' if use_previous else '全量'}模式")
         begin_stage(log, progress, "导出会话消息")
+        total_convs = len(contacts)
+        if total_convs:
+            progress(0, total_convs, "导出会话消息：准备读取会话")
         convs = []
+        skipped_error = None
         for index, contact in enumerate(contacts, 1):
             http.check()
             user = contact["user"]
             uid = str(user["id"])
             group = user.get("type") == 2 or user.get("group_type") == 1
+            name = user.get("remark") or user.get("name") or uid
+            kind = "群聊" if group else "私信"
+            log(f"[{index}/{total_convs}] 开始：{name}（{kind}）")
+            progress(index - 1, total_convs, f"导出会话消息：{name} 准备读取")
             old = previous.get(uid, {}).get("messages", []) if use_previous else []
             known = {str(message.get("id")) for message in old if isinstance(message, dict)}
+            seen = set(known)
             messages, cursor, hit = [], "0", False
             limit = max_group if group else max_dm
-            while len(messages) < limit:
-                http.check()
-                if group:
-                    data = _api(http, "/webim/groupchat/query_messages.json", {
-                        "convert_emoji": 1, "query_sender": 1, "count": 20, "id": uid, "max_mid": cursor,
-                    })
-                else:
-                    data = _api(http, "/webim/2/direct_messages/conversation.json", {
-                        "convert_emoji": 1, "count": 100, "max_id": cursor, "uid": uid,
-                        "is_include_group": 0, "from_contacts": 1,
-                    })
-                items = data.get("messages" if group else "direct_messages") or []
-                if not items:
-                    break
-                for message in items:
-                    if not isinstance(message, dict):
-                        continue
-                    if str(message.get("id")) in known:
-                        hit = True
+            pages = 0
+            try:
+                while len(messages) < limit:
+                    pages += 1
+                    http.check()
+                    progress(index - 1, total_convs,
+                             f"导出会话消息：{name} 第 {pages} 页（已取 {len(messages)} 条）")
+                    if group:
+                        data = _api(http, "/webim/groupchat/query_messages.json", {
+                            "convert_emoji": 1, "query_sender": 1, "count": 20, "id": uid, "max_mid": cursor,
+                        }, log=log)
+                    else:
+                        data = _api(http, "/webim/2/direct_messages/conversation.json", {
+                            "convert_emoji": 1, "count": 100, "max_id": cursor, "uid": uid,
+                            "is_include_group": 0, "from_contacts": 1,
+                        }, log=log)
+                    items = data.get("messages" if group else "direct_messages") or []
+                    if not isinstance(items, list) or not items:
                         break
+                    new_ids = []
+                    for message in items:
+                        if not isinstance(message, dict):
+                            continue
+                        mid = str(message.get("id") or "")
+                        if not mid:
+                            continue
+                        if mid in known:
+                            hit = True
+                            continue
+                        if mid in seen:
+                            continue
+                        if len(messages) >= limit:
+                            break
+                        messages.append(normalize(message, group, me["uid"]))
+                        seen.add(mid)
+                        new_ids.append(mid)
+                    if pages == 1 or pages % 5 == 0:
+                        log(f"  [{index}/{total_convs}] {name}：第 {pages} 页，已取 {len(messages)} 条")
+                    progress(index - 1, total_convs,
+                             f"导出会话消息：{name} 第 {pages} 页（已取 {len(messages)} 条）")
                     if len(messages) >= limit:
                         break
-                    messages.append(normalize(message, group, me["uid"]))
-                next_cursor = str((items[-1] if isinstance(items[-1], dict) else {}).get("id") or "0")
-                if hit or next_cursor == cursor or next_cursor == "0":
-                    break
-                cursor = next_cursor
-                _pause(0.18, should_stop)
-            name = user.get("remark") or user.get("name") or uid
+                    # 群聊与私信接口的排序方向不同；下一页应使用本页新增消息里
+                    # 最旧（数值最小）的 ID 作为 max_mid / max_id 游标。
+                    numeric = [int(mid) for mid in new_ids if mid.isdigit()]
+                    if numeric:
+                        next_cursor = str(min(numeric))
+                    else:
+                        last = items[-1] if isinstance(items[-1], dict) else {}
+                        next_cursor = str(last.get("id") or "0")
+                    if hit or not new_ids or next_cursor == cursor or next_cursor == "0":
+                        break
+                    if (cursor.isdigit() and cursor != "0" and next_cursor.isdigit()
+                            and int(next_cursor) >= int(cursor)):
+                        break
+                    cursor = next_cursor
+                    _pause(0.35, should_stop)
+            except ChatExportError as exc:
+                if exc.code != "parse":
+                    raise
+                skipped_error = exc
+                old_conv = previous.get(uid)
+                if isinstance(old_conv, dict):
+                    kept = dict(old_conv)
+                    kept.update({"uid": uid, "name": name, "isGroup": group})
+                    convs.append(kept)
+                log(f"  ! [{index}/{total_convs}] {name} 返回结构异常，已跳过（第 {pages} 页）")
+                progress(index, total_convs, f"导出会话消息：{name} 已跳过")
+                continue
             merged = merge_messages_by_id(messages, old)
             convs.append({
                 "uid": uid, "name": name, "isGroup": group,
                 "avatar": user.get("profile_image_url") or user.get("avatar_large") or "",
                 "messages": merged,
             })
-            log(f"[{index}/{len(contacts)}] {name} -> +{len(messages)} 条（共 {len(merged)}）")
-            progress(index, len(contacts), "导出会话消息")
+            log(f"[{index}/{total_convs}] {name} -> +{len(messages)} 条（共 {len(merged)}）")
+            progress(index, total_convs, f"导出会话消息：{name} 完成")
         if only_uid or use_previous:
             updated = {item["uid"] for item in convs}
             convs.extend(item for uid, item in previous.items() if uid not in updated)
+        if not convs and skipped_error is not None:
+            raise skipped_error
         large = [message for conv in convs for message in conv.get("messages", [])
                  if isinstance(message, dict) and message.get("large")]
         begin_stage(log, progress, "补全长消息正文")

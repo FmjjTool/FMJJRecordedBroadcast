@@ -10,7 +10,7 @@
                 for (const k of Object.keys(obj)) {
                     if (!/short/i.test(k)) continue;
                     const v = obj[k];
-                    if (typeof v === 'number' || (typeof v === 'string' && /^\\d{3,}$/.test(v))) {
+                    if (typeof v === 'number' || typeof v === 'bigint' || (typeof v === 'string' && /^\\d{3,}$/.test(v))) {
                         if (String(Number(v)) !== '0') found[k] = String(v);
                     }
                 }
@@ -81,7 +81,7 @@
                     for (const sk of Object.keys(v)) {
                         const sv = v[sk];
                         if (sv && typeof sv === 'object' &&
-                            (sk === convId || sv.conversationId === convId ||
+                            (sk === convId || String(sv.conversationId || sv.id || '') === convId ||
                              normalize(sv.name) === target)) {
                             accept(sv, 'store.' + k + '[]');
                         }

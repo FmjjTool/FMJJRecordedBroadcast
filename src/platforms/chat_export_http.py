@@ -49,6 +49,7 @@ class SafeHTTP:
         self.requests = 0
         self.received = 0
         self.client = httpx.Client(follow_redirects=False, verify=True, timeout=self.timeout,
+                                   trust_env=False,
                                    headers={"Accept-Encoding": "identity"})
 
     def __enter__(self):
@@ -102,8 +103,8 @@ class SafeHTTP:
             response = self.client.send(request, stream=stream)
         except httpx.TimeoutException:
             raise ChatExportError("network", detail="请求超时") from None
-        except httpx.HTTPError:
-            raise ChatExportError("network") from None
+        except httpx.HTTPError as exc:
+            raise ChatExportError("network", detail=f"连接失败（{type(exc).__name__}）") from None
         if 300 <= response.status_code < 400:
             response.close()
             raise ChatExportError("blocked", detail="请求被重定向，已停止")
@@ -145,8 +146,8 @@ class SafeHTTP:
             body = b"".join(chunks)
         except ChatExportError:
             raise
-        except httpx.HTTPError:
-            raise ChatExportError("network", stage=stage) from None
+        except httpx.HTTPError as exc:
+            raise ChatExportError("network", detail=f"读取响应失败（{type(exc).__name__}）") from None
         finally:
             response.close()
         try:
@@ -191,8 +192,8 @@ class SafeHTTP:
             return True
         except ChatExportError:
             raise
-        except (httpx.HTTPError, OSError):
-            raise ChatExportError("network") from None
+        except (httpx.HTTPError, OSError) as exc:
+            raise ChatExportError("network", detail=f"下载失败（{type(exc).__name__}）") from None
         finally:
             response.close()
             if temporary:
@@ -217,8 +218,8 @@ class SafeHTTP:
             return bytes(data)
         except ChatExportError:
             raise
-        except httpx.HTTPError:
-            raise ChatExportError("network") from None
+        except httpx.HTTPError as exc:
+            raise ChatExportError("network", detail=f"读取响应失败（{type(exc).__name__}）") from None
         finally:
             response.close()
 

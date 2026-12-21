@@ -399,6 +399,105 @@ _FIND_CONV_JS = """(name) => {
     return {index: -1, text: '', names};
 }"""
 
+_STORE_CONV_COUNT_JS = """() => {
+    try {
+        const cs = window.conversationStore;
+        if (!cs) return 0;
+        if (cs.conversationMap && typeof cs.conversationMap.size === 'number')
+            return cs.conversationMap.size;
+        if (Array.isArray(cs.converSationListOrigin)) return cs.converSationListOrigin.length;
+    } catch (e) {}
+    return 0;
+}"""
+
+_STORE_CONVS_JS = r"""() => {
+    try {
+        const cs = window.conversationStore;
+        if (!cs) return [];
+        const uis = window.userInfoStore;
+        const users = [];
+        try {
+            if (uis && uis.usersInfoMap && typeof uis.usersInfoMap.forEach === 'function')
+                uis.usersInfoMap.forEach(v => users.push(v));
+        } catch (e) {}
+        const findUser = (conv) => {
+            const uid = String(conv.toParticipantUserId || '');
+            const sec = String(conv.toParticipantSecUserId || '');
+            for (const u of users) {
+                if (!u) continue;
+                if (uid && String(u.uid || '') === uid) return u;
+            }
+            for (const u of users) {
+                if (!u) continue;
+                if (sec && String(u.sec_uid || '') === sec) return u;
+            }
+            try {
+                if (sec && uis && uis.secUidToUidMap && uis.usersInfoMap) {
+                    const mapped = uis.secUidToUidMap.get(sec);
+                    if (mapped) {
+                        const u = uis.usersInfoMap.get(mapped);
+                        if (u) return u;
+                    }
+                }
+            } catch (e) {}
+            return null;
+        };
+        const avatarOf = (u) => {
+            if (!u) return '';
+            for (const k of ['avatar_300x300', 'avatar_168x168', 'avatar_small',
+                             'avatar_medium', 'avatar_thumb', 'avatar_larger']) {
+                const v = u[k];
+                if (v && Array.isArray(v.url_list) && v.url_list.length) return v.url_list[0];
+            }
+            return '';
+        };
+        let list = [];
+        try {
+            const order = cs.displayConversationIdList || cs.sortedConversationIdList || [];
+            if (Array.isArray(order) && order.length && cs.conversationMap) {
+                for (const cid of order) {
+                    const conv = cs.conversationMap.get(cid);
+                    if (conv) list.push(conv);
+                }
+            }
+        } catch (e) {}
+        if (!list.length) {
+            try {
+                if (cs.conversationMap && typeof cs.conversationMap.values === 'function')
+                    list = Array.from(cs.conversationMap.values());
+                else if (Array.isArray(cs.converSationListOrigin))
+                    list = cs.converSationListOrigin.slice();
+            } catch (e) {}
+        }
+        const out = [];
+        for (const conv of list) {
+            if (!conv) continue;
+            const id = String(conv.id || conv.conversationId || conv.conversation_id || '');
+            if (!id) continue;
+            const rawShort = (conv.shortId !== undefined && conv.shortId !== null)
+                ? conv.shortId : (conv.short_id !== undefined ? conv.short_id : '');
+            let shortId = '';
+            try { shortId = rawShort === '' ? '' : String(rawShort); } catch (e) {}
+            if (shortId === '0') shortId = '';
+            const isGroup = !id.includes(':');
+            const user = isGroup ? null : findUser(conv);
+            const core = conv.coreInfo || {};
+            const groupName = String(core.name || core.title || conv.name || '');
+            const name = isGroup
+                ? (groupName || id)
+                : String((user && (user.remark_name || user.nickname)) ||
+                         conv.toParticipantUserId || conv.name || id);
+            out.push({
+                id, shortId, isGroup, name, nickname: name,
+                avatar: avatarOf(user) || String(conv.avatar || ''),
+            });
+        }
+        return out;
+    } catch (e) {
+        return [];
+    }
+}"""
+
 _USER_INFO_JS = """() => {
     const result = {me: null, users: {}};
     try {
@@ -408,22 +507,29 @@ _USER_INFO_JS = """() => {
         if (me) result.me = {
             uid: String(me.uid || ''),
             nickname: me.nickname || '',
-            avatar_url: me.avatarUrl || me.avatar300Url || '',
+            avatar_url: me.avatarUrl || me.avatar300Url || me.avatar_300x300?.url_list?.[0]
+                || me.avatar_thumb?.url_list?.[0] || '',
+        };
+        const addUser = (u, key) => {
+            if (!u) return;
+            let avatarUrl = '';
+            for (const k of ['avatar_300x300', 'avatar_168x168', 'avatar_small',
+                             'avatar_medium', 'avatar_thumb', 'avatar_larger']) {
+                const v = u[k];
+                if (v && v.url_list && v.url_list.length) { avatarUrl = v.url_list[0]; break; }
+            }
+            result.users[String(u.uid || key)] = {
+                nickname: u.remark_name || u.nickname || '',
+                avatar_url: avatarUrl,
+                unique_id: u.unique_id || '',
+            };
         };
         const uim = uis.usersInfoMap;
-        if (uim && uim.data_) {
-            for (const [k, v] of uim.data_.entries()) {
-                const u = v.value_ || v;
-                if (!u) continue;
-                let avatarUrl = '';
-                if (u.avatar_thumb && u.avatar_thumb.url_list && u.avatar_thumb.url_list.length > 0)
-                    avatarUrl = u.avatar_thumb.url_list[0];
-                result.users[String(u.uid || k)] = {
-                    nickname: u.nickname || '',
-                    avatar_url: avatarUrl,
-                    unique_id: u.unique_id || '',
-                };
-            }
+        if (uim) {
+            if (typeof uim.forEach === 'function')
+                uim.forEach((v, k) => addUser(v && (v.value_ || v), k));
+            else if (uim.data_)
+                for (const [k, v] of uim.data_.entries()) addUser(v && (v.value_ || v), k);
         }
     } catch (e) {}
     return result;
@@ -440,8 +546,108 @@ def _wait_conv_list(page, timeout: float, should_stop) -> bool:
                 return True
         except Exception:
             pass
+        try:
+            if int(page.evaluate(_STORE_CONV_COUNT_JS) or 0) > 0:
+                return True
+        except Exception:
+            pass
         _pause(0.4, should_stop)
     return False
+
+
+def _page_diagnostics(page) -> dict:
+    try:
+        value = page.evaluate(r"""() => {
+            const visibleAny = (sel) => {
+                for (const el of document.querySelectorAll(sel)) {
+                    const r = el.getBoundingClientRect();
+                    const s = getComputedStyle(el);
+                    if (r.width > 0 && r.height > 0 && s.display !== 'none'
+                        && s.visibility !== 'hidden' && s.opacity !== '0') return true;
+                }
+                return false;
+            };
+            const cs = window.conversationStore || null;
+            const uis = window.userInfoStore || null;
+            const me = uis && uis.curLoginUserInfo ? uis.curLoginUserInfo : null;
+            let convCount = 0, loading = false, hasMore = false;
+            try { if (cs && cs.conversationMap) convCount = Number(cs.conversationMap.size) || 0; } catch (e) {}
+            try { if (cs && !convCount && Array.isArray(cs.converSationListOrigin))
+                convCount = cs.converSationListOrigin.length; } catch (e) {}
+            try { loading = !!(cs && (cs.isLoading || cs.isShowGetConversaionListLoading)); } catch (e) {}
+            try { hasMore = !!(cs && cs.hasMore); } catch (e) {}
+            let userCount = 0;
+            try { if (uis && uis.usersInfoMap && typeof uis.usersInfoMap.size === 'number')
+                userCount = uis.usersInfoMap.size; } catch (e) {}
+            const body = String(document.body && document.body.innerText || '');
+            const hints = [];
+            for (const [flag, word] of [
+                ['登录', '登录'], ['扫码', '扫码'], ['验证码', '验证码'],
+                ['会话', '会话'], ['私信', '私信'], ['暂无', '暂无'],
+                ['加载失败', '加载失败'], ['网络异常', '网络异常'],
+            ]) if (body.includes(word)) hints.push(flag);
+            return {
+                path: location.pathname + location.search || '/',
+                dataRows: document.querySelectorAll('[data-e2e="conversation-item"]').length,
+                oldRows: document.querySelectorAll('div[class*="conversationConversationItemwrapper"]').length,
+                listWrappers: document.querySelectorAll('div[class*="conversationConversationListwrapper"]').length,
+                hasStore: !!cs,
+                convCount,
+                loading,
+                hasMore,
+                hasUserStore: !!uis,
+                hasMe: !!(me && (me.uid || me.nickname)),
+                userCount,
+                loginPanel: visibleAny('#douyin_login_comp_flat_panel'),
+                qrcode: visibleAny('img[src*="qrcode"], canvas[class*="qrcode"], div[class*="qrcode"], div[class*="QrCode"]'),
+                captcha: visibleAny('iframe[src*="captcha"], div[class*="captcha"], div[class*="verify"]'),
+                hints,
+            };
+        }""") or {}
+        return value if isinstance(value, dict) else {}
+    except Exception:
+        return {}
+
+
+def _log_page_diagnostics(page, log, label: str) -> dict:
+    info = _page_diagnostics(page)
+    if not info:
+        log(f"  ! {label}未能读取页面状态")
+        return {"login_required": False, "captcha": False, "has_conversations": False}
+    flags = []
+    if info.get("loginPanel") or info.get("qrcode"):
+        flags.append("登录提示")
+    if info.get("captcha"):
+        flags.append("验证码")
+    if info.get("hasStore"):
+        flags.append("聊天协议已加载")
+    if info.get("hasMe"):
+        flags.append("账号信息已加载")
+    if info.get("loading"):
+        flags.append("列表加载中")
+    else:
+        flags.append("列表已结束加载")
+    hints = [str(x) for x in (info.get("hints") or []) if x]
+    log(f"  · {label}页面状态：路径 {info.get('path') or '/'}，"
+        f"会话行 {int(info.get('dataRows') or 0)}/{int(info.get('oldRows') or 0)}，"
+        f"列表容器 {int(info.get('listWrappers') or 0)}，"
+        f"会话数据 {int(info.get('convCount') or 0)}（更多: {'是' if info.get('hasMore') else '否'}），"
+        f"用户资料 {int(info.get('userCount') or 0)}，"
+        f"{'、'.join(flags) if flags else '未见登录或验证提示'}"
+        + (f"；页面关键词：{'、'.join(hints)}" if hints else ""))
+    return {
+        "login_required": bool(info.get("loginPanel") or info.get("qrcode")),
+        "captcha": bool(info.get("captcha")),
+        "has_conversations": bool(int(info.get("convCount") or 0) > 0)
+                              or bool(int(info.get("dataRows") or 0) > 0)
+                              or bool(int(info.get("oldRows") or 0) > 0),
+        "has_me": bool(info.get("hasMe")),
+        "has_store": bool(info.get("hasStore")),
+    }
+
+
+def _clean_conv_name(value) -> str:
+    return str(value or "").replace("\xa0", " ").replace("\u200b", "").strip()
 
 
 def _load_all_conversations(page, should_stop, log) -> list[dict]:
@@ -450,7 +656,8 @@ def _load_all_conversations(page, should_stop, log) -> list[dict]:
     except Exception:
         pass
     _pause(0.5, should_stop)
-    seen: dict[str, dict] = {}
+    store_convs: dict[str, dict] = {}
+    dom_convs: dict[str, dict] = {}
     stable_rounds, last_height = 0, -1
     for _ in range(150):
         if should_stop and should_stop():
@@ -458,26 +665,49 @@ def _load_all_conversations(page, should_stop, log) -> list[dict]:
         try:
             info = page.evaluate(_CONV_LIST_JS) or {}
         except Exception:
-            raise ChatExportError("parse", detail="无法读取抖音会话列表") from None
+            info = {}
         added = 0
         for conv in info.get("convs") or []:
             if not isinstance(conv, dict):
                 continue
-            name = str(conv.get("name") or "").replace("\xa0", " ").strip()
-            nickname = str(conv.get("nickname") or "").replace("\xa0", " ").strip()
+            name = _clean_conv_name(conv.get("name"))
+            nickname = _clean_conv_name(conv.get("nickname"))
             key = nickname or name
-            if key and key not in seen:
-                conv = dict(conv)
-                conv["name"] = name
-                conv["nickname"] = nickname
-                seen[key] = conv
+            if key and key not in dom_convs:
+                item = dict(conv)
+                item["name"] = name
+                item["nickname"] = nickname
+                dom_convs[key] = item
                 added += 1
+        try:
+            stored = page.evaluate(_STORE_CONVS_JS) or []
+        except Exception:
+            stored = []
+        if isinstance(stored, list):
+            for conv in stored:
+                if not isinstance(conv, dict):
+                    continue
+                cid = str(conv.get("id") or "")
+                name = _clean_conv_name(conv.get("name"))
+                nickname = _clean_conv_name(conv.get("nickname")) or name
+                if not cid or not (name or nickname):
+                    continue
+                if cid not in store_convs:
+                    item = dict(conv)
+                    item["id"] = cid
+                    item["shortId"] = str(conv.get("shortId") or "")
+                    item["isGroup"] = bool(conv.get("isGroup"))
+                    item["name"] = name or nickname
+                    item["nickname"] = nickname or name
+                    store_convs[cid] = item
+                    added += 1
         height = info.get("height") or 0
         height_stable = height == last_height
         last_height = height
         if added:
             stable_rounds = 0
-            log(f"  已加载 {len(seen)} 个会话")
+            if store_convs or dom_convs:
+                log(f"  已加载 {len(store_convs) or len(dom_convs)} 个会话")
         else:
             stable_rounds += 1
         if info.get("atBottom") and height_stable and stable_rounds >= 5:
@@ -488,21 +718,197 @@ def _load_all_conversations(page, should_stop, log) -> list[dict]:
     except Exception:
         pass
     _pause(0.4, should_stop)
-    return list(seen.values())
+    result = list(store_convs.values())
+    store_names = {conv.get("nickname") or conv.get("name") for conv in result}
+    for key, conv in dom_convs.items():
+        if key not in store_names:
+            result.append(conv)
+    return result
 
 
-def _find_and_click(page, target_name: str, should_stop) -> bool:
+def _fetch_direct_conversations(page, should_stop) -> dict:
+    """Fetch conversations through the new IM HTTP endpoint inside the page.
+
+    This bypasses the page's conversationStore/IndexedDB warm-up path which
+    stays empty in a fresh headless context. Cookies are sent by the browser
+    (withCredentials), never read or logged by Python.
+    """
+    if should_stop and should_stop():
+        raise ChatExportError("cancelled")
+    try:
+        payload = page.evaluate(
+            "async () => await window.__imApi.fetchAllConversations('0')"
+        )
+    except Exception:
+        return {"list": [], "errors": [{"error": "script failed"}]}
+    if not isinstance(payload, dict):
+        return {"list": [], "errors": [{"error": "bad script result"}]}
+    return payload
+
+
+def _direct_error_kind(payload: dict) -> str:
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    if not isinstance(errors, list) or not errors:
+        return ""
+    text = " ".join(str(e.get("error") or "") for e in errors if isinstance(e, dict)).lower()
+    if any(word in text for word in ("session", "login", "auth", "token", "cookie")):
+        return "auth"
+    for item in errors:
+        if not isinstance(item, dict):
+            continue
+        try:
+            if int(item.get("httpStatus") or 200) in (401, 403):
+                return "auth"
+        except (TypeError, ValueError):
+            pass
+    return "other"
+
+
+def _direct_error_summary(payload: dict) -> str:
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    if not isinstance(errors, list) or not errors:
+        return ""
+    parts = []
+    for item in errors[:4]:
+        if not isinstance(item, dict):
+            continue
+        source = str(item.get("source") or "")
+        if source == "init":
+            part = f"初始化同步第{int(item.get('page') or 0) + 1}页"
+        elif source == "list":
+            part = f"列表类型{item.get('conType', '?')}"
+        else:
+            part = f"类型{item.get('conType', '?')}"
+        http_status = item.get("httpStatus")
+        status_code = item.get("statusCode")
+        if http_status is not None and http_status != 200:
+            part += f" HTTP {http_status}"
+        elif status_code is not None:
+            part += f" 状态 {status_code}"
+        elif source:
+            part += f" 响应异常（{item.get('bytes', 0)} 字节）"
+        else:
+            part += " 请求异常"
+        parts.append(part)
+    return "，".join(parts)
+
+
+def _normalize_direct_conversations(payload: dict, me: dict, users: dict) -> list[dict]:
+    raw_list = payload.get("list") if isinstance(payload, dict) else None
+    if not isinstance(raw_list, list):
+        return []
+    me_uid = str(me.get("uid") or "")
+    result: list[dict] = []
+    seen: set[str] = set()
+    for raw in raw_list:
+        if not isinstance(raw, dict):
+            continue
+        conv_id = str(raw.get("id") or "").strip()
+        if not conv_id or conv_id in seen:
+            continue
+        try:
+            conv_type = int(raw.get("type") or 0)
+        except (TypeError, ValueError):
+            conv_type = 0
+        is_group = conv_type == 2 if conv_type in (1, 2) else ":" not in conv_id
+        core_name = _clean_conv_name(raw.get("name"))
+        core_icon = str(raw.get("icon") or "")
+        participants = []
+        raw_parts = raw.get("participants")
+        if isinstance(raw_parts, list):
+            for part in raw_parts:
+                if not isinstance(part, dict):
+                    continue
+                uid = str(part.get("uid") or "")
+                alias = _clean_conv_name(part.get("alias"))
+                sec_uid = str(part.get("secUid") or "")
+                avatar = str(part.get("avatar") or "")
+                if not (uid or sec_uid or alias):
+                    continue
+                participants.append({"uid": uid, "alias": alias, "secUid": sec_uid, "avatar": avatar})
+                if uid and uid != me_uid and (alias or avatar) and isinstance(users, dict):
+                    known = users.get(uid) if isinstance(users.get(uid), dict) else {}
+                    if not (known.get("nickname") or known.get("avatar_url")):
+                        users[uid] = {
+                            "nickname": alias or known.get("nickname", ""),
+                            "avatar_url": avatar or known.get("avatar_url", ""),
+                            "unique_id": sec_uid or known.get("unique_id", ""),
+                        }
+        peer = None
+        if not is_group:
+            for part in participants:
+                if part.get("uid") and part.get("uid") != me_uid:
+                    peer = part
+                    break
+            if peer is None and participants:
+                peer = participants[0]
+        peer_user = {}
+        if isinstance(users, dict):
+            for candidate in (peer or {},):
+                uid = str(candidate.get("uid") or "")
+                if uid and isinstance(users.get(uid), dict):
+                    peer_user = users[uid]
+                    break
+        if is_group:
+            name = core_name or conv_id
+            avatar = core_icon
+        else:
+            name = ((peer or {}).get("alias") or peer_user.get("nickname")
+                    or core_name or (peer or {}).get("uid") or conv_id)
+            avatar = ((peer or {}).get("avatar") or peer_user.get("avatar_url") or core_icon)
+        short_id = str(raw.get("shortId") or "")
+        if short_id == "0":
+            short_id = ""
+        try:
+            inbox_type = int(raw.get("inboxType")) if raw.get("inboxType") is not None else 1
+        except (TypeError, ValueError):
+            inbox_type = 1
+        seen.add(conv_id)
+        result.append({
+            "id": conv_id,
+            "shortId": short_id,
+            "isGroup": is_group,
+            "inboxType": inbox_type,
+            "name": name,
+            "nickname": name,
+            "avatar": avatar,
+            "direct": True,
+        })
+    return result
+
+
+def _find_and_click(page, target_name: str, should_stop, conv_id: str = "") -> bool:
     for attempt in range(2):
         try:
             result = page.evaluate(_FIND_CONV_JS, target_name) or {}
         except Exception:
-            return False
+            result = {}
         index = result.get("index", -1)
         if index >= 0:
-            items = page.query_selector_all(SEL_CONV_ITEM)
-            if index < len(items):
-                items[index].click()
-                return True
+            try:
+                items = page.query_selector_all(SEL_CONV_ITEM)
+                if index < len(items):
+                    items[index].click()
+                    return True
+            except Exception:
+                pass
+        if conv_id:
+            try:
+                clicked = page.evaluate(r"""(cid) => {
+                    const cs = window.conversationStore;
+                    if (!cs || !cs.conversationMap) return false;
+                    const conv = cs.conversationMap.get(cid);
+                    if (!conv || typeof cs.setCurConversation !== 'function') return false;
+                    try { cs.setCurConversation(conv, 'chat_panel'); } catch (e) { return false; }
+                    return true;
+                }""", conv_id)
+                if clicked:
+                    _pause(0.2, should_stop)
+                    state = _active_state(page)
+                    if str(state.get("convId") or "") == conv_id:
+                        return True
+            except Exception:
+                pass
         if attempt == 0:
             try:
                 page.evaluate(_SCROLL_TOP_JS)
@@ -512,13 +918,19 @@ def _find_and_click(page, target_name: str, should_stop) -> bool:
             for _ in range(20):
                 if should_stop and should_stop():
                     raise ChatExportError("cancelled")
-                result = page.evaluate(_FIND_CONV_JS, target_name) or {}
+                try:
+                    result = page.evaluate(_FIND_CONV_JS, target_name) or {}
+                except Exception:
+                    result = {}
                 index = result.get("index", -1)
                 if index >= 0:
-                    items = page.query_selector_all(SEL_CONV_ITEM)
-                    if index < len(items):
-                        items[index].click()
-                        return True
+                    try:
+                        items = page.query_selector_all(SEL_CONV_ITEM)
+                        if index < len(items):
+                            items[index].click()
+                            return True
+                    except Exception:
+                        pass
                 try:
                     page.evaluate("""() => {
                         let el = document.querySelector('div[class*="conversationConversationItemwrapper"]')
@@ -551,7 +963,27 @@ def _active_state(page) -> dict:
                 title = t ? t.textContent.trim() : '';
             }}
             const cs = window.conversationStore;
-            const convId = cs && cs.curConversationId ? String(cs.curConversationId) : '';
+            const cur = cs && cs.curConversation;
+            const convId = cs && cs.curConversationId
+                ? String(cs.curConversationId)
+                : (cur && cur.id ? String(cur.id) : '');
+            if (!title && cur) {{
+                const core = cur.coreInfo || {{}};
+                if (cur.id && !String(cur.id).includes(':')) {{
+                    title = String(core.name || core.title || cur.name || '');
+                }} else {{
+                    const uis = window.userInfoStore;
+                    const sec = String(cur.toParticipantSecUserId || '');
+                    let u = null;
+                    try {{
+                        if (uis && sec && uis.secUidToUidMap && uis.usersInfoMap) {{
+                            const mapped = uis.secUidToUidMap.get(sec);
+                            if (mapped) u = uis.usersInfoMap.get(mapped);
+                        }}
+                    }} catch (e) {{}}
+                    title = String((u && (u.remark_name || u.nickname)) || cur.toParticipantUserId || '');
+                }}
+            }}
             return {{convId, avatar, title}};
         }}""") or {}
     except Exception:
@@ -648,26 +1080,67 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
             begin_stage(log, progress, "打开聊天页面")
             if not login_info(context):
                 raise ChatExportError("auth")
-            try:
-                page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=60000)
-            except Exception as exc:
-                if should_stop and should_stop():
-                    raise ChatExportError("cancelled") from None
-                text = str(exc).lower()
-                if "timeout" not in text:
-                    raise ChatExportError("network", detail="抖音聊天页面打开失败") from None
-            loaded = _wait_conv_list(page, 18, should_stop)
-            if not loaded:
-                log("  ! 弹窗入口未加载会话列表，切换普通私信入口重试")
+            attempts = [
+                (CHAT_FALLBACK_URL, 25, "普通私信入口"),
+                (CHAT_URL, 20, "弹窗入口"),
+                (CHAT_FALLBACK_URL, 20, "普通私信入口重试"),
+            ]
+            loaded = False
+            opened_any = False
+            last_goto_error = None
+            last_direct_payload: dict = {}
+            direct_loaded = False
+            direct_payload: dict = {}
+            last_diag = {"login_required": False, "captcha": False,
+                         "has_conversations": False, "has_me": False, "has_store": False}
+            for attempt_index, (url, wait_seconds, label) in enumerate(attempts):
+                if attempt_index:
+                    previous_label = attempts[attempt_index - 1][2]
+                    log(f"  ! {previous_label}未加载会话列表，切换{label}重试")
                 try:
-                    page.goto(CHAT_FALLBACK_URL, wait_until="domcontentloaded", timeout=60000)
-                except Exception:
+                    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                    opened_any = True
+                except Exception as exc:
                     if should_stop and should_stop():
                         raise ChatExportError("cancelled") from None
-                loaded = _wait_conv_list(page, 20, should_stop)
+                    if "timeout" in str(exc).lower():
+                        last_goto_error = exc
+                        log(f"  ! {label}打开超时，继续尝试后续入口")
+                        continue
+                    raise ChatExportError("network", detail="抖音聊天页面打开失败") from None
+                _pause(1.0, should_stop)
+                try:
+                    page.evaluate(api_js)
+                    direct_payload = _fetch_direct_conversations(page, should_stop)
+                except Exception:
+                    direct_payload = {"list": [], "errors": [{"error": "script failed"}]}
+                last_direct_payload = direct_payload
+                raw_direct = direct_payload.get("list") if isinstance(direct_payload, dict) else None
+                if isinstance(raw_direct, list) and any(
+                        isinstance(item, dict) and str(item.get("id") or "") for item in raw_direct):
+                    direct_loaded = True
+                    loaded = True
+                    log(f"  · 直连会话接口已返回 {len(raw_direct)} 条会话记录")
+                    break
+                summary = _direct_error_summary(direct_payload)
+                log(f"  · 直连会话接口暂未返回会话{('（' + summary + '）') if summary else ''}")
+                if _wait_conv_list(page, min(wait_seconds, 6), should_stop):
+                    loaded = True
+                    break
+                last_diag = _log_page_diagnostics(page, log, label)
             if not loaded:
+                if last_diag.get("login_required"):
+                    raise ChatExportError("auth", detail="抖音聊天页要求重新登录，请先到账号与登录处理")
+                if last_diag.get("captcha"):
+                    raise ChatExportError("blocked", detail="抖音聊天页出现验证码验证，请稍后重试")
+                if not opened_any and last_goto_error is not None:
+                    raise ChatExportError("network", detail="抖音聊天页面打开超时") from None
                 if not login_info(context):
                     raise ChatExportError("auth")
+                if _direct_error_kind(last_direct_payload) == "auth":
+                    raise ChatExportError("auth", detail="抖音聊天接口未识别登录态，请到账号与登录重新登录")
+                if not last_diag.get("has_me") and not last_diag.get("has_store"):
+                    raise ChatExportError("auth", detail="抖音聊天页未建立登录态，请到账号与登录重新登录")
                 raise ChatExportError("parse", detail="没有找到抖音会话列表，页面结构可能已变化")
             begin_stage(log, progress, "初始化聊天协议并读取账号信息")
             try:
@@ -686,6 +1159,11 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                 "avatar": str(me_raw.get("avatar_url") or ""),
             }
             users = info.get("users") if isinstance(info.get("users"), dict) else {}
+            direct_convs = _normalize_direct_conversations(direct_payload, me, users) if direct_loaded else []
+            if direct_loaded:
+                direct_groups = sum(1 for item in direct_convs if item.get("isGroup"))
+                log(f"  · 直连会话接口解析完成：单聊 {len(direct_convs) - direct_groups}，"
+                    f"群聊 {direct_groups}")
             if me["uid"]:
                 log(f"账号：{me['name']} ({me['uid']})")
             else:
@@ -693,7 +1171,17 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
             only_names = [p.strip() for p in re.split(r"[,，]", only or "") if p.strip()]
             begin_stage(log, progress, "获取会话列表")
             if only_names:
-                convs = [{"name": name, "nickname": name, "avatar": ""} for name in only_names]
+                if direct_convs:
+                    wanted = set(only_names)
+                    convs = [c for c in direct_convs
+                             if (c.get("nickname") or c.get("name")) in wanted
+                             or c.get("name") in wanted]
+                    if not convs:
+                        raise ChatExportError("empty", detail="未找到填写的会话名称")
+                else:
+                    convs = [{"name": name, "nickname": name, "avatar": ""} for name in only_names]
+            elif direct_convs:
+                convs = direct_convs
             else:
                 convs = _load_all_conversations(page, should_stop, log)
             if not convs:
@@ -708,34 +1196,54 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                 check_identity()
                 display = conv.get("nickname") or conv.get("name") or "会话"
                 try:
-                    if not _find_and_click(page, display, should_stop):
-                        raise ChatExportError("parse", detail="会话列表中未找到这一项")
-                    _pause(1.2, should_stop)
-                    state = _active_state(page)
-                    conv_id = str(state.get("convId") or "")
-                    deadline = time.monotonic() + 3.0
-                    while not conv_id and time.monotonic() < deadline:
-                        _pause(0.3, should_stop)
+                    state = {}
+                    direct = bool(conv.get("direct"))
+                    if direct:
+                        conv_id = str(conv.get("id") or "")
+                        is_group = bool(conv.get("isGroup"))
+                        short_id = str(conv.get("shortId") or "")
+                        if not conv_id:
+                            raise ChatExportError("parse", detail="未能读取当前会话标识")
+                        if not short_id:
+                            if is_group:
+                                tail = conv_id.rsplit(":", 1)[-1]
+                                if tail.isdigit():
+                                    short_id = tail
+                            if not short_id:
+                                short_id = _read_short_id(page, short_js, conv_id, display) or ""
+                        if not short_id:
+                            raise ChatExportError("parse", detail="未能获取会话分页标识")
+                    else:
+                        if not _find_and_click(page, display, should_stop, str(conv.get("id") or "")):
+                            raise ChatExportError("parse", detail="会话列表中未找到这一项")
+                        _pause(1.2, should_stop)
                         state = _active_state(page)
                         conv_id = str(state.get("convId") or "")
-                    if not conv_id:
-                        raise ChatExportError("parse", detail="未能读取当前会话标识")
-                    is_group = conv_id.isdigit()
-                    if is_group:
-                        short_id = conv_id
-                    else:
-                        short_id = _read_short_id(page, short_js, conv_id, display)
+                        deadline = time.monotonic() + 3.0
+                        while not conv_id and time.monotonic() < deadline:
+                            _pause(0.3, should_stop)
+                            state = _active_state(page)
+                            conv_id = str(state.get("convId") or "")
+                        if not conv_id:
+                            raise ChatExportError("parse", detail="未能读取当前会话标识")
+                        is_group = (bool(conv.get("isGroup"))
+                                    if isinstance(conv.get("isGroup"), bool)
+                                    else ":" not in conv_id)
+                        if is_group:
+                            short_id = conv_id
+                        else:
+                            short_id = conv.get("shortId") or _read_short_id(page, short_js, conv_id, display)
+                            if not short_id:
+                                deadline = time.monotonic() + 4.0
+                                while time.monotonic() < deadline and not short_id:
+                                    for item in reversed(captured):
+                                        if item.get("convId") == conv_id and item.get("cursor"):
+                                            short_id = item["cursor"]
+                                            break
+                                    if not short_id:
+                                        _pause(0.3, should_stop)
                         if not short_id:
-                            deadline = time.monotonic() + 4.0
-                            while time.monotonic() < deadline and not short_id:
-                                for item in reversed(captured):
-                                    if item.get("convId") == conv_id and item.get("cursor"):
-                                        short_id = item["cursor"]
-                                        break
-                                if not short_id:
-                                    _pause(0.3, should_stop)
-                    if not short_id:
-                        raise ChatExportError("parse", detail="未能获取会话分页标识")
+                            raise ChatExportError("parse", detail="未能获取会话分页标识")
                     old = previous.get(conv_id, {}).get("messages", []) if use_previous else []
                     known = {str(m.get("id")) for m in old if isinstance(m, dict)}
                     fetched: list[dict] = []
@@ -748,8 +1256,9 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                             break
                         try:
                             result = page.evaluate("""async (args) => {
-                                return await window.__imApi.fetchBatch(args[0], args[1], args[2], args[3]);
-                            }""", [conv_id, short_id, cursor_ts, 5]) or {}
+                                return await window.__imApi.fetchBatch(args[0], args[1], args[2], args[3], args[4], args[5]);
+                            }""", [conv_id, short_id, cursor_ts, 5, 2 if is_group else 1,
+                                  conv.get("inboxType", 1) if direct else 1]) or {}
                         except Exception:
                             raise ChatExportError("parse", detail="抖音消息接口调用失败") from None
                         msgs = result.get("msgs") if isinstance(result, dict) else None

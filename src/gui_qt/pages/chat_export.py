@@ -271,8 +271,17 @@ class ChatPlatformPanel(QWidget):
         right_layout.addLayout(header)
 
         self.message_scroll = QScrollArea()
+        self.message_scroll.setObjectName("chatMessageScroll")
         self.message_scroll.setWidgetResizable(True)
         self.message_scroll.setFrameShape(QFrame.NoFrame)
+        self.message_scroll.setStyleSheet(
+            "QScrollArea#chatMessageScroll {"
+            " background-color: palette(base);"
+            " border: 1px solid palette(mid);"
+            " border-radius: 6px; }"
+            "QScrollArea#chatMessageScroll QWidget#qt_scrollarea_viewport {"
+            " background: transparent; }"
+        )
         self.message_container = QWidget()
         self.message_layout = QVBoxLayout(self.message_container)
         self.message_layout.setContentsMargins(8, 8, 12, 12)
