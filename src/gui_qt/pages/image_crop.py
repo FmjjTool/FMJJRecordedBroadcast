@@ -1072,35 +1072,78 @@ def _estimate_corner_radius(work: QImage) -> Optional[int]:
         return None
     w, h = work.width(), work.height()
     arr, scale = _edge_small_array(work)
+    mask, step = _foreground_mask_small(arr)
+    hh, ww = mask.shape
+    max_t = int(min(ww, hh) * 0.16)
+    if max_t < 8:
+        return None
+    est = []
+    for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1)):
+        cx = 0 if sx > 0 else ww - 1
+        cy = 0 if sy > 0 else hh - 1
+        # 角点附近已是前景（阴影或裁切偏移）的角不可信
+        if any(mask[cy + sy * t, cx + sx * t] for t in range(1, 5)):
+            continue
+        t0 = None
+        for t in range(4, max_t - 2):
+            if (mask[cy + sy * t, cx + sx * t]
+                    and mask[cy + sy * (t + 1), cx + sx * (t + 1)]
+                    and mask[cy + sy * (t + 2), cx + sx * (t + 2)]):
+                t0 = t
+                break
+        if t0 is not None:
+            est.append(t0 * step / 0.2929 / scale * 0.82)
+    if len(est) < 2:
+        return None
+    radius = int(round(float(_np.median(est))))
+    if radius < min(w, h) * 0.01:
+        return None
+    return min(radius, int(min(w, h) * 0.15))
+
+
+def _foreground_mask_small(arr):
+    """分析尺度前景掩码：白纸/蓝垫背景为 False，物体为 True（内部空洞已填充、仅保留最大块）。
+
+    裁片四边含蓝垫时（垫上放置的扫描件），白纸本身也是物体（如垫上的白卡/白纸），
+    只把蓝垫当背景。大图按 2 倍步长降采样计算，返回 (mask, step)。
+    """
     hh, ww = arr.shape[:2]
+    step = 2 if max(hh, ww) > 480 else 1
+    if step > 1:
+        arr = arr[::step, ::step]
+        hh, ww = arr.shape[:2]
     r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
     mx = arr.max(axis=2)
     mn = arr.min(axis=2)
     sat = (mx - mn) / _np.maximum(mx, 1.0)
     mat_like = (b - r > 35) & (g - r > 25) & (sat > 0.30)
     paper_like = (mx > 232) & (sat < 0.07)
-    fg = ~(mat_like | paper_like)
-    # 与裁片边界连通的纸面是背景；卡内白边/白图案不连通，算前景
-    seen = _np.zeros_like(paper_like, dtype=bool)
-    stack = []
-    for x in range(ww):
-        for y in (0, hh - 1):
-            if paper_like[y, x] and not seen[y, x]:
-                seen[y, x] = True
-                stack.append((y, x))
-    for y in range(hh):
-        for x in (0, ww - 1):
-            if paper_like[y, x] and not seen[y, x]:
-                seen[y, x] = True
-                stack.append((y, x))
-    while stack:
-        cy, cx = stack.pop()
-        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
-            if 0 <= ny < hh and 0 <= nx < ww and paper_like[ny, nx] and not seen[ny, nx]:
-                seen[ny, nx] = True
-                stack.append((ny, nx))
-    fg |= paper_like & ~seen
-    # 填洞：从边界洪泛背景，未到达的是卡片内部空洞
+    border_mat = _np.concatenate([mat_like[0], mat_like[-1], mat_like[:, 0], mat_like[:, -1]])
+    if float(border_mat.mean()) >= 0.05:
+        fg = ~mat_like
+    else:
+        fg = ~(mat_like | paper_like)
+        # 与边界连通的纸面是背景；被物体/蓝垫隔开的纸面（物体内的白边/白图案）算前景
+        seen = _np.zeros_like(paper_like, dtype=bool)
+        stack = []
+        for x in range(ww):
+            for y in (0, hh - 1):
+                if paper_like[y, x] and not seen[y, x]:
+                    seen[y, x] = True
+                    stack.append((y, x))
+        for y in range(hh):
+            for x in (0, ww - 1):
+                if paper_like[y, x] and not seen[y, x]:
+                    seen[y, x] = True
+                    stack.append((y, x))
+        while stack:
+            cy, cx = stack.pop()
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < hh and 0 <= nx < ww and paper_like[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    stack.append((ny, nx))
+        fg |= paper_like & ~seen
+    # 填洞：从边界对背景洪泛，未到达的背景即内部空洞
     bg = ~fg
     reach = _np.zeros_like(bg, dtype=bool)
     stack = []
@@ -1121,31 +1164,147 @@ def _estimate_corner_radius(work: QImage) -> Optional[int]:
                 reach[ny, nx] = True
                 stack.append((ny, nx))
     mask = fg | (bg & ~reach)
-    max_t = int(min(ww, hh) * 0.16)
-    if max_t < 14:
+    # 只保留最大连通域，去掉零星噪点
+    seen2 = _np.zeros_like(mask, dtype=bool)
+    best = None
+    best_area = 0
+    for y in range(hh):
+        for x in range(ww):
+            if not mask[y, x] or seen2[y, x]:
+                continue
+            queue = [(y, x)]
+            seen2[y, x] = True
+            pixels = []
+            while queue:
+                cy, cx = queue.pop()
+                pixels.append((cy, cx))
+                for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                    if 0 <= ny < hh and 0 <= nx < ww and mask[ny, nx] and not seen2[ny, nx]:
+                        seen2[ny, nx] = True
+                        queue.append((ny, nx))
+            if len(pixels) > best_area:
+                best_area = len(pixels)
+                best = pixels
+    out = _np.zeros_like(mask, dtype=bool)
+    if best:
+        ys, xs = zip(*best)
+        out[_np.array(ys), _np.array(xs)] = True
+    return out, step
+
+
+def _contour_shape(work: QImage):
+    """异形检测：前景掩码明显不是圆角矩形（椭圆花边、波浪边等）时返回 (("contour",), 聚焦框)。"""
+    if _np is None:
+        return None, None
+    arr, scale = _edge_small_array(work)
+    mask, step = _foreground_mask_small(arr)
+    ys, xs = _np.where(mask)
+    if len(xs) < 200:
+        return None, None
+    hh, ww = mask.shape
+    bw = int(xs.max() - xs.min() + 1)
+    bh = int(ys.max() - ys.min() + 1)
+    # 掩码要占裁片足够大面积，避免把卡片内部一小块图案当成轮廓
+    if bw < ww * 0.30 or bh < hh * 0.30 or len(xs) < ww * hh * 0.15:
+        return None, None
+    fill = len(xs) / float(max(1, bw * bh))
+    # 矩形照片/卡片填充率 ≥ 0.95；椭圆花边/波浪边等异形明显更低（实测 0.37~0.80）
+    if fill >= 0.90:
+        return None, None
+    # 四角空心率：异形四角基本是背景（≤0.42），带白边的矩形照片/卡片四角仍有内容（≥0.6）
+    cw = max(1, int(bw * 0.18))
+    ch = max(1, int(bh * 0.18))
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    corners = (mask[y0:y0 + ch, x0:x0 + cw].mean() + mask[y0:y0 + ch, x1 - cw:x1].mean()
+               + mask[y1 - ch:y1, x0:x0 + cw].mean() + mask[y1 - ch:y1, x1 - cw:x1].mean()) / 4.0
+    if corners >= 0.50:
+        return None, None
+    # 聚焦框：按轮廓外接框收紧，去掉四周大片透明留白
+    inv = step / scale
+    pad = max(2, int(round(max(bw, bh) * 0.012)))
+    fx0 = max(0, int(round((xs.min() - pad) * inv)))
+    fy0 = max(0, int(round((ys.min() - pad) * inv)))
+    fx1 = min(work.width(), int(round((xs.max() + 1 + pad) * inv)))
+    fy1 = min(work.height(), int(round((ys.max() + 1 + pad) * inv)))
+    if fx1 - fx0 <= 0 or fy1 - fy0 <= 0:
+        return None, None
+    return ("contour",), CropRect(fy0, fy1, fx0, fx1)
+
+
+def _contour_alpha_image(image: QImage) -> Optional[QImage]:
+    """按前景轮廓生成与原图同尺寸的 ARGB 蒙版（轮廓内 alpha=255，外=0，边缘平滑）。"""
+    if _np is None:
         return None
-    est = []
-    for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1)):
-        cx = 0 if sx > 0 else ww - 1
-        cy = 0 if sy > 0 else hh - 1
-        # 角点附近已是前景（阴影或裁切偏移）的角不可信
-        if any(mask[cy + sy * t, cx + sx * t] for t in range(2, 7)):
-            continue
-        t0 = None
-        for t in range(6, max_t - 2):
-            if (mask[cy + sy * t, cx + sx * t]
-                    and mask[cy + sy * (t + 1), cx + sx * (t + 1)]
-                    and mask[cy + sy * (t + 2), cx + sx * (t + 2)]):
-                t0 = t
-                break
-        if t0 is not None:
-            est.append(t0 / 0.2929 / scale * 0.82)
-    if len(est) < 2:
+    arr, scale = _edge_small_array(image)
+    mask, step = _foreground_mask_small(arr)
+    hh, ww = mask.shape
+    rgba = _np.zeros((hh, ww, 4), dtype=_np.uint8)
+    rgba[:, :, :3] = 255
+    rgba[:, :, 3] = _np.where(mask, 255, 0).astype(_np.uint8)
+    small = QImage(rgba.data, ww, hh, ww * 4, QImage.Format_RGBA8888).copy()
+    return small.scaled(image.width(), image.height(), Qt.IgnoreAspectRatio,
+                        Qt.SmoothTransformation)
+
+
+def _mat_trim_box(work: QImage):
+    """检测四边残留的蓝垫边条（每边最多 2.5%），返回 (left, top, width, height)。"""
+    w, h = work.width(), work.height()
+    if _np is None or w < 8 or h < 8:
+        return 0, 0, w, h
+    sw = min(400, w)
+    sh = max(2, int(round(h * sw / max(1, w))))
+    small = work.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    arr = _rgb_array(small).astype(_np.float32)
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    mx = arr.max(axis=2)
+    mn = arr.min(axis=2)
+    sat = (mx - mn) / _np.maximum(mx, 1.0)
+    # 只认亮青蓝的垫板色（避免把卡片自带的深蓝/蓝色画面当垫边裁掉）
+    mat = (b - r > 35) & (g - r > 80) & (b - g < 70) & (b > 170) & (sat > 0.30)
+    limit_y = max(1, int(sh * 0.025))
+    limit_x = max(1, int(sw * 0.025))
+    top = 0
+    while top < limit_y and float(mat[top].mean()) >= 0.5:
+        top += 1
+    bottom = 0
+    while bottom < limit_y and float(mat[sh - 1 - bottom].mean()) >= 0.5:
+        bottom += 1
+    left = 0
+    while left < limit_x and float(mat[top:sh - bottom, left].mean()) >= 0.5:
+        left += 1
+    right = 0
+    while right < limit_x and float(mat[top:sh - bottom, sw - 1 - right].mean()) >= 0.5:
+        right += 1
+    if not (top or bottom or left or right):
+        return 0, 0, w, h
+    inv = w / float(sw)
+    t = int(round(top * inv))
+    bm = int(round(bottom * inv))
+    l = int(round(left * inv))
+    rgt = int(round(right * inv))
+    nw, nh = w - l - rgt, h - t - bm
+    if nw < 32 or nh < 32:
+        return 0, 0, w, h
+    return l, t, nw, nh
+
+
+def _shrink_quad(quad, width, height, left, top, new_w, new_h):
+    """把“四角点→矩形(width,height)”的映射里 [left,top,new_w,new_h] 区域反算回源图四角点。"""
+    tl, tr, br, bl = quad
+    src_poly = QPolygonF([QPointF(tl[0], tl[1]), QPointF(tr[0], tr[1]),
+                          QPointF(br[0], br[1]), QPointF(bl[0], bl[1])])
+    dst_poly = QPolygonF([QPointF(0, 0), QPointF(width, 0),
+                          QPointF(width, height), QPointF(0, height)])
+    transform = QTransform.quadToQuad(src_poly, dst_poly)
+    if transform is None:
         return None
-    radius = int(round(float(_np.median(est))))
-    if radius < min(w, h) * 0.01:
+    inv, ok = transform.inverted()
+    if not ok:
         return None
-    return min(radius, int(min(w, h) * 0.15))
+    pts = [inv.map(QPointF(left, top)), inv.map(QPointF(left + new_w, top)),
+           inv.map(QPointF(left + new_w, top + new_h)), inv.map(QPointF(left, top + new_h))]
+    return tuple((round(p.x(), 2), round(p.y(), 2)) for p in pts)
 
 
 def _product_shape(work: QImage, full_bleed: bool):
@@ -1155,6 +1314,9 @@ def _product_shape(work: QImage, full_bleed: bool):
     focus = _circle_focus_box(work)
     if focus is not None:
         return ("ellipse",), focus
+    contour, contour_focus = _contour_shape(work)
+    if contour is not None:
+        return contour, contour_focus
     limit = max(2, int(round(min(work.width(), work.height()) * _PRODUCT_RADIUS_RATIO)))
     radius = _estimate_corner_radius(work)
     if radius is None:
@@ -1165,9 +1327,22 @@ def _product_shape(work: QImage, full_bleed: bool):
 
 
 def _apply_product_alpha(image: QImage, shape) -> QImage:
-    """按圆角矩形/圆形裁出透明背景；full 形状保持不透明。"""
+    """按圆角矩形/圆形/异形轮廓裁出透明背景；full 形状保持不透明。"""
     if not shape or shape[0] == "full":
         return image
+    if shape[0] == "contour":
+        alpha_img = _contour_alpha_image(image)
+        if alpha_img is not None:
+            result = image.convertToFormat(QImage.Format_ARGB32)
+            painter = QPainter(result)
+            try:
+                painter.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+                painter.drawImage(0, 0, alpha_img)
+            finally:
+                painter.end()
+            return result
+        shape = ("rounded", max(2, int(round(min(image.width(), image.height()) * 0.03))),
+                 max(2, int(round(min(image.width(), image.height()) * 0.03))))
     w, h = image.width(), image.height()
     alpha = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
     alpha.fill(Qt.transparent)
@@ -1479,13 +1654,24 @@ def rectify_product(img: QImage, *, allow_full_bleed: bool = True):
         if target_w >= 32 and target_h >= 32:
             warped = _warp_quad_to_rect(img, quad, target_w, target_h)
             if warped is not None:
-                shape, focus = _product_shape(warped, False)
-                if focus is None:
-                    work = warped
-                    core = CropRect(0, target_h, 0, target_w)
-                    box = core
-                    angle = edge_angle
-                    out_quad = tuple(quad)
+                l, t, tw, th = _mat_trim_box(warped)
+                out_q = tuple(quad)
+                if (l, t, tw, th) != (0, 0, target_w, target_h):
+                    shrunk = _shrink_quad(quad, target_w, target_h, l, t, tw, th)
+                    rewarped = (_warp_quad_to_rect(img, shrunk, tw, th)
+                                if shrunk is not None and tw >= 32 and th >= 32 else None)
+                    if rewarped is not None:
+                        warped, target_w, target_h, out_q = rewarped, tw, th, shrunk
+                    else:
+                        warped = None
+                if warped is not None:
+                    shape, focus = _product_shape(warped, False)
+                    if focus is None:
+                        work = warped
+                        core = CropRect(0, target_h, 0, target_w)
+                        box = core
+                        angle = edge_angle
+                        out_quad = out_q
     if work is None:
         # 旋转 + 矩形裁切（圆形商品 / 满版扫描 / 边界不完整时走这里）
         if edge_box is not None:
@@ -1516,6 +1702,10 @@ def rectify_product(img: QImage, *, allow_full_bleed: bool = True):
                       and box.width >= rotated.width() * 0.98
                       and box.height >= rotated.height() * 0.98)
         work = rotated.copy(QRect(core.left, core.top, core.width, core.height))
+        l, t, tw, th = _mat_trim_box(work)
+        if (l, t, tw, th) != (0, 0, core.width, core.height):
+            core = CropRect(core.top + t, core.top + t + th, core.left + l, core.left + l + tw)
+            work = work.copy(l, t, tw, th)
         shape, focus = _product_shape(work, full_bleed)
         if focus is not None:
             work = work.copy(QRect(focus.left, focus.top, focus.width, focus.height))
