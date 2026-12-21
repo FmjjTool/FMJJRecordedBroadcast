@@ -20,7 +20,7 @@ from typing import Optional
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QPointF, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor, QFont, QIcon, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPen,
-    QPixmap, QShortcut, QTransform,
+    QPixmap, QPolygonF, QShortcut, QTransform,
 )
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QCheckBox, QDialog, QFileDialog, QFrame,
@@ -132,6 +132,7 @@ class ImageSlot:
     alpha_shape: Optional[tuple] = None    # ("rounded", rx, ry) / ("ellipse",) / ("full",)
     parts: Optional[list] = None           # 多图切片（相对工作图坐标）
     source_box: Optional["CropRect"] = None  # 多对象页中该对象的原始区域
+    quad: Optional[tuple] = None           # 透视纠正四角点（相对 source_box 的原图坐标）
     auto_part: bool = False                # 自动拆分出的子图，导出不再追加 _cropped
 
     @property
@@ -624,6 +625,55 @@ def _verify_edge_line(arr, a, b, vertical):
     return float((diff > _EDGE_VERIFY_DIFF).mean())
 
 
+def _refine_line(gx, gy, vertical, a0, b0):
+    """在粗搜索得到的 (a0, b0) 附近做细步长局部搜索，返回更精确的 (a, b, score)。
+
+    只接受与原方向同号（同一通道、同一侧明暗变化）的候选，避免跨过暗线后梯度反号。
+    """
+    h, w = gx.shape[:2]
+    if vertical:
+        axis = _np.arange(h, dtype=_np.float32)
+        line_idx = _np.arange(h, dtype=_np.int32)
+        grad = gx
+        limit = w
+    else:
+        axis = _np.arange(w, dtype=_np.float32)
+        line_idx = _np.arange(w, dtype=_np.int32)
+        grad = gy
+        limit = h
+    mid = (h if vertical else w) / 2.0
+
+    def sample(a, b):
+        idx = _np.round(a * (axis - mid) + b).astype(_np.int32)
+        ok = (idx >= 0) & (idx < limit)
+        cnt = int(ok.sum())
+        if cnt < 20:
+            return None
+        vals = grad[line_idx[ok], idx[ok]] if vertical else grad[idx[ok], line_idx[ok]]
+        return vals.sum(axis=0), cnt
+
+    base = sample(a0, b0)
+    if base is None:
+        return a0, b0, 0.0
+    sums0, cnt0 = base
+    channel = int(_np.abs(sums0).argmax())
+    sign0 = float(_np.sign(sums0[channel])) or 1.0
+    best_a, best_b, best_score = a0, b0, float(abs(sums0[channel]) / cnt0)
+    for da in _np.arange(-0.004, 0.0041, 0.0005):
+        a = a0 + da
+        for db in (-1.0, -0.5, 0.0, 0.5, 1.0):
+            res = sample(a, b0 + db)
+            if res is None:
+                continue
+            sums, cnt = res
+            if float(_np.sign(sums[channel])) != sign0:
+                continue
+            score = float(abs(sums[channel]) / cnt)
+            if score > best_score:
+                best_a, best_b, best_score = float(a), float(b0 + db), score
+    return best_a, best_b, best_score
+
+
 def _line_band_is_shadow(arr, a, b, vertical, side, inward=True):
     """沿直线取样，判断内侧/外侧窄带是否呈阴影特征（暗且低饱和）。"""
     h, w = arr.shape[:2]
@@ -658,8 +708,54 @@ def _line_band_is_shadow(arr, a, b, vertical, side, inward=True):
     mx = px.max(axis=2)
     mn = px.min(axis=2)
     sat = (mx - mn) / _np.maximum(mx, 1.0)
-    shadow_like = (mx < 130) & (sat < 0.22)
+    shadow_like = (mx < 155) & (sat < 0.20)
     return float(shadow_like.mean()) >= 0.55
+
+
+def _shadow_inner_offset(arr, a, b, vertical, side, reach):
+    """从外沿沿法线向内步进，返回阴影带结束（卡片真实边缘）处的偏移量；无阴影返回 None。"""
+    h, w = arr.shape[:2]
+    n = 120
+    if vertical:
+        ys = _np.linspace(h * 0.12, h * 0.88, n)
+        xs = a * (ys - h / 2.0) + b
+        yi = _np.round(ys).astype(_np.int32)
+        xi = _np.round(xs).astype(_np.int32)
+    else:
+        xs = _np.linspace(w * 0.12, w * 0.88, n)
+        ys = a * (xs - w / 2.0) + b
+        xi = _np.round(xs).astype(_np.int32)
+        yi = _np.round(ys).astype(_np.int32)
+    inward = 1 if side in ('left', 'top') else -1
+    steps = _np.arange(2, 9, dtype=_np.int32)
+
+    def shadow_frac(d):
+        if vertical:
+            xx = xi[:, None] + inward * (d + steps)[None, :]
+            ok = (xx >= 0) & (xx < w)
+            rows_ok = ok.all(axis=1)
+            if int(rows_ok.sum()) < 20:
+                return 0.0
+            px = arr[yi[rows_ok][:, None], _np.clip(xx[rows_ok], 0, w - 1)]
+        else:
+            yy = yi[:, None] + inward * (d + steps)[None, :]
+            ok = (yy >= 0) & (yy < h)
+            rows_ok = ok.all(axis=1)
+            if int(rows_ok.sum()) < 20:
+                return 0.0
+            px = arr[_np.clip(yy[rows_ok], 0, h - 1), xi[rows_ok][:, None]]
+        mx = px.max(axis=2)
+        mn = px.min(axis=2)
+        sat = (mx - mn) / _np.maximum(mx, 1.0)
+        lum = px.mean(axis=2)
+        return float(((lum < 170) & (sat < 0.19)).mean())
+
+    if shadow_frac(0) < 0.5:
+        return None
+    for d in range(1, reach):
+        if shadow_frac(d) < 0.35:
+            return d
+    return None
 
 
 def _detect_edge_lines(image: QImage, slopes):
@@ -695,17 +791,16 @@ def _detect_edge_lines(image: QImage, slopes):
                        and abs(c[0] - best[0]) < _EDGE_CLUSTER]
             pick = (min(cluster, key=lambda t: t[0]) if is_low
                     else max(cluster, key=lambda t: t[0]))
-            # 阴影修正：若外沿内侧紧贴一条暗而低饱和的阴影带，则向内推进到阴影内沿（卡片真实边缘）
+            # 阴影修正：若外沿内侧紧贴暗而低饱和的阴影带，沿法线向内步进到阴影结束处（卡片真实边缘）
+            reach = max(8, int(round(0.045 * min(w, h))))
             if _line_band_is_shadow(arr, pick[3], pick[0], vertical, name, inward=True):
-                step = 1 if is_low else -1
-                reach = max(8, int(round(0.045 * min(w, h))))
-                inner = [c for c in sub
-                         if 0 < (c[0] - pick[0]) * step <= reach
-                         and c[1] >= pick[1] * 0.25
-                         and _line_band_is_shadow(arr, c[3], c[0], vertical, name, inward=False)
-                         and not _line_band_is_shadow(arr, c[3], c[0], vertical, name, inward=True)]
-                if inner:
-                    pick = max(inner, key=lambda c: (c[0] - pick[0]) * step)
+                off = _shadow_inner_offset(arr, pick[3], pick[0], vertical, name, reach)
+                if off is not None:
+                    pick = ((pick[0] + off) if is_low else (pick[0] - off),
+                            pick[1], pick[2], pick[3], pick[4])
+            # 斜率/截距细步长局部精修，消除粗网格量化误差（否则拉直后仍残留零点几度）
+            ra, rb, rscore = _refine_line(gx, gy, vertical, pick[3], pick[0])
+            pick = (rb, max(rscore, 1e-3), pick[2], ra, pick[4])
             sides[name] = pick
     angle = 0.0
     angles = []
@@ -725,10 +820,55 @@ def _detect_edge_lines(image: QImage, slopes):
     return sides, angle, scale
 
 
+def _line_intersection(v, h, width, height):
+    """竖直线 x=a*(y-h/2)+b 与水平线 y=a*(x-w/2)+b 的交点（分析尺度坐标）。"""
+    av, bv = v[3], v[0]
+    ah, bh = h[3], h[0]
+    denom = 1.0 - av * ah
+    if abs(denom) < 1e-6:
+        denom = 1e-6 if denom >= 0 else -1e-6
+    x = (bv + av * bh - av * height / 2.0 - av * ah * width / 2.0) / denom
+    y = ah * (x - width / 2.0) + bh
+    return x, y
+
+
+def _level_transform(angle, w, h):
+    """与 rotate_to_level 等价的坐标变换：原图点 → 旋转画布点。"""
+    mapped = QTransform().rotate(angle).mapRect(QRectF(0, 0, w, h))
+    t = QTransform()
+    t.translate(-mapped.left(), -mapped.top())
+    t.translate(w / 2.0, h / 2.0)
+    t.rotate(angle)
+    t.translate(-w / 2.0, -h / 2.0)
+    return t
+
+
+def _warp_quad_to_rect(image: QImage, quad, width: int, height: int) -> Optional[QImage]:
+    """把四角点 (左上、右上、右下、左下，源图坐标) 透视纠正为 width×height 的矩形图。"""
+    tl, tr, br, bl = quad
+    src_poly = QPolygonF([QPointF(tl[0], tl[1]), QPointF(tr[0], tr[1]),
+                          QPointF(br[0], br[1]), QPointF(bl[0], bl[1])])
+    dst_poly = QPolygonF([QPointF(0, 0), QPointF(width, 0),
+                          QPointF(width, height), QPointF(0, height)])
+    transform = QTransform.quadToQuad(src_poly, dst_poly)
+    if transform is None:
+        return None
+    mapped = transform.mapRect(QRectF(0, 0, image.width(), image.height()))
+    out = image.transformed(transform, Qt.SmoothTransformation)
+    ox = int(round(-mapped.left()))
+    oy = int(round(-mapped.top()))
+    if out.isNull() or ox < 0 or oy < 0 or ox + width > out.width() or oy + height > out.height():
+        return None
+    return out.copy(ox, oy, width, height)
+
+
 def _detect_edge_bounds(image: QImage, full_guard: float = None):
-    """紧贴卡片边缘的边界框：返回 (CropRect, 角度)；检测不完整时返回 (None, 0.0)。"""
+    """紧贴卡片边缘的边界定位：返回 (旋转后边界框, 角度, 原图四角点)；不完整时返回 (None, 0.0, None)。
+
+    四角点按 左上、右上、右下、左下 顺序，坐标相对传入图片。
+    """
     if _np is None:
-        return None, 0.0
+        return None, 0.0, None
     sides, angle, scale = _detect_edge_lines(
         image, _np.arange(-_EDGE_SLOPE_RANGE, _EDGE_SLOPE_RANGE + 1e-9, _EDGE_SLOPE_STEP))
     rotated = image
@@ -741,7 +881,7 @@ def _detect_edge_bounds(image: QImage, full_guard: float = None):
                                 _EDGE_SLOPE_STEP))
         max_spread = 2.6
     if not all(final.get(k) is not None for k in ('left', 'right', 'top', 'bottom')):
-        return None, 0.0
+        return None, 0.0, None
     # 规整性二次检查：四边斜率应指向同一个旋转角，偏差过大说明拼出的不是同一个规整外框
     degs = []
     for name in ('left', 'right'):
@@ -751,18 +891,36 @@ def _detect_edge_bounds(image: QImage, full_guard: float = None):
         if final.get(name) is not None:
             degs.append(-math.degrees(math.atan(final[name][3])))
     if degs and max(degs) - min(degs) > max_spread:
-        return None, 0.0
+        return None, 0.0, None
     inv = 1.0 / scale_final
     box = CropRect(int(round(final['top'][0] * inv)), int(round(final['bottom'][0] * inv)),
                    int(round(final['left'][0] * inv)), int(round(final['right'][0] * inv)))
     box = clamp_crop(box, rotated.width(), rotated.height())
     if box.width < 32 or box.height < 32:
-        return None, 0.0
+        return None, 0.0, None
     guard = _EDGE_FULL_GUARD if full_guard is None else full_guard
     if (box.width >= rotated.width() * guard
             and box.height >= rotated.height() * guard):
-        return None, 0.0
-    return box, (angle if abs(angle) >= 0.15 else 0.0)
+        return None, 0.0, None
+    # 四边交点（旋转后图坐标）→ 换算回传入图片坐标，供透视纠正使用
+    sw = rotated.width() * scale_final
+    sh = rotated.height() * scale_final
+    corners_small = [
+        _line_intersection(final['left'], final['top'], sw, sh),
+        _line_intersection(final['right'], final['top'], sw, sh),
+        _line_intersection(final['right'], final['bottom'], sw, sh),
+        _line_intersection(final['left'], final['bottom'], sw, sh),
+    ]
+    corners_rot = [(x * inv, y * inv) for x, y in corners_small]
+    if rotated is image:
+        quad = tuple((round(x, 2), round(y, 2)) for x, y in corners_rot)
+    else:
+        t_inv, ok = _level_transform(angle, image.width(), image.height()).inverted()
+        if not ok:
+            return None, 0.0, None
+        pts = [t_inv.map(QPointF(x, y)) for x, y in corners_rot]
+        quad = tuple((round(p.x(), 2), round(p.y(), 2)) for p in pts)
+    return box, (angle if abs(angle) >= 0.15 else 0.0), quad
 
 
 def find_product_bounds(img: QImage) -> Optional[CropRect]:
@@ -1260,17 +1418,18 @@ def rectify_page(image: QImage) -> list:
     def collect(result, source_box=None):
         if result is None:
             return
-        work, angle, box, parts, shape = result
+        work, angle, box, parts, shape, quad = result
         for part in (parts if len(parts) > 1 else [None]):
             if part is None:
-                piece_work, piece_box, piece_shape = work, box, shape
+                piece_work, piece_box, piece_shape, piece_quad = work, box, shape, quad
             else:
                 piece_work = work.copy(QRect(part.left, part.top, part.width, part.height))
                 piece_box = CropRect(box.top + part.top, box.top + part.bottom,
                                      box.left + part.left, box.left + part.right)
                 piece_shape = _piece_shape(part, shape)
+                piece_quad = None
             pieces.append(dict(work=piece_work, angle=angle, work_box=piece_box,
-                               shape=piece_shape, source_box=source_box))
+                               shape=piece_shape, source_box=source_box, quad=piece_quad))
 
     if len(regions) == 1:
         collect(rectify_product(image))
@@ -1286,57 +1445,86 @@ def rectify_page(image: QImage) -> list:
 
 
 def rectify_product(img: QImage, *, allow_full_bleed: bool = True):
-    """识别周边边界并拉直，返回 (透明工作图, 角度, 工作框, 多图切片, 形状)。"""
+    """识别周边边界并拉直/透视纠正，返回 (透明工作图, 角度, 工作框, 多图切片, 形状, 四角点)。"""
     rough = find_product_bounds(img)
-    edge_box, edge_angle = None, 0.0
+    edge_box, edge_angle, quad = None, 0.0, None
     # 粗检外框已接近满幅（满版扫描/纯图稿）时不走紧边定位，保持整幅不透明输出
     full_scan = (rough is not None
                  and rough.width >= img.width() * _EDGE_FULL_GUARD
                  and rough.height >= img.height() * _EDGE_FULL_GUARD)
     if not full_scan:
-        edge_box, edge_angle = _detect_edge_bounds(
+        edge_box, edge_angle, quad = _detect_edge_bounds(
             img, _EDGE_FULL_GUARD if allow_full_bleed else 1.02)
         if edge_box is not None and rough is not None and (
                 edge_box.width * edge_box.height < rough.width * rough.height * 0.55
                 or edge_box.width < rough.width * 0.6
                 or edge_box.height < rough.height * 0.6):
             # 边界框需覆盖粗检外框的大部分，避免只框到内部某一小块图案
-            edge_box = None
-    if edge_box is not None:
-        # 颜色突变边界线定位：紧贴卡片边缘，无需再按比例内缩
-        rotated = rotate_to_level(img, edge_angle) if abs(edge_angle) >= 0.01 else img
-        box = edge_box
-        core = box
-        angle = edge_angle
-    else:
-        bounds = rough
-        if bounds is None:
+            edge_box, quad = None, None
+    work = None
+    core = None
+    angle = 0.0
+    out_quad = None
+    shape = None
+    box = None
+    if edge_box is not None and quad is not None:
+        # 透视纠正：四边交点围成的四边形（含轻微梯形畸变）映射成矩形
+        tl, tr, br, bl = quad
+        width_top = math.hypot(tr[0] - tl[0], tr[1] - tl[1])
+        width_bottom = math.hypot(br[0] - bl[0], br[1] - bl[1])
+        height_left = math.hypot(bl[0] - tl[0], bl[1] - tl[1])
+        height_right = math.hypot(br[0] - tr[0], br[1] - tr[1])
+        target_w = int(round((width_top + width_bottom) / 2.0))
+        target_h = int(round((height_left + height_right) / 2.0))
+        if target_w >= 32 and target_h >= 32:
+            warped = _warp_quad_to_rect(img, quad, target_w, target_h)
+            if warped is not None:
+                shape, focus = _product_shape(warped, False)
+                if focus is None:
+                    work = warped
+                    core = CropRect(0, target_h, 0, target_w)
+                    box = core
+                    angle = edge_angle
+                    out_quad = tuple(quad)
+    if work is None:
+        # 旋转 + 矩形裁切（圆形商品 / 满版扫描 / 边界不完整时走这里）
+        if edge_box is not None:
+            rotated = rotate_to_level(img, edge_angle) if abs(edge_angle) >= 0.01 else img
+            box = edge_box
+            core = box
+            angle = edge_angle
+            quad = None
+        else:
+            bounds = rough
+            if bounds is None:
+                return None
+            angle = find_product_angle(img, bounds)
+            if abs(angle) < 0.15:
+                angle = 0.0
+            rotated = rotate_to_level(img, angle)
+            box = find_product_bounds(rotated) if angle else bounds
+            if box is None:
+                box = CropRect(0, rotated.height(), 0, rotated.width())
+            inset_x = max(0, int(round(box.width * _PRODUCT_INSET_RATIO)))
+            inset_y = max(0, int(round(box.height * _PRODUCT_INSET_RATIO)))
+            core = CropRect(box.top + inset_y, box.bottom - inset_y,
+                            box.left + inset_x, box.right - inset_x)
+            quad = None
+        if core.width <= 0 or core.height <= 0:
             return None
-        angle = find_product_angle(img, bounds)
-        if abs(angle) < 0.15:
-            angle = 0.0
-        rotated = rotate_to_level(img, angle)
-        box = find_product_bounds(rotated) if angle else bounds
-        if box is None:
-            box = CropRect(0, rotated.height(), 0, rotated.width())
-        inset_x = max(0, int(round(box.width * _PRODUCT_INSET_RATIO)))
-        inset_y = max(0, int(round(box.height * _PRODUCT_INSET_RATIO)))
-        core = CropRect(box.top + inset_y, box.bottom - inset_y,
-                        box.left + inset_x, box.right - inset_x)
-    if core.width <= 0 or core.height <= 0:
-        return None
-    full_bleed = (allow_full_bleed
-                  and box.width >= rotated.width() * 0.98
-                  and box.height >= rotated.height() * 0.98)
-    work = rotated.copy(QRect(core.left, core.top, core.width, core.height))
-    shape, focus = _product_shape(work, full_bleed)
-    if focus is not None:
-        work = work.copy(QRect(focus.left, focus.top, focus.width, focus.height))
-        core = CropRect(core.top + focus.top, core.top + focus.bottom,
-                        core.left + focus.left, core.left + focus.right)
+        full_bleed = (allow_full_bleed
+                      and box.width >= rotated.width() * 0.98
+                      and box.height >= rotated.height() * 0.98)
+        work = rotated.copy(QRect(core.left, core.top, core.width, core.height))
+        shape, focus = _product_shape(work, full_bleed)
+        if focus is not None:
+            work = work.copy(QRect(focus.left, focus.top, focus.width, focus.height))
+            core = CropRect(core.top + focus.top, core.top + focus.bottom,
+                            core.left + focus.left, core.left + focus.right)
+            quad = None
     parts = [CropRect(0, work.height(), 0, work.width())]
     work = _apply_product_alpha(work, shape)
-    return work, angle, core, parts, shape
+    return work, angle, core, parts, shape, out_quad
 
 
 def read_working_image(slot: ImageSlot) -> QImage:
@@ -1347,6 +1535,18 @@ def read_working_image(slot: ImageSlot) -> QImage:
         if source.width <= 0 or source.height <= 0:
             return image
         image = image.copy(QRect(source.left, source.top, source.width, source.height))
+    if slot.quad is not None and slot.work_size is not None:
+        w, h = slot.work_size.width(), slot.work_size.height()
+        if w <= 0 or h <= 0:
+            return image
+        work = _warp_quad_to_rect(image, slot.quad, w, h)
+        if work is None:
+            raise RuntimeError("透视纠正结果无效，请重新自动对齐")
+        if slot.alpha_shape:
+            work = _apply_product_alpha(work, slot.alpha_shape)
+        if work.size() != slot.work_size:
+            raise RuntimeError("拉直结果与自动对齐记录不一致，请重新自动对齐")
+        return work
     if slot.work_box is None:
         return image
     rotated = rotate_to_level(image, slot.angle)
@@ -1370,8 +1570,9 @@ def working_cache_key(slot: ImageSlot):
     shape = tuple(slot.alpha_shape) if slot.alpha_shape else None
     source_key = ((source.top, source.bottom, source.left, source.right)
                   if source is not None else None)
+    quad_key = tuple(slot.quad) if slot.quad else None
     return (slot.path, slot.stamp, round(float(slot.angle), 4),
-            box.top, box.bottom, box.left, box.right, shape, parts, source_key)
+            box.top, box.bottom, box.left, box.right, shape, parts, source_key, quad_key)
 
 
 def save_cropped(image: QImage, crop: CropRect, out_path: str, *,
@@ -1883,7 +2084,7 @@ class ImageCropPage(BasePage):
                                     alpha_shape=s.alpha_shape,
                                     parts=[p.copy() for p in s.parts] if s.parts else None,
                                     source_box=s.source_box.copy() if s.source_box else None,
-                                    auto_part=s.auto_part)
+                                    quad=s.quad, auto_part=s.auto_part)
                                for s in self._slots]
 
     def restore_session_data(self):
@@ -1916,6 +2117,7 @@ class ImageCropPage(BasePage):
                 slot.alpha_shape = r.get("alpha_shape")
                 slot.parts = r.get("parts")
                 slot.source_box = r.get("source_box")
+                slot.quad = r.get("quad")
                 slot.auto_part = bool(r.get("auto_part"))
                 self._slots.append(slot)
             self._rebuild_list()
@@ -2587,6 +2789,7 @@ class ImageCropPage(BasePage):
                     target.work_size = piece["work"].size()
                     target.alpha_shape = piece["shape"]
                     target.source_box = piece["source_box"]
+                    target.quad = piece.get("quad")
                     target.parts = None
                     crop = CropRect(0, piece["work"].height(), 0, piece["work"].width())
                     target.crop = crop
@@ -2625,7 +2828,8 @@ class ImageCropPage(BasePage):
                             source_size=slot.source_size, stamp=slot.stamp, product=True,
                             angle=piece["angle"], work_box=piece["work_box"],
                             work_size=work.size(), alpha_shape=piece["shape"],
-                            source_box=piece["source_box"], auto_part=True))
+                            source_box=piece["source_box"], quad=piece.get("quad"),
+                            auto_part=True))
                     position = self._slots.index(slot)
                     self._slots[position:position + 1] = new_slots
                     self._active = position
