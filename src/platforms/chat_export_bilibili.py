@@ -11,6 +11,7 @@ from pathlib import Path
 from toolbox.chat_export_common import (
     ChatExportError,
     MAX_MESSAGES_PER_CONV,
+    begin_stage,
     finish_export,
     load_baseline,
     merge_messages_by_id,
@@ -142,7 +143,8 @@ def parse_content(message: dict) -> dict:
     return result
 
 
-def _cards(http: SafeHTTP, uids: list[str], log, should_stop) -> dict:
+def _cards(http: SafeHTTP, uids: list[str], log, should_stop, *,
+           progress=None, label: str = "补全会话资料") -> dict:
     result = {}
     for start in range(0, len(uids), 50):
         http.check()
@@ -155,6 +157,8 @@ def _cards(http: SafeHTTP, uids: list[str], log, should_stop) -> dict:
             if exc.code in ("cancelled", "identity", "auth"):
                 raise
             log("  ! 部分用户名片获取失败，使用会话名称或 UID 占位")
+        if progress:
+            progress(min(start + 50, len(uids)), len(uids), label)
         _pause(0.2, should_stop)
     return result
 
@@ -177,8 +181,10 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
     with SafeHTTP(cookie, hosts=_API_HOSTS, suffixes=("hdslb.com", "biliimg.com"),
                   cookie_hosts=_API_HOSTS, should_stop=should_stop, identity_check=identity_check) as http:
         http.check()
+        begin_stage(log, progress, "读取账号信息")
         me = _identity(http)
         log(f"账号：{me['name']} ({me['uid']})")
+        begin_stage(log, progress, "获取会话列表")
         sessions = {}
         for session_type in (1, 2):
             cursor = 0
@@ -231,6 +237,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
                 "isGroup": group,
                 "avatar": (item.get("group_cover") if group else (info.get("pic_url") or info.get("face"))) or "",
             }
+        begin_stage(log, progress, "补全会话资料")
         try:
             groups = _api(http, GROUPS_API, stage="groups")
             for group in (groups.get("list") if isinstance(groups, dict) else []) or []:
@@ -246,7 +253,8 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
             log("  ! 群资料暂不可用，尝试使用会话列表信息")
         need_cards = [item["uid"] for item in convs.values()
                       if not item["isGroup"] and (not item["name"] or not item["avatar"])]
-        profiles = _cards(http, need_cards, log, should_stop) if need_cards else {}
+        profiles = (_cards(http, need_cards, log, should_stop, progress=progress,
+                           label="补全会话资料") if need_cards else {})
         for uid, item in convs.items():
             card = profiles.get(uid) or {}
             item["name"] = item["name"] or card.get("name") or (f"群 {uid}" if item["isGroup"] else f"UID {uid}")
@@ -255,12 +263,14 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
             convs = {uid: item for uid, item in convs.items() if uid == only_uid}
             if not convs:
                 raise ChatExportError("input", detail="未找到指定会话 UID")
+        begin_stage(log, progress, "读取本地历史记录")
         baseline = load_baseline(out_dir, "bilibili")
         previous = {str(item["uid"]): item for item in baseline.get("convs", [])
                     if isinstance(item, dict) and item.get("uid") is not None} if baseline else {}
         incremental = mode != "full"
         use_previous = incremental and bool(previous)
         log(f"会话数：{len(convs)}；{'增量' if use_previous else '全量'}模式")
+        begin_stage(log, progress, "导出会话消息")
         results = []
         for index, (uid, conv) in enumerate(convs.items(), 1):
             http.check()
@@ -322,7 +332,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
             conv["messages"] = merge_messages_by_id(normalized, old)
             results.append(conv)
             log(f"[{index}/{len(convs)}] {conv['name']} -> +{len(normalized)} 条（共 {len(conv['messages'])}）")
-            progress(index, len(convs), "导出会话")
+            progress(index, len(convs), "导出会话消息")
         if only_uid or use_previous:
             results.extend(item for uid, item in previous.items() if uid not in convs)
         group_uids = sorted({
@@ -330,13 +340,24 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
             for item in conv.get("messages", [])
             if isinstance(item, dict) and item.get("from") and item["from"] != me["uid"]
         })
-        group_profiles = _cards(http, group_uids, log, should_stop) if group_uids else {}
+        group_profiles = {}
+        if group_uids:
+            begin_stage(log, progress, "补全群成员名片")
+            group_profiles = _cards(http, group_uids, log, should_stop, progress=progress,
+                                    label="补全群成员名片")
         store = MediaStore(http, out_dir, headers=HEADERS, warn=lambda msg: log(f"  ! {msg}"))
+        begin_stage(log, progress, "下载账号与会话头像")
         me_avatar = store.image(_https(me.get("avatar") or ""), "avatars") or _https(me.get("avatar") or "")
-        for conv in results:
+        for index, conv in enumerate(results, 1):
             avatar = _https(conv.get("avatar") or "")
             if not str(avatar).startswith("avatars/"):
                 conv["avatar"] = store.image(avatar, "avatars") or avatar
+            if results:
+                progress(index, len(results), "下载账号与会话头像")
+        begin_stage(log, progress, "下载消息头像、图片与语音")
+        total_messages = sum(len(conv.get("messages", [])) for conv in results)
+        processed = 0
+        for conv in results:
             for item in conv.get("messages", []):
                 http.check()
                 pic_url = _https(item.get("picUrl") or "")
@@ -366,6 +387,10 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
                     item.pop("audioUrl", None)
                 item.pop("self", None)
                 item.pop("avatarSrc", None)
+                processed += 1
+                if total_messages and (processed == total_messages or processed % 10 == 0):
+                    progress(processed, total_messages, "下载消息头像、图片与语音")
+        begin_stage(log, progress, "写入导出文件")
         return finish_export(
             out_dir, template_path, "bilibili",
             {"uid": me["uid"], "name": me["name"], "avatar": me_avatar},

@@ -120,6 +120,12 @@ def account_display_name(remark: str = "") -> str:
     return normalize_remark(remark) or DEFAULT_ACCOUNT_NAME
 
 
+def begin_stage(log, progress, label: str) -> None:
+    """Announce one visible export stage in the log and progress label."""
+    log(f"阶段：{label}")
+    progress(0, 0, label)
+
+
 def message_key(message: dict):
     return (message.get("ts") or 0, str(message.get("id") or ""))
 

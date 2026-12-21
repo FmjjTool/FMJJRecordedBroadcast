@@ -780,12 +780,12 @@ class ChatExportPage(BasePage):
             "QTabWidget#chatExportPlatformTabs::pane { border: 0; }"
             "QTabWidget#chatExportPlatformTabs > QTabBar { border: 0; background: transparent; }"
             "QTabWidget#chatExportPlatformTabs > QTabBar::tab {"
-            " background: transparent; border: 0; border-bottom: 2px solid transparent;"
+            " background: transparent; border: 0;"
             " padding: 6px 12px; margin-right: 4px; color: palette(placeholder-text); }"
             "QTabWidget#chatExportPlatformTabs > QTabBar::tab:hover {"
             " background: transparent; color: palette(link); }"
             "QTabWidget#chatExportPlatformTabs > QTabBar::tab:selected {"
-            " color: palette(link); border-bottom-color: palette(highlight); }")
+            " color: palette(link); font-weight: bold; }")
         self.tabs.tabBar().setDrawBase(False)
         layout.addWidget(self.tabs, 1)
         self._panels: dict[str, ChatPlatformPanel] = {}

@@ -14,6 +14,7 @@ from toolbox.chat_export_common import (
     ChatExportError,
     MAX_MESSAGES_PER_CONV,
     atomic_write_bytes,
+    begin_stage,
     finish_export,
     load_baseline,
     merge_messages_by_id,
@@ -205,6 +206,7 @@ def _localize(http: SafeHTTP, out_dir: Path, convs: list[dict], me: dict, *,
                 jobs[(kind, str(fid))] = None
     if jobs:
         log(f"待处理媒体：{len(jobs)}")
+    begin_stage(log, progress, "下载图片、语音与视频")
     media: dict[tuple, str] = {}
     remote: dict[tuple, str] = {}
     total = len(jobs)
@@ -232,15 +234,27 @@ def _localize(http: SafeHTTP, out_dir: Path, convs: list[dict], me: dict, *,
             if kind == "audio" and relative:
                 media[("raw", fid)] = relative
                 media[("audio", fid)] = _convert_audio(out_dir, relative)
-        if progress and (index == total or index % 20 == 0):
-            progress(index, total, "下载媒体")
+        if progress and total and (index == total or index % 5 == 0):
+            progress(index, total, "下载图片、语音与视频")
         if index < total:
             _pause(0.03, http.should_stop)
+    begin_stage(log, progress, "下载账号、会话与消息头像")
+    avatar_total = 1 + len(convs) + sum(len(conv.get("messages", [])) for conv in convs)
+    avatar_done = 0
+
+    def report_avatar():
+        nonlocal avatar_done
+        avatar_done += 1
+        if progress and avatar_total and (avatar_done == avatar_total or avatar_done % 10 == 0):
+            progress(avatar_done, avatar_total, "下载账号、会话与消息头像")
+
     me_avatar = store.image(me.get("avatar") or "", "avatars") or (me.get("avatar") or "")
+    report_avatar()
     for conv in convs:
         avatar = conv.get("avatar") or ""
         if not str(avatar).startswith("avatars/"):
             conv["avatar"] = store.image(avatar, "avatars") or avatar
+        report_avatar()
         for message in conv.get("messages", []):
             fids = [str(fid) for fid in message.get("fids") or []]
             if fids:
@@ -261,6 +275,7 @@ def _localize(http: SafeHTTP, out_dir: Path, convs: list[dict], me: dict, *,
             avatar = message.get("avatar") or ""
             if not str(avatar).startswith("avatars/"):
                 message["avatar"] = store.image(avatar, "avatars") or avatar
+            report_avatar()
             complete = (bool(media.get(("audio", fids[0]))) if message.get("media") == 4 and fids else
                         bool(media.get(("video", fids[0]))) if message.get("media") == 10 and fids else
                         all(media.get(("image", fid)) for fid in fids))
@@ -290,8 +305,10 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
                   suffixes=("sinaimg.cn",), cookie_hosts=(API_HOST, MEDIA_HOST),
                   should_stop=should_stop, identity_check=identity_check) as http:
         http.check()
+        begin_stage(log, progress, "读取账号信息")
         me = _identity(http)
         log(f"账号：{me['name']} ({me['uid']})")
+        begin_stage(log, progress, "获取会话列表")
         payload = _api(http, "/webim/2/direct_messages/contacts.json", {
             "special_source": 3, "add_virtual_user": "3,4", "is_include_group": 1,
             "need_back": "0,0", "is_include_folder": 1, "count": 200,
@@ -302,12 +319,14 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
             contacts = [item for item in contacts if str(item["user"]["id"]) == only_uid]
             if not contacts:
                 raise ChatExportError("input", detail="未找到指定会话 UID")
+        begin_stage(log, progress, "读取本地历史记录")
         baseline = load_baseline(out_dir, "weibo")
         previous = {str(item["uid"]): item for item in baseline.get("convs", [])
                     if isinstance(item, dict) and item.get("uid") is not None} if baseline else {}
         incremental = mode != "full"
         use_previous = incremental and bool(previous)
         log(f"会话数：{len(contacts)}；{'增量' if use_previous else '全量'}模式")
+        begin_stage(log, progress, "导出会话消息")
         convs = []
         for index, contact in enumerate(contacts, 1):
             http.check()
@@ -354,12 +373,13 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
                 "messages": merged,
             })
             log(f"[{index}/{len(contacts)}] {name} -> +{len(messages)} 条（共 {len(merged)}）")
-            progress(index, len(contacts), "导出会话")
+            progress(index, len(contacts), "导出会话消息")
         if only_uid or use_previous:
             updated = {item["uid"] for item in convs}
             convs.extend(item for uid, item in previous.items() if uid not in updated)
         large = [message for conv in convs for message in conv.get("messages", [])
                  if isinstance(message, dict) and message.get("large")]
+        begin_stage(log, progress, "补全长消息正文")
         for start in range(0, len(large), 20):
             http.check()
             batch = large[start:start + 20]
@@ -376,8 +396,10 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
                 if exc.code in ("cancelled", "identity", "auth", "limit"):
                     raise
                 log("  ! 部分长消息暂未补全，下次增量导出会重试")
+            progress(min(start + 20, len(large)), len(large), "补全长消息正文")
             _pause(0.2, should_stop)
         avatar = _localize(http, out_dir, convs, me, log=log, progress=progress)
+        begin_stage(log, progress, "写入导出文件")
         return finish_export(
             out_dir, template_path, "weibo",
             {"uid": me["uid"], "name": me["name"], "avatar": avatar},

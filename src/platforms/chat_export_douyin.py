@@ -21,6 +21,7 @@ from toolbox.browser_process import sync_playwright
 from toolbox.chat_export_common import (
     ChatExportError,
     MAX_MESSAGES_PER_CONV,
+    begin_stage,
     check_host,
     ensure_within,
     finish_export,
@@ -32,8 +33,9 @@ from toolbox.chat_export_common import (
 from .chat_export_http import cookie_pairs
 
 CHAT_URL = "https://www.douyin.com/chat?isPopup=1"
-SEL_CONV_ITEM = 'div[class*="conversationConversationItemwrapper"]'
-SEL_CONV_TITLE = 'div[class*="conversationConversationItemtitle"]'
+CHAT_FALLBACK_URL = "https://www.douyin.com/chat"
+SEL_CONV_ITEM = '[data-e2e="conversation-item"], div[class*="conversationConversationItemwrapper"]'
+SEL_CONV_TITLE = 'div[class*="conversationConversationItemtitle"], [class*="ConversationItemtitle"]:not([class*="Wrapper"])'
 USER_INFO_API = "https://www.douyin.com/aweme/v1/web/im/user/info/"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
@@ -311,26 +313,32 @@ def _to_viewer(message: dict, conv: dict, me: dict, users: dict) -> dict:
     }
 
 
-_CONV_LIST_JS = """() => {
-    const items = document.querySelectorAll('div[class*="conversationConversationItemwrapper"]');
+_CONV_LIST_JS = r"""() => {
+    const items = document.querySelectorAll('[data-e2e="conversation-item"], div[class*="conversationConversationItemwrapper"]');
     const convs = Array.from(items).map(el => {
-        const titleEl = el.querySelector('div[class*="conversationConversationItemtitle"]');
+        const titleEl = el.querySelector('div[class*="conversationConversationItemtitle"], [class*="ConversationItemtitle"]:not([class*="Wrapper"])');
         let nickname = '';
         if (titleEl) {
-            const innerTitle = titleEl.querySelector('div[class*="conversationConversationItemtitle"]');
+            const innerTitle = titleEl.querySelector('div[class*="conversationConversationItemtitle"], [class*="ConversationItemtitle"]:not([class*="Wrapper"])');
             nickname = (innerTitle && innerTitle !== titleEl)
                 ? innerTitle.textContent.trim()
                 : titleEl.childNodes[0]?.textContent?.trim() || '';
         }
+        const titleWrap = el.querySelector('[class*="ConversationItemtitleWrapper"]');
         const img = el.querySelector('img');
+        const fallback = (titleWrap?.getAttribute('title') || el.getAttribute('title')
+            || (img && img.getAttribute('alt')) || '').replace(/\s+/g, ' ').trim();
+        const cleanFallback = (fallback && fallback !== '头像' && fallback !== 'avatar' && fallback.length <= 40)
+            ? fallback : '';
+        const full = titleEl ? titleEl.textContent.trim() : '';
         return {
-            name: titleEl ? titleEl.textContent.trim() : '',
-            nickname: nickname,
+            name: full || cleanFallback,
+            nickname: nickname || full || cleanFallback,
             avatar: img ? (img.src || '') : '',
         };
     });
     const findScroller = () => {
-        let el = document.querySelector('div[class*="conversationConversationItemwrapper"]')
+        let el = document.querySelector('[data-e2e="conversation-item"], div[class*="conversationConversationItemwrapper"]')
             || document.querySelector('div[class*="conversationConversationListwrapper"]');
         while (el && el !== document.body) {
             if (el.scrollHeight > el.clientHeight + 4) return el;
@@ -349,7 +357,7 @@ _CONV_LIST_JS = """() => {
 }"""
 
 _SCROLL_TOP_JS = """() => {
-    let el = document.querySelector('div[class*="conversationConversationItemwrapper"]')
+    let el = document.querySelector('[data-e2e="conversation-item"], div[class*="conversationConversationItemwrapper"]')
         || document.querySelector('div[class*="conversationConversationListwrapper"]');
     while (el && el !== document.body) {
         if (el.scrollHeight > el.clientHeight + 4) { el.scrollTop = 0; return; }
@@ -360,21 +368,31 @@ _SCROLL_TOP_JS = """() => {
 _FIND_CONV_JS = """(name) => {
     const normalize = s => (s || '').replace(/[\\s\\u00a0]+/g, ' ').trim();
     const target = normalize(name);
-    const items = document.querySelectorAll('div[class*="conversationConversationItemwrapper"]');
+    const items = document.querySelectorAll('[data-e2e="conversation-item"], div[class*="conversationConversationItemwrapper"]');
     const names = [];
     for (let i = 0; i < items.length; i++) {
-        const titleEl = items[i].querySelector('div[class*="conversationConversationItemtitle"]');
-        if (!titleEl) continue;
-        const inner = titleEl.querySelector('div[class*="conversationConversationItemtitle"]');
+        const titleEl = items[i].querySelector('div[class*="conversationConversationItemtitle"], [class*="ConversationItemtitle"]:not([class*="Wrapper"])');
         let nickname = '';
-        if (inner) nickname = normalize(inner.textContent);
-        else {
-            for (const node of titleEl.childNodes) {
-                const t = (node.textContent || '').trim();
-                if (t) { nickname = normalize(t); break; }
+        if (titleEl) {
+            const inner = titleEl.querySelector('div[class*="conversationConversationItemtitle"], [class*="ConversationItemtitle"]:not([class*="Wrapper"])');
+            if (inner && inner !== titleEl) nickname = normalize(inner.textContent);
+            else {
+                for (const node of titleEl.childNodes) {
+                    const t = (node.textContent || '').trim();
+                    if (t) { nickname = normalize(t); break; }
+                }
             }
         }
-        const full = normalize(titleEl.textContent);
+        let full = titleEl ? normalize(titleEl.textContent) : '';
+        if (!nickname && !full) {
+            const wrap = items[i].querySelector('[class*="ConversationItemtitleWrapper"]');
+            const img = items[i].querySelector('img[alt]');
+            const fallback = normalize(wrap?.getAttribute('title') || items[i].getAttribute('title') || (img && img.getAttribute('alt')) || '');
+            if (fallback && fallback !== '头像' && fallback !== 'avatar' && fallback.length <= 40) {
+                nickname = full = fallback;
+            }
+        }
+        if (!nickname) nickname = full.slice(0, 20);
         names.push(nickname || full.slice(0, 20));
         if (nickname === target || full === target) return {index: i, text: nickname || full, names};
     }
@@ -519,7 +537,11 @@ def _find_and_click(page, target_name: str, should_stop) -> bool:
 def _active_state(page) -> dict:
     try:
         return page.evaluate(f"""() => {{
-            const active = document.querySelector('{SEL_CONV_ITEM}[class*="curConversation"]');
+            let active = null;
+            for (const el of document.querySelectorAll('{SEL_CONV_ITEM}')) {{
+                if (/curConversation/i.test(String(el.className || ''))
+                    || el.querySelector('[class*="curConversation"]')) {{ active = el; break; }}
+            }}
             let avatar = '';
             let title = '';
             if (active) {{
@@ -569,6 +591,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
     api_js = _asset("douyin_im_api.js")
     short_js = _asset("douyin_short_id.js")
     cookies = _cookie_list(cookie)
+    begin_stage(log, progress, "读取本地历史记录")
     baseline = load_baseline(out_dir, "douyin") if mode != "full" else {}
     previous = {str(item["uid"]): item for item in baseline.get("convs", [])
                 if isinstance(item, dict) and item.get("uid") is not None} if baseline else {}
@@ -582,6 +605,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
             raise ChatExportError("identity")
 
     check_identity()
+    begin_stage(log, progress, "启动无头浏览器")
     with sync_playwright() as pw:
         browser = context = None
         try:
@@ -621,6 +645,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                 route.continue_()
 
             page.route("**/*", route_handler)
+            begin_stage(log, progress, "打开聊天页面")
             if not login_info(context):
                 raise ChatExportError("auth")
             try:
@@ -631,16 +656,29 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                 text = str(exc).lower()
                 if "timeout" not in text:
                     raise ChatExportError("network", detail="抖音聊天页面打开失败") from None
-            if not _wait_conv_list(page, 25, should_stop):
+            loaded = _wait_conv_list(page, 18, should_stop)
+            if not loaded:
+                log("  ! 弹窗入口未加载会话列表，切换普通私信入口重试")
+                try:
+                    page.goto(CHAT_FALLBACK_URL, wait_until="domcontentloaded", timeout=60000)
+                except Exception:
+                    if should_stop and should_stop():
+                        raise ChatExportError("cancelled") from None
+                loaded = _wait_conv_list(page, 20, should_stop)
+            if not loaded:
                 if not login_info(context):
                     raise ChatExportError("auth")
                 raise ChatExportError("parse", detail="没有找到抖音会话列表，页面结构可能已变化")
+            begin_stage(log, progress, "初始化聊天协议并读取账号信息")
             try:
                 page.evaluate(api_js)
             except Exception:
                 raise ChatExportError("parse", detail="抖音聊天协议脚本初始化失败") from None
             _pause(0.8, should_stop)
-            info = page.evaluate(_USER_INFO_JS) or {}
+            try:
+                info = page.evaluate(_USER_INFO_JS) or {}
+            except Exception:
+                raise ChatExportError("parse", detail="抖音账号信息读取失败") from None
             me_raw = info.get("me") or {}
             me = {
                 "uid": str(me_raw.get("uid") or ""),
@@ -653,6 +691,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
             else:
                 log("账号：已登录（未能读取昵称，继续导出）")
             only_names = [p.strip() for p in re.split(r"[,，]", only or "") if p.strip()]
+            begin_stage(log, progress, "获取会话列表")
             if only_names:
                 convs = [{"name": name, "nickname": name, "avatar": ""} for name in only_names]
             else:
@@ -660,6 +699,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
             if not convs:
                 raise ChatExportError("empty")
             log(f"会话数：{len(convs)}；{'增量' if use_previous else '全量'}模式")
+            begin_stage(log, progress, "导出会话消息")
             avatar_cache: dict[str, str] = {}
             sender_sec_by_uid: dict[str, str] = {}
             for index, conv in enumerate(convs, 1):
@@ -762,12 +802,13 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                 except Exception:
                     last_error = ChatExportError("parse", detail="抖音聊天页面操作失败")
                     log("  ! 会话导出失败：抖音聊天页面操作失败")
-                progress(index, len(convs), "导出会话")
+                progress(index, len(convs), "导出会话消息")
             if exported == 0:
                 if last_error and last_error.code in ("auth", "input", "empty"):
                     raise last_error
                 raise ChatExportError("parse", detail="本次没有成功导出任何会话，原有导出文件未更改")
             # Resolve missing sender identities for group chats via the cookie-only IM user info API.
+            begin_stage(log, progress, "补全群成员资料")
             missing_secs = [sec for uid, sec in sender_sec_by_uid.items()
                             if sec and uid != me.get("uid") and not (users.get(uid) or {}).get("nickname")]
             for start in range(0, len(missing_secs), 20):
@@ -795,13 +836,27 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                             users[row["uid"]] = row
                 except Exception:
                     log("  ! 部分群成员资料获取失败，使用成员 UID 占位")
+                progress(min(start + 20, len(missing_secs)), len(missing_secs), "补全群成员资料")
                 _pause(0.3, should_stop)
             # Localize avatars and fill group sender names/avatars.
+            begin_stage(log, progress, "下载账号、会话与成员头像")
+            avatar_total = 1 + len(conversations) + sum(
+                len(item.get("messages", [])) for item in conversations.values())
+            avatar_done = 0
+
+            def report_avatar():
+                nonlocal avatar_done
+                avatar_done += 1
+                if avatar_total and (avatar_done == avatar_total or avatar_done % 10 == 0):
+                    progress(avatar_done, avatar_total, "下载账号、会话与成员头像")
+
             me["avatar"] = _downscale_avatar(context, out_dir, me.get("avatar") or "",
                                              avatar_cache, should_stop, log) if me.get("avatar") else ""
+            report_avatar()
             for conv_item in conversations.values():
                 conv_item["avatar"] = _downscale_avatar(context, out_dir, conv_item.get("avatar") or "",
                                                         avatar_cache, should_stop, log)
+                report_avatar()
                 for message in conv_item.get("messages", []):
                     sender = str(message.get("from") or "")
                     info_user = users.get(sender) or {}
@@ -821,6 +876,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                         else:
                             message["fromName"] = conv_item.get("name") or ""
                             message["avatar"] = conv_item.get("avatar") or ""
+                    report_avatar()
             # For completeness, include previous conversations not touched in this run.
             if use_previous or only_names:
                 for uid, item in previous.items():
@@ -839,5 +895,6 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                 pass
     if not conversations:
         raise ChatExportError("parse", detail="本次没有成功导出任何会话，原有导出文件未更改")
+    begin_stage(log, progress, "写入导出文件")
     return finish_export(out_dir, template_path, "douyin", me,
                          list(conversations.values()), remark=remark)

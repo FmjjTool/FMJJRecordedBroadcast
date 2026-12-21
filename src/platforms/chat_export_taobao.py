@@ -19,6 +19,7 @@ from toolbox.browser import launch as pw_launch
 from toolbox.browser_process import sync_playwright
 from toolbox.chat_export_common import (
     ChatExportError,
+    begin_stage,
     check_host,
     ensure_within,
     finish_export,
@@ -355,23 +356,72 @@ def _download_media(context, out_dir: Path, url: str, folder: str, cache: dict,
     return value
 
 
-def localize_media(context, out_dir: Path, conversations: list[dict], should_stop, log) -> None:
+def localize_media(context, out_dir: Path, conversations: list[dict], should_stop, log,
+                   progress=None) -> None:
+    progress = progress or (lambda _done, _total, _label: None)
     cache: dict[str, str] = {}
+    begin_stage(log, progress, "下载会话与消息头像")
+    avatar_total = len(conversations) + sum(len(conversation.get("messages", []))
+                                            for conversation in conversations)
+    avatar_done = 0
+
+    def report_avatar():
+        nonlocal avatar_done
+        avatar_done += 1
+        if progress and avatar_total and (avatar_done == avatar_total or avatar_done % 10 == 0):
+            progress(avatar_done, avatar_total, "下载会话与消息头像")
+
     for conversation in conversations:
         conversation["avatar"] = _download_media(context, out_dir, conversation.get("avatar", ""),
                                                  "avatars", cache, should_stop, log)
+        report_avatar()
         for message in conversation.get("messages", []):
             message["avatar"] = _download_media(context, out_dir, message.get("avatar", ""),
                                                 "avatars", cache, should_stop, log)
+            report_avatar()
+    begin_stage(log, progress, "下载消息图片、语音与视频")
+    media_total = 0
+    for conversation in conversations:
+        for message in conversation.get("messages", []):
+            media_total += sum(1 for url in (message.get("pics") or []) if url)
+            media_total += 1 if message.get("audio") else 0
+            media_total += 1 if message.get("video") else 0
+    media_done = 0
+
+    def report_media():
+        nonlocal media_done
+        media_done += 1
+        if progress and media_total and (media_done == media_total or media_done % 5 == 0):
+            progress(media_done, media_total, "下载消息图片、语音与视频")
+
+    for conversation in conversations:
+        for message in conversation.get("messages", []):
             message.setdefault("sourcePics", list(message.get("pics", [])))
-            message["pics"] = [_download_media(context, out_dir, url, "images", cache, should_stop, log)
-                               for url in message.get("pics", [])]
             message.setdefault("audioRaw", message.get("audio", ""))
             message.setdefault("videoRaw", message.get("video", ""))
-            message["audio"] = _download_media(context, out_dir, message.get("audio", ""),
-                                               "audio", cache, should_stop, log)
-            message["video"] = _download_media(context, out_dir, message.get("video", ""),
-                                               "videos", cache, should_stop, log)
+            downloaded_pics = []
+            for url in message.get("pics", []):
+                if url:
+                    downloaded_pics.append(_download_media(
+                        context, out_dir, url, "images", cache, should_stop, log))
+                    report_media()
+                else:
+                    downloaded_pics.append("")
+            message["pics"] = downloaded_pics
+            if message.get("audio"):
+                message["audio"] = _download_media(context, out_dir, message.get("audio", ""),
+                                                   "audio", cache, should_stop, log)
+                report_media()
+            else:
+                message["audio"] = _download_media(context, out_dir, message.get("audio", ""),
+                                                   "audio", cache, should_stop, log)
+            if message.get("video"):
+                message["video"] = _download_media(context, out_dir, message.get("video", ""),
+                                                   "videos", cache, should_stop, log)
+                report_media()
+            else:
+                message["video"] = _download_media(context, out_dir, message.get("video", ""),
+                                                   "videos", cache, should_stop, log)
 
 
 def export(out_dir: Path, *, cookie: str, mode: str = "incremental", urls: list[str] | None = None,
@@ -393,6 +443,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", urls: list[
     except OSError:
         raise ChatExportError("storage", detail="淘宝聊天提取脚本不可用") from None
     cookies = _cookie_list(cookie)
+    begin_stage(log, progress, "读取本地历史记录")
     baseline = load_baseline(out_dir, "taobao") if mode != "full" else {}
     previous = baseline.get("convs", []) if isinstance(baseline, dict) else []
     conversations = list(previous)
@@ -403,7 +454,9 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", urls: list[
         if identity_check and not identity_check():
             raise ChatExportError("identity")
 
+    begin_stage(log, progress, "检查统一登录态")
     check_identity()
+    begin_stage(log, progress, "启动无头浏览器")
     with sync_playwright() as pw:
         browser = None
         context = None
@@ -430,10 +483,12 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", urls: list[
                 route.continue_()
 
             page.route("**/*", route_handler)
+            begin_stage(log, progress, "检查平台登录状态")
             if not login_info(context):
                 raise ChatExportError("auth")
             log("使用统一账号登录态（无头模式，不弹出窗口）")
             if url_list:
+                begin_stage(log, progress, "导出链接会话")
                 for index, url in enumerate(url_list, 1):
                     if should_stop and should_stop():
                         raise ChatExportError("cancelled")
@@ -457,8 +512,9 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", urls: list[
                     except Exception:
                         last_error = ChatExportError("parse")
                         log("  ! 本条链接导出失败：淘宝聊天页面操作失败")
-                    progress(index, len(url_list), "导出链接")
+                    progress(index, len(url_list), "导出链接会话")
             else:
+                begin_stage(log, progress, "获取会话列表")
                 _goto(page, CHAT_ENTRY, should_stop)
                 frame = wait_for_frame(page, ".conversation-item", 25, should_stop)
                 if frame is None:
@@ -469,6 +525,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", urls: list[
                          else discover_conversations(frame, should_stop))
                 if not items:
                     raise ChatExportError("empty")
+                begin_stage(log, progress, "导出会话消息")
                 for index, item in enumerate(items, 1):
                     if should_stop and should_stop():
                         raise ChatExportError("cancelled")
@@ -493,7 +550,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", urls: list[
                     except Exception:
                         last_error = ChatExportError("parse", detail="淘宝聊天页面操作失败")
                         log("  ! 导出失败：淘宝聊天页面操作失败")
-                    progress(index, len(items), "导出会话")
+                    progress(index, len(items), "导出会话消息")
             if exported == 0:
                 if last_error and last_error.code in ("auth", "input"):
                     raise last_error
@@ -502,7 +559,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", urls: list[
                 key=lambda c: max((m.get("ts", 0) for m in c.get("messages", [])), default=0),
                 reverse=True,
             )
-            localize_media(context, out_dir, conversations, should_stop, log)
+            localize_media(context, out_dir, conversations, should_stop, log, progress=progress)
         finally:
             try:
                 if context is not None:
@@ -515,4 +572,5 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", urls: list[
             except Exception:
                 pass
     me = {"uid": "me", "name": "我", "avatar": ""}
+    begin_stage(log, progress, "写入导出文件")
     return finish_export(out_dir, template_path, "taobao", me, conversations, remark=remark)
