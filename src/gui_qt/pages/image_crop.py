@@ -932,6 +932,7 @@ def _detect_edge_bounds(image: QImage, full_guard: float = None):
     if _np is None:
         return None, 0.0, None
     guard = _EDGE_FULL_GUARD if full_guard is None else full_guard
+    fallback_angle = 0.0
     for slope_range in (_EDGE_SLOPE_RANGE, _EDGE_WIDE_SLOPE_RANGE):
         sides, angle, scale = _detect_edge_lines(
             image, _np.arange(-slope_range, slope_range + 1e-9, _EDGE_SLOPE_STEP))
@@ -945,6 +946,11 @@ def _detect_edge_bounds(image: QImage, full_guard: float = None):
                                     _EDGE_SLOPE_STEP))
             max_spread = 2.6
         if not all(final.get(k) is not None for k in ('left', 'right', 'top', 'bottom')):
+            # 异形/阶梯形商品（如展开盒、异形卡）可能只检出部分直边；保留至少两条有效直边算出的倾角
+            if not fallback_angle and abs(angle) >= 0.15:
+                found = sum(1 for k in ('left', 'right', 'top', 'bottom') if sides.get(k) is not None)
+                if found >= 2:
+                    fallback_angle = angle
             continue
         # 规整性二次检查：四边斜率应指向同一个旋转角，偏差过大说明拼出的不是同一个规整外框
         degs = []
@@ -984,7 +990,7 @@ def _detect_edge_bounds(image: QImage, full_guard: float = None):
             pts = [t_inv.map(QPointF(x, y)) for x, y in corners_rot]
             quad = tuple((round(p.x(), 2), round(p.y(), 2)) for p in pts)
         return box, (angle if abs(angle) >= 0.15 else 0.0), quad
-    return None, 0.0, None
+    return None, fallback_angle, None
 
 
 def find_product_bounds(img: QImage) -> Optional[CropRect]:
@@ -1317,23 +1323,50 @@ def _foreground_mask_small(arr):
         fg = ~mat_like
     else:
         fg = ~(mat_like | paper_like)
+        # 扫描仪黑边/暗边残条（贴画幅外沿的窄暗带）不作为前景，也不阻塞白底洪泛
+        lum = arr.mean(axis=2)
+        max_skip = max(1, int(round(min(hh, ww) * 0.04)))
+        l_skip = 0
+        while l_skip < max_skip and float(lum[:, l_skip].mean()) < 235.0:
+            l_skip += 1
+        r_skip = 0
+        while r_skip < max_skip and float(lum[:, ww - 1 - r_skip].mean()) < 235.0:
+            r_skip += 1
+        t_skip = 0
+        while t_skip < max_skip and float(lum[t_skip].mean()) < 235.0:
+            t_skip += 1
+        b_skip = 0
+        while b_skip < max_skip and float(lum[hh - 1 - b_skip].mean()) < 235.0:
+            b_skip += 1
+        ignore = _np.zeros((hh, ww), dtype=bool)
+        if l_skip or r_skip or t_skip or b_skip:
+            if l_skip:
+                ignore[:, :l_skip] = True
+            if r_skip:
+                ignore[:, ww - r_skip:] = True
+            if t_skip:
+                ignore[:t_skip, :] = True
+            if b_skip:
+                ignore[hh - b_skip:, :] = True
+            fg &= ~ignore
+        base_like = paper_like | ignore
         # 与边界连通的纸面是背景；被物体/蓝垫隔开的纸面（物体内的白边/白图案）算前景
-        seen = _np.zeros_like(paper_like, dtype=bool)
+        seen = _np.zeros_like(base_like, dtype=bool)
         stack = []
         for x in range(ww):
             for y in (0, hh - 1):
-                if paper_like[y, x] and not seen[y, x]:
+                if base_like[y, x] and not seen[y, x]:
                     seen[y, x] = True
                     stack.append((y, x))
         for y in range(hh):
             for x in (0, ww - 1):
-                if paper_like[y, x] and not seen[y, x]:
+                if base_like[y, x] and not seen[y, x]:
                     seen[y, x] = True
                     stack.append((y, x))
         while stack:
             cy, cx = stack.pop()
             for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
-                if 0 <= ny < hh and 0 <= nx < ww and paper_like[ny, nx] and not seen[ny, nx]:
+                if 0 <= ny < hh and 0 <= nx < ww and base_like[ny, nx] and not seen[ny, nx]:
                     seen[ny, nx] = True
                     stack.append((ny, nx))
         fg |= paper_like & ~seen
@@ -2214,14 +2247,16 @@ def rectify_product(img: QImage, *, allow_full_bleed: bool = True):
                 edge_box.width * edge_box.height < rough.width * rough.height * 0.55
                 or edge_box.width < rough.width * 0.6
                 or edge_box.height < rough.height * 0.6):
-            # 边界框需覆盖粗检外框的大部分，避免只框到内部某一小块图案
-            edge_box, quad = None, None
+            # 边界框需覆盖粗检外框的大部分，避免只框到内部某一小块图案；
+            # 被拒框的角度同样不可信，回退到颜色角（保留 0324 那种仅部分直边的 fallback 角）。
+            edge_box, quad, edge_angle = None, None, 0.0
     work = None
     core = None
     angle = 0.0
     out_quad = None
     shape = None
     box = None
+    contour_ready = False
     if full_scan and allow_full_bleed and _is_paper_scan(img):
         # 满版白底纸稿：按纸面四角透视拉直（纠正倾斜/轻微梯形），再清除周边残留并裁齐
         sheet = _paper_sheet_quad(img)
@@ -2291,43 +2326,57 @@ def rectify_product(img: QImage, *, allow_full_bleed: bool = True):
             bounds = rough
             if bounds is None:
                 return None
-            angle = find_product_angle(img, bounds)
+            angle = edge_angle if abs(edge_angle) >= 0.15 else find_product_angle(img, bounds)
             if abs(angle) < 0.15:
                 angle = 0.0
             rotated = rotate_to_level(img, angle)
-            box = find_product_bounds(rotated) if angle else bounds
-            if box is None:
-                box = CropRect(0, rotated.height(), 0, rotated.width())
+            # 异形/阶梯形商品（如展开盒、齿孔票）：已有直边倾角时按边拉直，再用完整轮廓保留凸出小舌；
+            # 没有直边角度的纯异形仍走下方 _product_shape 的原有轮廓/圆形兜底，避免误改 13 张稳定样本。
+            contour_shape_res, contour_focus = (
+                _contour_shape(rotated) if abs(edge_angle) >= 0.15 else (None, None))
+            if contour_shape_res is not None and contour_focus is not None:
+                core = contour_focus
+                box = contour_focus
+                quad = None
+                shape = contour_shape_res
+                work = rotated.copy(QRect(core.left, core.top, core.width, core.height))
+                contour_ready = True
+            else:
+                box = find_product_bounds(rotated) if angle else bounds
+                if box is None:
+                    box = CropRect(0, rotated.height(), 0, rotated.width())
+                full_bleed = (allow_full_bleed
+                              and box.width >= rotated.width() * 0.98
+                              and box.height >= rotated.height() * 0.98)
+                paper_scan = full_bleed and _is_paper_scan(rotated)
+                if paper_scan:
+                    # 白底纸稿满版扫描：不缩边（避免剪掉贴边印刷文字），暗边由纸稿清理透明
+                    core = box
+                else:
+                    inset_x = max(0, int(round(box.width * _PRODUCT_INSET_RATIO)))
+                    inset_y = max(0, int(round(box.height * _PRODUCT_INSET_RATIO)))
+                    core = CropRect(box.top + inset_y, box.bottom - inset_y,
+                                    box.left + inset_x, box.right - inset_x)
+                quad = None
+        if core.width <= 0 or core.height <= 0:
+            return None
+        if not contour_ready:
             full_bleed = (allow_full_bleed
                           and box.width >= rotated.width() * 0.98
                           and box.height >= rotated.height() * 0.98)
-            paper_scan = full_bleed and _is_paper_scan(rotated)
-            if paper_scan:
-                # 白底纸稿满版扫描：不缩边（避免剪掉贴边印刷文字），暗边由纸稿清理透明
-                core = box
-            else:
-                inset_x = max(0, int(round(box.width * _PRODUCT_INSET_RATIO)))
-                inset_y = max(0, int(round(box.height * _PRODUCT_INSET_RATIO)))
-                core = CropRect(box.top + inset_y, box.bottom - inset_y,
-                                box.left + inset_x, box.right - inset_x)
-            quad = None
-        if core.width <= 0 or core.height <= 0:
-            return None
-        full_bleed = (allow_full_bleed
-                      and box.width >= rotated.width() * 0.98
-                      and box.height >= rotated.height() * 0.98)
-        work = rotated.copy(QRect(core.left, core.top, core.width, core.height))
-        if not (full_bleed and _is_paper_scan(work)):
-            l, t, tw, th = _mat_trim_box(work)
-            if (l, t, tw, th) != (0, 0, core.width, core.height):
-                core = CropRect(core.top + t, core.top + t + th, core.left + l, core.left + l + tw)
-                work = work.copy(l, t, tw, th)
-        shape, focus = _product_shape(work, full_bleed)
-        if focus is not None:
-            work = work.copy(QRect(focus.left, focus.top, focus.width, focus.height))
-            core = CropRect(core.top + focus.top, core.top + focus.bottom,
-                            core.left + focus.left, core.left + focus.right)
-            quad = None
+            work = rotated.copy(QRect(core.left, core.top, core.width, core.height))
+            if not (full_bleed and _is_paper_scan(work)):
+                l, t, tw, th = _mat_trim_box(work)
+                if (l, t, tw, th) != (0, 0, core.width, core.height):
+                    core = CropRect(core.top + t, core.top + t + th,
+                                    core.left + l, core.left + l + tw)
+                    work = work.copy(l, t, tw, th)
+            shape, focus = _product_shape(work, full_bleed)
+            if focus is not None:
+                work = work.copy(QRect(focus.left, focus.top, focus.width, focus.height))
+                core = CropRect(core.top + focus.top, core.top + focus.bottom,
+                                core.left + focus.left, core.left + focus.right)
+                quad = None
     parts = [CropRect(0, work.height(), 0, work.width())]
     work = _apply_product_alpha(work, shape)
     return work, angle, core, parts, shape, out_quad
