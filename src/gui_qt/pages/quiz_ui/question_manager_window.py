@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QTableWidget,
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 
+from gui_qt.auto_hide_label import AutoHideLabel
 from toolbox.quiz.models import Question, QuestionType
 from .question_editor_dialog import QuestionEditorDialog
 from toolbox import quiz
@@ -195,7 +196,7 @@ class QuestionManagerWindow(QDialog):
         QShortcut(QKeySequence("Del"), self, activated=self.delete_question)
 
         # 状态栏
-        self.status_label = QLabel()
+        self.status_label = AutoHideLabel()
         self.status_label.setProperty("role", "muted")
         layout.addWidget(self.status_label)
 

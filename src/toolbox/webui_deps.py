@@ -85,7 +85,13 @@ def _clip_model() -> tuple[bool, str]:
 
     if getattr(image_embedding, "ort", None) is None:
         return False, "缺 onnxruntime"
-    status = image_embedding.model_status()
+    try:
+        from toolbox.config_manager import load_convert_config
+        configured = str(load_convert_config().get("image_search_model") or "")
+        selected = image_embedding.selected_model_path(configured)
+    except Exception:
+        selected = ""
+    status = image_embedding.model_status(selected)
     if not status.get("ready"):
         return False, _safe_diagnostic(str(status.get("reason") or "未下载"), 40)
     size = status.get("size") or 0

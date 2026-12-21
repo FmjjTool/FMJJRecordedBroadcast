@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui_qt import common, table_sort
+from gui_qt.auto_hide_label import AutoHideLabel
 from gui_qt.common import icon_btn_style, post_to_main, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
@@ -511,7 +512,7 @@ class DouyinDanmakuPage(BasePage):
             "https://live.bilibili.com/33989")
         edit.setMinimumHeight(110)
         v.addWidget(edit)
-        result_lbl = QLabel("")
+        result_lbl = AutoHideLabel("")
         result_lbl.setStyleSheet("color: palette(link-visited); font-weight: bold;")
         result_lbl.setWordWrap(True)
         v.addWidget(result_lbl)

@@ -208,13 +208,25 @@ class LivestreamSummaryPage(BasePage):
 
     def _build_toolbar(self) -> QFrame:
         bar = QFrame()
+        bar.setObjectName("summaryToolbar")
         bar.setProperty("variant", "toolbar")
+        bar.setStyleSheet(
+            "QProgressBar#summaryProgress {"
+            " background: palette(shadow); border: none; border-radius: 4px; }"
+            "QProgressBar#summaryProgress::chunk {"
+            " background: palette(highlight); border-radius: 4px; }"
+            "QFrame#summaryStatusDot {"
+            " background: palette(mid); border: none; border-radius: 4px; }"
+            "QFrame#summaryStatusDot[active=\"true\"] {"
+            " background: palette(highlight); }"
+            "QLabel#summaryPercent {"
+            " color: palette(placeholder-text); font-size: 11px;"
+            " font-family: \"Segoe UI\", \"Microsoft YaHei\"; }")
         layout = QGridLayout(bar)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setHorizontalSpacing(12)
         layout.setVerticalSpacing(6)
         layout.setColumnStretch(0, 1)
-        layout.setColumnStretch(2, 1)
 
         file_row = QHBoxLayout()
         file_row.setSpacing(6)
@@ -240,12 +252,50 @@ class LivestreamSummaryPage(BasePage):
         self.sources_view.setPlaceholderText("选择日期后显示按顺序参与总结的转录来源")
         self.sources_view.setVisible(False)
         layout.addWidget(self.sources_view, 0, 1, 2, 1)
+        self._control_panel = self._build_control_panel()
+        layout.addWidget(self._control_panel, 0, 2, 2, 1, Qt.AlignVCenter)
+        return bar
+
+    def _build_control_panel(self) -> QWidget:
+        """右侧控制区：状态与百分比、细进度条、停止 / 开始总结。"""
+        panel = QWidget()
+        panel.setObjectName("summaryControlPanel")
+        panel.setFixedWidth(240)
+        column = QVBoxLayout(panel)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(8)
+
+        status_row = QHBoxLayout()
+        status_row.setSpacing(6)
+        self.status_dot = QFrame()
+        self.status_dot.setObjectName("summaryStatusDot")
+        self.status_dot.setFixedSize(8, 8)
+        self.status_dot.setProperty("active", "false")
+        status_row.addWidget(self.status_dot, 0, Qt.AlignVCenter)
+        self.status_label = ElidedLabel("空闲")
+        self.status_label.setProperty("role", "caption")
+        status_row.addWidget(self.status_label, 1)
+        self.percent_label = QLabel("")
+        self.percent_label.setObjectName("summaryPercent")
+        self.percent_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.percent_label.setMinimumWidth(32)
+        status_row.addWidget(self.percent_label)
+        column.addLayout(status_row)
+
+        self.progress = QProgressBar()
+        self.progress.setObjectName("summaryProgress")
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(6)
+        column.addWidget(self.progress)
 
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
         self.start_btn = QPushButton("开始总结")
         self.start_btn.setProperty("variant", "primary")
         self.start_btn.setToolTip("按当前模型设置读取完整转录，提取信息并生成终稿")
+        self.start_btn.setMinimumHeight(34)
         self.start_btn.clicked.connect(self._start)
         self._register_icon(self.start_btn, "play", "primary")
 
@@ -253,26 +303,34 @@ class LivestreamSummaryPage(BasePage):
         self.stop_btn.setProperty("variant", "secondary")
         self.stop_btn.setToolTip("停止当前任务（已生成的中间结果不保存）")
         self.stop_btn.setEnabled(False)
+        self.stop_btn.setMinimumHeight(34)
         self.stop_btn.clicked.connect(self._stop)
         self._register_icon(self.stop_btn, "stop")
         action_row.addStretch(1)
         action_row.addWidget(self.stop_btn)
         action_row.addWidget(self.start_btn)
-        layout.addLayout(action_row, 1, 2)
+        column.addLayout(action_row)
+        return panel
 
-        self.progress = QProgressBar()
+    def _set_progress_display(self, percent: int | None, *, show_text: bool = True):
+        """同步细进度条与行内百分比；percent 为 None 时显示忙碌态。"""
+        if percent is None:
+            self.progress.setRange(0, 0)
+            self.progress.setValue(0)
+            self.progress.setTextVisible(False)
+            self.percent_label.setText("")
+            return
+        value = max(0, min(100, int(percent)))
         self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.progress.setTextVisible(True)
-        self.progress.setFixedHeight(16)
-        progress_row = QVBoxLayout()
-        progress_row.setSpacing(2)
-        self.status_label = ElidedLabel("空闲")
-        self.status_label.setProperty("role", "caption")
-        progress_row.addWidget(self.status_label)
-        progress_row.addWidget(self.progress)
-        layout.addLayout(progress_row, 0, 2)
-        return bar
+        self.progress.setValue(value)
+        self.progress.setTextVisible(False)
+        self.percent_label.setText(f"{value}%" if show_text else "")
+
+    def _set_status_active(self, active: bool):
+        self.status_dot.setProperty("active", "true" if active else "false")
+        self.status_dot.style().unpolish(self.status_dot)
+        self.status_dot.style().polish(self.status_dot)
+        self.status_dot.update()
 
     def _build_workspace(self) -> QHBoxLayout:
         workspace = QHBoxLayout()
@@ -859,9 +917,7 @@ class LivestreamSummaryPage(BasePage):
         completed = sum(item.status == "passed" for item in self._preflight_events.values())
         # Discrete completed stages only; model token progress remains unknown.
         self._last_percent = min(99, completed * 100 // len(pipeline.PREFLIGHT_STAGES))
-        self.progress.setRange(0, 100)
-        self.progress.setValue(self._last_percent)
-        self.progress.setTextVisible(True)
+        self._set_progress_display(self._last_percent)
         self._set_task_status("逐层预检 · " + event.title)
         self.preflight_status.setText(
             f"逐层预检进行中 · 已完成 {completed}/{len(pipeline.PREFLIGHT_STAGES)}")
@@ -1221,9 +1277,7 @@ class LivestreamSummaryPage(BasePage):
             return
         self._append_log(f"已导出：{saved.get('export_name', '')}")
 
-        self.progress.setRange(0, 100)
-        self.progress.setValue(100)
-        self.progress.setTextVisible(True)
+        self._set_progress_display(100)
         self._set_task_status("已完成：" + summary + " · 可在历史会话中续聊")
 
         if result.problems:
@@ -1239,9 +1293,8 @@ class LivestreamSummaryPage(BasePage):
             self.stop_btn.setEnabled(False)
         if self._cancel is not None:
             self._cancel.set()
-            self.progress.setRange(0, 100)
-            self.progress.setValue(self._last_percent)
-            self.progress.setTextVisible(self._last_percent > 0)
+            self._set_progress_display(
+                self._last_percent, show_text=self._last_percent > 0)
             self._set_task_status("正在停止")
             self.stop_btn.setEnabled(False)
 
@@ -1352,9 +1405,8 @@ class LivestreamSummaryPage(BasePage):
         self._task_started = time.monotonic()
         self._task_elapsed = None
         self._last_percent = 0
-        self.progress.setRange(0, 0)
-        self.progress.setValue(0)
-        self.progress.setTextVisible(False)
+        self._set_progress_display(None)
+        self._set_status_active(True)
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self._sync_mode()
@@ -1369,9 +1421,9 @@ class LivestreamSummaryPage(BasePage):
         self._elapsed_timer.stop()
         self._running = False
         self._cancel = None
-        self.progress.setRange(0, 100)
-        self.progress.setValue(self._last_percent)
-        self.progress.setTextVisible(self._last_percent > 0)
+        self._set_progress_display(
+            self._last_percent, show_text=self._last_percent > 0)
+        self._set_status_active(False)
         self.start_btn.setEnabled(self._source is not None)
         self.stop_btn.setEnabled(False)
         self._sync_mode()
@@ -1398,13 +1450,10 @@ class LivestreamSummaryPage(BasePage):
                 or (self._cancel is not None and self._cancel.is_set())):
             return
         if percent is None or stage == "load":
-            self.progress.setRange(0, 0)
-            self.progress.setTextVisible(False)
+            self._set_progress_display(None)
         else:
             self._last_percent = max(self._last_percent, max(0, min(99, int(percent))))
-            self.progress.setRange(0, 100)
-            self.progress.setValue(self._last_percent)
-            self.progress.setTextVisible(True)
+            self._set_progress_display(self._last_percent)
         self._set_task_status(message)
         if stage in ("read", "rules", "extract", "references", "final",
                      "validate", "repair", "ready"):

@@ -25,6 +25,7 @@ from shiboken6 import isValid
 
 import auth
 from gui_qt import theme
+from gui_qt.auto_hide_label import AutoHideLabel
 from gui_qt.cookie_platforms import COOKIE_PLATFORMS
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.navigation import line_icon
@@ -2416,7 +2417,7 @@ class _TcdocOpenApiDialog(QDialog):
         grid.setColumnStretch(1, 1)
         v.addLayout(grid)
 
-        self.status = QLabel("")
+        self.status = AutoHideLabel("")
         self.status.setProperty("role", "caption")
         self.status.setWordWrap(True)
         v.addWidget(self.status)
@@ -2492,7 +2493,7 @@ class _GitHubTokenDialog(QDialog):
         hint.setWordWrap(True)
         v.addWidget(hint)
 
-        self.status = QLabel("")
+        self.status = AutoHideLabel("")
         self.status.setProperty("role", "caption")
         self.status.setWordWrap(True)
         v.addWidget(self.status)

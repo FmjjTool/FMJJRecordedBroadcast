@@ -24,7 +24,7 @@ _NODE_VERSION = re.compile(
     r'(?:-[0-9A-Za-z.-]{1,48})?(?:\+[0-9A-Za-z.-]{1,48})?)')
 
 
-def _regular_file(value, *, limit):
+def _regular_file(value, *, limit, allow_hardlinks=False):
     parsed = _local_path(value)
     if parsed is None:
         return None
@@ -36,7 +36,8 @@ def _regular_file(value, *, limit):
                     or getattr(info, 'st_file_attributes', 0) & 0x400):
                 return None
         info = path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+        if (not stat.S_ISREG(info.st_mode)
+                or (not allow_hardlinks and info.st_nlink != 1)
                 or not 0 < info.st_size <= limit
                 or getattr(info, 'st_file_attributes', 0) & 0x400):
             return None
@@ -45,18 +46,19 @@ def _regular_file(value, *, limit):
     return path
 
 
-def _selected_executable(name):
+def _selected_executable(name, *, allow_hardlinks=False):
     value = shutil.which(name)
     if not value:
         return None
-    path = _regular_file(value, limit=512 * 1024 * 1024)
+    path = _regular_file(value, limit=512 * 1024 * 1024,
+                         allow_hardlinks=allow_hardlinks)
     if path is None or path.name.casefold() != name + '.exe':
         return None
     return path
 
 
-def _version(path, argument, pattern):
-    with pinned_executable(path) as executable:
+def _version(path, argument, pattern, *, allow_hardlinks=False):
+    with pinned_executable(path, allow_hardlinks=allow_hardlinks) as executable:
         result = run([executable, argument], cwd=str(Path(executable).parent),
             env=system_process_environment(), timeout=3, max_output_bytes=64 * 1024,
             capture_output=True, text=True, encoding='utf-8', errors='strict', check=True)
@@ -70,8 +72,11 @@ def _version(path, argument, pattern):
 def probe_git():
     """Return readiness only after one bounded, successful Git version probe."""
     try:
-        path = _selected_executable('git')
-        version = _version(path, '--version', _GIT_VERSION) if path else None
+        # Git for Windows ships cmd\\git.exe as a hard link to git-lfs.exe;
+        # allow hard links for this bounded version probe only.
+        path = _selected_executable('git', allow_hardlinks=True)
+        version = _version(path, '--version', _GIT_VERSION,
+                           allow_hardlinks=True) if path else None
         return (True, 'git ' + version) if version else (False, '')
     except Exception:
         return False, ''

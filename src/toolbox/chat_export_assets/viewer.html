@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>聊天记录</title>
+<style>
+  :root{
+    color-scheme: light dark;
+    --bg:#f2f3f5;--panel:#fff;--side:#fafbfc;--line:#e6e9ee;--text:#1f2329;
+    --sub:#7a8494;--hover:#f1f4f8;--bub:#f4f5f7;--accent:#ff8140;--accent-soft:#fff4ee;
+    --scroll:#cfd6e0;--mark:#ffe9b8;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{--bg:#0b1220;--panel:#111827;--side:#0f172a;--line:#24304a;--text:#e5e7eb;
+      --sub:#94a3b8;--hover:#182238;--bub:#182238;--accent:#60a5fa;--accent-soft:rgba(59,130,246,.16);
+      --scroll:#334155;--mark:#5b4b16;}
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%}
+  body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    background:var(--bg);color:var(--text);font-size:14px;overflow:hidden}
+  .app{display:flex;height:100vh;max-width:1440px;margin:0 auto;background:var(--panel);
+    box-shadow:0 0 40px rgba(0,0,0,.06)}
+  .side{width:310px;flex:0 0 310px;border-right:1px solid var(--line);display:flex;flex-direction:column;background:var(--side)}
+  .me{padding:16px 16px 12px;display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--line)}
+  .me img{width:38px;height:38px;border-radius:50%;object-fit:cover;background:var(--hover)}
+  .me .n{font-weight:600;font-size:14px;word-break:break-word}
+  .me .s{font-size:12px;color:var(--sub);margin-top:2px}
+  .search{padding:10px 12px;border-bottom:1px solid var(--line)}
+  .search input{width:100%;padding:8px 12px;border:1px solid var(--line);border-radius:18px;
+    background:var(--panel);color:var(--text);font-size:13px;outline:none;font-family:inherit}
+  .search input:focus{border-color:var(--accent)}
+  .list{flex:1;overflow-y:auto;padding:6px 0}
+  .conv{display:flex;gap:10px;padding:10px 14px;cursor:pointer;align-items:center;
+    border-left:3px solid transparent}
+  .conv:hover{background:var(--hover)}
+  .conv.on{background:var(--accent-soft);border-left-color:var(--accent)}
+  .conv img{width:40px;height:40px;border-radius:50%;object-fit:cover;flex:0 0 40px;background:var(--hover)}
+  .conv .body{flex:1;min-width:0}
+  .conv .t{display:flex;justify-content:space-between;align-items:baseline;gap:6px}
+  .conv .nm{font-size:13.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .conv .tm{font-size:11px;color:var(--sub);flex:0 0 auto}
+  .conv .pv{font-size:12px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:3px}
+  .tag{display:inline-block;font-size:10px;padding:1px 5px;border-radius:3px;background:var(--hover);
+    color:var(--sub);margin-left:5px;vertical-align:1px}
+  .main{flex:1;display:flex;flex-direction:column;min-width:0;background:var(--panel)}
+  .head{min-height:56px;flex:0 0 auto;border-bottom:1px solid var(--line);display:flex;align-items:center;
+    justify-content:space-between;padding:8px 18px;gap:12px;flex-wrap:wrap}
+  .head .h1{font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px;min-width:0}
+  .head .h1 span{font-size:12px;color:var(--sub);font-weight:400}
+  .btns{display:flex;gap:8px;flex:0 0 auto}
+  button{font-family:inherit;font-size:12.5px;padding:6px 12px;border-radius:6px;border:1px solid var(--line);
+    background:var(--panel);color:var(--text);cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  .msgs{flex:1;overflow-y:auto;padding:20px 24px 40px}
+  .empty{height:100%;display:flex;align-items:center;justify-content:center;color:var(--sub);font-size:13px}
+  .day{text-align:center;margin:18px 0 14px}
+  .day span{font-size:11.5px;color:var(--sub);background:var(--bub);padding:3px 10px;border-radius:10px}
+  .row{display:flex;gap:9px;margin-bottom:14px;align-items:flex-start}
+  .row.self{flex-direction:row-reverse}
+  .row img.av{width:34px;height:34px;border-radius:50%;object-fit:cover;flex:0 0 34px;background:var(--hover);margin-top:2px}
+  .row .col{max-width:min(640px,72%);display:flex;flex-direction:column;min-width:0}
+  .row.self .col{align-items:flex-end}
+  .who{font-size:11.5px;color:var(--sub);margin:0 4px 4px}
+  .bub{padding:9px 13px;border-radius:10px;line-height:1.62;word-break:break-word;white-space:pre-wrap;
+    font-size:14px;background:var(--bub);color:var(--text);max-width:100%}
+  .row.self .bub{background:var(--accent);color:#fff}
+  .bub a{color:#3b7fd4;text-decoration:none}
+  .row.self .bub a{color:#fff;text-decoration:underline}
+  .bub img.pic{max-width:230px;max-height:360px;border-radius:8px;display:block;margin-top:6px;cursor:zoom-in;background:var(--hover)}
+  .bub audio.voice{display:block;margin-top:4px;height:34px;max-width:250px}
+  .bub video.vid{max-width:330px;max-height:250px;border-radius:8px;display:block;margin-top:6px;background:#000}
+  .bub a.rawfile{display:inline-block;font-size:11px;margin-top:5px;opacity:.7}
+  .recall{font-size:12px;color:var(--sub);font-style:italic;padding:6px 12px;background:var(--bub);border-radius:8px}
+  .res{padding:12px 20px;border-bottom:1px solid var(--line);cursor:pointer}
+  .res:hover{background:var(--hover)}
+  .res .rm{font-size:11.5px;color:var(--sub);margin-bottom:4px}
+  .res .rt{font-size:13.5px;line-height:1.55}
+  .res mark{background:var(--mark);color:inherit;padding:0 1px;border-radius:2px}
+  .lightbox{position:fixed;inset:0;background:rgba(0,0,0,.82);display:none;align-items:center;
+    justify-content:center;z-index:99;cursor:zoom-out}
+  .lightbox.on{display:flex}
+  .lightbox img{max-width:92vw;max-height:92vh;border-radius:4px}
+  ::-webkit-scrollbar{width:9px;height:9px}
+  ::-webkit-scrollbar-thumb{background:var(--scroll);border-radius:5px;border:2px solid transparent;background-clip:content-box}
+  @media (max-width:760px){
+    .side{width:230px;flex-basis:230px}.row .col{max-width:86%}.btns{flex-wrap:wrap}
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="me">
+      <img id="meAvatar" alt="">
+      <div><div class="n" id="meName">我</div><div class="s" id="meStat"></div></div>
+    </div>
+    <div class="search"><input id="q" placeholder="搜索全部聊天内容…" autocomplete="off"></div>
+    <div class="list" id="list"></div>
+  </aside>
+  <main class="main">
+    <div class="head">
+      <div class="h1" id="title">选择一个会话</div>
+      <div class="btns">
+        <button id="btnTxt" type="button">导出本会话</button>
+        <button id="btnAll" type="button">导出全部文本</button>
+      </div>
+    </div>
+    <div class="msgs" id="msgs"><div class="empty">从左侧选择一个会话查看聊天记录</div></div>
+  </main>
+</div>
+<div class="lightbox" id="lb"><img id="lbi" alt=""></div>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const DATA = JSON.parse(document.getElementById('data').textContent);
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ME = (DATA.me && DATA.me.uid) || '';
+const PLATFORM = DATA.platformName || '聊天';
+document.title = PLATFORM + '聊天记录';
+const meLabel = (DATA.me && (DATA.me.remark || DATA.me.name)) || '我';
+$('meName').textContent = meLabel;
+$('meStat').textContent = DATA.convs.length + ' 个会话 · ' + DATA.total.toLocaleString() + ' 条消息';
+$('meAvatar').src = (DATA.me && DATA.me.avatar) || '';
+
+function fmtTime(ts){
+  if (!ts) return '';
+  const d = new Date(ts), n = new Date();
+  const hm = String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');
+  if (d.toDateString() === n.toDateString()) return hm;
+  const md = (d.getMonth()+1)+'月'+d.getDate()+'日';
+  if (d.getFullYear() === n.getFullYear()) return md+' '+hm;
+  return d.getFullYear()+'年'+md+' '+hm;
+}
+function fmtDay(ts){
+  const d = new Date(ts), n = new Date();
+  if (d.toDateString() === n.toDateString()) return '今天';
+  const y = new Date(n.getTime()-864e5);
+  if (d.toDateString() === y.toDateString()) return '昨天';
+  return d.getFullYear()+'年'+(d.getMonth()+1)+'月'+d.getDate()+'日';
+}
+function linkify(s){
+  return esc(s).replace(/(https?:\/\/[^\s<]+)/g, u => '<a href="'+u+'" target="_blank" rel="noopener noreferrer">'+u+'</a>');
+}
+function safeSrc(value){
+  const s = String(value || '').trim();
+  if (/^https?:\/\//i.test(s) || /^[A-Za-z0-9_\-./\u4e00-\u9fff]+$/.test(s)) return s;
+  return '';
+}
+function isSelf(m){
+  if (m.direction === 'outgoing') return true;
+  if (m.direction === 'incoming') return false;
+  return Boolean(m.from && ME && String(m.from) === String(ME));
+}
+function displayText(m){
+  const t = String(m.text || '');
+  if (m.recall) return '[消息已撤回]' + (t ? ' ' + t : '');
+  return t;
+}
+
+const listEl = $('list');
+DATA.convs.forEach((c, i) => {
+  const last = c.messages[c.messages.length-1];
+  const div = document.createElement('div');
+  div.className = 'conv';
+  div.dataset.i = i;
+  const avatar = safeSrc(c.avatar);
+  div.innerHTML = '<img '+(avatar ? 'src="'+esc(avatar)+'"' : '')+' loading="lazy" alt="">'+
+    '<div class="body"><div class="t"><span class="nm">'+esc(c.name || c.uid || '未命名')+
+    (c.isGroup ? '<span class="tag">群</span>' : '')+'</span>'+
+    '<span class="tm">'+(last ? fmtTime(last.ts) : '')+'</span></div>'+
+    '<div class="pv">'+(last ? esc(displayText(last).replace(/\s+/g,' ').slice(0,42) || '[媒体消息]') : '暂无消息')+
+    '</div></div>';
+  div.onclick = () => openConv(i);
+  listEl.appendChild(div);
+});
+
+let cur = -1;
+function openConv(i){
+  cur = i;
+  document.querySelectorAll('.conv').forEach(e => e.classList.toggle('on', +e.dataset.i === i));
+  const c = DATA.convs[i];
+  if (!c) return;
+  $('title').innerHTML = esc(c.name || c.uid || '未命名')+(c.isGroup ? ' <span class="tag">群</span>' : '')+
+    ' <span>'+(c.count || c.messages.length)+' 条</span>';
+  const box = $('msgs');
+  if (!c.messages.length){
+    box.innerHTML = '<div class="empty">这个会话没有可导出的消息</div>';
+    return;
+  }
+  let h = '', prevTs = 0, prevDay = '';
+  for (const m of c.messages){
+    const day = fmtDay(m.ts);
+    if (day !== prevDay){ h += '<div class="day"><span>'+day+'</span></div>'; prevDay = day; prevTs = 0; }
+    else if (m.ts - prevTs > 5*60*1000){ h += '<div class="day"><span>'+fmtTime(m.ts)+'</span></div>'; }
+    prevTs = m.ts || prevTs;
+    const self = isSelf(m);
+    let inner = '';
+    if (m.recall){
+      inner = '<div class="recall">该消息已被撤回</div>';
+    } else {
+      let body = '';
+      const text = displayText(m);
+      if (text) body = linkify(text);
+      const pics = Array.isArray(m.pics) ? m.pics : [];
+      for (const p of pics){
+        const src = safeSrc(p);
+        if (src) body += '<img class="pic" loading="lazy" src="'+esc(src)+'" onclick="zoom(this.getAttribute(\'src\'))">';
+      }
+      const audio = safeSrc(m.audio);
+      if (audio) body += '<audio class="voice" controls preload="metadata" src="'+esc(audio)+'"></audio>';
+      const audioRaw = safeSrc(m.audioRaw);
+      if (audioRaw && audioRaw !== audio) body += '<a class="rawfile" href="'+esc(audioRaw)+'" download>原始音频文件</a>';
+      const video = safeSrc(m.video);
+      if (video) body += '<video class="vid" controls preload="metadata" src="'+esc(video)+'"></video>';
+      if (!body) body = '<span style="opacity:.65">[非文本消息]</span>';
+      inner = '<div class="bub">'+body+'</div>';
+    }
+    const avatar = safeSrc(m.avatar);
+    h += '<div class="row'+(self ? ' self' : '')+'">'+
+      (self || !avatar ? '' : '<img class="av" src="'+esc(avatar)+'" loading="lazy" alt="">')+
+      '<div class="col">'+(self ? '' : '<div class="who">'+esc(m.fromName || '')+'</div>')+inner+'</div></div>';
+  }
+  box.innerHTML = h;
+  box.scrollTop = box.scrollHeight;
+}
+function zoom(src){ if (!src) return; $('lbi').src = src; $('lb').classList.add('on'); }
+$('lb').onclick = () => $('lb').classList.remove('on');
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('lb').classList.remove('on'); });
+
+let timer;
+$('q').oninput = (e) => {
+  clearTimeout(timer);
+  const q = e.target.value.trim();
+  timer = setTimeout(() => q ? doSearch(q) : (cur >= 0 ? openConv(cur) :
+    $('msgs').innerHTML = '<div class="empty">从左侧选择一个会话查看聊天记录</div>'), 180);
+};
+function doSearch(q){
+  const lq = q.toLowerCase();
+  const hits = [];
+  for (let ci = 0; ci < DATA.convs.length && hits.length < 300; ci++){
+    const c = DATA.convs[ci];
+    for (const m of c.messages){
+      const text = displayText(m) + ' ' + (m.fromName || '');
+      if (text.toLowerCase().includes(lq)){ hits.push({ci, m, c}); if (hits.length >= 300) break; }
+    }
+  }
+  $('title').innerHTML = '搜索 “'+esc(q)+'” <span>'+hits.length+' 条结果</span>';
+  if (!hits.length){ $('msgs').innerHTML = '<div class="empty">没有找到匹配的消息</div>'; return; }
+  const box = $('msgs');
+  box.innerHTML = hits.map((h, k) => {
+    const raw = displayText(h.m);
+    const idx = raw.toLowerCase().indexOf(lq);
+    const marked = idx >= 0 ? esc(raw.slice(0,idx))+'<mark>'+esc(raw.slice(idx,idx+q.length))+
+      '</mark>'+esc(raw.slice(idx+q.length)) : esc(raw);
+    return '<div class="res" data-k="'+k+'"><div class="rm">'+esc(h.c.name || '未命名')+' · '+
+      fmtTime(h.m.ts)+'</div><div class="rt">'+marked+'</div></div>';
+  }).join('');
+  box.querySelectorAll('.res').forEach(el => {
+    el.onclick = () => openConv(hits[+el.dataset.k].ci);
+  });
+  box.scrollTop = 0;
+}
+
+function download(name, text){
+  const blob = new Blob([text], {type:'text/plain;charset=utf-8'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+}
+function convToText(c){
+  let out = '=== ' + (c.name || c.uid || '未命名') + (c.isGroup ? '（群聊）' : '') + ' ===\n共 ' +
+    (c.count || c.messages.length) + ' 条消息\n\n';
+  let prevDay = '';
+  for (const m of c.messages){
+    const day = fmtDay(m.ts);
+    if (day !== prevDay){ out += '\n---------- ' + day + ' ----------\n'; prevDay = day; }
+    const who = isSelf(m) ? '我' : (m.fromName || c.name || '对方');
+    out += '[' + fmtTime(m.ts) + '] ' + who + '：' + (displayText(m) || '[非文本消息]') + '\n';
+  }
+  return out;
+}
+$('btnTxt').onclick = () => {
+  if (cur < 0) return alert('请先选择一个会话');
+  download((DATA.convs[cur].name || '会话') + '.txt', convToText(DATA.convs[cur]));
+};
+$('btnAll').onclick = () => {
+  let out = PLATFORM + '聊天记录备份\n账号：' + meLabel + '\n导出时间：' +
+    new Date(DATA.exportedAt).toLocaleString() + '\n共 ' + DATA.convs.length + ' 个会话，' +
+    DATA.total + ' 条消息\n';
+  for (const c of DATA.convs){ if (c.count || c.messages.length) out += '\n\n' + convToText(c); }
+  download(PLATFORM + '聊天记录_全部.txt', out);
+};
+</script>
+</body>
+</html>

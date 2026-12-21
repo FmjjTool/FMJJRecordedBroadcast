@@ -248,8 +248,12 @@ class ImageSearchDialog(QDialog):
 
     def _configured_model(self) -> str:
         try:
-            return str(load_convert_config().get("image_search_model") or "")
-        except Exception:  # noqa: BLE001 - 配置读取失败按默认目录查找
+            configured = str(load_convert_config().get("image_search_model") or "")
+        except Exception:  # noqa: BLE001 - 配置读取失败仍尝试默认目录
+            configured = ""
+        try:
+            return image_embedding.selected_model_path(configured)
+        except Exception:  # noqa: BLE001 - 默认目录查找失败按未配置处理
             return ""
 
     def _model_hint_html(self, reason: str) -> str:

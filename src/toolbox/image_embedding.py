@@ -70,6 +70,12 @@ def default_model_dir() -> Path:
     return get_config_dir() / "models"
 
 
+def default_model_dir_readonly() -> Path:
+    """只读定位默认模型目录：不创建配置目录，不写探针文件。"""
+    from toolbox.config_manager import get_config_dir_readonly
+    return get_config_dir_readonly() / "models"
+
+
 def bundled_model_dir() -> Path | None:
     """FULL 版随包的 CLIP 模型目录（models/clip），标准版返回 None。"""
     from toolbox import edition
@@ -98,6 +104,18 @@ def resolve_model_path(configured: str = "") -> Path | None:
     # A bundled/cache filename is not a trust decision. Do not silently load a
     # different model when an explicit selection has disappeared or was changed.
     return None
+
+
+def selected_model_path(configured: str = "") -> str:
+    """已显式配置时只使用该路径；未配置时取默认模型目录的首个 ONNX。
+
+    显式路径失效时保持原样返回，由 model_status 明确报未就绪，不静默回退。
+    """
+    text = str(configured or "").strip()
+    if text:
+        return text
+    files = find_model_files(default_model_dir_readonly())
+    return str(files[0]) if files else ""
 
 
 def model_status(configured: str = "") -> dict:

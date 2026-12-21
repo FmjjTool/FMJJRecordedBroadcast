@@ -2,7 +2,7 @@
 
 - 默认工作目录（set_work_dir + 全局广播 on_dir_changed）
 - 统一导出目录（set_export_dir，目录不存在自动创建）
-- 配置与依赖检查（项目根/配置目录/工作目录/FFmpeg 位置/清理 __pycache__ 和 .pyc/依赖检测）
+- FFmpeg 位置与依赖检测、缓存清理
 - 关于（制作歆慕 / B站主页 / 官方网站）
 """
 
@@ -23,7 +23,7 @@ from PySide6.QtGui import QPixmap
 
 from image_sorter.core.cache_manager import CacheManager
 from toolbox.config_manager import (
-    get_app_root, get_config_dir, get_export_dir, load_convert_config,
+    get_export_dir, load_convert_config,
     has_date_subfolders, save_convert_config, set_export_dir, set_ffmpeg_path,
     set_work_dir,
 )
@@ -32,6 +32,7 @@ from toolbox.utils import (find_ffmpeg_exe, find_ffprobe_exe, format_size,
 from toolbox import edition, updater
 from version import APP_VERSION
 
+from gui_qt.auto_hide_label import AutoHideLabel
 from gui_qt.common import FlowLayout, post_to_main, run_bg
 from gui_qt.local_llm_panel import LocalLlmComponentsPanel
 from gui_qt.pages.backup_panel import BackupPanel
@@ -76,6 +77,11 @@ class _ComponentsSectionCard(ToolSectionCard):
 
     def __init__(self, title, icon):
         super().__init__(title, icon=icon)
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setProperty("componentsCard", True)
+        self.setStyleSheet(
+            "QFrame#toolSectionCard[componentsCard=\"true\"]:hover {"
+            " background: palette(alternate-base); }")
         layout = self.layout()
         layout.removeItem(self.heading_layout)
         layout.removeItem(self.content_layout)
@@ -89,10 +95,9 @@ class _ComponentsSectionCard(ToolSectionCard):
         self.toggle_button.setAccessibleName(title)
         self.toggle_button.setMinimumHeight(24)
         self.toggle_button.setStyleSheet(
-            "QPushButton#settingsComponentsToggle { background: transparent;"
-            " border: 1px solid transparent; padding: 0; }"
+            "QPushButton#settingsComponentsToggle,"
             "QPushButton#settingsComponentsToggle:hover {"
-            " background: palette(alternate-base); border-radius: 6px; }")
+            " background: transparent; border: 1px solid transparent; padding: 0; }")
         header = QHBoxLayout(self.toggle_button)
         header.setContentsMargins(0, 0, 0, 0)
         header.addLayout(self.heading_layout, 1)
@@ -392,29 +397,25 @@ class GlobalSettingsPage(BasePage):
         self.tunnel_frp_browse = self._btn("选择", self._pick_frp_config)
         self.tunnel_frp_row.addWidget(self.tunnel_frp_browse)
         card.content_layout.addLayout(self.tunnel_frp_row)
-        self.tunnel_status = QLabel("")
+        self.tunnel_status = AutoHideLabel("")
         self.tunnel_status.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         self.tunnel_status.setWordWrap(True)
+        self.tunnel_status.visibilityChanged.connect(
+            lambda _visible: QTimer.singleShot(0, self.scroll.sync_content))
         card.content_layout.addWidget(self.tunnel_status)
         v.addWidget(card)
 
-        # ---- 配置信息与缓存清理 ----
-        card = self._section_card("配置信息与缓存清理", "broom")
-        self.info_label = QLabel("")
-        self.info_label.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
-        self.info_label.setWordWrap(True)
-        card.content_layout.addWidget(self.info_label)
-        info_cache_card = card
-        info_row = QHBoxLayout()
-        self.cache_refresh_btn = self._btn("刷新信息", self._refresh_info)
-        info_row.addWidget(self.cache_refresh_btn)
+        # ---- 缓存清理 ----
+        card = self._section_card("缓存清理", "broom")
+        cache_card = card
+        cache_row = QHBoxLayout()
         self.pycache_clean_btn = self._btn("清理 Python 缓存 (__pycache__)", self._clean_pycache)
         self.pycache_clean_btn.setToolTip("清理本程序源码缓存，工作数据与其它程序副本保留")
-        info_row.addWidget(self.pycache_clean_btn)
+        cache_row.addWidget(self.pycache_clean_btn)
         self.media_cache_clean_btn = self._btn("清理媒体筛选缓存", self._clean_media_sorter_cache)
-        info_row.addWidget(self.media_cache_clean_btn)
-        info_row.addStretch(1)
-        card.content_layout.addLayout(info_row)
+        cache_row.addWidget(self.media_cache_clean_btn)
+        cache_row.addStretch(1)
+        card.content_layout.addLayout(cache_row)
         self._pycache_cancel = None
         self._media_cache_cleaning = False
         cache_progress_row = QHBoxLayout()
@@ -430,7 +431,11 @@ class GlobalSettingsPage(BasePage):
         self.clean_result_label = QLabel("")
         self.clean_result_label.setWordWrap(True)
         self.clean_result_label.setStyleSheet("color: palette(text); font-size: 11px;")
+        # 仅作程序化焦点锚点，不进入 Tab 顺序：操作按钮禁用或隐藏时焦点留在卡片内
+        self.clean_result_label.setFocusPolicy(Qt.ClickFocus)
         card.content_layout.addWidget(self.clean_result_label)
+        self.clean_result_label.hide()  # 空闲时不占位，开始清理后显示进度与结果
+        QWidget.setTabOrder(self.clean_result_label, self.pycache_cancel_btn)
         v.addWidget(card)
 
         # ---- 运行环境与组件（FFmpeg / 依赖 / 模型 / Skill）----
@@ -476,9 +481,11 @@ class GlobalSettingsPage(BasePage):
         self.dependency_layout.setSpacing(3)
         card.content_layout.addLayout(self.dependency_layout)
         # 组件下载进度/结果（采集引擎、转写程序与模型、图识别模型）
-        self.dep_status = QLabel("")
+        self.dep_status = AutoHideLabel("")
         self.dep_status.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         self.dep_status.setWordWrap(True)
+        self.dep_status.visibilityChanged.connect(
+            lambda _visible: QTimer.singleShot(0, self.scroll.sync_content))
         card.content_layout.addWidget(self.dep_status)
         self._pip_key = ""
         self._pip_cancel = None
@@ -519,7 +526,6 @@ class GlobalSettingsPage(BasePage):
         self._skel_timer = QTimer(self)
         self._skel_timer.setInterval(480)
         self._skel_timer.timeout.connect(self._pulse_dep_skeleton)
-        self._ffmpeg_ok = None     # FFmpeg 可用性缓存（None = 未检测）
         self._ffmpeg_installing = False  # 一键下载进行中（防重复点击）
         self._ffmpeg_cancel = None
         self._ffmpeg_status_generation = 0
@@ -535,10 +541,8 @@ class GlobalSettingsPage(BasePage):
 
         # ---- AI Skill 下载（内置 Skill 导出到本地，供 AI 助手使用） ----
         card = self._section_card("AI Skill（导出到本地）", "robot")
-        skill_row = QHBoxLayout()
-        skill_row.addStretch(1)
-        skill_row.addWidget(self._btn("下载 Skill…", self._open_skill_download))
-        card.content_layout.addLayout(skill_row)
+        card.heading_layout.addWidget(
+            self._btn("下载 Skill…", self._open_skill_download))
         v.addWidget(card)
 
         # ---- 备份与恢复 ----
@@ -635,9 +639,9 @@ class GlobalSettingsPage(BasePage):
         about_card = card
         v.addWidget(card)
 
-        # 将备份与恢复后的信息 / 缓存维护卡移到关于之前，形成连续的维护区域。
-        v.removeWidget(info_cache_card)
-        v.insertWidget(v.indexOf(about_card), info_cache_card)
+        # 将缓存清理卡移到关于之前，形成连续的维护区域。
+        v.removeWidget(cache_card)
+        v.insertWidget(v.indexOf(about_card), cache_card)
 
         v.addStretch(1)
 
@@ -755,8 +759,6 @@ class GlobalSettingsPage(BasePage):
         # FFmpeg 位置
         self.ffmpeg_entry.setText(str(cfg.get("ffmpeg_path", "") or ""))
         self._update_ffmpeg_status()
-        # 信息
-        self._refresh_info(show_toast=False, cfg=cfg)
         # 依赖检测（每次回到本页都重检一次，不依赖外部信号）
         self._refresh_dependencies()
         self.local_llm_panel.refresh()
@@ -1548,46 +1550,6 @@ class GlobalSettingsPage(BasePage):
         self._set_status(self.exportdir_status, f"{lock}当前: {path}", "ok")
         self.app.toast("导出目录已保存", "success")
 
-    def _info_text(self, ffmpeg_ok=None, cfg=None) -> str:
-        if cfg is None:
-            cfg = load_convert_config()
-        wd = cfg.get("work_dir", "")
-        if ffmpeg_ok is None:
-            ffmpeg_ok = self._ffmpeg_ok
-        mark = "检测中…" if ffmpeg_ok is None else (
-            "正常" if ffmpeg_ok else "未检测到")
-        return (
-            f"项目根: {get_app_root()}\n"
-            f"配置目录: {get_config_dir()}\n"
-            f"工作目录: {wd or '(未设置)'}\n"
-            f"FFmpeg: {mark}"
-        )
-
-    def _refresh_info(self, show_toast=True, cfg=None):
-        """刷新配置信息：路径部分立即显示，FFmpeg 检测放后台（不阻塞页面）。"""
-        if cfg is None:
-            cfg = load_convert_config()
-        self.info_label.setText(self._info_text(cfg=cfg))
-        if show_toast:
-            # 按用户要求：每个按钮点击后在右下角 toast 提示
-            self.app.toast("已刷新配置信息", "info")
-
-        def work():
-            return self._check_ffmpeg()
-
-        def done(result, err):
-            if err is None and result is not None:
-                self._ffmpeg_ok = bool(result)
-                self.info_label.setText(self._info_text(self._ffmpeg_ok, cfg=cfg))
-
-        run_bg(work, done)
-
-    def _check_ffmpeg(self):
-        try:
-            return self._probe_tool(find_ffmpeg_exe())[0]
-        except Exception:
-            return False
-
     # ---- FFmpeg 位置 ----
 
     def _update_ffmpeg_status(self):
@@ -1648,14 +1610,13 @@ class GlobalSettingsPage(BasePage):
         set_ffmpeg_path(path)
         invalidate_ffmpeg_cache()
         self._update_ffmpeg_status()
-        self._refresh_info(show_toast=False)
         self._refresh_dependencies(force=True)
         self.app.toast("FFmpeg 位置已保存" if path else "已恢复默认：使用系统 PATH", "success")
 
-    def _release_cache_action_focus(self, *buttons):
-        """失效按钮的焦点留在缓存卡，避免跨卡滚动并保留原生键盘导航。"""
+    def _release_cache_action_focus(self, *buttons, target=None):
+        """即将失效的按钮持有焦点时，把焦点留在缓存卡内，避免跨卡滚动。"""
         if any(button.hasFocus() for button in buttons):
-            self.cache_refresh_btn.setFocus(Qt.OtherFocusReason)
+            (target or self.clean_result_label).setFocus(Qt.OtherFocusReason)
 
     def _clean_pycache(self):
         """只清理本程序源码字节码；扫描与删除由独立用例执行。"""
@@ -1690,7 +1651,10 @@ class GlobalSettingsPage(BasePage):
             self._pycache_cancel = None
             self.pycache_clean_btn.setEnabled(True)
             self.media_cache_clean_btn.setEnabled(True)
-            self._release_cache_action_focus(self.pycache_cancel_btn)
+            # 清理结束时把卡片内焦点交还主操作按钮，再隐藏取消按钮
+            if (self.pycache_cancel_btn.hasFocus()
+                    or self.clean_result_label.hasFocus()):
+                self.pycache_clean_btn.setFocus(Qt.OtherFocusReason)
             self.pycache_cancel_btn.hide()
             if err:
                 self.pycache_progress.setRange(0, 1)
@@ -1726,15 +1690,19 @@ class GlobalSettingsPage(BasePage):
             color = "bright-text" if result.failed_items or result.limited else "link-visited"
             self.clean_result_label.setStyleSheet(f"color: palette({color}); font-size: 11px;")
 
-        self._release_cache_action_focus(self.pycache_clean_btn, self.media_cache_clean_btn)
-        self.pycache_clean_btn.setEnabled(False)
-        self.media_cache_clean_btn.setEnabled(False)
         self.pycache_cancel_btn.setEnabled(True)
         self.pycache_cancel_btn.setText("取消清理")
         self.pycache_progress.setRange(0, 0)
         self.pycache_progress.setTextVisible(False)
         self.pycache_progress.show()
         self.pycache_cancel_btn.show()
+        self.clean_result_label.show()
+        # 先转移焦点，再禁用操作按钮，避免焦点跳出卡片
+        self._release_cache_action_focus(
+            self.pycache_clean_btn, self.media_cache_clean_btn,
+            target=self.pycache_cancel_btn)
+        self.pycache_clean_btn.setEnabled(False)
+        self.media_cache_clean_btn.setEnabled(False)
         self.clean_result_label.setText("正在统计本程序源码缓存，完成后显示删除数量和百分比")
         self.clean_result_label.setStyleSheet("color: palette(text); font-size: 11px;")
         try:
@@ -1759,6 +1727,7 @@ class GlobalSettingsPage(BasePage):
         if self._pycache_cancel is not None or self._media_cache_cleaning:
             return
         self._media_cache_cleaning = True
+        self.clean_result_label.show()
         self._release_cache_action_focus(self.pycache_clean_btn, self.media_cache_clean_btn)
         self.pycache_progress.hide()
         self.pycache_clean_btn.setEnabled(False)
@@ -1775,6 +1744,9 @@ class GlobalSettingsPage(BasePage):
             self._media_cache_cleaning = False
             self.pycache_clean_btn.setEnabled(True)
             self.media_cache_clean_btn.setEnabled(True)
+            # 仅当焦点仍在卡片内的结果区（清理启动时转过去）才交还操作按钮
+            if self.clean_result_label.hasFocus():
+                self.media_cache_clean_btn.setFocus(Qt.OtherFocusReason)
             if err:
                 self.clean_result_label.setText(f"清理失败: {str(err)[:50]}")
                 self.clean_result_label.setStyleSheet("color: palette(bright-text); font-size: 11px;")
@@ -1910,7 +1882,7 @@ class GlobalSettingsPage(BasePage):
                 if ok:
                     from toolbox import image_embedding
                     files = image_embedding.find_model_files(
-                        image_embedding.default_model_dir())
+                        image_embedding.default_model_dir_readonly())
                     size = 0
                     for path in files:
                         try:
@@ -2227,7 +2199,7 @@ class GlobalSettingsPage(BasePage):
                         size = int(extra.get("model_size") or 0)
                     else:
                         files = image_embedding.find_model_files(
-                            image_embedding.default_model_dir())
+                            image_embedding.default_model_dir_readonly())
                         has_files = bool(files)
                         size = 0
                         for path in files:
@@ -2461,7 +2433,15 @@ class GlobalSettingsPage(BasePage):
         from toolbox import image_embedding
         if getattr(image_embedding, "ort", None) is None:
             return False, "缺 onnxruntime"
-        status = image_embedding.model_status()
+        try:
+            configured = str(load_convert_config().get("image_search_model") or "")
+        except Exception:
+            configured = ""
+        try:
+            selected = image_embedding.selected_model_path(configured)
+        except Exception:
+            return False, ""
+        status = image_embedding.model_status(selected)
         if not status.get("ready"):
             return False, ""
         size = status.get("size") or 0

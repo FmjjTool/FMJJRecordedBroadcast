@@ -8,11 +8,15 @@
 from __future__ import annotations
 
 import re
+import uuid
 from typing import Optional
 
 from ..base_scraper import BaseScraper
 from ..models import SongInfo, AlbumInfo, PlaylistInfo, FileInfo, PayInfo
-from ..utils import get_client, make_headers, safe_json, parse_duration
+from ..utils import (
+    KUWO_COOKIE_KEY, get_client, kuwo_secret, kuwo_web_token,
+    make_headers, parse_duration, safe_json,
+)
 
 
 class KuwoScraper(BaseScraper):
@@ -22,6 +26,7 @@ class KuwoScraper(BaseScraper):
     SEARCH_URL = "https://www.kuwo.cn/search/searchMusicBykeyWord"
     SEARCH_PARAMS = "vipver=1&client=kt&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&mobi=1&issubtitle=1&show_copyright_off=1"
     LYRIC_URL  = "http://m.kuwo.cn/newh5/singles/songinfoandlrc"
+    WEB_DETAIL_URL = "https://www.kuwo.cn/api/www/music/musicInfo"
     NPL_URL = "http://nplserver.kuwo.cn/pl.svc"
 
     # ------------------------------------------------------------------
@@ -93,16 +98,18 @@ class KuwoScraper(BaseScraper):
         params = {"musicId": song_id, "httpsStatus": 1}
         headers = make_headers(referer="http://m.kuwo.cn/")
         data = None
-        for _ in range(2):  # 接口偶发返回空，重试一次
-            with get_client() as client:
+        try:
+            with get_client(timeout=15) as client:
                 resp = client.get(self.LYRIC_URL, params=params, headers=headers)
             data = safe_json(resp.text)
             wrapper0 = (data or {}).get("data") or {}
-            if isinstance(wrapper0.get("songinfo"), dict) and wrapper0.get("songinfo", {}).get("songName"):
-                break
+            if not (isinstance(wrapper0.get("songinfo"), dict)
+                    and wrapper0.get("songinfo", {}).get("songName")):
+                data = None
+        except Exception:
             data = None
         if not data:
-            return None
+            return self._web_song_detail(song_id)
 
         wrapper = data.get("data") or {}
         # songinfo 可能是 dict / str / None，确保是 dict
@@ -116,7 +123,7 @@ class KuwoScraper(BaseScraper):
 
         song_name = info.get("songName", "")
         if not song_name:
-            return None
+            return self._web_song_detail(song_id)
         singer = info.get("artist", "")
         album_name = info.get("album", "")
         cover = info.get("pic", info.get("htsPic", ""))
@@ -135,24 +142,101 @@ class KuwoScraper(BaseScraper):
 
         # 文件格式：接口两种形态——dict(含直链) 或 "MP3128|OGG192|ALFLAC|..." 字符串
         files = _parse_formats(info.get("formats"))
-
-        return SongInfo(
+        album_id = info.get("albumId", info.get("albumid", ""))
+        album_id = "" if album_id in (None, 0, "0") else str(album_id)
+        duration_raw = info.get("duration", info.get("songTime", 0))
+        detail = SongInfo(
             song_id=song_id,
             song_name=song_name,
             title=song_name,
-            singer=info.get("artist", ""),
-            album_name=info.get("album", ""),
-            album_id=str(info.get("albumId", "")),
-            duration=parse_duration(info.get("duration", info.get("songTime", 0))),
-            interval=info.get("duration", info.get("songTime", 0)),
+            singer=singer,
+            album_name=album_name,
+            album_id=album_id,
+            duration=parse_duration(duration_raw),
+            interval=duration_raw,
             language=_detect_lang(song_name),
             lyrics=lyrics,
-            cover_url=info.get("pic", info.get("htsPic", "")),
+            cover_url=cover,
             files=files,
             platform=self.platform,
             platform_name=self.platform_name,
             url=f"http://www.kuwo.cn/play_detail/{song_id}",
             extra=_remainder(info, "songName artist album albumId duration songTime pic htsPic formats lrclist"),
+        )
+        if not detail.duration or not detail.singer or not detail.album_name or not detail.cover_url:
+            web = self._web_song_detail(song_id)
+            if web is not None:
+                detail.singer = detail.singer or web.singer
+                detail.album_name = detail.album_name or web.album_name
+                detail.album_id = detail.album_id or web.album_id
+                detail.duration = detail.duration or web.duration
+                detail.interval = detail.interval or web.interval
+                detail.cover_url = detail.cover_url or web.cover_url
+                detail.release_date = detail.release_date or web.release_date
+        return detail
+
+    def _web_song_detail(self, song_id: str) -> Optional[SongInfo]:
+        """移动端详情接口返回“音乐查询失败”时，回退网页接口补齐基础详情。
+
+        兜底只请求酷我官方固定主机且不跟随重定向；网页接口不提供歌词时
+        保留空歌词，由页面提示平台暂未提供歌词。
+        """
+        try:
+            with get_client(timeout=15) as client:
+                token = kuwo_web_token(client)
+                secret = kuwo_secret(token) if token else ""
+                if not secret:
+                    return None
+                headers = make_headers(
+                    referer=f"https://www.kuwo.cn/play_detail/{song_id}",
+                    extra={
+                        "Secret": secret,
+                        "Cookie": f"{KUWO_COOKIE_KEY}={token}",
+                        "csrf": token,
+                        "X-Requested-With": "XMLHttpRequest",
+                    },
+                )
+                response = client.get(
+                    self.WEB_DETAIL_URL,
+                    params={
+                        "mid": song_id, "httpsStatus": "1",
+                        "reqId": str(uuid.uuid4()), "plat": "web_www", "from": "",
+                    },
+                    headers=headers,
+                    follow_redirects=False,
+                )
+        except Exception:
+            return None
+        if response.status_code != 200 or len(response.text) > 1_000_000:
+            return None
+        payload = safe_json(response.text)
+        if not isinstance(payload, dict) or payload.get("code") != 200:
+            return None
+        info = payload.get("data")
+        if not isinstance(info, dict):
+            return None
+        song_name = str(info.get("name") or info.get("songName") or "").strip()
+        if not song_name:
+            return None
+        album_id = info.get("albumid", info.get("albumId", ""))
+        album_id = "" if album_id in (None, 0, "0") else str(album_id)
+        duration_raw = info.get("duration", info.get("songTime", 0))
+        return SongInfo(
+            song_id=str(song_id),
+            song_name=song_name,
+            title=song_name,
+            singer=str(info.get("artist") or "").strip(),
+            album_name=str(info.get("album") or "").strip(),
+            album_id=album_id,
+            duration=parse_duration(duration_raw),
+            interval=int(duration_raw) if str(duration_raw).isdigit() else 0,
+            language=_detect_lang(song_name),
+            cover_url=str(info.get("pic") or info.get("albumpic") or info.get("pic120") or ""),
+            release_date=str(info.get("releaseDate") or ""),
+            platform=self.platform,
+            platform_name=self.platform_name,
+            url=f"http://www.kuwo.cn/play_detail/{song_id}",
+            extra=_remainder(info, "name artist album albumid duration songTime pic albumpic pic120 releaseDate online"),
         )
 
     # ------------------------------------------------------------------

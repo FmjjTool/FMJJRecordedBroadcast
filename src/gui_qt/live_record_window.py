@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 
 from toolbox import live_record as LR
 from gui_qt import theme
+from gui_qt.auto_hide_label import AutoHideLabel
 from gui_qt.navigation import line_icon
 from gui_qt.table_columns import configure_table_columns
 from gui_qt.table_sort import install_callback, sort_key, sort_records
@@ -2287,7 +2288,7 @@ class PushSettingsDialog(QDialog):
         row2.addWidget(test)
         row2.addStretch(1)
         lay.addLayout(row2)
-        self.test_label = QLabel("")
+        self.test_label = AutoHideLabel("")
         self.test_label.setStyleSheet("color:#666;")
         lay.addWidget(self.test_label)
 

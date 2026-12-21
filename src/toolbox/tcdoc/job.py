@@ -251,6 +251,12 @@ def _download_images(item: dict, on_status=None, tab_ids: set | None = None) -> 
         if image_stats["total"]:
             log(f"[{item['name']}] 表格图片：共 {image_stats['total']} 张，"
                 f"本次下载 {image_stats['downloaded']}，失败 {image_stats['failed']}")
+            details = list(image_stats.get("errors") or [])[:20]
+            for detail in details:
+                log(f"[{item['name']}] {detail}")
+            hidden = image_stats["failed"] - len(details)
+            if hidden > 0:
+                log(f"[{item['name']}] 其余 {hidden} 张图片失败未逐条列出，可在图片记录中查看")
     except http_api.SessionStopped:
         raise
     except resource_guard.ResourceLimitError:

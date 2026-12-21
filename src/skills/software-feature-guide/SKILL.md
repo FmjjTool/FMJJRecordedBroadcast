@@ -52,6 +52,7 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 | [购物解析](references/shopping.md) | `src/gui_qt/pages/shopping_hub.py` | 淘宝 / 抖音商城 / B站小店 / 闲鱼（留空选默认来源，获取 → 入库 → 分享，支持勾选批量处理） |
 | [公众号文章](references/wechat-articles.md) | `src/gui_qt/pages/wechat_article.py` | 公众号资料、文章归档、历史同步与正文图片导出 |
 | [直播总结](references/livestream-summary.md) | `src/gui_qt/pages/livestream_summary.py` | 转录总结、模型接口 / 本地 CPU·GPU / 规则模式与模型参数 |
+| [聊天记录](references/chat-export.md) | `src/gui_qt/pages/chat_export.py` | 微博 / B站 / 淘宝 / 抖音聊天记录导出、账号备注、本机查看与删除 |
 | [抖音表情](references/douyin-emoji.md) | `src/gui_qt/pages/douyin_emoji_page.py` | 会员表情栏、直播收集与弹幕包补收（采集工具第 4 个页签） |
 | [乐迷团统计](references/netease-fans.md) | `src/gui_qt/pages/netease_fans.py` | 网易云歌手乐迷团今日听歌与成员统计快照（采集工具第 5 个页签） |
 | [歌曲下载](references/music-download.md) | `src/gui_qt/pages/containers.py` 的 `MusicSearchDownloadPage`，继承 `src/gui_qt/pages/netease.py` 的 `NeteasePage` | 单页：五平台对比 / 单平台解析 / 下载 / 导出（原「音乐信息获取」已并入） |

@@ -47,6 +47,16 @@ _HISTORY_OPERATIONS = frozenset(("history_revisions", "history_members"))
 _WEB_ARCHIVE_OPERATIONS = frozenset(("web_revisions", "web_members"))
 _PROBE_OPERATIONS = frozenset(("browser_probe",))
 _IMAGE_OPERATIONS = frozenset(("images_download",))
+_IMAGE_ERROR_RE = re.compile(
+    r"图片 (?:[1-9][0-9]{0,3}|10000)："
+    r"(?:图片下载失败：图床返回 HTTP [1-5][0-9]{2}"
+    r"|图片下载失败：图床响应不是支持的图片格式"
+    r"|图片下载失败：图床响应长度异常"
+    r"|图片下载失败：图床响应内容不完整"
+    r"|图片下载失败：图床响应超过大小限制"
+    r"|图片下载失败，请稍后重试"
+    r"|图片保存失败，请稍后重试)"
+    r"（[^\x00-\x1f\x7f]{1,120}）\Z")
 _BODY_OPERATIONS = frozenset(("body_preview",))
 _READ_OPERATIONS = frozenset(("read_revisions", "read_members"))
 _METRICS_READ_OPERATIONS = frozenset(("read_metrics_overview", "read_metrics_rows", "read_metrics_catalog"))
@@ -513,7 +523,7 @@ def _archive_result(request, result):
                 or result["downloaded"] + result["failed"] != min(
                     result["total"] - result["existing"], request["kwargs"].get("limit", 0) or 10_000)
                 or type(result["errors"]) is not list or len(result["errors"]) != min(result["failed"], 20)
-                or any(type(error) is not str or re.fullmatch(r"图片 [1-9][0-9]{0,3}：图片下载失败，请稍后重试|图片 10000：图片下载失败，请稍后重试", error) is None for error in result["errors"])
+                or any(type(error) is not str or _IMAGE_ERROR_RE.fullmatch(error) is None for error in result["errors"])
                 or len(set(result["errors"])) != len(result["errors"])
                 or any(int(error.split(" ", 1)[1].split("：", 1)[0]) > result["downloaded"] + result["failed"] for error in result["errors"])):
             raise JobRuntimeError("protocol")

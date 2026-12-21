@@ -807,12 +807,20 @@ def install_auto_remap():
                             _widget_themes.pop(obj, None)
                         if event.type() != QEvent.DynamicPropertyChange:
                             _adapt_widget(obj)
+                            if event.type() == QEvent.Polish:
+                                # 构造后的首次 Polish 已按当前主题渲染，记录缓存，
+                                # 避免展开隐藏卡片时对每个子控件重复 polish。
+                                _widget_themes[obj] = is_dark()
                         elif obj.isVisible():
                             _refresh_widget(obj, repolish=True)
                     elif event.type() == QEvent.Show:
-                        adapt(obj)
                         if obj.isWindow():
+                            adapt(obj)
                             _set_native_titlebar(obj, is_dark())
+                        elif _widget_themes.get(obj) != is_dark():
+                            # 每个新显示的子控件都会收到自己的 Show；只刷新自身，
+                            # 避免在大型展开卡片上反复递归整棵子树造成卡顿。
+                            _refresh_widget(obj)
                 return False
 
         _theme_filter = _ThemeFilter(app)

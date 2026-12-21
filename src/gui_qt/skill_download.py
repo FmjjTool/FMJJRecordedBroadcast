@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem, QPushButton, QVBoxLayout,
 )
 
+from gui_qt.auto_hide_label import AutoHideLabel
 from toolbox.config_manager import get_export_dir
 from toolbox.skills import export_skill, list_skills
 
@@ -63,7 +64,7 @@ class SkillDownloadDialog(QDialog):
         btn_row.addWidget(close_btn)
         v.addLayout(btn_row)
 
-        self.status_label = QLabel("")
+        self.status_label = AutoHideLabel("")
         self.status_label.setStyleSheet("color: #888; font-size: 11px;")
         self.status_label.setWordWrap(True)
         v.addWidget(self.status_label)

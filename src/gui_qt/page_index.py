@@ -169,6 +169,10 @@ PAGE_INDEX = {
     "livestream_summary": PageMeta(
         "直播总结", "本地工具",
         module="gui_qt.pages.livestream_summary", cls="LivestreamSummaryPage"),
+    "chat_export": PageMeta(
+        "聊天记录", "本地工具", module="gui_qt.pages.chat_export", cls="ChatExportPage",
+        aliases="聊天记录导出 聊天导出 私信 微博聊天 B站聊天 淘宝聊天 抖音聊天",
+        card_note="四平台聊天记录导出与查看"),
     "image_crop": PageMeta(
         "图片裁切", "本地工具", module="gui_qt.pages.image_crop", cls="ImageCropPage"),
     "cover_maker": PageMeta(
@@ -229,7 +233,7 @@ NAV_LAYOUT = [
     ("音乐工具", ["music_search_download", "music_ranking", "music_playlist", "music_file_tools"]),
     ("直播录制", ["live_record"]),
     ("本地工具", [
-        "localwiki", "livestream_summary", "image_crop", "cover_maker",
+        "localwiki", "livestream_summary", "chat_export", "image_crop", "cover_maker",
         "certificate_maker", "image_sorter", "rename_batch", "quiz",
     ]),
     ("网络", ["proxy"]),

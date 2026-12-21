@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui_qt import table_sort, theme
+from gui_qt.auto_hide_label import AutoHideLabel
 from gui_qt.common import first_number, post_to_main, run_bg, sales_number
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
@@ -172,7 +173,7 @@ class ShoppingPage(BasePage):
         splitter.setStretchFactor(1, 2)
         layout.addWidget(splitter, 1)
 
-        self.status_label = QLabel("")
+        self.status_label = AutoHideLabel("")
         self.status_label.setStyleSheet("color: palette(placeholder-text);")
         layout.addWidget(self.status_label)
 

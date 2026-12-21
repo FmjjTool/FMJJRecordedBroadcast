@@ -22,6 +22,7 @@ from toolbox.bili_assets import room_files
 from toolbox.image_fetch import fetch_thumbnail
 from toolbox.memory_cache import ByteLRU
 from gui_qt import table_sort
+from gui_qt.auto_hide_label import AutoHideLabel
 from gui_qt.common import run_bg
 from gui_qt.pages.base import BasePage
 
@@ -417,7 +418,7 @@ class BiliEmojiPage(BasePage):
         row.addWidget(btn)
         v.addLayout(row)
 
-        self.id_info = QLabel("")
+        self.id_info = AutoHideLabel("")
         self.id_info.setProperty("role", "caption")
         self.id_info.setWordWrap(True)
         v.addWidget(self.id_info)

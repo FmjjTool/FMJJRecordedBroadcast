@@ -13,12 +13,13 @@ from __future__ import annotations
 import threading
 from datetime import datetime
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import (
     QFileDialog, QGridLayout, QHBoxLayout, QLabel, QMessageBox, QProgressDialog,
     QPushButton, QVBoxLayout, QWidget,
 )
 
+from gui_qt.auto_hide_label import AutoHideLabel
 from gui_qt.common import run_bg
 
 
@@ -86,6 +87,8 @@ class BackupPanel(QWidget):
         assets_row.setColumnStretch(2, 1)
         layout.addLayout(assets_row)
         self.assets_status = self._status(layout)
+        self.config_status.visibilityChanged.connect(self._sync_parent_height)
+        self.assets_status.visibilityChanged.connect(self._sync_parent_height)
 
     # ---------- 通用小件 ----------
     def _caption(self, layout, text: str):
@@ -102,12 +105,21 @@ class BackupPanel(QWidget):
         button.clicked.connect(slot)
         return button
 
-    def _status(self, layout) -> QLabel:
-        label = QLabel("")
+    def _status(self, layout) -> AutoHideLabel:
+        label = AutoHideLabel("")
         label.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         label.setWordWrap(True)
         layout.addWidget(label)
         return label
+
+    def _sync_parent_height(self, _visible: bool = False):
+        widget = self.parentWidget()
+        while widget is not None:
+            scroll = getattr(widget, "scroll", None)
+            if scroll is not None and hasattr(scroll, "sync_content"):
+                QTimer.singleShot(0, scroll.sync_content)
+                return
+            widget = widget.parentWidget()
 
     # ---------- 配置 ----------
     def _export_config(self):

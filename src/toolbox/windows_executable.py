@@ -29,12 +29,13 @@ def _retain(owner):
 
 class WindowsExecutablePin:
     """Pin a local .exe without following directory or file reparse points."""
-    def __init__(self, executable, *, allow_com=False):
+    def __init__(self, executable, *, allow_com=False, allow_hardlinks=False):
         if _BLOCKED.is_set():
             raise ProcessError('cleanup')
         parsed = _local_path(executable)
         suffixes = {'.exe', '.com'} if allow_com is True else {'.exe'}
-        if (type(allow_com) is not bool or os.name != 'nt' or parsed is None
+        if (type(allow_com) is not bool or type(allow_hardlinks) is not bool
+                or os.name != 'nt' or parsed is None
                 or Path(parsed[0]).suffix.lower() not in suffixes):
             raise ProcessError('start')
         self.executable = parsed[0]
@@ -71,7 +72,8 @@ class WindowsExecutablePin:
             if api.attributes(self.handle) & (0x400 | 0x10):
                 raise ProcessError('start')
             info = os.lstat(self.executable)
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            if (not stat.S_ISREG(info.st_mode)
+                    or (not allow_hardlinks and info.st_nlink != 1)
                     or getattr(info, 'st_file_attributes', 0) & 0x400):
                 raise ProcessError('start')
         except BaseException as failure:
@@ -124,11 +126,12 @@ class WindowsExecutablePin:
 
 
 @contextmanager
-def pinned_executable(executable, *, allow_com=False):
+def pinned_executable(executable, *, allow_com=False, allow_hardlinks=False):
     """Keep the pin if the guarded child could not prove tree cleanup."""
     if _BLOCKED.is_set():
         raise ProcessError('cleanup')
-    pin = WindowsExecutablePin(executable, allow_com=allow_com)
+    pin = WindowsExecutablePin(executable, allow_com=allow_com,
+                               allow_hardlinks=allow_hardlinks)
     retain = False
     try:
         yield pin.executable

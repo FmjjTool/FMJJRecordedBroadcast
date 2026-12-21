@@ -359,6 +359,22 @@ def _login_cookies(scope=None) -> dict:
         return jar
 
 
+_TRANSIENT_IMAGE_STATUSES = frozenset((408, 425, 429, 500, 502, 503, 504))
+_HTTP_IMAGE_FAILURE_RE = re.compile(r"图片下载失败：图床返回 HTTP [1-5][0-9]{2}\Z")
+_SAFE_IMAGE_DOWNLOAD_FAILURES = frozenset((
+    "图片下载失败，请稍后重试",
+    "图片保存失败，请稍后重试",
+    "图片下载失败：图床响应不是支持的图片格式",
+    "图片下载失败：图床响应长度异常",
+    "图片下载失败：图床响应内容不完整",
+    "图片下载失败：图床响应超过大小限制",
+))
+
+
+class _ImageFetchError(RuntimeError):
+    """单张图片不可访问的固定原因；只记为单图失败，不停止整轮任务。"""
+
+
 class _ImageBudget:
     """所有图片线程共享累计传输量和本轮截止，不因重试恢复配额。"""
 
@@ -521,23 +537,25 @@ def _download(url: str, target: Path, cookies: dict | None = None,
                                 "GET", url, headers=headers,
                                 timeout=min(remaining, scope.remaining())))
                         check()
-                        if 300 <= resp.status_code < 400:
-                            scope.stop()
-                        if resp.status_code == 401:
-                            scope.stop(http_api.IdentityChanged)
-                        if resp.status_code == 403:
-                            scope.stop(http_api.SessionStopped)
-                        resp.raise_for_status()
                         if resp.status_code != 200:
-                            scope.stop()
+                            status = resp.status_code
+                            # 图床（尤其无 Cookie 的公开 CDN）响应只影响这一张图；
+                            # 账号身份是否失效只由 JobIdentityScope 的凭据/API 校验判定。
+                            if status in _TRANSIENT_IMAGE_STATUSES and attempt == 0:
+                                scope.wait(0.8)
+                                check()
+                                continue
+                            if type(status) is int and 100 <= status <= 599:
+                                raise _ImageFetchError(f"图片下载失败：图床返回 HTTP {status}")
+                            raise _ImageFetchError("图片下载失败，请稍后重试")
                         ext = _ext_from_ct(resp.headers.get("content-type", ""))
                         if (not ext or resp.headers.get("content-encoding", "identity").lower()
                                 not in ("", "identity")):
-                            scope.stop()
+                            raise _ImageFetchError("图片下载失败：图床响应不是支持的图片格式")
                         length = resp.headers.get("content-length")
                         if length is not None and (not length.isascii() or not length.isdecimal()
                                 or len(length) > 12 or not 0 < int(length) <= MAX_BYTES):
-                            scope.stop()
+                            raise _ImageFetchError("图片下载失败：图床响应长度异常")
                         final = _safe_image_path(target.with_suffix(ext), scope)
                         if final != target and final.exists():
                             scope.stop()  # 不因服务器修改后缀覆盖另一份已有文件。
@@ -565,7 +583,7 @@ def _download(url: str, target: Path, cookies: dict | None = None,
                                 # A dishonest short Content-Length must never allow a
                                 # part file to outgrow the disk space reserved for it.
                                 if done > MAX_BYTES or (length is not None and done > int(length)):
-                                    scope.stop()
+                                    raise _ImageFetchError("图片下载失败：图床响应超过大小限制")
                                 budget.consume(len(chunk))
                                 scope.consume_bytes(len(chunk))
                                 fh.write(chunk)
@@ -574,7 +592,7 @@ def _download(url: str, target: Path, cookies: dict | None = None,
                             os.fsync(fh.fileno())
                         check()
                         if done <= 0 or (length is not None and done != int(length)):
-                            scope.stop()
+                            raise _ImageFetchError("图片下载失败：图床响应内容不完整")
                         _safe_image_path(part, scope)
                         current = part.lstat()
                         if (current.st_dev, current.st_ino) != owned:
@@ -596,11 +614,12 @@ def _download(url: str, target: Path, cookies: dict | None = None,
                 scope.stop(type(exc))
             except ResourceLimitError:
                 scope.stop()
-            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            except _ImageFetchError as exc:
                 check()
-                transient = (isinstance(exc, httpx.TransportError)
-                             or exc.response.status_code in (408, 425, 429, 500, 502, 503, 504))
-                if attempt == 0 and transient:
+                raise RuntimeError(str(exc)) from None
+            except httpx.TransportError:
+                check()
+                if attempt == 0:
                     scope.wait(0.8)
                     check()
                     continue
@@ -734,6 +753,38 @@ def _image_failure_message(exc: Exception) -> str:
     return "图片采集失败，请稍后重试"
 
 
+def _download_failure_message(exc: Exception) -> str:
+    """单图下载异常 → 固定、可校验的失败原因（不保留任意异常文本）。"""
+    text = str(exc) if isinstance(exc, Exception) else ""
+    if text in _SAFE_IMAGE_DOWNLOAD_FAILURES or _HTTP_IMAGE_FAILURE_RE.fullmatch(text):
+        return text
+    return "图片下载失败，请稍后重试"
+
+
+def _failure_label(rec: dict) -> str:
+    """定位失败图片：工作表/字段/行摘要#序号@图床主机（不含完整 URL 或签名）。"""
+    def clean(value, limit):
+        text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or "")).strip()
+        return text[:limit]
+
+    tab = clean(rec.get("tab_name") or rec.get("tab_id"), 24) or "工作表"
+    field = clean(rec.get("field"), 16) or "图片"
+    summary = clean(rec.get("summary") or f"第{rec.get('row_no') or 1}行", 24)
+    idx = int(rec.get("idx") or 0) + 1
+    try:
+        host = (urlsplit(str(rec.get("url") or "")).hostname or "").lower()
+    except ValueError:
+        host = ""
+    label = f"{tab}/{field}/{summary}#{idx}"
+    if host:
+        label += f"@{host}"
+    return label[:120]
+
+
+def _failure_entry(index: int, rec: dict, message: str) -> str:
+    return f"图片 {index}：{message}（{_failure_label(rec)}）"
+
+
 @guard.serialized(lambda: cfg_mod.tables_db_path(), 3)
 def _download_owned(doc_key, doc_name, on_status=None, path=None,
                     limit=0, tab_ids=None):
@@ -854,14 +905,14 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
                         done += 1
                     except http_api.SessionStopped:
                         raise
-                    except Exception:
+                    except Exception as exc:
                         check()
                         failed += 1
-                        message = "图片下载失败，请稍后重试"
+                        message = _download_failure_message(exc)
                         _update(conn, rec, status="failed", error=message)
                         check()
                         if len(errors) < 20:
-                            errors.append(f"图片 {i}：{message}")
+                            errors.append(_failure_entry(i, rec, message))
                     if i % 10 == 0 or i == len(pending):
                         check()
                         guard.commit(conn)

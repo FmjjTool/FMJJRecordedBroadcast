@@ -2,7 +2,7 @@
 
 一条主线：平台选择 → 输入 → 结果表 → 勾选后下载 / 导出。
 - 平台选择 + 模式按钮 + 动态输入区（搜索模式带歌手预填）
-- 「五平台对比」：一次并行搜五个平台，结果进同一张表（平台标签 + 平台筛选）
+- 「五平台对比」：一次并行搜五个平台，结果按平台分成五个独立栏
 - 网易云走 netease 模块（登录态 + 音质选择）
 - 其余平台走 music/scrapers（游客直采：搜索/单曲解析/歌单解析/专辑解析/歌手主页）
 - 五个主平台能力对齐：搜索 / 单曲 / 歌单 / 专辑 / 歌手主页（名称或主页链接）
@@ -427,12 +427,22 @@ def _merge_check_qss() -> str:
 # 结果行样式：整页按 objectName 应用一次。旧写法每行、每个控件各自
 # setStyleSheet，几百行时光 QSS 解析/重抛光就要一百多毫秒。
 ROW_QSS = (
-    "QFrame#songRow, QFrame#albumRow, QFrame#mergeRow {"
+    "QFrame#songRow, QFrame#albumRow {"
     " background: transparent; border: none; }"
+    # 五平台对比里每首歌单独成卡，和所在平台栏拉开层次
+    "QFrame#mergeRow {"
+    " background: palette(alternate-base); border: 1px solid palette(shadow);"
+    " border-radius: 6px; }"
+    "QFrame#mergeRow:hover {"
+    " background: palette(midlight); border-color: palette(highlight); }"
     "QLabel#rowText { background: transparent; border: none; }"
+    "QLabel#rowTitle { font-size: 13px; background: transparent; border: none; }"
+    "QLabel#rowArtist { color: palette(placeholder-text); font-size: 11px;"
+    " background: transparent; border: none; }"
     "QLabel#rowDur { color: #888; font-size: 11px;"
     " background: transparent; border: none; }"
-    "QLabel#rowPic { background: #ffffff; border-radius: 4px; color: #555; }"
+    "QLabel#rowPic { background: palette(midlight); border-radius: 4px;"
+    " color: palette(placeholder-text); font-size: 16px; }"
 )
 
 
@@ -525,6 +535,24 @@ class _DownloadStatusLabel(QLabel):
         self.setVisible(bool(text))
 
 
+class _MergedStatusLabel(ElidedLabel):
+    """五平台对比顶部提示：单行显示，宽度不足用省略号，空闲时不占位。"""
+
+    def __init__(self):
+        super().__init__("")
+        self.setProperty("role", "muted")
+        self.setContentsMargins(4, 0, 0, 0)
+        self.hide()
+
+    def setText(self, text):
+        text = str(text or "")
+        super().setText(text)
+        self.setVisible(bool(text))
+
+    def text(self):
+        return self.full_text()
+
+
 class NeteasePage(BasePage):
     SESSION_FIELDS = ("platform", "mode", "_result_snapshot")
 
@@ -560,6 +588,8 @@ class NeteasePage(BasePage):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
         layout.addWidget(self._build_func())
+        # 页面被回收重建后，恢复上次五平台搜索的临时结果
+        self._restore_merged_cache(apply_platform=True)
 
     # ===================== 公共：登录态 =====================
     def _cookies(self):
@@ -583,7 +613,8 @@ class NeteasePage(BasePage):
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 0, 0, 0)
 
-        # 顶部：平台选择 + 模式按钮
+        # 顶部：平台选择 + 模式按钮；五平台对比的提示单独放这一行右侧，
+        # 其他平台沿用原来的顶部布局（末尾弹簧撑开，提示仍在底栏上方）
         top = QHBoxLayout()
         self.platform_menu = QComboBox()
         for _, label, _ in PLATFORMS:
@@ -593,7 +624,11 @@ class NeteasePage(BasePage):
         self.mode_btns = {}
         self.mode_row = QHBoxLayout()
         top.addLayout(self.mode_row)
-        top.addStretch(1)
+        self.merged_status_label = _MergedStatusLabel()
+        top.addWidget(self.merged_status_label, 1)
+        self._top_spacer = QWidget()
+        self._top_spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        top.addWidget(self._top_spacer, 1)
         v.addLayout(top)
 
         # 输入区（动态，随模式变化）
@@ -634,8 +669,9 @@ class NeteasePage(BasePage):
         self.music_player = MusicPlayerBar(self)
         v.addWidget(self.music_player)
 
-        self.status_label = _DownloadStatusLabel()
-        v.addWidget(self.status_label)
+        self.bottom_status_label = _DownloadStatusLabel()
+        v.addWidget(self.bottom_status_label)
+        self.status_label = self.bottom_status_label
 
         # 底部：下载设置在左，操作按钮在右。
         bottom = QHBoxLayout()
@@ -825,10 +861,24 @@ class NeteasePage(BasePage):
 
     # ===================== 平台切换 =====================
     def _switch_platform(self, index):
-        self._apply_platform(PLATFORMS[index][0])
+        target = PLATFORMS[index][0]
+        if self.platform == MERGE_PLATFORM and target != MERGE_PLATFORM:
+            self._save_merged_cache()
+        self._apply_platform(target)
+        if target == MERGE_PLATFORM:
+            self._restore_merged_cache(apply_platform=False)
 
     def _apply_platform(self, platform):
         self.platform = platform
+        # 只有五平台对比把提示放顶部；单平台切换回原顶部弹簧与底部提示行。
+        if platform == MERGE_PLATFORM:
+            self.bottom_status_label.setText("")
+            self.status_label = self.merged_status_label
+            self._top_spacer.hide()
+        else:
+            self.merged_status_label.setText("")
+            self.status_label = self.bottom_status_label
+            self._top_spacer.show()
         # 模式按钮按平台重建
         while self.mode_row.count():
             item = self.mode_row.takeAt(0)
@@ -955,18 +1005,21 @@ class NeteasePage(BasePage):
     def _cover_check(self, epoch):
         return lambda: epoch != self._cover_epoch
 
-    def _load_image_async(self, url, size, parent_layout, lazy=False):
+    def _load_image_async(self, url, size, parent_layout, lazy=False, placeholder=""):
         """占位 QLabel + 异步封面。
 
         lazy=True：先登记，滚到可见区域才真正发请求（结果列表动辄几百行）；
         lazy=False：单曲/歌单信息卡、五平台栏等少量图片立即加载。
+        placeholder 在无封面或加载失败时保留，避免留下空白方块。
         """
-        lbl = QLabel("")
+        lbl = QLabel(placeholder)
         lbl.setObjectName("rowPic")
         lbl.setFixedSize(size, size)
         lbl.setAlignment(Qt.AlignCenter)
         parent_layout.addWidget(lbl)
         if not url:
+            if placeholder:
+                lbl.setToolTip("平台未提供封面")
             return lbl
 
         epoch = self._cover_epoch
@@ -1027,6 +1080,72 @@ class NeteasePage(BasePage):
         QTimer.singleShot(0, self._load_visible_covers)
         QTimer.singleShot(80, self._load_visible_covers)
 
+    def on_hide(self):
+        self._save_merged_cache()
+        super().on_hide()
+
+    # ===================== 五平台结果临时缓存 =====================
+    def _save_merged_cache(self):
+        """离开或切换页面前，把本次五平台结果与勾选/筛选状态暂存在应用内存中。"""
+        if getattr(self, "platform", "") != MERGE_PLATFORM:
+            return
+        if getattr(self, "_result_kind", "") != "multi":
+            return
+        snapshot = getattr(self, "_result_snapshot", None)
+        if not snapshot or snapshot[0] != "multi" or not snapshot[1] or not self.results:
+            return
+        singer = self.singer_entry.text() if getattr(self, "singer_entry", None) else ""
+        kw = self.kw_entry.text() if getattr(self, "kw_entry", None) else ""
+        checked = [i for i, cb in enumerate(getattr(self, "check_boxes", []))
+                   if cb.isChecked()]
+        try:
+            self.app._music_merged_cache = {
+                "rows": list(snapshot[1]),
+                "singer": singer,
+                "kw": kw,
+                "checked": checked,
+                "status": self.status_label.text(),
+            }
+        except Exception:
+            pass
+
+    def _clear_merged_cache(self):
+        try:
+            if hasattr(self.app, "_music_merged_cache"):
+                delattr(self.app, "_music_merged_cache")
+        except Exception:
+            pass
+
+    def _restore_merged_cache(self, apply_platform=False):
+        """恢复五平台搜索结果；页面重建或从其他平台切回时调用。"""
+        cache = getattr(self.app, "_music_merged_cache", None)
+        if not isinstance(cache, dict):
+            return False
+        rows = cache.get("rows")
+        if not isinstance(rows, list) or not rows:
+            return False
+        if apply_platform:
+            index = next((i for i, (pid, _n, _m) in enumerate(PLATFORMS)
+                          if pid == MERGE_PLATFORM), 0)
+            self.platform_menu.blockSignals(True)
+            self.platform_menu.setCurrentIndex(index)
+            self.platform_menu.blockSignals(False)
+            self._apply_platform(MERGE_PLATFORM)
+        if getattr(self, "platform", "") != MERGE_PLATFORM:
+            return False
+        if getattr(self, "singer_entry", None) is not None:
+            self.singer_entry.setText(str(cache.get("singer") or ""))
+        if getattr(self, "kw_entry", None) is not None:
+            self.kw_entry.setText(str(cache.get("kw") or ""))
+        self._result_snapshot = ("multi", list(rows))
+        checked = cache.get("checked")
+        self._render_merged(
+            rows, checked_indices=checked if isinstance(checked, list) else None)
+        status = str(cache.get("status") or "")
+        if status:
+            self.status_label.setText(status)
+        return True
+
     # ===================== 搜索/解析入口 =====================
     def _search(self):
         kw = self.kw_entry.text().strip()
@@ -1042,10 +1161,13 @@ class NeteasePage(BasePage):
         self.check_boxes = []
         self.single_song_id = None
         self.single_song = None
-
         mode = self.mode
         platform = self.platform
         epoch = self._cover_epoch
+        if platform == MERGE_PLATFORM:
+            # 搜索期间保留五个平台栏骨架，结果返回前不清空成空白页
+            self._clear_merged_cache()
+            self._show_merged_loading()
 
         def work():
             if platform == MERGE_PLATFORM:
@@ -1058,6 +1180,7 @@ class NeteasePage(BasePage):
             self.search_btn.setEnabled(True)
             if err:
                 if self.platform == MERGE_PLATFORM:
+                    self._clear_merged_cache()
                     self._render_merged([])
                     self.detail_stack.setCurrentWidget(self.merged_page)
                 else:
@@ -1068,6 +1191,11 @@ class NeteasePage(BasePage):
             self._render_result(result)
             if result and result[0] == "multi" and not result[1]:
                 self.status_label.setText("五平台都没有搜索结果，换个歌名或检查网络/登录态")
+            if platform == MERGE_PLATFORM:
+                if result and result[0] == "multi" and result[1]:
+                    self._save_merged_cache()
+                else:
+                    self._clear_merged_cache()
 
         run_bg(work, done)
 
@@ -1075,7 +1203,7 @@ class NeteasePage(BasePage):
         """任一歌曲列表双击后，沿用对应平台的单曲解析入口。"""
         if not isinstance(song, dict):
             return
-        platform = str(song.get("_platform") or self.platform or "")
+        platform = str(song.get("_platform_key") or song.get("_platform") or self.platform or "")
         if platform == MERGE_PLATFORM:
             platform = str(song.get("platform") or "")
         platform_index = next((i for i, (key, _label, modes) in enumerate(PLATFORMS)
@@ -1166,7 +1294,7 @@ class NeteasePage(BasePage):
         return ("multi", rows)
 
     def _clear_merged(self):
-        """清空五平台对比页（筛选栏 + 五个平台栏）。"""
+        """清空五平台对比页（五个平台栏）。"""
         while self.merged_outer.count():
             item = self.merged_outer.takeAt(0)
             widget = item.widget()
@@ -1190,31 +1318,20 @@ class NeteasePage(BasePage):
                             deep.widget().deleteLater()
         self._merged_groups = []
 
-    def _render_merged(self, rows, empty_hint="输入歌曲名后点「搜索五平台」"):
+    def _show_merged_loading(self, hint="正在搜索五个平台…"):
+        """五平台搜索进行中：保留五个平台栏，只把栏内占位切为搜索中。"""
+        self._render_merged([], empty_hint=hint, placeholder="搜索中…", update_status=False)
+        self.detail_stack.setCurrentWidget(self.merged_page)
+
+    def _render_merged(self, rows, empty_hint="输入歌曲名后点「搜索五平台」",
+                       placeholder="—", update_status=True, checked_indices=None):
         """五平台各一栏独立框架并排：尚未搜索时也先把五个空框架显示出来。"""
         self._clear_merged()
         self._result_kind = "multi"
         self.results = []
         self.check_boxes = []
         rows = list(rows or [])
-
-        bar = QHBoxLayout()
-        bar.setContentsMargins(0, 0, 0, 2)
-        bar.addWidget(QLabel("平台筛选:"))
-        self.filter_menu = QComboBox()
-        self.filter_menu.addItem("全部平台", "")
-        for key, name in MERGE_SOURCES:
-            self.filter_menu.addItem(name, key)
-        self.filter_menu.currentIndexChanged.connect(self._apply_merged_filter)
-        bar.addWidget(self.filter_menu)
-        if not rows:
-            hint = QLabel(empty_hint)
-            hint.setStyleSheet(
-                "color: palette(placeholder-text); font-size: 11px; background: transparent;")
-            bar.addSpacing(8)
-            bar.addWidget(hint)
-        bar.addStretch(1)
-        self.merged_outer.addLayout(bar)
+        checked_set = set(checked_indices) if checked_indices is not None else None
 
         columns = QHBoxLayout()
         columns.setSpacing(8)
@@ -1224,44 +1341,53 @@ class NeteasePage(BasePage):
             frame = QFrame()
             frame.setObjectName("mergeGroup")
             frame.setStyleSheet(
-                "QFrame#mergeGroup { background: #ffffff; border: 1px solid #d0d6df;"
-                " border-radius: 6px; }")
+                "QFrame#mergeGroup { background: palette(base);"
+                " border: 1px solid palette(shadow); border-radius: 6px; }")
             fv = QVBoxLayout(frame)
             fv.setContentsMargins(6, 6, 6, 6)
             fv.setSpacing(4)
             head = QLabel(f"{label} · {len(group_rows)}")
             head.setStyleSheet(
-                "font-weight: bold; color: #333; background: transparent; border: none;")
+                "font-weight: bold; color: palette(window-text);"
+                " background: transparent; border: none;")
             fv.addWidget(head)
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
             scroll.setStyleSheet(
                 "QScrollArea { background: transparent; border: none; }"
                 "QScrollArea > QWidget > QWidget { background: transparent; }")
             host = QWidget()
             hv = QVBoxLayout(host)
             hv.setContentsMargins(0, 0, 0, 0)
-            hv.setSpacing(2)
+            hv.setSpacing(4)
             hv.setAlignment(Qt.AlignTop)
             if not group_rows:
-                blank = QLabel("—")
+                blank = QLabel(placeholder)
                 blank.setAlignment(Qt.AlignCenter)
                 blank.setStyleSheet(
                     "color: palette(placeholder-text); background: transparent;"
                     " border: none; padding: 18px 0;")
                 hv.addWidget(blank)
             for index, s in enumerate(group_rows):
+                row_index = len(self.results)
                 self.results.append(s)
-                # 每栏第一条（匹配度最高）默认勾选，和原信息页一致
-                hv.addWidget(self._merged_row(s, checked=(index == 0)))
+                # 恢复缓存时按保存的勾选状态；新搜索默认每栏第一条（匹配度最高）勾选
+                if checked_set is not None:
+                    checked = row_index in checked_set
+                else:
+                    checked = (index == 0)
+                hv.addWidget(self._merged_row(s, checked=checked))
             scroll.setWidget(host)
             fv.addWidget(scroll, 1)
             columns.addWidget(frame, 1)
             self._merged_groups.append((key, frame))
 
         if not rows:
-            self.status_label.setText(empty_hint)
+            if update_status:
+                self.status_label.setText(empty_hint)
             return
         counts = []
         for key, name in MERGE_SOURCES:
@@ -1277,7 +1403,7 @@ class NeteasePage(BasePage):
         row.double_clicked.connect(self._open_song_detail)
         row.setObjectName("mergeRow")
         h = QHBoxLayout(row)
-        h.setContentsMargins(2, 2, 2, 2)
+        h.setContentsMargins(6, 4, 6, 4)
         h.setSpacing(6)
         cb = QCheckBox()
         cb.setObjectName("mergeCheck")
@@ -1285,29 +1411,35 @@ class NeteasePage(BasePage):
         cb.setChecked(bool(checked))
         self.check_boxes.append(cb)
         h.addWidget(cb, 0, Qt.AlignVCenter)
-        self._load_image_async(_row_cover_url(s), 36, h)
+        self._load_image_async(_row_cover_url(s), 36, h, placeholder="♪")
         name = str(s.get("name") or "")
         if s.get("_mode"):
             name += f"[{s.get('_mode')}]"
         artists = str(s.get("artists") or "")
-        info = QLabel(
-            f"{name}<br><span style='color:#888;font-size:11px'>{artists}</span>")
-        info.setTextFormat(Qt.RichText)
-        info.setWordWrap(True)
-        info.setObjectName("rowText")
-        info.setToolTip(f"{name}\n{artists}\n{s.get('album') or ''}".strip())
-        h.addWidget(info, 1)
+        info = QWidget()
+        iv = QVBoxLayout(info)
+        iv.setContentsMargins(0, 0, 0, 0)
+        iv.setSpacing(1)
+        title = ElidedLabel(name)
+        title.setObjectName("rowTitle")
+        artist = ElidedLabel(artists)
+        artist.setObjectName("rowArtist")
+        tip = "\n".join(x for x in (name, artists, str(s.get("album") or "")) if x)
+        title.setToolTip(tip)
+        artist.setToolTip(tip)
+        iv.addWidget(title)
+        sub = QHBoxLayout()
+        sub.setContentsMargins(0, 0, 0, 0)
+        sub.setSpacing(4)
+        sub.addWidget(artist, 1)
         dur = QLabel(_fmt_duration(s.get("duration", 0)))
         dur.setObjectName("rowDur")
-        h.addWidget(dur, 0, Qt.AlignTop)
+        sub.addWidget(dur, 0, Qt.AlignBottom)
+        iv.addLayout(sub)
+        h.addWidget(info, 1)
         make_row_clickable(row, cb)
         row.bind_child_double_clicks()
         return row
-
-    def _apply_merged_filter(self, _index=0):
-        selected = self.filter_menu.currentData() if getattr(self, "filter_menu", None) else ""
-        for key, frame in getattr(self, "_merged_groups", []):
-            frame.setVisible(not selected or key == selected)
 
     # ===================== 完整歌曲 → 五平台（原音乐信息页入口） =====================
     def _pick_complete_song(self):
@@ -1327,7 +1459,9 @@ class NeteasePage(BasePage):
         self.singer_entry.setText(picked.get("singer") or "")
         self.kw_entry.setText(picked.get("title") or "")
         self._search_btn_busy(True)
+        self._clear_merged_cache()
         self.status_label.setText(f"正在按完整歌曲《{picked.get('title')}》匹配五平台...")
+        self._show_merged_loading("正在匹配五平台…")
 
         def work():
             from toolbox.music_complete_songs import fetch_platform_songs
@@ -1350,6 +1484,8 @@ class NeteasePage(BasePage):
         def done(result, err):
             self._search_btn_busy(False)
             if err:
+                self._clear_merged_cache()
+                self._render_merged([])
                 self.status_label.setText(f"{err}")
                 return
             self._result_snapshot = result
@@ -1357,6 +1493,9 @@ class NeteasePage(BasePage):
             if self.results:
                 self.status_label.setText(
                     self.status_label.text() + "（完整歌曲：链接优先，缺失平台回退歌名搜索）")
+                self._save_merged_cache()
+            else:
+                self._clear_merged_cache()
 
         run_bg(work, done)
 

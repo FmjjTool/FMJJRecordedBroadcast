@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui_qt import table_columns, table_sort
+from gui_qt.auto_hide_label import AutoHideLabel
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
 from gui_qt.safe_image import ImageSafetyError, image_qpixmap
@@ -771,7 +772,7 @@ class MusicTagPage(BasePage):
         self.cov_label.setText("无封面")
         cov_row.addWidget(self.cov_label)
         cv = QVBoxLayout()
-        self.cov_info = QLabel("")
+        self.cov_info = AutoHideLabel("")
         self.cov_info.setStyleSheet("color: palette(placeholder-text);")
         cv.addWidget(self.cov_info)
         for text, cb, tip in [

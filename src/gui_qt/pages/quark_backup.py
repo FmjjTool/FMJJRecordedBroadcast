@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui_qt import theme
+from gui_qt.auto_hide_label import AutoHideLabel
 from gui_qt.common import icon_button, post_to_main, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
@@ -59,7 +60,7 @@ class MappingDialog(QDialog):
         self.provider_combo.setCurrentIndex(max(0, index))
         self.provider_combo.setToolTip("同一份本地目录可以分别备份到不同网盘，各建一条映射")
         layout.addWidget(self.provider_combo)
-        self.provider_hint = QLabel("")
+        self.provider_hint = AutoHideLabel("")
         self.provider_hint.setProperty("role", "caption")
         self.provider_hint.setWordWrap(True)
         layout.addWidget(self.provider_hint)

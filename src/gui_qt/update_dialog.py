@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QPushButton, QTextBrowser, QVBoxLayout,
 )
 
+from gui_qt.auto_hide_label import AutoHideLabel
 from gui_qt.common import post_to_main, run_bg
 from toolbox import updater
 from version import APP_VERSION
@@ -64,7 +65,7 @@ class UpdateDialog(QDialog):
         self.progress.hide()
         v.addWidget(self.progress)
 
-        self.status = QLabel("")
+        self.status = AutoHideLabel("")
         self.status.setWordWrap(True)
         self.status.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         v.addWidget(self.status)

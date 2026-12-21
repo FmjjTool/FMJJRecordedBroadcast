@@ -970,6 +970,7 @@ EXPORT_CATEGORIES = {
     "tickets": "购物/票务演出", "netdisk": "网盘/下载",
     "performance": "性能诊断",
     "quiz_tool": "本地工具/刷题工具",
+    "chat_export": "本地工具/聊天记录",
 }
 
 

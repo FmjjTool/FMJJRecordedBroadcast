@@ -523,6 +523,7 @@ def _product_mask(image: QImage):
 # ---- 颜色突变边界线定位（紧贴卡片边缘，排除白边与阴影） ----
 _EDGE_ANALYZE_WIDTH = 800         # 边界分析缩放宽度
 _EDGE_SLOPE_RANGE = 0.06          # 首轮直线斜率搜索范围
+_EDGE_WIDE_SLOPE_RANGE = 0.13     # 默认范围找不到完整四边时的放宽范围（大角度拍摄约 6°~7°）
 _EDGE_RESIDUAL_RANGE = 0.016      # 拉直后残余斜率搜索范围
 _EDGE_SLOPE_STEP = 0.005          # 斜率步长
 _EDGE_MIN_SCORE = 1.2             # 沿线梯度累加最低得分
@@ -531,6 +532,8 @@ _EDGE_VERIFY_GAP = 4              # 两侧色差检测的取样间距（分析�
 _EDGE_VERIFY_DIFF = 16.0          # 两侧色差阈值
 _EDGE_VERIFY_PASS = 0.55          # 两侧色差检测最低通过比例
 _EDGE_CLUSTER = 16                # 同一物理边候选簇的间距（分析尺度像素）
+_EDGE_OUTER_RATIO = 0.30          # 优先取最外侧有效边的相对强度门槛（避免金框/花纹内沿压过外沿）
+_EDGE_OUTER_SHIFT = 0.15          # 外侧候选允许偏离最强边的最远比例
 _EDGE_FULL_GUARD = 0.96           # 检测框接近满幅时视为满版扫描，交给原掩码逻辑
 
 
@@ -791,6 +794,65 @@ def _detect_edge_lines(image: QImage, slopes):
                        and abs(c[0] - best[0]) < _EDGE_CLUSTER]
             pick = (min(cluster, key=lambda t: t[0]) if is_low
                     else max(cluster, key=lambda t: t[0]))
+            # 金框/花纹/深色卡的外沿可能比内部强线（金框内沿/白色边框）弱且超出原邻域：
+            # 仅当原选边之外隔开一段距离仍有较强候选，且满足以下之一才向外扩到最外侧强边：
+            #   1) 候选与原选边之间是彩色边框带（金框花纹等）；
+            #   2) 候选线外侧紧贴蓝/青色垫板背景（卡片真实外轮廓压在垫板上）。
+            max_shift = max(_EDGE_CLUSTER * 2, int(limit * _EDGE_OUTER_SHIFT))
+
+            def band_colored(pos_a, pos_b):
+                lo, hi = min(pos_a, pos_b), max(pos_a, pos_b)
+                if hi - lo < 3:
+                    return False
+                mid = 0.5 * (lo + hi)
+                slope = best[3]
+                vals = []
+                if vertical:
+                    ys = _np.linspace(h * 0.2, h * 0.8, 9)
+                    xs = _np.round(slope * (ys - h / 2.0) + mid).astype(int)
+                    for yy, xx in zip(ys.astype(int), xs):
+                        if 0 <= yy < h and 0 <= xx < w:
+                            p = arr[yy, xx]
+                            vals.append(float((p.max() - p.min()) / max(p.max(), 1.0)))
+                else:
+                    xs = _np.linspace(w * 0.2, w * 0.8, 9)
+                    ys = _np.round(slope * (xs - w / 2.0) + mid).astype(int)
+                    for yy, xx in zip(ys, xs.astype(int)):
+                        if 0 <= yy < h and 0 <= xx < w:
+                            p = arr[yy, xx]
+                            vals.append(float((p.max() - p.min()) / max(p.max(), 1.0)))
+                return bool(vals) and float(_np.mean(vals)) > 0.20
+
+            def outer_is_mat(cand):
+                """候选线外侧（靠图像边缘一侧）紧贴像素是否为蓝/青色垫板。"""
+                pos = cand[0] + (-4 if is_low else 4)
+                slope = cand[3]
+                hits = []
+                if vertical:
+                    ys = _np.linspace(h * 0.2, h * 0.8, 11)
+                    xs = _np.round(slope * (ys - h / 2.0) + pos).astype(int)
+                    pairs = zip(ys.astype(int), xs)
+                else:
+                    xs = _np.linspace(w * 0.2, w * 0.8, 11)
+                    ys = _np.round(slope * (xs - w / 2.0) + pos).astype(int)
+                    pairs = zip(ys, xs.astype(int))
+                for yy, xx in pairs:
+                    if 0 <= yy < h and 0 <= xx < w:
+                        p = arr[yy, xx]
+                        sat = float((p.max() - p.min()) / max(p.max(), 1.0))
+                        hits.append(bool(p[2] - p[0] > 35 and p[1] - p[0] > 25 and sat > 0.30))
+                return bool(hits) and float(_np.mean(hits)) >= 0.6
+
+            beyond = [c for c in sub
+                      if c[1] >= best[1] * _EDGE_OUTER_RATIO
+                      and abs(c[0] - best[0]) <= max_shift
+                      and ((pick[0] - c[0] >= _EDGE_CLUSTER) if is_low
+                           else (c[0] - pick[0] >= _EDGE_CLUSTER))]
+            beyond = [c for c in beyond
+                      if band_colored(c[0], pick[0]) or outer_is_mat(c)]
+            if beyond:
+                pick = (min(beyond, key=lambda t: t[0]) if is_low
+                        else max(beyond, key=lambda t: t[0]))
             # 阴影修正：若外沿内侧紧贴暗而低饱和的阴影带，沿法线向内步进到阴影结束处（卡片真实边缘）
             reach = max(8, int(round(0.045 * min(w, h))))
             if _line_band_is_shadow(arr, pick[3], pick[0], vertical, name, inward=True):
@@ -869,58 +931,60 @@ def _detect_edge_bounds(image: QImage, full_guard: float = None):
     """
     if _np is None:
         return None, 0.0, None
-    sides, angle, scale = _detect_edge_lines(
-        image, _np.arange(-_EDGE_SLOPE_RANGE, _EDGE_SLOPE_RANGE + 1e-9, _EDGE_SLOPE_STEP))
-    rotated = image
-    final, scale_final = sides, scale
-    max_spread = 1.8
-    if abs(angle) >= 0.15:
-        rotated = rotate_to_level(image, angle)
-        final, _residual, scale_final = _detect_edge_lines(
-            rotated, _np.arange(-_EDGE_RESIDUAL_RANGE, _EDGE_RESIDUAL_RANGE + 1e-9,
-                                _EDGE_SLOPE_STEP))
-        max_spread = 2.6
-    if not all(final.get(k) is not None for k in ('left', 'right', 'top', 'bottom')):
-        return None, 0.0, None
-    # 规整性二次检查：四边斜率应指向同一个旋转角，偏差过大说明拼出的不是同一个规整外框
-    degs = []
-    for name in ('left', 'right'):
-        if final.get(name) is not None:
-            degs.append(math.degrees(math.atan(final[name][3])))
-    for name in ('top', 'bottom'):
-        if final.get(name) is not None:
-            degs.append(-math.degrees(math.atan(final[name][3])))
-    if degs and max(degs) - min(degs) > max_spread:
-        return None, 0.0, None
-    inv = 1.0 / scale_final
-    box = CropRect(int(round(final['top'][0] * inv)), int(round(final['bottom'][0] * inv)),
-                   int(round(final['left'][0] * inv)), int(round(final['right'][0] * inv)))
-    box = clamp_crop(box, rotated.width(), rotated.height())
-    if box.width < 32 or box.height < 32:
-        return None, 0.0, None
     guard = _EDGE_FULL_GUARD if full_guard is None else full_guard
-    if (box.width >= rotated.width() * guard
-            and box.height >= rotated.height() * guard):
-        return None, 0.0, None
-    # 四边交点（旋转后图坐标）→ 换算回传入图片坐标，供透视纠正使用
-    sw = rotated.width() * scale_final
-    sh = rotated.height() * scale_final
-    corners_small = [
-        _line_intersection(final['left'], final['top'], sw, sh),
-        _line_intersection(final['right'], final['top'], sw, sh),
-        _line_intersection(final['right'], final['bottom'], sw, sh),
-        _line_intersection(final['left'], final['bottom'], sw, sh),
-    ]
-    corners_rot = [(x * inv, y * inv) for x, y in corners_small]
-    if rotated is image:
-        quad = tuple((round(x, 2), round(y, 2)) for x, y in corners_rot)
-    else:
-        t_inv, ok = _level_transform(angle, image.width(), image.height()).inverted()
-        if not ok:
+    for slope_range in (_EDGE_SLOPE_RANGE, _EDGE_WIDE_SLOPE_RANGE):
+        sides, angle, scale = _detect_edge_lines(
+            image, _np.arange(-slope_range, slope_range + 1e-9, _EDGE_SLOPE_STEP))
+        rotated = image
+        final, scale_final = sides, scale
+        max_spread = 1.8
+        if abs(angle) >= 0.15:
+            rotated = rotate_to_level(image, angle)
+            final, _residual, scale_final = _detect_edge_lines(
+                rotated, _np.arange(-_EDGE_RESIDUAL_RANGE, _EDGE_RESIDUAL_RANGE + 1e-9,
+                                    _EDGE_SLOPE_STEP))
+            max_spread = 2.6
+        if not all(final.get(k) is not None for k in ('left', 'right', 'top', 'bottom')):
+            continue
+        # 规整性二次检查：四边斜率应指向同一个旋转角，偏差过大说明拼出的不是同一个规整外框
+        degs = []
+        for name in ('left', 'right'):
+            if final.get(name) is not None:
+                degs.append(math.degrees(math.atan(final[name][3])))
+        for name in ('top', 'bottom'):
+            if final.get(name) is not None:
+                degs.append(-math.degrees(math.atan(final[name][3])))
+        if degs and max(degs) - min(degs) > max_spread:
+            continue
+        inv = 1.0 / scale_final
+        box = CropRect(int(round(final['top'][0] * inv)), int(round(final['bottom'][0] * inv)),
+                       int(round(final['left'][0] * inv)), int(round(final['right'][0] * inv)))
+        box = clamp_crop(box, rotated.width(), rotated.height())
+        if box.width < 32 or box.height < 32:
+            continue
+        if (box.width >= rotated.width() * guard
+                and box.height >= rotated.height() * guard):
             return None, 0.0, None
-        pts = [t_inv.map(QPointF(x, y)) for x, y in corners_rot]
-        quad = tuple((round(p.x(), 2), round(p.y(), 2)) for p in pts)
-    return box, (angle if abs(angle) >= 0.15 else 0.0), quad
+        # 四边交点（旋转后图坐标）→ 换算回传入图片坐标，供透视纠正使用
+        sw = rotated.width() * scale_final
+        sh = rotated.height() * scale_final
+        corners_small = [
+            _line_intersection(final['left'], final['top'], sw, sh),
+            _line_intersection(final['right'], final['top'], sw, sh),
+            _line_intersection(final['right'], final['bottom'], sw, sh),
+            _line_intersection(final['left'], final['bottom'], sw, sh),
+        ]
+        corners_rot = [(x * inv, y * inv) for x, y in corners_small]
+        if rotated is image:
+            quad = tuple((round(x, 2), round(y, 2)) for x, y in corners_rot)
+        else:
+            t_inv, ok = _level_transform(angle, image.width(), image.height()).inverted()
+            if not ok:
+                continue
+            pts = [t_inv.map(QPointF(x, y)) for x, y in corners_rot]
+            quad = tuple((round(p.x(), 2), round(p.y(), 2)) for p in pts)
+        return box, (angle if abs(angle) >= 0.15 else 0.0), quad
+    return None, 0.0, None
 
 
 def find_product_bounds(img: QImage) -> Optional[CropRect]:
@@ -1025,20 +1089,53 @@ def rotate_to_level(img: QImage, angle: float) -> QImage:
     return canvas
 
 
+def _largest_mask_component(mask):
+    """只保留最大 4 邻接连通块，去掉零散反光/杂点。"""
+    hh, ww = mask.shape
+    seen = _np.zeros_like(mask, dtype=bool)
+    best = []
+    for y in range(hh):
+        row = mask[y]
+        for x in range(ww):
+            if not row[x] or seen[y, x]:
+                continue
+            stack = [(y, x)]
+            seen[y, x] = True
+            pixels = []
+            while stack:
+                cy, cx = stack.pop()
+                pixels.append((cy, cx))
+                for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                    if 0 <= ny < hh and 0 <= nx < ww and mask[ny, nx] and not seen[ny, nx]:
+                        seen[ny, nx] = True
+                        stack.append((ny, nx))
+            if len(pixels) > len(best):
+                best = pixels
+    out = _np.zeros_like(mask, dtype=bool)
+    if best:
+        ys, xs = zip(*best)
+        out[_np.array(ys), _np.array(xs)] = True
+    return out
+
+
 def _circle_focus_box(work: QImage) -> Optional[CropRect]:
-    """检查是否为圆形商品（高饱和或深色主体、四角留空），返回相对工作图的圆形框。"""
+    """检查是否为圆形商品（深色/彩色主体、四角留空），返回相对工作图的圆形框。"""
     if _np is None:
         return None
     w, h = work.width(), work.height()
-    scale = min(1.0, _PRODUCT_ANALYZE_WIDTH / max(1, w))
+    scale = min(1.0, 400 / max(1, w))
     sw, sh = max(2, int(w * scale)), max(2, int(h * scale))
     small = work.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
     arr = _rgb_array(small).astype(_np.float32)
+    r = arr[:, :, 0]
+    b = arr[:, :, 2]
     mx = arr.max(axis=2)
     mn = arr.min(axis=2)
     sat = (mx - mn) / _np.maximum(mx, 1.0)
-    # 徽章本体的深色图案/外沿：外圈透明塑料袋与浅灰阴影明显更亮，不进入掩码
-    mask = mx < 110
+    lum = arr.mean(axis=2)
+    # 徽章本体的深色/米色/金色图案：外圈透明塑料袋与浅灰阴影更亮更灰；米色/金色彩格也属本体
+    mask = ((lum < 120) | ((r - b > 18) & (sat > 0.16))) & (lum < 235)
+    mask = _largest_mask_component(mask)
     ys, xs = _np.where(mask)
     if len(xs) < 200:
         return None
@@ -1046,7 +1143,8 @@ def _circle_focus_box(work: QImage) -> Optional[CropRect]:
     bh = int(ys.max() - ys.min() + 1)
     aspect = bw / max(1, bh)
     fill = len(xs) / max(1, bw * bh)
-    if not (0.90 <= aspect <= 1.10 and fill >= 0.12
+    # 圆形本体填充率约 π/4≈0.78；方形贴纸上的零散图案填充率低，不能判成圆形
+    if not (0.90 <= aspect <= 1.10 and fill >= 0.60
             and bw >= sw * 0.30 and bh >= sh * 0.30):
         return None
     # 四角检查：圆形商品的外接矩形四角应基本为空；方形卡片四角有内容，不能判成圆形
@@ -1056,18 +1154,53 @@ def _circle_focus_box(work: QImage) -> Optional[CropRect]:
                + mask[y1 - ch:y1, x0:x0 + cw].mean() + mask[y1 - ch:y1, x1 - cw:x1].mean()) / 4
     if corners > 0.12:
         return None
+    # 圆形本体拟合圆外接框（对底部袋边等凸出杂点稳健），取拟合圆而非掩码外框
+    bx0, by0, bx1, by1 = float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)
+    pts = []
+    for yi in range(int(ys.min()), int(ys.max()) + 1):
+        row = mask[yi]
+        if row.any():
+            ix = _np.flatnonzero(row)
+            pts.append((float(ix[0]), float(yi)))
+            pts.append((float(ix[-1]), float(yi)))
+    if len(pts) >= 8:
+        pts = _np.array(pts, dtype=float)
+        keep = _np.ones(len(pts), dtype=bool)
+        ca = cb = cr = None
+        for _ in range(3):
+            q = pts[keep]
+            if len(q) < 8:
+                break
+            mat = _np.column_stack([2 * q[:, 0], 2 * q[:, 1], _np.ones(len(q))])
+            rhs = q[:, 0] ** 2 + q[:, 1] ** 2
+            sol, *_ = _np.linalg.lstsq(mat, rhs, rcond=None)
+            ca, cb = float(sol[0]), float(sol[1])
+            cr = math.sqrt(max(0.0, float(sol[2]) + ca * ca + cb * cb))
+            dist = _np.sqrt((pts[:, 0] - ca) ** 2 + (pts[:, 1] - cb) ** 2)
+            res = _np.abs(dist - cr)
+            thr = max(1.5, float(_np.median(res)) * 2.5)
+            nk = res <= thr
+            if int(nk.sum()) == int(keep.sum()):
+                break
+            keep = nk
+        if (ca is not None and cr is not None
+                and min(bw, bh) * 0.35 <= 2 * cr <= max(bw, bh) * 1.25):
+            bx0, by0, bx1, by1 = ca - cr, cb - cr, ca + cr, cb + cr
     pad = max(1, int(round(max(bw, bh) * 0.004)))
-    x0 = max(0, int(round((xs.min() - pad) / scale)))
-    y0 = max(0, int(round((ys.min() - pad) / scale)))
-    x1 = min(w, int(round((xs.max() + 1 + pad) / scale)))
-    y1 = min(h, int(round((ys.max() + 1 + pad) / scale)))
+    x0 = max(0, int(round((bx0 - pad) / scale)))
+    y0 = max(0, int(round((by0 - pad) / scale)))
+    x1 = min(w, int(round((bx1 + pad) / scale)))
+    y1 = min(h, int(round((by1 + pad) / scale)))
     if x1 - x0 <= 0 or y1 - y0 <= 0:
         return None
     return CropRect(y0, y1, x0, x1)
 
 
 def _estimate_corner_radius(work: QImage) -> Optional[int]:
-    """用卡片前景掩码沿四角对角线测圆角半径（自动跳过被阴影占据的角），测不准返回 None。"""
+    """用卡片前景掩码沿四角对角线测圆角半径（自动跳过被阴影占据的角），测不准返回 None。
+
+    多个角点本身已是前景时说明卡片满幅直角（无弯角），返回 0 供调用方跳过圆角裁切。
+    """
     if _np is None:
         return None
     w, h = work.width(), work.height()
@@ -1078,11 +1211,13 @@ def _estimate_corner_radius(work: QImage) -> Optional[int]:
     if max_t < 8:
         return None
     est = []
+    occupied = 0
     for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1)):
         cx = 0 if sx > 0 else ww - 1
         cy = 0 if sy > 0 else hh - 1
-        # 角点附近已是前景（阴影或裁切偏移）的角不可信
+        # 角点附近已是前景（直角卡片/阴影或裁切偏移）的角不参与圆角估计
         if any(mask[cy + sy * t, cx + sx * t] for t in range(1, 5)):
+            occupied += 1
             continue
         t0 = None
         for t in range(4, max_t - 2):
@@ -1099,6 +1234,65 @@ def _estimate_corner_radius(work: QImage) -> Optional[int]:
     if radius < min(w, h) * 0.01:
         return None
     return min(radius, int(min(w, h) * 0.15))
+
+
+def _mask_rectangular(work: QImage) -> bool:
+    """最大前景区域外接框四角占满且四边内缩 → 矩形直角轮廓（白边可属卡片自身），不做圆角裁切。"""
+    if _np is None:
+        return False
+    arr, _scale = _edge_small_array(work)
+    hh, ww = arr.shape[:2]
+    step = 2 if max(hh, ww) > 480 else 1
+    if step > 1:
+        arr = arr[::step, ::step]
+        hh, ww = arr.shape[:2]
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    mx = arr.max(axis=2)
+    mn = arr.min(axis=2)
+    sat = (mx - mn) / _np.maximum(mx, 1.0)
+    lum = arr.mean(axis=2)
+    mat_like = (b - r > 35) & (g - r > 25) & (sat > 0.30)
+    band = max(1, min(hh, ww) // 50)
+    for paper_like in ((mx > 232) & (sat < 0.07),
+                       (mx > 205) & (sat < 0.17) & (lum > 190)):
+        # 从画幅外圈窄带（而非仅最外一行）开始洪泛纸面：边缘抗锯齿轻微偏色时不至于让整圈白边被当空洞
+        seen = _np.zeros_like(paper_like, dtype=bool)
+        stack = []
+        yy, xx = _np.where(paper_like)
+        for y, x in zip(yy.tolist(), xx.tolist()):
+            if y < band or y >= hh - band or x < band or x >= ww - band:
+                if not seen[y, x]:
+                    seen[y, x] = True
+                    stack.append((y, x))
+        while stack:
+            cy, cx = stack.pop()
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < hh and 0 <= nx < ww and paper_like[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    stack.append((ny, nx))
+        fg = ~(mat_like | paper_like) | (paper_like & ~seen)
+        fg = _largest_mask_component(fg)
+        ys, xs = _np.where(fg)
+        if len(xs) < 200:
+            continue
+        x0, x1 = int(xs.min()), int(xs.max())
+        y0, y1 = int(ys.min()), int(ys.max())
+        bw, bh = x1 - x0 + 1, y1 - y0 + 1
+        if bw < ww * 0.30 or bh < hh * 0.30:
+            continue
+        if x0 <= 2 or y0 <= 2 or x1 >= ww - 3 or y1 >= hh - 3:
+            continue
+        rad = max(1, min(3, int(round(min(bw, bh) * 0.015))))
+        occupied = 0
+        for cx, cy, sx, sy in ((x0, y0, 1, 1), (x1, y0, -1, 1),
+                               (x1, y1, -1, -1), (x0, y1, 1, -1)):
+            rx = _np.clip(_np.array([cx + sx * t for t in range(rad + 1)]), 0, ww - 1)
+            ry = _np.clip(_np.array([cy + sy * t for t in range(rad + 1)]), 0, hh - 1)
+            if float(fg[_np.ix_(ry, rx)].mean()) >= 0.25:
+                occupied += 1
+        if occupied >= 3:
+            return True
+    return False
 
 
 def _foreground_mask_small(arr):
@@ -1247,11 +1441,81 @@ def _contour_alpha_image(image: QImage) -> Optional[QImage]:
                         Qt.SmoothTransformation)
 
 
+def _thin_edge_trim(work: QImage):
+    """全分辨率检测四边极窄的蓝/青垫板或边缘过渡残条（1~8px），返回 (left, top, right, bottom)。
+
+    仅当残条外侧蓝色像素占比高、且紧邻内侧是亮中性纸面时裁掉，避免切到蓝色卡片本体或深色画面。
+    """
+    if _np is None:
+        return 0, 0, 0, 0
+    w, h = work.width(), work.height()
+    if w < 64 or h < 64:
+        return 0, 0, 0, 0
+    max_trim = min(24, max(6, int(round(min(w, h) * 0.01))))
+    band = max_trim + 4
+    band = min(band, w, h)
+
+    def is_blue(arr):
+        r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        mx = arr.max(axis=2)
+        mn = arr.min(axis=2)
+        sat = (mx - mn) / _np.maximum(mx, 1.0)
+        # 严格区分青蓝垫板/暗蓝过渡与普通浅灰蓝/冷色卡面，避免误裁冷色调商品边缘
+        cyan = (b - r > 35) & (g - r > 80) & (b - g < 70) & (b > 170) & (sat > 0.30)
+        teal = (b - r > 40) & (g - r > 45) & (b > 90) & (b < 170) & (g > 60) & (sat > 0.45)
+        return cyan | teal
+
+    def bright_neutral(arr):
+        mx = arr.max(axis=2)
+        mn = arr.min(axis=2)
+        lum = arr.mean(axis=2)
+        sat = (mx - mn) / _np.maximum(mx, 1.0)
+        return (lum > 185) & (sat < 0.16)
+
+    def side_trim(fractions, inner_frac, step):
+        k = 0
+        while k < max_trim and k < len(fractions) and fractions[k] >= 0.01:
+            k += 1
+        if k <= 0:
+            return 0
+        # 紧邻内侧必须是亮中性纸面（过渡混色也算残条）；否则是卡片本体蓝色边缘，不裁
+        end = min(len(inner_frac), k + 3 * step, k + 10)
+        check = inner_frac[k:end]
+        if check.size == 0 or float(check.mean()) < 0.55:
+            return 0
+        return k
+
+    top = _rgb_array(work.copy(0, 0, w, band)).astype(_np.float32)
+    bottom = _rgb_array(work.copy(0, h - band, w, band)).astype(_np.float32)[::-1]
+    left = _rgb_array(work.copy(0, 0, band, h)).astype(_np.float32)
+    right = _rgb_array(work.copy(w - band, 0, band, h)).astype(_np.float32)[:, ::-1]
+
+    top_b, top_bn = is_blue(top), bright_neutral(top)
+    bottom_b, bottom_bn = is_blue(bottom), bright_neutral(bottom)
+    left_b, left_bn = is_blue(left), bright_neutral(left)
+    right_b, right_bn = is_blue(right), bright_neutral(right)
+
+    et = side_trim(top_b.mean(axis=1), top_bn.mean(axis=1), 1)
+    eb = side_trim(bottom_b.mean(axis=1), bottom_bn.mean(axis=1), 1)
+    el = side_trim(left_b.mean(axis=0), left_bn.mean(axis=0), 1)
+    er = side_trim(right_b.mean(axis=0), right_bn.mean(axis=0), 1)
+    return el, et, er, eb
+
+
 def _mat_trim_box(work: QImage):
-    """检测四边残留的蓝垫边条（每边最多 2.5%），返回 (left, top, width, height)。"""
+    """检测四边残留的垫边/阴影条并返回 (left, top, width, height)。
+
+    1) 亮青蓝垫板边条（每边最多 2.5%）；
+    2) 暗而低饱和、且内侧明显变亮的阴影条（每边最多 3%）。
+    """
     w, h = work.width(), work.height()
     if _np is None or w < 8 or h < 8:
         return 0, 0, w, h
+    orig_w, orig_h = w, h
+    el0, et0, er0, eb0 = _thin_edge_trim(work)
+    if el0 or et0 or er0 or eb0:
+        work = work.copy(el0, et0, w - el0 - er0, h - et0 - eb0)
+        w, h = work.width(), work.height()
     sw = min(400, w)
     sh = max(2, int(round(h * sw / max(1, w))))
     small = work.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
@@ -1260,7 +1524,8 @@ def _mat_trim_box(work: QImage):
     mx = arr.max(axis=2)
     mn = arr.min(axis=2)
     sat = (mx - mn) / _np.maximum(mx, 1.0)
-    # 只认亮青蓝的垫板色（避免把卡片自带的深蓝/蓝色画面当垫边裁掉）
+    lum = arr.mean(axis=2)
+    # 1) 亮青蓝垫板边条（避免把卡片自带的深蓝/蓝色画面当垫边裁掉）
     mat = (b - r > 35) & (g - r > 80) & (b - g < 70) & (b > 170) & (sat > 0.30)
     limit_y = max(1, int(sh * 0.025))
     limit_x = max(1, int(sw * 0.025))
@@ -1276,16 +1541,108 @@ def _mat_trim_box(work: QImage):
     right = 0
     while right < limit_x and float(mat[top:sh - bottom, sw - 1 - right].mean()) >= 0.5:
         right += 1
-    if not (top or bottom or left or right):
-        return 0, 0, w, h
+    # 2) 阴影条：暗而低饱和的窄条，内侧亮度明显抬升才算阴影（避免裁到深色卡面）
+    x0, x1 = left, sw - right
+    y0, y1 = top, sh - bottom
+    if x1 - x0 > 20 and y1 - y0 > 20:
+        ry0, ry1 = y0 + (y1 - y0) // 10, y1 - (y1 - y0) // 10
+        cx0, cx1 = x0 + (x1 - x0) // 10, x1 - (x1 - x0) // 10
+        col_lum = lum[ry0:ry1, x0:x1].mean(axis=0)
+        col_sat = sat[ry0:ry1, x0:x1].mean(axis=0)
+        row_lum = lum[y0:y1, cx0:cx1].mean(axis=1)
+        row_sat = sat[y0:y1, cx0:cx1].mean(axis=1)
+
+        def strip_len(vals_lum, vals_sat, limit, reverse=False):
+            """从边缘向内量暗低饱和阴影条宽度（小图像素），不是阴影返回 0。
+
+            允许最外侧最多 2 列浅色混合过渡（残边 / 抗锯齿混合），再进入连续暗带；
+            要求暗带内侧第一列即明显变亮、且内侧整体亮度大幅抬升，
+            避免把深色卡面或卡面内部暗色图案当阴影裁掉。
+            """
+            if reverse:
+                vals_lum = vals_lum[::-1]
+                vals_sat = vals_sat[::-1]
+            n = len(vals_lum)
+            limit = min(limit, n - 6)
+            if limit < 2:
+                return 0
+
+            def is_dark(i):
+                return vals_lum[i] < 125 and vals_sat[i] < 0.22
+
+            lead = 0
+            while lead < 2 and lead < limit and not is_dark(lead):
+                lv, sv = float(vals_lum[lead]), float(vals_sat[lead])
+                if 100 <= lv <= 200 and sv < 0.34:
+                    lead += 1
+                else:
+                    break
+            k = lead
+            while k < limit and is_dark(k):
+                k += 1
+            if k - lead < 2 or k >= n - 2:
+                return 0
+            inner_end = min(n, k + max(3, limit // 2))
+            inner = float(vals_lum[k:inner_end].mean())
+            strip = float(vals_lum[:k].mean())
+            if inner - strip <= 30 or inner <= strip * 1.5:
+                return 0
+            if float(vals_lum[k]) - strip <= 20:
+                return 0
+            return k
+
+        def bright_strip_len(vals_lum, vals_sat, limit, reverse=False, max_k=1):
+            """外侧薄亮低饱和残条（≤约18px）：内侧明显转入彩色或深色主体才算。
+
+            若亮带宽度超过薄残条上限仍在延续，说明是卡片自身的白色边框，不裁。
+            """
+            if reverse:
+                vals_lum = vals_lum[::-1]
+                vals_sat = vals_sat[::-1]
+            n = len(vals_lum)
+            limit = min(limit, n - 6)
+            if limit < 2:
+                return 0
+            k_lim = max(1, min(limit, int(max_k)))
+            k = 0
+            while k < k_lim and vals_lum[k] > 150 and vals_sat[k] < 0.16:
+                k += 1
+            if k >= k_lim and k < n and vals_lum[k] > 150 and vals_sat[k] < 0.16:
+                return 0
+            if k < 1 or k >= n - 2:
+                return 0
+            inner_slice = slice(k, min(n, k + max(3, limit // 2)))
+            inner_sat = float(vals_sat[inner_slice].mean())
+            inner_lum = float(vals_lum[inner_slice].mean())
+            strip_lum = float(vals_lum[:k].mean())
+            if inner_sat <= 0.28 and inner_lum >= strip_lum - 45:
+                return 0
+            # 过渡混色列一并裁掉，直到接近主体亮度
+            while k < k_lim and k < n - 2 and vals_lum[k] > inner_lum + 20 and vals_sat[k] < 0.30:
+                k += 1
+            return k
+
+        lx_lim = max(2, int(sw * 0.03))
+        ly_lim = max(2, int(sh * 0.03))
+        bright_max_k = max(1, int(round(18.0 * sw / max(1, w))))
+        left += strip_len(col_lum, col_sat, lx_lim, reverse=False)
+        right += strip_len(col_lum, col_sat, lx_lim, reverse=True)
+        top += strip_len(row_lum, row_sat, ly_lim, reverse=False)
+        bottom += strip_len(row_lum, row_sat, ly_lim, reverse=True)
+        left += bright_strip_len(col_lum, col_sat, lx_lim, reverse=False, max_k=bright_max_k)
+        right += bright_strip_len(col_lum, col_sat, lx_lim, reverse=True, max_k=bright_max_k)
+        top += bright_strip_len(row_lum, row_sat, ly_lim, reverse=False, max_k=bright_max_k)
+        bottom += bright_strip_len(row_lum, row_sat, ly_lim, reverse=True, max_k=bright_max_k)
     inv = w / float(sw)
-    t = int(round(top * inv))
-    bm = int(round(bottom * inv))
-    l = int(round(left * inv))
-    rgt = int(round(right * inv))
-    nw, nh = w - l - rgt, h - t - bm
+    l = el0 + int(round(left * inv))
+    t = et0 + int(round(top * inv))
+    rgt = er0 + int(round(right * inv))
+    bm = eb0 + int(round(bottom * inv))
+    if not (l or t or rgt or bm):
+        return 0, 0, orig_w, orig_h
+    nw, nh = orig_w - l - rgt, orig_h - t - bm
     if nw < 32 or nh < 32:
-        return 0, 0, w, h
+        return 0, 0, orig_w, orig_h
     return l, t, nw, nh
 
 
@@ -1307,9 +1664,208 @@ def _shrink_quad(quad, width, height, left, top, new_w, new_h):
     return tuple((round(p.x(), 2), round(p.y(), 2)) for p in pts)
 
 
+def _flood_border_mask(mask):
+    """从图像四边在掩码内洪泛，返回连通区域（4 邻接）。"""
+    hh, ww = mask.shape
+    seen = _np.zeros_like(mask, dtype=bool)
+    stack = []
+    for x in range(ww):
+        for y in (0, hh - 1):
+            if mask[y, x] and not seen[y, x]:
+                seen[y, x] = True
+                stack.append((y, x))
+    for y in range(hh):
+        for x in (0, ww - 1):
+            if mask[y, x] and not seen[y, x]:
+                seen[y, x] = True
+                stack.append((y, x))
+    while stack:
+        cy, cx = stack.pop()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < hh and 0 <= nx < ww and mask[ny, nx] and not seen[ny, nx]:
+                seen[ny, nx] = True
+                stack.append((ny, nx))
+    return seen
+
+
+def _paper_dark_mask(arr, margin=18):
+    """纸稿暗边/阴影掩码：低于纸面亮度（或偏蓝光晕）的像素；返回 (mask, 纸面亮度估计)。"""
+    mx = arr.max(axis=2)
+    mn = arr.min(axis=2)
+    lum = arr.mean(axis=2)
+    sat = (mx - mn) / _np.maximum(mx, 1.0)
+    bright = lum[(lum > 190) & (sat < 0.12)]
+    paper = float(_np.median(bright)) if bright.size >= 100 else 233.0
+    r = arr[:, :, 0]
+    b = arr[:, :, 2]
+    dark = (((lum < paper - margin) & (sat < 0.25))
+            | ((b - r > 30) & (lum < paper - 5)))
+    return dark, paper
+
+
+def _paper_sheet_quad(image: QImage):
+    """满版白底纸稿：洪泛暗/蓝阴影得到纸面区域，取四个极值角点做四边拉直。
+
+    返回 (四角点 quad, 目标宽, 目标高) 或 None。
+    """
+    if _np is None:
+        return None
+    arr, scale = _edge_small_array(image)
+    if arr.size == 0:
+        return None
+    dark, _paper = _paper_dark_mask(arr)
+    sheet = ~_flood_border_mask(dark)
+    if float(sheet.mean()) < 0.40:
+        return None
+    ys, xs = _np.where(sheet)
+    if len(xs) < 200:
+        return None
+    s = xs + ys
+    d = xs - ys
+    k = max(3, min(12, len(xs) // 2000))
+
+    def corner(order):
+        ix = order[:k]
+        return (float(xs[ix].mean()), float(ys[ix].mean()))
+
+    TL = corner(_np.argsort(s))
+    BR = corner(_np.argsort(s)[::-1])
+    TR = corner(_np.argsort(d)[::-1])
+    BL = corner(_np.argsort(d))
+    quad = tuple((round(x / scale, 2), round(y / scale, 2))
+                 for x, y in (TL, TR, BR, BL))
+    wt = math.hypot(quad[1][0] - quad[0][0], quad[1][1] - quad[0][1])
+    wb = math.hypot(quad[2][0] - quad[3][0], quad[2][1] - quad[3][1])
+    hl = math.hypot(quad[3][0] - quad[0][0], quad[3][1] - quad[0][1])
+    hr = math.hypot(quad[2][0] - quad[1][0], quad[2][1] - quad[1][1])
+    tw = int(round((wt + wb) / 2.0))
+    th = int(round((hl + hr) / 2.0))
+    if tw < 64 or th < 64:
+        return None
+    return quad, tw, th
+
+
+def _paper_clean_crop(warped: QImage):
+    """拉直纸稿后：只清理周边 10% 带内的暗/蓝残留，返回最大纸面块的裁剪 (l, t, w, h) 或 None。"""
+    if _np is None:
+        return None
+    w, h = warped.width(), warped.height()
+    arr, scale = _edge_small_array(warped)
+    hh, ww = arr.shape[:2]
+    dark, _paper = _paper_dark_mask(arr, margin=14)
+    bh = int(max(4, min(hh, ww) * 0.10))
+    band = _np.zeros((hh, ww), dtype=bool)
+    band[:bh, :] = True
+    band[-bh:, :] = True
+    band[:, :bh] = True
+    band[:, -bh:] = True
+    bg = _flood_border_mask(dark & band)
+    sheet = _largest_mask_component(~bg)
+    ys, xs = _np.where(sheet)
+    if len(xs) < 100:
+        return None
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    sx, sy = w / float(ww), h / float(hh)
+    l, t = int(round(x0 * sx)), int(round(y0 * sy))
+    cw, ch = int(round((x1 - x0) * sx)), int(round((y1 - y0) * sy))
+    if cw < 64 or ch < 64 or l + cw > w or t + ch > h:
+        return None
+    if (l, t, cw, ch) == (0, 0, w, h):
+        return None
+    return l, t, cw, ch
+
+
+def _paper_border_mask(work: QImage):
+    """白底纸稿四边暗边/阴影掩码（分析尺度）：从图像边界连通的暗低饱和像素。"""
+    arr, scale = _edge_small_array(work)
+    hh, ww = arr.shape[:2]
+    mx = arr.max(axis=2)
+    mn = arr.min(axis=2)
+    lum = arr.mean(axis=2)
+    sat = (mx - mn) / _np.maximum(mx, 1.0)
+    # 暗边/阴影：暗低饱和，或偏蓝的扫描光晕；相连的彩色印刷内容不受影响
+    dark = ((lum < 175) & (sat < 0.22)) | ((arr[:, :, 2] - arr[:, :, 0] > 30) & (lum < 215))
+    seen = _np.zeros_like(dark, dtype=bool)
+    stack = []
+    for x in range(ww):
+        for y in (0, hh - 1):
+            if dark[y, x] and not seen[y, x]:
+                seen[y, x] = True
+                stack.append((y, x))
+    for y in range(hh):
+        for x in (0, ww - 1):
+            if dark[y, x] and not seen[y, x]:
+                seen[y, x] = True
+                stack.append((y, x))
+    while stack:
+        cy, cx = stack.pop()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < hh and 0 <= nx < ww and dark[ny, nx] and not seen[ny, nx]:
+                seen[ny, nx] = True
+                stack.append((ny, nx))
+    return seen, scale
+
+
+def _is_paper_scan(work: QImage) -> bool:
+    """满版白底纸稿：主体大面积亮低饱和纸面（印刷稿扫描件，四边暗边由纸稿清理处理）。"""
+    if _np is None:
+        return False
+    arr, _scale = _edge_small_array(work)
+    if arr.size == 0:
+        return False
+    mx = arr.max(axis=2)
+    mn = arr.min(axis=2)
+    lum = arr.mean(axis=2)
+    sat = (mx - mn) / _np.maximum(mx, 1.0)
+    bright = (lum > 185) & (sat < 0.16)
+    return float(bright.mean()) >= 0.45
+
+
+def _mat_border_fraction(work: QImage) -> float:
+    """四边分析尺度像素中蓝/青色垫板特征的占比（用于判断分区裁片是否放在垫板上）。"""
+    if _np is None:
+        return 0.0
+    arr, _scale = _edge_small_array(work)
+    if arr.size == 0:
+        return 0.0
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    mx = arr.max(axis=2)
+    mn = arr.min(axis=2)
+    sat = (mx - mn) / _np.maximum(mx, 1.0)
+    mat = (b - r > 35) & (g - r > 25) & (sat > 0.30)
+    border = _np.concatenate([mat[0], mat[-1], mat[:, 0], mat[:, -1]])
+    return float(border.mean())
+
+
+def _clean_paper_scan(image: QImage) -> QImage:
+    """把与四边连通的暗边/阴影设为透明，保留纸面印刷内容。"""
+    if _np is None:
+        return image
+    border, _scale = _paper_border_mask(image)
+    keep = (_np.where(border, 0, 255)).astype(_np.uint8)
+    hh, ww = keep.shape
+    rgba = _np.zeros((hh, ww, 4), dtype=_np.uint8)
+    rgba[:, :, :3] = 255
+    rgba[:, :, 3] = keep
+    small = QImage(rgba.data, ww, hh, ww * 4, QImage.Format_RGBA8888).copy()
+    alpha_img = small.scaled(image.width(), image.height(), Qt.IgnoreAspectRatio,
+                             Qt.SmoothTransformation)
+    result = image.convertToFormat(QImage.Format_ARGB32)
+    painter = QPainter(result)
+    try:
+        painter.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+        painter.drawImage(0, 0, alpha_img)
+    finally:
+        painter.end()
+    return result
+
+
 def _product_shape(work: QImage, full_bleed: bool):
     """返回 (形状描述, 需要聚焦裁切的圆形框)。"""
     if full_bleed:
+        if _is_paper_scan(work):
+            return ("paper_bg",), None
         return ("full",), None
     focus = _circle_focus_box(work)
     if focus is not None:
@@ -1318,9 +1874,16 @@ def _product_shape(work: QImage, full_bleed: bool):
     if contour is not None:
         return contour, contour_focus
     limit = max(2, int(round(min(work.width(), work.height()) * _PRODUCT_RADIUS_RATIO)))
+    if _mask_rectangular(work):
+        # 前景外接框四角占满：外轮廓为矩形直角（如白底印刷卡/白边黑卡），不做弯角处理
+        return ("full",), None
     radius = _estimate_corner_radius(work)
+    if radius == 0:
+        # 多个角点已被前景占满：直角卡片，不做弯角/圆角裁切
+        return ("full",), None
     if radius is None:
-        radius = limit
+        # 四角都测不出（满幅布垫/浅色背景）：只给小圆角，避免把直角布垫切出大弧
+        radius = max(2, int(round(min(work.width(), work.height()) * 0.025)))
     # 实测半径只允许比经验上限更小（更方的角收得更紧），超过上限按上限，避免切到卡面
     radius = min(radius, limit)
     return ("rounded", radius, radius), None
@@ -1330,6 +1893,8 @@ def _apply_product_alpha(image: QImage, shape) -> QImage:
     """按圆角矩形/圆形/异形轮廓裁出透明背景；full 形状保持不透明。"""
     if not shape or shape[0] == "full":
         return image
+    if shape[0] == "paper_bg":
+        return _clean_paper_scan(image)
     if shape[0] == "contour":
         alpha_img = _contour_alpha_image(image)
         if alpha_img is not None:
@@ -1607,6 +2172,19 @@ def rectify_page(image: QImage) -> list:
                                shape=piece_shape, source_box=source_box, quad=piece_quad))
 
     if len(regions) == 1:
+        region = regions[0]
+        # 单对象但只占图面一小块时（白底海报/白底印字等），按 region 裁掉外围白纸；
+        # 接近满幅的常规扫描件仍走整图，保留边界线与透视纠偏精度
+        if (region.width * region.height < image.width() * image.height() * 0.60
+                or region.width < image.width() * 0.55
+                or region.height < image.height() * 0.55):
+            margin = max(6, int(round(max(region.width, region.height) * 0.02)))
+            box = clamp_crop(CropRect(region.top - margin, region.bottom + margin,
+                                      region.left - margin, region.right + margin),
+                             image.width(), image.height())
+            region_image = image.copy(QRect(box.left, box.top, box.width, box.height))
+            collect(rectify_product(region_image, allow_full_bleed=False), box)
+            return pieces
         collect(rectify_product(image))
         return pieces
     for region in regions:
@@ -1623,10 +2201,12 @@ def rectify_product(img: QImage, *, allow_full_bleed: bool = True):
     """识别周边边界并拉直/透视纠正，返回 (透明工作图, 角度, 工作框, 多图切片, 形状, 四角点)。"""
     rough = find_product_bounds(img)
     edge_box, edge_angle, quad = None, 0.0, None
-    # 粗检外框已接近满幅（满版扫描/纯图稿）时不走紧边定位，保持整幅不透明输出
+    # 粗检外框已接近满幅（满版扫描/纯图稿）时不走紧边定位，保持整幅不透明输出；
+    # 蓝垫上的分区裁片（多图拆分）即使粗检近满幅也要走紧边定位做透视拉直
     full_scan = (rough is not None
                  and rough.width >= img.width() * _EDGE_FULL_GUARD
-                 and rough.height >= img.height() * _EDGE_FULL_GUARD)
+                 and rough.height >= img.height() * _EDGE_FULL_GUARD
+                 and (allow_full_bleed or _mat_border_fraction(img) < 0.5))
     if not full_scan:
         edge_box, edge_angle, quad = _detect_edge_bounds(
             img, _EDGE_FULL_GUARD if allow_full_bleed else 1.02)
@@ -1642,6 +2222,33 @@ def rectify_product(img: QImage, *, allow_full_bleed: bool = True):
     out_quad = None
     shape = None
     box = None
+    if full_scan and allow_full_bleed and _is_paper_scan(img):
+        # 满版白底纸稿：按纸面四角透视拉直（纠正倾斜/轻微梯形），再清除周边残留并裁齐
+        sheet = _paper_sheet_quad(img)
+        if sheet is not None:
+            pq, ptw, pth = sheet
+            warped = _warp_quad_to_rect(img, pq, ptw, pth)
+            if warped is not None:
+                final_q, fw, fh, final_img = tuple(pq), ptw, pth, warped
+                cc = _paper_clean_crop(warped)
+                if cc is not None:
+                    cl, ct, cw, ch = cc
+                    shrunk = _shrink_quad(pq, ptw, pth, cl, ct, cw, ch)
+                    rewarped = (_warp_quad_to_rect(img, shrunk, cw, ch)
+                                if shrunk is not None and cw >= 64 and ch >= 64 else None)
+                    if rewarped is not None:
+                        final_q, fw, fh, final_img = tuple(shrunk), cw, ch, rewarped
+                    else:
+                        final_img = warped.copy(cl, ct, cw, ch)
+                        fw, fh = cw, ch
+                work = final_img
+                core = CropRect(0, fh, 0, fw)
+                box = core
+                angle = 0.0
+                out_quad = final_q
+                shape, focus = _product_shape(work, True)
+                if focus is not None:
+                    work, shape = None, None
     if edge_box is not None and quad is not None:
         # 透视纠正：四边交点围成的四边形（含轻微梯形畸变）映射成矩形
         tl, tr, br, bl = quad
@@ -1691,10 +2298,18 @@ def rectify_product(img: QImage, *, allow_full_bleed: bool = True):
             box = find_product_bounds(rotated) if angle else bounds
             if box is None:
                 box = CropRect(0, rotated.height(), 0, rotated.width())
-            inset_x = max(0, int(round(box.width * _PRODUCT_INSET_RATIO)))
-            inset_y = max(0, int(round(box.height * _PRODUCT_INSET_RATIO)))
-            core = CropRect(box.top + inset_y, box.bottom - inset_y,
-                            box.left + inset_x, box.right - inset_x)
+            full_bleed = (allow_full_bleed
+                          and box.width >= rotated.width() * 0.98
+                          and box.height >= rotated.height() * 0.98)
+            paper_scan = full_bleed and _is_paper_scan(rotated)
+            if paper_scan:
+                # 白底纸稿满版扫描：不缩边（避免剪掉贴边印刷文字），暗边由纸稿清理透明
+                core = box
+            else:
+                inset_x = max(0, int(round(box.width * _PRODUCT_INSET_RATIO)))
+                inset_y = max(0, int(round(box.height * _PRODUCT_INSET_RATIO)))
+                core = CropRect(box.top + inset_y, box.bottom - inset_y,
+                                box.left + inset_x, box.right - inset_x)
             quad = None
         if core.width <= 0 or core.height <= 0:
             return None
@@ -1702,10 +2317,11 @@ def rectify_product(img: QImage, *, allow_full_bleed: bool = True):
                       and box.width >= rotated.width() * 0.98
                       and box.height >= rotated.height() * 0.98)
         work = rotated.copy(QRect(core.left, core.top, core.width, core.height))
-        l, t, tw, th = _mat_trim_box(work)
-        if (l, t, tw, th) != (0, 0, core.width, core.height):
-            core = CropRect(core.top + t, core.top + t + th, core.left + l, core.left + l + tw)
-            work = work.copy(l, t, tw, th)
+        if not (full_bleed and _is_paper_scan(work)):
+            l, t, tw, th = _mat_trim_box(work)
+            if (l, t, tw, th) != (0, 0, core.width, core.height):
+                core = CropRect(core.top + t, core.top + t + th, core.left + l, core.left + l + tw)
+                work = work.copy(l, t, tw, th)
         shape, focus = _product_shape(work, full_bleed)
         if focus is not None:
             work = work.copy(QRect(focus.left, focus.top, focus.width, focus.height))
@@ -2329,6 +2945,7 @@ class ImageCropPage(BasePage):
         self.magnifier_zoom = MAGNIFIER_ZOOM_DEFAULT
         self._batch_running = False
         self._auto_running = False
+        self._auto_dialog = None
         self._building_list = False
         self._icons: list = []
         self._originals = ByteLRU(128 * 1024 * 1024,
@@ -2955,15 +3572,35 @@ class ImageCropPage(BasePage):
         product = self._crop_mode == CROP_MODE_PRODUCT
         self._auto_running = True
         self.btn_auto.setEnabled(False)
+        self.btn_auto.setText("自动对齐中…")
+        # 自动识别耗时较长：显示忙碌进度条与阶段文案，结束/异常时关闭
+        dlg = QProgressDialog(self)
+        dlg.setWindowTitle("自动对齐")
+        dlg.setLabelText("正在识别商品边界并拉直…" if product else "正在识别内容边界…")
+        dlg.setCancelButton(None)
+        dlg.setRange(0, 0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.setMinimumDuration(0)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.show()
+        self._auto_dialog = dlg
 
         def job():
             if product:
                 return rectify_page(read_original(slot))
             return find_content_bounds(image)
 
+        def close_busy():
+            self._auto_dialog = None
+            dlg.close()
+            dlg.deleteLater()
+            self.btn_auto.setEnabled(True)
+            self.btn_auto.setText("自动对齐")
+
         def done(res, err):
             self._auto_running = False
-            self.btn_auto.setEnabled(True)
+            close_busy()
             if err:
                 self.app.toast(f"自动识别失败：{err}", "error")
                 return
