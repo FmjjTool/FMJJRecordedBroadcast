@@ -23,7 +23,7 @@ from PySide6.QtGui import (
     QPixmap, QPolygonF, QShortcut, QTransform,
 )
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QApplication, QCheckBox, QDialog, QFileDialog, QFrame,
+    QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QDialog, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
     QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton, QSizePolicy, QSpinBox,
     QSplitter, QTextEdit, QToolTip, QVBoxLayout, QWidget,
@@ -4980,9 +4980,16 @@ class ImageCropPage(BasePage):
         head.addStretch(1)
         self.list_count_label = self._caption("0 张")
         head.addWidget(self.list_count_label)
+        self.btn_select_all = QPushButton("全选", card)
+        self.btn_select_all.setProperty("variant", "secondary")
+        self.btn_select_all.setToolTip("全选 / 取消全选（Ctrl+A）")
+        self.btn_select_all.clicked.connect(self._toggle_select_all)
+        head.addWidget(self.btn_select_all)
         v.addLayout(head)
 
         self.list_widget = _ImageCropListWidget(card)
+        self.list_widget.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection)
         self.list_widget.setIconSize(QSize(40, 40))
         self.list_widget.setUniformItemSizes(True)
         self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -4990,6 +4997,7 @@ class ImageCropPage(BasePage):
         self.list_widget.customContextMenuRequested.connect(self._list_menu)
         self.list_widget.importRequested.connect(self._show_list_import_menu)
         self.list_widget.currentRowChanged.connect(self._on_list_row_changed)
+        self.list_widget.itemSelectionChanged.connect(self._on_selection_changed)
         v.addWidget(self.list_widget, 1)
 
         hint = self._caption("拖入图片/文件夹，双击导入图片/文件夹")
@@ -5069,6 +5077,9 @@ class ImageCropPage(BasePage):
             sc.activated.connect(fn)
         sc_del = QShortcut(QKeySequence.Delete, self.list_widget)
         sc_del.activated.connect(self._delete_selected)
+        sc_all = QShortcut(QKeySequence.SelectAll, self.list_widget)
+        sc_all.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        sc_all.activated.connect(self._select_all)
 
     # ---------- 槽位 ----------
     def active_slot(self) -> Optional[ImageSlot]:
@@ -5183,42 +5194,153 @@ class ImageCropPage(BasePage):
         item.setText(f"{name}\n{slot.crop.width}×{slot.crop.height}")
         item.setToolTip(slot.name)
 
+    def _selected_rows(self):
+        if self._building_list:
+            return []
+        rows = []
+        for item in self.list_widget.selectedItems():
+            row = self.list_widget.row(item)
+            if 0 <= row < len(self._slots):
+                rows.append(row)
+        return sorted(set(rows))
+
+    def _selection_slots(self):
+        rows = self._selected_rows()
+        if not rows and 0 <= self._active < len(self._slots):
+            rows = [self._active]
+        return [(row, self._slots[row]) for row in rows
+                if 0 <= row < len(self._slots)]
+
+    def _selected_slots(self):
+        return [slot for _, slot in self._selection_slots()]
+
+    def _set_selected_rows(self, rows, current_row=None):
+        valid = sorted({row for row in rows if 0 <= row < len(self._slots)})
+        self._building_list = True
+        try:
+            if current_row is not None and 0 <= current_row < len(self._slots):
+                item = self.list_widget.item(current_row)
+                if item is not None:
+                    self.list_widget.setCurrentItem(item)
+            self.list_widget.clearSelection()
+            for row in valid:
+                item = self.list_widget.item(row)
+                if item is not None:
+                    item.setSelected(True)
+            if current_row is not None and 0 <= current_row < len(self._slots):
+                item = self.list_widget.item(current_row)
+                if item is not None and not item.isSelected():
+                    item.setSelected(True)
+        finally:
+            self._building_list = False
+        self._on_selection_changed()
+
+    def _select_all(self):
+        if not self._slots or self._auto_running or self._batch_running:
+            return
+        self.list_widget.selectAll()
+        self._on_selection_changed()
+
+    def _select_active_only(self):
+        if not self._slots:
+            return
+        row = self._active if 0 <= self._active < len(self._slots) else 0
+        self._set_selected_rows([row], current_row=row)
+
+    def _toggle_select_all(self):
+        if not self._slots or self._auto_running or self._batch_running:
+            return
+        rows = self._selected_rows()
+        if len(rows) == len(self._slots) and len(self._slots) > 1:
+            self._select_active_only()
+        else:
+            self._select_all()
+
+    def _on_selection_changed(self):
+        if self._building_list:
+            return
+        self._sync_ui()
+
     def _on_list_row_changed(self, row: int):
         if self._building_list or row < 0 or row >= len(self._slots):
             return
         self._select_slot(row)
 
     def _list_menu(self, pos):
-        row = self.list_widget.row(self.list_widget.itemAt(pos))
+        item = self.list_widget.itemAt(pos)
+        row = self.list_widget.row(item)
         if row < 0:
             return
+        if not item.isSelected():
+            self._set_selected_rows([row], current_row=row)
+            self._select_slot(row)
+        count = len(self._selected_rows())
         menu = QMenu(self.list_widget)
-        act = menu.addAction("删除该图")
-        if menu.exec(self.list_widget.mapToGlobal(pos)) == act:
-            self._delete_at(row)
+        act_auto = menu.addAction("自动对齐所选" if count > 1 else "自动对齐当前")
+        act_export = menu.addAction(f"导出所选 ({count})…" if count > 1 else "导出当前…")
+        menu.addSeparator()
+        menu.addAction("全选", self._select_all)
+        if count > 1:
+            menu.addAction("仅保留当前选择", self._select_active_only)
+        menu.addSeparator()
+        act_del = menu.addAction(f"删除所选 ({count})" if count > 1 else "删除该图")
+        chosen = menu.exec(self.list_widget.mapToGlobal(pos))
+        if chosen == act_auto:
+            self._auto_align()
+        elif chosen == act_export:
+            if count > 1:
+                self._batch_export_selected()
+            else:
+                self._export_current()
+        elif chosen == act_del:
+            self._delete_selected()
 
     def _delete_selected(self):
-        row = self.list_widget.currentRow()
-        if row >= 0:
-            self._delete_at(row)
+        rows = self._selected_rows()
+        if not rows and self.list_widget.currentRow() >= 0:
+            rows = [self.list_widget.currentRow()]
+        if not rows:
+            return
+        if len(rows) > 1:
+            ret = QMessageBox.question(
+                self, "删除所选图片",
+                f"确定从列表移除所选 {len(rows)} 张图片？（不会删除原文件）",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ret != QMessageBox.Yes:
+                return
+        self._delete_rows(rows)
 
     def _delete_at(self, row: int):
-        if not (0 <= row < len(self._slots)):
+        self._delete_rows([row])
+
+    def _delete_rows(self, rows):
+        valid = sorted({row for row in rows if 0 <= row < len(self._slots)}, reverse=True)
+        if not valid:
             return
-        removed = self._slots.pop(row)
+        active_slot = self.active_slot()
+        removed_names = [self._slots[row].name for row in valid]
+        for row in valid:
+            self._slots.pop(row)
         self._originals.clear()
-        if self._active >= len(self._slots):
-            self._active = len(self._slots) - 1
-        self._rebuild_list()
-        target = min(self._active, len(self._slots) - 1)
-        if target >= 0:
-            self._select_slot(target)
-        else:
+        if not self._slots:
             self._active = -1
             self._active_original = self._active_preview = None
+            self._rebuild_list()
             self.canvas.reset_interaction()
             self._sync_ui()
-        self.app.toast(f"已删除：{removed.name}", "info")
+        else:
+            target = next((i for i, slot in enumerate(self._slots)
+                           if slot is active_slot), None)
+            if target is None:
+                target = min(valid[-1], len(self._slots) - 1)
+            self._active = target
+            self._rebuild_list()
+            self._set_selected_rows([target], current_row=target)
+            self._select_slot(target)
+        if len(removed_names) == 1:
+            self.app.toast(f"已删除：{removed_names[0]}", "info")
+        else:
+            self.app.toast(f"已删除所选 {len(removed_names)} 张图片", "info")
 
     def _clear_all(self):
         if not self._slots:
@@ -5442,117 +5564,256 @@ class ImageCropPage(BasePage):
             self.zoom_label.setText(f"{zoom}x")
 
     # ---------- 自动对齐 / 精确输入 ----------
-    def _auto_align(self):
-        slot = self.active_slot()
-        if slot is None or self._auto_running:
+    def _apply_product_piece(self, target: ImageSlot, piece: dict):
+        target.angle = piece["angle"]
+        target.work_box = piece["work_box"]
+        target.work_size = piece["work"].size()
+        target.alpha_shape = piece["shape"]
+        target.source_box = piece["source_box"]
+        target.quad = piece.get("quad")
+        target.parts = None
+        target.profiles = None
+        target.profile_pending = False
+        work = piece["work"]
+        crop = CropRect(0, work.height(), 0, work.width())
+        target.crop = crop
+        target.display_crop = crop.copy()
+        target.history = [crop.copy()]
+        target.history_index = 0
+        preview = (work.scaled(QSize(1600, 1600), Qt.KeepAspectRatio,
+                               Qt.SmoothTransformation)
+                   if work.width() > 1600 or work.height() > 1600 else work)
+        return work, preview
+
+    def _make_product_split_slot(self, source: ImageSlot, piece: dict,
+                                 index: int) -> ImageSlot:
+        work = piece["work"]
+        thumb = (work.scaled(QSize(160, 160), Qt.KeepAspectRatio,
+                             Qt.SmoothTransformation)
+                 if work.width() > 160 or work.height() > 160 else work)
+        crop = CropRect(0, work.height(), 0, work.width())
+        base = os.path.splitext(source.name)[0] or "image"
+        self._slot_seq += 1
+        return ImageSlot(
+            sid=self._slot_seq, path=source.path,
+            name=f"{base}_{index}{source.ext}", ext=source.ext, image=thumb,
+            crop=crop, display_crop=crop.copy(), history=[crop.copy()],
+            source_size=source.source_size, stamp=source.stamp, product=True,
+            angle=piece["angle"], work_box=piece["work_box"],
+            work_size=work.size(), alpha_shape=piece["shape"],
+            source_box=piece["source_box"], quad=piece.get("quad"),
+            auto_part=True)
+
+    def _finish_network_auto_align(self, results, targets, cancelled):
+        total = len(targets)
+        success = 0
+        failed = 0
+        first_error = None
+        for slot, res, err in results:
+            if err or res is None:
+                failed += 1
+                if err and first_error is None:
+                    first_error = err
+                continue
+            self.commit_crop(slot, res)
+            success += 1
+        self._sync_ui()
+        self.canvas.update()
+        if total == 1 and not cancelled:
+            slot, res, err = results[0] if results else (targets[0], None, None)
+            if err:
+                self.app.toast(f"自动识别失败：{err}", "error")
+            elif res is None:
+                self.app.toast("未检测到有效内容区域", "warning")
+            else:
+                self.app.toast("已自动对齐内容边界", "success")
             return
-        image = self._active_original
-        if image is None:
+        processed = len(results)
+        if cancelled:
+            msg = f"已取消：处理 {processed}/{total} 张，成功 {success} 张"
+            if failed:
+                msg += f"，失败 {failed} 张"
+        else:
+            msg = f"自动对齐完成：成功 {success}/{total} 张"
+            if failed:
+                msg += f"，失败 {failed} 张"
+            if first_error:
+                msg += f"（{first_error}）"
+        level = "warning" if failed else ("info" if cancelled else "success")
+        self.app.toast(msg, level)
+
+    def _finish_product_auto_align(self, results, targets, cancelled):
+        total = len(targets)
+        active_slot = self.active_slot()
+        active_id = id(active_slot) if active_slot is not None else None
+        processed_ids = {id(slot) for slot, _, _ in results}
+        replacements = {}
+        selected_sids = {slot.sid for slot in targets}
+        success = 0
+        failed = 0
+        first_error = None
+        piece_count = 0
+        active_single = None
+        for slot, pieces, err in results:
+            if err or not pieces:
+                failed += 1
+                if err and first_error is None:
+                    first_error = err
+                continue
+            success += 1
+            if len(pieces) == 1:
+                work, preview = self._apply_product_piece(slot, pieces[0])
+                piece_count += 1
+                if id(slot) == active_id:
+                    active_single = (work, preview)
+            else:
+                new_slots = [self._make_product_split_slot(slot, piece, index)
+                             for index, piece in enumerate(pieces, 1)]
+                for new_slot in new_slots:
+                    selected_sids.add(new_slot.sid)
+                selected_sids.discard(slot.sid)
+                replacements[id(slot)] = new_slots
+                piece_count += len(new_slots)
+
+        new_list = []
+        active_target = active_slot
+        for slot in self._slots:
+            if id(slot) in replacements:
+                replacement = replacements[id(slot)]
+                if active_id == id(slot) and replacement:
+                    active_target = replacement[0]
+                new_list.extend(replacement)
+            else:
+                new_list.append(slot)
+        self._slots = new_list
+        self._originals.clear()
+        if self._slots:
+            if active_target is None or not any(s is active_target for s in self._slots):
+                active_target = next((s for s in self._slots if s.sid in selected_sids),
+                                     self._slots[0])
+            active_row = next(i for i, s in enumerate(self._slots) if s is active_target)
+        else:
+            active_row = -1
+        selected_rows = [i for i, s in enumerate(self._slots) if s.sid in selected_sids]
+        self._active = active_row
+        self._rebuild_list()
+        if active_row >= 0:
+            self._set_selected_rows(selected_rows or [active_row], current_row=active_row)
+            if active_single is not None and active_target is active_slot:
+                self._active_original, self._active_preview = active_single
+                self.canvas.reset_interaction()
+                self._sync_ui()
+                self.canvas.update()
+            elif active_id is not None and active_id in processed_ids:
+                self._select_slot(active_row)
+            else:
+                self._sync_ui()
+                self.canvas.update()
+        else:
+            self._active_original = self._active_preview = None
+            self.canvas.reset_interaction()
+            self._sync_ui()
+
+        if total == 1 and not cancelled:
+            slot, pieces, err = results[0] if results else (targets[0], None, None)
+            if err:
+                self.app.toast(f"自动识别失败：{err}", "error")
+                return
+            if not pieces:
+                self.app.toast("未检测到有效商品区域，请确认背景为浅色且商品完整", "warning")
+                return
+            suffix = f"，检测到 {len(pieces)} 张" if len(pieces) > 1 else ""
+            self.app.toast(f"已裁出周边{suffix}", "success")
+            return
+        processed = len(results)
+        if cancelled:
+            msg = f"已取消：处理 {processed}/{total} 张，成功 {success} 张"
+            if failed:
+                msg += f"，失败 {failed} 张"
+        else:
+            msg = f"自动对齐完成：成功 {success}/{total} 张"
+            if piece_count != success:
+                msg += f"，共 {piece_count} 件"
+            if failed:
+                msg += f"，失败 {failed} 张"
+            if first_error:
+                msg += f"（{first_error}）"
+        level = "warning" if failed else ("info" if cancelled else "success")
+        self.app.toast(msg, level)
+
+    def _auto_align(self):
+        if self._auto_running or self._batch_running:
+            return
+        targets = self._selected_slots()
+        if not targets:
             return
         product = self._crop_mode == CROP_MODE_PRODUCT
+        total = len(targets)
         self._auto_running = True
-        self.btn_auto.setEnabled(False)
-        self.btn_auto.setText("自动对齐中…")
-        # 自动识别耗时较长：显示忙碌进度条与阶段文案，结束/异常时关闭
+        self._sync_ui()
+        # 自动识别耗时较长：显示忙碌/进度与阶段文案，结束/异常时关闭
         dlg = QProgressDialog(self)
         dlg.setWindowTitle("自动对齐")
-        dlg.setLabelText("正在识别商品边界并拉直…" if product else "正在识别内容边界…")
-        dlg.setCancelButton(None)
-        dlg.setRange(0, 0)
+        dlg.setLabelText(
+            (f"正在批量识别 {total} 张图片的商品边界并拉直…" if total > 1
+             else "正在识别商品边界并拉直…") if product
+            else (f"正在批量识别 {total} 张图片的内容边界…" if total > 1
+                  else "正在识别内容边界…"))
+        if total > 1:
+            dlg.setRange(0, total)
+            dlg.setValue(0)
+            dlg.setCancelButtonText("取消")
+        else:
+            dlg.setCancelButton(None)
+            dlg.setRange(0, 0)
         dlg.setAutoClose(False)
         dlg.setAutoReset(False)
         dlg.setMinimumDuration(0)
         dlg.setWindowModality(Qt.WindowModal)
         dlg.show()
         self._auto_dialog = dlg
+        cancel = threading.Event()
+        if total > 1:
+            dlg.canceled.connect(cancel.set)
+        target_snapshot = tuple(targets)
 
         def job():
-            if product:
-                return rectify_page(read_original(slot))
-            return find_content_bounds(image)
+            results = []
+            for i, slot in enumerate(target_snapshot):
+                if cancel.is_set():
+                    break
+                if total > 1:
+                    post_to_main(dlg.setLabelText, f"{i + 1}/{total} · {slot.name}")
+                    post_to_main(dlg.setValue, i)
+                try:
+                    if product:
+                        res = rectify_page(read_original(slot))
+                    else:
+                        res = find_content_bounds(read_working_image(slot))
+                    results.append((slot, res, None))
+                except Exception as exc:  # noqa: BLE001
+                    results.append((slot, None, str(exc)))
+            if total > 1 and not cancel.is_set():
+                post_to_main(dlg.setValue, total)
+            return results, cancel.is_set()
 
         def close_busy():
             self._auto_dialog = None
             dlg.close()
             dlg.deleteLater()
-            self.btn_auto.setEnabled(True)
-            self.btn_auto.setText("自动对齐")
 
         def done(res, err):
             self._auto_running = False
             close_busy()
             if err:
+                self._sync_ui()
                 self.app.toast(f"自动识别失败：{err}", "error")
                 return
+            results, cancelled = res
             if product:
-                pieces = res or []
-                if not pieces:
-                    self.app.toast("未检测到有效商品区域，请确认背景为浅色且商品完整", "warning")
-                    return
-
-                def apply_piece(target, piece):
-                    target.angle = piece["angle"]
-                    target.work_box = piece["work_box"]
-                    target.work_size = piece["work"].size()
-                    target.alpha_shape = piece["shape"]
-                    target.source_box = piece["source_box"]
-                    target.quad = piece.get("quad")
-                    target.parts = None
-                    crop = CropRect(0, piece["work"].height(), 0, piece["work"].width())
-                    target.crop = crop
-                    target.display_crop = crop.copy()
-                    target.history = [crop.copy()]
-                    target.history_index = 0
-
-                if len(pieces) == 1:
-                    piece = pieces[0]
-                    apply_piece(slot, piece)
-                    self._active_original = piece["work"]
-                    self._active_preview = (
-                        piece["work"].scaled(QSize(1600, 1600), Qt.KeepAspectRatio,
-                                             Qt.SmoothTransformation)
-                        if piece["work"].width() > 1600 or piece["work"].height() > 1600
-                        else piece["work"])
-                    self.canvas.reset_interaction()
-                    self._sync_ui()
-                    self.canvas.update()
-                    count = 1
-                else:
-                    base = os.path.splitext(slot.name)[0] or "image"
-                    ext = slot.ext
-                    new_slots = []
-                    for index, piece in enumerate(pieces, 1):
-                        work = piece["work"]
-                        thumb = (work.scaled(QSize(160, 160), Qt.KeepAspectRatio,
-                                             Qt.SmoothTransformation)
-                                 if work.width() > 160 or work.height() > 160 else work)
-                        crop = CropRect(0, work.height(), 0, work.width())
-                        self._slot_seq += 1
-                        new_slots.append(ImageSlot(
-                            sid=self._slot_seq, path=slot.path,
-                            name=f"{base}_{index}{ext}", ext=ext, image=thumb,
-                            crop=crop, display_crop=crop.copy(), history=[crop.copy()],
-                            source_size=slot.source_size, stamp=slot.stamp, product=True,
-                            angle=piece["angle"], work_box=piece["work_box"],
-                            work_size=work.size(), alpha_shape=piece["shape"],
-                            source_box=piece["source_box"], quad=piece.get("quad"),
-                            auto_part=True))
-                    position = self._slots.index(slot)
-                    self._slots[position:position + 1] = new_slots
-                    self._active = position
-                    self._rebuild_list()
-                    self._select_slot(position)
-                    self._sync_ui()
-                    self.canvas.update()
-                    count = len(new_slots)
-                suffix = f"，检测到 {count} 张" if count > 1 else ""
-                self.app.toast(f"已裁出周边{suffix}", "success")
-                return
-            if res is None:
-                self.app.toast("未检测到有效内容区域", "warning")
-                return
-            self.commit_crop(slot, res)
-            self.app.toast("已自动对齐内容边界", "success")
+                self._finish_product_auto_align(results, target_snapshot, cancelled)
+            else:
+                self._finish_network_auto_align(results, target_snapshot, cancelled)
 
         run_bg(job, done)
 
@@ -5657,10 +5918,35 @@ class ImageCropPage(BasePage):
         self.app.toast(f"已复制到剪贴板（{img.width()}×{img.height()}）{note}", "success")
 
     def _batch_export(self):
-        if self._batch_running:
+        if self._batch_running or self._auto_running:
             return
         if not self._slots:
             self.app.toast("请先导入图片", "warning")
+            return
+        rows = self._selected_rows()
+        if len(rows) > 1:
+            slots = [self._slots[row] for row in rows]
+            scope = "全部" if len(rows) == len(self._slots) else "所选"
+        else:
+            slots = list(self._slots)
+            scope = "全部"
+        self._start_batch_export(slots, scope)
+
+    def _batch_export_selected(self):
+        if self._batch_running or self._auto_running:
+            return
+        slots = self._selected_slots()
+        if not slots:
+            self.app.toast("请先选择要导出的图片", "warning")
+            return
+        scope = "全部" if len(slots) == len(self._slots) and len(slots) > 1 else "所选"
+        self._start_batch_export(slots, scope)
+
+    def _start_batch_export(self, slots, scope="全部"):
+        if self._batch_running or self._auto_running:
+            return
+        if not slots:
+            self.app.toast("请先选择要导出的图片", "warning")
             return
         from toolbox.config_manager import export_output_dir
         try:
@@ -5668,22 +5954,25 @@ class ImageCropPage(BasePage):
         except OSError as exc:
             self.app.toast(str(exc), "error")
             return
-        slots = tuple(replace(s, crop=s.crop.copy(), history=[], profiles=None) for s in self._slots)
-        total = len(slots)
+        work_slots = tuple(
+            replace(s, crop=s.crop.copy(), history=[], profiles=None) for s in slots)
+        total = len(work_slots)
+        product = self._crop_mode == CROP_MODE_PRODUCT
         cancel = threading.Event()
-        dlg = QProgressDialog("正在导出...", "取消", 0, total, self)
-        dlg.setWindowTitle("批量导出")
+        title = "导出所选" if scope == "所选" else "批量导出"
+        dlg = QProgressDialog(f"正在导出（{total} 张）...", "取消", 0, total, self)
+        dlg.setWindowTitle(title)
         dlg.setWindowModality(Qt.WindowModal)
         dlg.setMinimumDuration(0)
         dlg.canceled.connect(cancel.set)
         dlg.show()
         self._batch_running = True
-        self.btn_batch.setEnabled(False)
+        self._sync_ui()
 
         def job():
             ok = 0
             fails = []
-            for i, slot in enumerate(slots):
+            for i, slot in enumerate(work_slots):
                 if cancel.is_set():
                     break
                 post_to_main(dlg.setValue, i)
@@ -5693,7 +5982,7 @@ class ImageCropPage(BasePage):
                     fails.append(slot.name)
                     continue
                 base = os.path.splitext(slot.name)[0] or f"image_{i + 1}"
-                out_ext = ".png" if self._crop_mode == CROP_MODE_PRODUCT or slot.ext == ".bmp" else slot.ext
+                out_ext = ".png" if product or slot.ext == ".bmp" else slot.ext
                 try:
                     image = read_working_image(slot)
                     if cancel.is_set():
@@ -5719,14 +6008,14 @@ class ImageCropPage(BasePage):
 
         def done(res, err):
             self._batch_running = False
-            self.btn_batch.setEnabled(True)
+            self._sync_ui()
             dlg.close()
             dlg.deleteLater()
             if err:
-                self.app.toast(f"批量导出失败：{err}", "error")
+                self.app.toast(f"{title}失败：{err}", "error")
                 return
             ok, fails, cancelled = res
-            msg = f"批量导出完成：{ok}/{total} 张 → {out_dir}"
+            msg = f"{title}完成：{ok}/{total} 张 → {out_dir}"
             if fails:
                 msg += f"（失败 {len(fails)} 张）"
             if cancelled:
@@ -5740,13 +6029,56 @@ class ImageCropPage(BasePage):
         slot = self.active_slot()
         has = slot is not None
         ready = has and self._active_original is not None
+        busy = self._auto_running or self._batch_running
+        total = len(self._slots)
+        selected_count = len(self._selected_rows())
+        if selected_count <= 1 and 0 <= self._active < total:
+            selected_count = 1
         self.btn_undo.setEnabled(has and slot.history_index > 0)
         self.btn_redo.setEnabled(has and slot.history_index < len(slot.history) - 1)
-        self.btn_auto.setEnabled(ready and not self._auto_running)
-        self.btn_export.setEnabled(ready)
-        self.btn_copy.setEnabled(ready)
-        self.btn_clear.setEnabled(bool(self._slots))
-        self.list_count_label.setText(f"{len(self._slots)} 张")
+        self.btn_auto.setEnabled(bool(self._slots) and not busy)
+        self.btn_export.setEnabled(ready and not busy)
+        self.btn_copy.setEnabled(ready and not busy)
+        self.btn_clear.setEnabled(bool(self._slots) and not busy)
+        self.btn_batch.setEnabled(bool(self._slots) and not busy)
+        self.btn_select_all.setEnabled(bool(self._slots) and not busy)
+        product = self._crop_mode == CROP_MODE_PRODUCT
+        if self._auto_running:
+            self.btn_auto.setText("自动对齐中…")
+        elif selected_count > 1:
+            self.btn_auto.setText(f"对齐所选 ({selected_count})")
+            self.btn_batch.setText(
+                f"导出所选 ({selected_count})" if selected_count < total
+                else f"批量导出 ({total})")
+        else:
+            self.btn_auto.setText("自动对齐")
+            self.btn_batch.setText("批量导出")
+        if selected_count > 1:
+            self.btn_auto.setToolTip(
+                (f"对所选 {selected_count} 张周边扫描件批量识别边界并拉直" if product
+                 else f"对所选 {selected_count} 张图片批量识别内容边界"))
+            if selected_count < total:
+                self.btn_batch.setToolTip(
+                    f"仅导出所选 {selected_count} 张图片；周边模式统一导出 PNG"
+                    if product else f"仅导出所选 {selected_count} 张图片")
+            else:
+                self.btn_batch.setToolTip(
+                    f"导出全部 {total} 张图片；周边模式统一导出 PNG" if product
+                    else f"导出全部 {total} 张图片")
+        else:
+            self.btn_auto.setToolTip(
+                "识别周边商品边界并自动拉直（保持原始像素尺寸，导出 PNG）" if product
+                else "自动识别内容边界并裁掉黑边")
+            self.btn_batch.setToolTip(
+                "全部图片按各自裁切区域导出；周边模式统一导出 PNG")
+        if total == 0:
+            self.list_count_label.setText("0 张")
+        elif selected_count > 1:
+            self.list_count_label.setText(f"已选 {selected_count} / {total} 张")
+        else:
+            self.list_count_label.setText(f"{total} 张")
+        self.btn_select_all.setText(
+            "取消全选" if total > 1 and selected_count == total else "全选")
         if has:
             self.btn_size.setText(f"{slot.crop.width} × {slot.crop.height} px")
             self.file_label.setText(slot.name)
