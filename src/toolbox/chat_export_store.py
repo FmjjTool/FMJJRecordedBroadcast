@@ -1,0 +1,519 @@
+"""SQLite storage owner for chat export records (L5).
+
+One ``chat_export.db`` lives in each platform output directory. This module is
+the only writer: schema validation, atomic transaction replacement, legacy
+``raw.json`` reading helpers, conversation summaries and paged message queries.
+All connections are short-lived and per-call; callers go through L3
+``toolbox.chat_export`` or ``chat_export_common`` wrappers.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+DB_NAME = "chat_export.db"
+SCHEMA_VERSION = 1
+MAX_DB_BYTES = 512 * 1024 * 1024
+
+
+class StoreError(RuntimeError):
+    """Storage failure with a safe user-facing message (no paths/raw data)."""
+
+
+class StoreNotFound(StoreError):
+    """Requested conversation does not exist in the local store."""
+
+
+def _connect(path: Path, *, write: bool = False) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path), timeout=5.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA foreign_keys = ON")
+    if write:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+    else:
+        conn.execute("PRAGMA query_only = ON")
+    return conn
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS conversations (
+            position INTEGER NOT NULL,
+            uid TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            is_group INTEGER NOT NULL DEFAULT 0,
+            avatar TEXT NOT NULL DEFAULT '',
+            count INTEGER NOT NULL DEFAULT 0,
+            last_ts INTEGER NOT NULL DEFAULT 0,
+            data_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+            conv_uid TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            msg_id TEXT NOT NULL,
+            ts INTEGER NOT NULL DEFAULT 0,
+            text_search TEXT NOT NULL DEFAULT '',
+            from_search TEXT NOT NULL DEFAULT '',
+            data_json TEXT NOT NULL,
+            PRIMARY KEY (conv_uid, seq),
+            FOREIGN KEY (conv_uid) REFERENCES conversations(uid) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_messages_conv_seq
+            ON messages(conv_uid, seq);
+        """
+    )
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+    if version not in (0, SCHEMA_VERSION):
+        raise StoreError("本地聊天记录数据库版本不受支持")
+    if version != SCHEMA_VERSION:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+def _int_value(value) -> int:
+    try:
+        if isinstance(value, bool):
+            return 0
+        if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+            return 0
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _json_text(value) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError, OverflowError):
+        raise StoreError("本地聊天记录数据结构不合法") from None
+
+
+def _write_meta(conn: sqlite3.Connection, payload: dict) -> None:
+    platform = str(payload.get("platform") or "")
+    if not platform:
+        raise StoreError("本地聊天记录缺少平台信息")
+    me_json = _json_text(payload.get("me") if isinstance(payload.get("me"), dict) else {})
+    rows = [
+        ("schema_version", str(SCHEMA_VERSION)),
+        ("platform", platform),
+        ("platformName", str(payload.get("platformName") or "")),
+        ("exportedAt", str(payload.get("exportedAt") or "")),
+        ("me_json", me_json),
+        ("fixed", "1" if payload.get("fixed") is True else "0"),
+    ]
+    conn.executemany("INSERT INTO meta(key, value) VALUES (?, ?)", rows)
+
+
+def _read_meta(conn: sqlite3.Connection, platform: str) -> dict:
+    try:
+        rows = {str(row["key"]): str(row["value"]) for row in conn.execute("SELECT key, value FROM meta")}
+    except sqlite3.Error:
+        raise StoreError("本地聊天记录数据库结构不合法") from None
+    try:
+        version = int(rows.get("schema_version") or 0)
+    except ValueError:
+        version = 0
+    if version != SCHEMA_VERSION:
+        raise StoreError("本地聊天记录数据库版本不受支持")
+    stored_platform = rows.get("platform") or ""
+    if stored_platform != platform:
+        raise StoreError("本地聊天记录不属于当前平台")
+    try:
+        me = json.loads(rows.get("me_json") or "{}")
+    except ValueError:
+        raise StoreError("本地聊天记录数据库结构不合法") from None
+    if not isinstance(me, dict):
+        raise StoreError("本地聊天记录数据库结构不合法")
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "platform": stored_platform,
+        "platformName": rows.get("platformName") or "",
+        "exportedAt": rows.get("exportedAt") or "",
+        "me": me,
+        "fixed": rows.get("fixed") == "1",
+    }
+
+
+def write_payload(out_dir: Path, payload: dict) -> None:
+    """Replace the platform database in one transaction (single writer)."""
+    out_dir = Path(out_dir)
+    if not isinstance(payload, dict):
+        raise StoreError("本地聊天记录数据结构不合法")
+    platform = str(payload.get("platform") or "")
+    if not platform:
+        raise StoreError("本地聊天记录缺少平台信息")
+    convs = payload.get("convs")
+    if not isinstance(convs, list):
+        raise StoreError("本地聊天记录结构不合法")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    db_path = out_dir / DB_NAME
+    created = not db_path.exists()
+    conn = None
+    try:
+        conn = _connect(db_path, write=True)
+        _ensure_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM messages")
+        conn.execute("DELETE FROM conversations")
+        conn.execute("DELETE FROM meta")
+        _write_meta(conn, payload)
+        seen_uids: set[str] = set()
+        for position, conv in enumerate(convs):
+            if not isinstance(conv, dict):
+                continue
+            uid = str(conv.get("uid") or "").strip()
+            if not uid:
+                continue
+            if uid in seen_uids:
+                continue
+            seen_uids.add(uid)
+            raw_messages = [m for m in (conv.get("messages") or []) if isinstance(m, dict)]
+            raw_messages.sort(key=lambda m: (_int_value(m.get("ts")), str(m.get("id") or "")))
+            name = str(conv.get("name") or uid)
+            base = {k: v for k, v in conv.items() if k != "messages"}
+            base["uid"] = uid
+            base["name"] = name
+            base["isGroup"] = bool(conv.get("isGroup"))
+            base["avatar"] = str(conv.get("avatar") or "")
+            base["count"] = len(raw_messages)
+            last_ts = _int_value(raw_messages[-1].get("ts")) if raw_messages else 0
+            conn.execute(
+                "INSERT INTO conversations(position, uid, name, is_group, avatar, count, last_ts, data_json)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    position, uid, name, 1 if conv.get("isGroup") else 0,
+                    str(conv.get("avatar") or ""), len(raw_messages), last_ts,
+                    _json_text(base),
+                ),
+            )
+            for seq, message in enumerate(raw_messages):
+                text = str(message.get("text") or "")
+                from_name = str(message.get("fromName") or "")
+                conn.execute(
+                    "INSERT INTO messages(conv_uid, seq, msg_id, ts, text_search, from_search, data_json)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        uid, seq, str(message.get("id") or ""),
+                        _int_value(message.get("ts")), text.lower(), from_name.lower(),
+                        _json_text(message),
+                    ),
+                )
+        conn.execute("COMMIT")
+        conn.close()
+        conn = None
+    except StoreError:
+        if conn is not None:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        if created:
+            _remove_db_files(db_path)
+        raise
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        if conn is not None:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        if created:
+            _remove_db_files(db_path)
+        raise StoreError("本地聊天记录数据库写入失败") from None
+
+
+def _remove_db_files(db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        target = Path(str(db_path) + suffix)
+        try:
+            if target.exists():
+                target.unlink()
+        except OSError:
+            pass
+
+
+def _open_read(out_dir: Path) -> sqlite3.Connection:
+    db_path = Path(out_dir) / DB_NAME
+    if not db_path.exists():
+        raise StoreNotFound("本机暂无导出记录")
+    try:
+        if db_path.stat().st_size > MAX_DB_BYTES:
+            raise StoreError("本地聊天记录数据库无法读取")
+    except OSError:
+        raise StoreError("本地聊天记录数据库无法读取") from None
+    try:
+        return _connect(db_path, write=False)
+    except sqlite3.Error:
+        raise StoreError("本地聊天记录数据库无法读取") from None
+
+
+def read_payload(out_dir: Path, platform: str) -> dict:
+    """Read the complete legacy-compatible payload (used by export baseline)."""
+    conn = _open_read(out_dir)
+    try:
+        meta = _read_meta(conn, platform)
+        conv_rows = conn.execute(
+            "SELECT position, uid, name, is_group, avatar, count, last_ts, data_json"
+            " FROM conversations ORDER BY position"
+        ).fetchall()
+        messages_by_uid: dict[str, list[dict]] = {}
+        for row in conn.execute(
+            "SELECT conv_uid, data_json FROM messages ORDER BY conv_uid, seq"
+        ):
+            try:
+                item = json.loads(row["data_json"])
+            except (TypeError, ValueError, UnicodeError):
+                raise StoreError("本地聊天记录数据库结构不合法") from None
+            if not isinstance(item, dict):
+                raise StoreError("本地聊天记录数据库结构不合法")
+            messages_by_uid.setdefault(str(row["conv_uid"]), []).append(item)
+        convs: list[dict] = []
+        total = 0
+        for row in conv_rows:
+            try:
+                data = json.loads(row["data_json"])
+            except (TypeError, ValueError, UnicodeError):
+                raise StoreError("本地聊天记录数据库结构不合法") from None
+            if not isinstance(data, dict):
+                raise StoreError("本地聊天记录数据库结构不合法")
+            uid = str(row["uid"])
+            messages = messages_by_uid.get(uid, [])
+            data["uid"] = uid
+            data["name"] = str(row["name"])
+            data["isGroup"] = bool(row["is_group"])
+            data["avatar"] = str(row["avatar"])
+            data["count"] = len(messages)
+            data["messages"] = messages
+            convs.append(data)
+            total += len(messages)
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "platform": meta["platform"],
+            "platformName": meta["platformName"],
+            "exportedAt": meta["exportedAt"],
+            "me": meta["me"],
+            "fixed": meta["fixed"],
+            "total": total,
+            "convs": convs,
+        }
+    except StoreError:
+        raise
+    except sqlite3.Error:
+        raise StoreError("本地聊天记录数据库无法读取") from None
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def read_panel(out_dir: Path, platform: str) -> dict:
+    """Lightweight viewer payload: conversation summaries without messages."""
+    conn = _open_read(out_dir)
+    try:
+        meta = _read_meta(conn, platform)
+        rows = conn.execute(
+            "SELECT uid, name, is_group, avatar, count, last_ts"
+            " FROM conversations ORDER BY position"
+        ).fetchall()
+        convs = [{
+            "uid": str(row["uid"]),
+            "name": str(row["name"]),
+            "isGroup": bool(row["is_group"]),
+            "avatar": str(row["avatar"]),
+            "count": int(row["count"] or 0),
+            "last_ts": int(row["last_ts"] or 0),
+        } for row in rows]
+        return {
+            **meta,
+            "total": sum(item["count"] for item in convs),
+            "convs": convs,
+        }
+    except StoreError:
+        raise
+    except sqlite3.Error:
+        raise StoreError("本地聊天记录数据库无法读取") from None
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def conversation_avatar_fallbacks(out_dir: Path, platform: str,
+                                  conv_uids: list[str]) -> dict[str, str]:
+    """Return the most common incoming local avatar for each requested conversation."""
+    uids = [str(uid) for uid in conv_uids if isinstance(uid, str) and uid]
+    if not uids:
+        return {}
+    conn = _open_read(out_dir)
+    try:
+        _read_meta(conn, platform)
+        result: dict[str, str] = {}
+        for offset in range(0, len(uids), 200):
+            chunk = uids[offset:offset + 200]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                "SELECT conv_uid, json_extract(data_json, '$.avatar') AS avatar,"
+                " COUNT(*) AS n"
+                " FROM messages"
+                f" WHERE conv_uid IN ({placeholders})"
+                " AND json_extract(data_json, '$.direction') = 'incoming'"
+                " AND data_json LIKE '%\"avatar\":\"avatars/%'"
+                " GROUP BY conv_uid, avatar"
+                " ORDER BY conv_uid, n DESC",
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                uid = str(row["conv_uid"])
+                if uid in result:
+                    continue
+                avatar = str(row["avatar"] or "")
+                if avatar.startswith("avatars/"):
+                    result[uid] = avatar
+        return result
+    except StoreError:
+        raise
+    except sqlite3.Error:
+        raise StoreError("本地聊天记录数据库无法读取") from None
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def _sender_avatar_index(conn: sqlite3.Connection, conv_uid: str) -> dict:
+    """Build sender -> most common local avatar index for one conversation."""
+    from_counts: dict[str, dict[str, int]] = {}
+    name_counts: dict[str, dict[str, int]] = {}
+    rows = conn.execute(
+        "SELECT json_extract(data_json, '$.from') AS sender,"
+        " json_extract(data_json, '$.fromName') AS sender_name,"
+        " json_extract(data_json, '$.avatar') AS avatar"
+        " FROM messages"
+        " WHERE conv_uid = ?"
+        " AND json_extract(data_json, '$.direction') != 'outgoing'"
+        " AND data_json LIKE '%\"avatar\":\"avatars/%'",
+        (conv_uid,),
+    ).fetchall()
+    for row in rows:
+        avatar = str(row["avatar"] or "")
+        if not avatar.startswith("avatars/"):
+            continue
+        sender = str(row["sender"] or "")
+        if sender:
+            bucket = from_counts.setdefault(sender, {})
+            bucket[avatar] = bucket.get(avatar, 0) + 1
+        sender_name = str(row["sender_name"] or "")
+        if sender_name:
+            bucket = name_counts.setdefault(sender_name, {})
+            bucket[avatar] = bucket.get(avatar, 0) + 1
+
+    def best(mapping: dict[str, dict[str, int]]) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for key, counts in mapping.items():
+            result[key] = max(counts.items(), key=lambda item: item[1])[0]
+        return result
+
+    return {"byFrom": best(from_counts), "byName": best(name_counts)}
+
+
+def load_messages(out_dir: Path, platform: str, conv_uid: str, *,
+                  limit: int, search: str = "", max_results: int = 200,
+                  before_seq: int | None = None) -> dict:
+    """Read one conversation's message window, optionally filtered by keyword.
+
+    ``before_seq`` pages older messages by conversation sequence number.
+    """
+    if before_seq is not None and (type(before_seq) is not int or before_seq < 0):
+        raise StoreError("消息分页位置格式不正确")
+    conn = _open_read(out_dir)
+    try:
+        _read_meta(conn, platform)
+        row = conn.execute(
+            "SELECT count FROM conversations WHERE uid = ?", (conv_uid,)
+        ).fetchone()
+        if row is None:
+            raise StoreNotFound("未找到该会话")
+        total = int(row["count"] or 0)
+        oldest_seq: int | None = None
+        remaining = 0
+        if search:
+            lowered = search.lower()
+            escaped = (lowered.replace("\\", "\\\\")
+                       .replace("%", "\\%").replace("_", "\\_"))
+            pattern = f"%{escaped}%"
+            where = ("conv_uid = ? AND (text_search LIKE ? ESCAPE '\\'"
+                     " OR from_search LIKE ? ESCAPE '\\')")
+            matched = int(conn.execute(
+                f"SELECT COUNT(*) FROM messages WHERE {where}", (conv_uid, pattern, pattern)
+            ).fetchone()[0] or 0)
+            rows = conn.execute(
+                f"SELECT data_json FROM messages WHERE {where} ORDER BY seq ASC LIMIT ?",
+                (conv_uid, pattern, pattern, max_results),
+            ).fetchall()
+            truncated = matched > len(rows)
+        else:
+            matched = total
+            if before_seq is not None:
+                rows = conn.execute(
+                    "SELECT seq, data_json FROM messages WHERE conv_uid = ? AND seq < ?"
+                    " ORDER BY seq DESC LIMIT ?", (conv_uid, before_seq, limit)
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT seq, data_json FROM messages WHERE conv_uid = ?"
+                    " ORDER BY seq DESC LIMIT ?", (conv_uid, limit)
+                ).fetchall()
+            rows = list(reversed(rows))
+            if rows:
+                oldest_seq = int(rows[0]["seq"])
+                remaining = int(conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE conv_uid = ? AND seq < ?",
+                    (conv_uid, oldest_seq),
+                ).fetchone()[0] or 0)
+            truncated = False
+        messages: list[dict] = []
+        for item in rows:
+            try:
+                value = json.loads(item["data_json"])
+            except (TypeError, ValueError, UnicodeError):
+                raise StoreError("本地聊天记录数据库结构不合法") from None
+            if not isinstance(value, dict):
+                raise StoreError("本地聊天记录数据库结构不合法")
+            messages.append(value)
+        avatar_index = _sender_avatar_index(conn, conv_uid) if before_seq is None else {}
+        return {
+            "messages": messages,
+            "total": total,
+            "matched": matched,
+            "truncated": truncated,
+            "oldest_seq": oldest_seq,
+            "remaining": remaining,
+            "avatarIndex": avatar_index,
+        }
+    except StoreError:
+        raise
+    except sqlite3.Error:
+        raise StoreError("本地聊天记录数据库无法读取") from None
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass

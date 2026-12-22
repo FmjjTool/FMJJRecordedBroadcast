@@ -4,8 +4,11 @@ Data contract:
 - Output directory: owner is ``toolbox.chat_export.export_dir()`` (one folder per
   platform under the registered export category). Adapters only write inside the
   directory they are given.
-- ``raw.json`` schema_version=1: primary stored export baseline (messages/convs).
-  ``{平台}聊天记录.html`` is derived from ``raw.json`` and the bundled template.
+- ``chat_export.db`` schema_version=1 (SQLite): primary stored export baseline
+  (messages/convs). Legacy ``raw.json`` is accepted once for migration and left
+  untouched as a read-only fallback copy.
+  ``{平台}聊天记录.html`` is derived from the stored payload and the bundled
+  template.
 - Dedup key: platform message id (Weibo/Bilibili/Douyin); Taobao uses the
   composed visible key defined in its adapter.
 - Retention/cleanup: user-controlled from the page or by deleting the platform
@@ -19,16 +22,20 @@ import json
 import os
 import re
 import tempfile
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import chat_export_store as _store
 from .utils import sanitize_filename
 
 SCHEMA_VERSION = 1
+DB_NAME = _store.DB_NAME
 MAX_BASELINE_BYTES = 192 * 1024 * 1024
 MAX_CONVERSATIONS = 5000
 MAX_MESSAGES_PER_CONV = 200000
+MAX_SELECTED_CONVERSATIONS = 2000
 
 PLATFORMS = {
     "weibo": {
@@ -78,13 +85,13 @@ class ChatExportError(RuntimeError):
         self.code = code if code in _ERROR_MESSAGES else "parse"
         self.stage = stage
         self.detail = detail
-        super().__init__(_ERROR_MESSAGES[self.code])
+        self._message = _ERROR_MESSAGES[self.code]
+        if detail:
+            self._message = f"{self._message}：{detail}"
+        super().__init__(self._message)
 
     def public_message(self) -> str:
-        message = _ERROR_MESSAGES[self.code]
-        if self.detail:
-            return f"{message}：{self.detail}"
-        return message
+        return self._message
 
 
 def platform_meta(platform: str) -> dict:
@@ -118,6 +125,59 @@ def normalize_remark(value) -> str:
 def account_display_name(remark: str = "") -> str:
     """Single-account standard naming: remark if set, otherwise 默认账号."""
     return normalize_remark(remark) or DEFAULT_ACCOUNT_NAME
+
+
+def normalize_only_ids(value, *, legacy: str = "") -> list[str]:
+    """Validate the unified conversation-ID selection list."""
+    if value is None:
+        raw_values: list = []
+    elif isinstance(value, (list, tuple)):
+        raw_values = list(value)
+    else:
+        raise ChatExportError("input", detail="会话 ID 列表格式不正确")
+    if legacy not in (None, ""):
+        if type(legacy) is not str:
+            raise ChatExportError("input", detail="会话 ID 格式不正确")
+        if legacy.strip():
+            raw_values.append(legacy.strip())
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_values:
+        if type(raw) is not str:
+            raise ChatExportError("input", detail="会话 ID 必须是文本")
+        text = raw.strip()
+        if not text:
+            continue
+        if len(text) > 200 or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+            raise ChatExportError("input", detail="会话 ID 格式不正确")
+        if text in seen:
+            continue
+        seen.add(text)
+        result.append(text)
+        if len(result) > MAX_SELECTED_CONVERSATIONS:
+            raise ChatExportError("limit", detail="一次选择的会话数量过多")
+    return result
+
+
+def normalize_conversation_options(items: list[dict] | None) -> list[dict]:
+    """Normalize selectable conversation DTOs returned by platform adapters."""
+    result: list[dict] = []
+    seen: set[str] = set()
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        conv_id = str(item.get("id") or "").strip()
+        if not conv_id or len(conv_id) > 200 or any(ord(ch) < 32 or ord(ch) == 127 for ch in conv_id):
+            continue
+        if conv_id in seen:
+            continue
+        name = str(item.get("name") or conv_id).replace("\xa0", " ").replace("\u200b", "")
+        name = " ".join(name.split())[:200] or conv_id
+        seen.add(conv_id)
+        result.append({"id": conv_id, "name": name, "is_group": bool(item.get("is_group"))})
+        if len(result) >= MAX_CONVERSATIONS:
+            break
+    return result
 
 
 def begin_stage(log, progress, label: str) -> None:
@@ -225,7 +285,7 @@ def write_json_atomic(path: Path, value) -> None:
     atomic_write_text(path, json.dumps(value, ensure_ascii=False, indent=1))
 
 
-def load_baseline(out_dir: Path, platform: str) -> dict:
+def _load_legacy_raw(out_dir: Path, platform: str) -> dict:
     path = Path(out_dir) / "raw.json"
     if not path.exists():
         return {}
@@ -244,6 +304,56 @@ def load_baseline(out_dir: Path, platform: str) -> dict:
     if value.get("platform") not in (None, platform):
         raise ChatExportError("storage", detail="旧导出记录不属于当前平台，已停止导出")
     return value
+
+
+def ensure_store(out_dir: Path, platform: str) -> bool:
+    """Ensure the platform SQLite store exists, migrating legacy raw.json once.
+
+    Returns True when a usable database was present or created; legacy raw.json
+    is never modified or deleted.
+    """
+    out_dir = Path(out_dir)
+    db_path = out_dir / DB_NAME
+    if db_path.exists():
+        return True
+    legacy = _load_legacy_raw(out_dir, platform)
+    if not legacy:
+        return False
+    legacy = dict(legacy)
+    if not legacy.get("platform"):
+        legacy["platform"] = platform
+    if not legacy.get("platformName"):
+        legacy["platformName"] = PLATFORMS.get(platform, {}).get("name", "")
+    try:
+        _store.write_payload(out_dir, legacy)
+    except _store.StoreError as exc:
+        raise ChatExportError("storage", detail=str(exc)) from None
+    return True
+
+
+def load_baseline(out_dir: Path, platform: str) -> dict:
+    out_dir = Path(out_dir)
+    try:
+        if not ensure_store(out_dir, platform):
+            return {}
+        payload = _store.read_payload(out_dir, platform)
+    except _store.StoreError as exc:
+        raise ChatExportError("storage", detail=str(exc)) from None
+    if not payload or payload.get("fixed") is not True:
+        return {}
+    if payload.get("platform") not in (None, platform):
+        raise ChatExportError("storage", detail="本地聊天记录不属于当前平台")
+    return payload
+
+
+def write_baseline(out_dir: Path, platform: str, payload: dict) -> None:
+    """Persist a normalized payload through the sole SQLite store writer."""
+    try:
+        if payload.get("platform") not in (None, platform):
+            raise ChatExportError("storage", detail="本地聊天记录不属于当前平台")
+        _store.write_payload(Path(out_dir), payload)
+    except _store.StoreError as exc:
+        raise ChatExportError("storage", detail=str(exc)) from None
 
 
 def normalize_conversations(convs: list[dict]) -> list[dict]:
@@ -265,6 +375,176 @@ def normalize_conversations(convs: list[dict]) -> list[dict]:
         reverse=True,
     )
     return result
+
+
+_AVATAR_REL_RE = re.compile(r"^avatars/[^/\\\x00-\x1f\x7f]+$")
+
+
+def list_local_avatars(out_dir: Path) -> set[str]:
+    """Return the local avatar relative paths available in one export folder."""
+    folder = Path(out_dir) / "avatars"
+    try:
+        return {
+            f"avatars/{entry.name}"
+            for entry in folder.iterdir()
+            if entry.is_file() and not entry.name.startswith(".")
+        }
+    except OSError:
+        return set()
+
+
+def normalize_avatar_rel(value) -> str:
+    """Normalize a local avatar path and reject traversal or remote values."""
+    text = str(value or "").strip().replace("\\", "/")
+    if not text or len(text) > 240 or not _AVATAR_REL_RE.match(text):
+        return ""
+    return text
+
+
+def safe_local_avatar(value, existing: set[str]) -> str:
+    rel = normalize_avatar_rel(value)
+    return rel if rel and rel in existing else ""
+
+
+def _conversation_avatar_file(platform: str, conv: dict, existing: set[str]) -> str:
+    # Old Douyin direct conversations stored their localized avatar as
+    # ``avatars/conv_<sanitized uid>.webp`` even when the migrated row lost the
+    # avatar column; reuse that existing index before falling back to messages.
+    if platform != "douyin":
+        return ""
+    uid = str(conv.get("uid") or "").strip()
+    if not uid:
+        return ""
+    safe_uid = re.sub(r"[^0-9A-Za-z_]+", "_", uid)
+    for ext in ("webp", "jpg", "jpeg", "png"):
+        rel = f"avatars/conv_{safe_uid}.{ext}"
+        if rel in existing:
+            return rel
+    return ""
+
+
+def resolve_conversation_avatar(out_dir_or_existing, platform: str, conv: dict) -> str:
+    """Resolve a conversation avatar to an existing local file or remote URL."""
+    existing = (out_dir_or_existing if isinstance(out_dir_or_existing, set)
+                else list_local_avatars(out_dir_or_existing))
+    raw = str(conv.get("avatar") or "").strip()
+    local = safe_local_avatar(raw, existing)
+    if local:
+        return local
+    local = _conversation_avatar_file(platform, conv, existing)
+    if local:
+        return local
+    if raw.startswith(("http://", "https://")):
+        return raw
+    return ""
+
+
+def enrich_conversation_avatars(out_dir: Path, platform: str, convs: list[dict],
+                                fallback_lookup=None) -> None:
+    """Fill missing conversation avatars from local files/index without DB writes."""
+    existing = list_local_avatars(out_dir)
+    pending: list[dict] = []
+    for conv in convs:
+        if not isinstance(conv, dict):
+            continue
+        resolved = resolve_conversation_avatar(existing, platform, conv)
+        if resolved:
+            conv["avatar"] = resolved
+        else:
+            raw = str(conv.get("avatar") or "").strip()
+            conv["avatar"] = raw if raw.startswith(("http://", "https://")) else ""
+            if not conv.get("isGroup"):
+                pending.append(conv)
+    if not pending or not callable(fallback_lookup):
+        return
+    uids = [str(conv.get("uid") or "") for conv in pending if conv.get("uid")]
+    if not uids:
+        return
+    try:
+        fallback = fallback_lookup(uids)
+    except Exception:
+        fallback = {}
+    if not isinstance(fallback, dict):
+        return
+    for conv in pending:
+        rel = safe_local_avatar(fallback.get(str(conv.get("uid") or "")), existing)
+        if rel:
+            conv["avatar"] = rel
+
+
+def hydrate_payload_avatars(out_dir: Path, platform: str, payload: dict) -> None:
+    """Apply local avatar/index fallbacks to an in-memory viewer payload.
+
+    This is display hydration only: message avatars missing in older migrated
+    records reuse the conversation avatar or the sender's local avatar index,
+    and unresolved users keep an empty value so the viewer draws a monogram.
+    """
+    if not isinstance(payload, dict):
+        return
+    existing = list_local_avatars(out_dir)
+    me = payload.get("me") if isinstance(payload.get("me"), dict) else {}
+    me_uid = str(me.get("uid") or "")
+    if me:
+        me_local = safe_local_avatar(me.get("avatar"), existing)
+        if me_local:
+            me["avatar"] = me_local
+    me_avatar = safe_local_avatar(me.get("avatar"), existing) if me else ""
+    for conv in payload.get("convs") or []:
+        if not isinstance(conv, dict):
+            continue
+        messages = conv.get("messages") if isinstance(conv.get("messages"), list) else []
+        from_counts: dict[str, Counter] = defaultdict(Counter)
+        name_counts: dict[str, Counter] = defaultdict(Counter)
+        total_counts: Counter = Counter()
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get("direction") == "outgoing":
+                continue
+            rel = safe_local_avatar(msg.get("avatar"), existing)
+            if not rel:
+                continue
+            sender = str(msg.get("from") or "")
+            if sender:
+                from_counts[sender][rel] += 1
+            sender_name = str(msg.get("fromName") or "")
+            if sender_name:
+                name_counts[sender_name][rel] += 1
+            total_counts[rel] += 1
+        is_group = bool(conv.get("isGroup"))
+        conv_avatar = safe_local_avatar(
+            resolve_conversation_avatar(existing, platform, conv), existing
+        )
+        if not conv_avatar and not is_group and total_counts:
+            conv_avatar = total_counts.most_common(1)[0][0]
+        if conv_avatar:
+            conv["avatar"] = conv_avatar
+        else:
+            raw = str(conv.get("avatar") or "").strip()
+            conv["avatar"] = raw if raw.startswith(("http://", "https://")) else ""
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            current = safe_local_avatar(msg.get("avatar"), existing)
+            if current:
+                msg["avatar"] = current
+                continue
+            direction = msg.get("direction")
+            sender = str(msg.get("from") or "")
+            if direction == "outgoing" or (
+                    direction not in ("incoming", "outgoing") and me_uid and sender == me_uid):
+                resolved = me_avatar
+            elif not is_group:
+                resolved = conv_avatar
+            else:
+                resolved = ""
+                if sender and from_counts.get(sender):
+                    resolved = from_counts[sender].most_common(1)[0][0]
+                elif msg.get("fromName") and name_counts.get(str(msg.get("fromName"))):
+                    resolved = name_counts[str(msg.get("fromName"))].most_common(1)[0][0]
+            if resolved:
+                msg["avatar"] = resolved
+            else:
+                raw = str(msg.get("avatar") or "").strip()
+                msg["avatar"] = raw if raw.startswith(("http://", "https://")) else ""
 
 
 def render_viewer_html(template_path: Path, payload: dict) -> str:
@@ -298,11 +578,12 @@ def finish_export(out_dir: Path, template_path: Path, platform: str, me: dict,
     }
     out_dir.mkdir(parents=True, exist_ok=True)
     page = ensure_within(out_dir, out_dir / meta["viewer_name"])
+    hydrate_payload_avatars(out_dir, platform, payload)
     html = render_viewer_html(template_path, payload)
     page_tmp = page.with_name(page.name + ".tmp")
     atomic_write_text(page_tmp, html)
     try:
-        write_json_atomic(out_dir / "raw.json", payload)
+        write_baseline(out_dir, platform, payload)
         os.replace(page_tmp, page)
     finally:
         if page_tmp.exists():
@@ -314,10 +595,11 @@ def finish_export(out_dir: Path, template_path: Path, platform: str, me: dict,
 
 
 def reread_viewer(out_dir: Path, template_path: Path, platform: str, payload: dict) -> None:
-    """Re-render HTML after a local record change without touching raw.json twice."""
+    """Re-render HTML after a local record change without touching the database."""
     meta = platform_meta(platform)
     out_dir = _check_target_dir(out_dir)
     page = ensure_within(out_dir, out_dir / meta["viewer_name"])
+    hydrate_payload_avatars(out_dir, platform, payload)
     html = render_viewer_html(template_path, payload)
     atomic_write_text(page, html)
 

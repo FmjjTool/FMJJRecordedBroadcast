@@ -24,24 +24,30 @@
     box-shadow:0 0 40px rgba(0,0,0,.06)}
   .side{width:310px;flex:0 0 310px;border-right:1px solid var(--line);display:flex;flex-direction:column;background:var(--side)}
   .me{padding:16px 16px 12px;display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--line)}
-  .me img{width:38px;height:38px;border-radius:50%;object-fit:cover;background:var(--hover)}
+  .me .av{width:38px;height:38px;border-radius:50%;object-fit:cover;flex:0 0 38px;background:var(--hover);
+    border:1px solid var(--line);box-sizing:border-box}
   .me .n{font-weight:600;font-size:14px;word-break:break-word}
   .me .s{font-size:12px;color:var(--sub);margin-top:2px}
   .search{padding:10px 12px;border-bottom:1px solid var(--line)}
   .search input{width:100%;padding:8px 12px;border:1px solid var(--line);border-radius:18px;
     background:var(--panel);color:var(--text);font-size:13px;outline:none;font-family:inherit}
   .search input:focus{border-color:var(--accent)}
-  .list{flex:1;overflow-y:auto;padding:6px 0}
-  .conv{display:flex;gap:10px;padding:10px 14px;cursor:pointer;align-items:center;
-    border-left:3px solid transparent}
-  .conv:hover{background:var(--hover)}
-  .conv.on{background:var(--accent-soft);border-left-color:var(--accent)}
-  .conv img{width:40px;height:40px;border-radius:50%;object-fit:cover;flex:0 0 40px;background:var(--hover)}
+  .list{flex:1;overflow-y:auto;padding:10px 10px 14px;display:flex;flex-direction:column;gap:8px}
+  .conv{display:flex;gap:10px;padding:10px 12px;cursor:pointer;align-items:center;
+    border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+  .conv:hover{background:var(--hover);border-color:var(--scroll)}
+  .conv.on{background:var(--accent-soft);border-color:var(--accent)}
+  .conv .av{width:40px;height:40px;border-radius:50%;object-fit:cover;flex:0 0 40px;background:var(--hover);
+    border:1px solid var(--line);box-sizing:border-box}
+  .av-init{display:flex;align-items:center;justify-content:center;font-weight:600;
+    color:var(--text);background:var(--hover);user-select:none}
+  .conv .av-init{font-size:15px}
   .conv .body{flex:1;min-width:0}
   .conv .t{display:flex;justify-content:space-between;align-items:baseline;gap:6px}
   .conv .nm{font-size:13.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .conv .tm{font-size:11px;color:var(--sub);flex:0 0 auto}
   .conv .pv{font-size:12px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:3px}
+  .conv.on .pv{color:var(--text)}
   .tag{display:inline-block;font-size:10px;padding:1px 5px;border-radius:3px;background:var(--hover);
     color:var(--sub);margin-left:5px;vertical-align:1px}
   .main{flex:1;display:flex;flex-direction:column;min-width:0;background:var(--panel)}
@@ -54,14 +60,21 @@
     background:var(--panel);color:var(--text);cursor:pointer}
   button:hover{border-color:var(--accent)}
   .msgs{flex:1;overflow-y:auto;padding:20px 24px 40px}
+  .vbox{position:relative;min-height:100%}
+  .vchunk{position:absolute;left:0;right:0;display:flow-root}
   .empty{height:100%;display:flex;align-items:center;justify-content:center;color:var(--sub);font-size:13px}
   .day{text-align:center;margin:18px 0 14px}
   .day span{font-size:11.5px;color:var(--sub);background:var(--bub);padding:3px 10px;border-radius:10px}
   .row{display:flex;gap:9px;margin-bottom:14px;align-items:flex-start}
   .row.self{flex-direction:row-reverse}
-  .row img.av{width:34px;height:34px;border-radius:50%;object-fit:cover;flex:0 0 34px;background:var(--hover);margin-top:2px}
+  .row .av{width:36px;height:36px;border-radius:50%;object-fit:cover;flex:0 0 36px;background:var(--hover);
+    margin-top:2px;border:1px solid var(--line);box-sizing:border-box}
+  .row .av-init{font-size:13px}
   .row .col{max-width:min(640px,72%);display:flex;flex-direction:column;min-width:0}
   .row.self .col{align-items:flex-end}
+  .line{display:flex;gap:6px;align-items:flex-end;max-width:100%;min-width:0}
+  .line .bub{min-width:0}
+  .status{font-size:11px;color:var(--sub);white-space:nowrap;flex:0 0 auto;line-height:1.4;padding-bottom:2px}
   .who{font-size:11.5px;color:var(--sub);margin:0 4px 4px}
   .bub{padding:9px 13px;border-radius:10px;line-height:1.62;word-break:break-word;white-space:pre-wrap;
     font-size:14px;background:var(--bub);color:var(--text);max-width:100%}
@@ -122,7 +135,7 @@ document.title = PLATFORM + '聊天记录';
 const meLabel = (DATA.me && (DATA.me.remark || DATA.me.name)) || '我';
 $('meName').textContent = meLabel;
 $('meStat').textContent = DATA.convs.length + ' 个会话 · ' + DATA.total.toLocaleString() + ' 条消息';
-$('meAvatar').src = (DATA.me && DATA.me.avatar) || '';
+$('meAvatar').outerHTML = avatarHTML(DATA.me && DATA.me.avatar, meLabel, 'av');
 
 function fmtTime(ts){
   if (!ts) return '';
@@ -148,6 +161,16 @@ function safeSrc(value){
   if (/^https?:\/\//i.test(s) || /^[A-Za-z0-9_\-./\u4e00-\u9fff]+$/.test(s)) return s;
   return '';
 }
+function firstChar(name){
+  const s = String(name || '').trim();
+  if (!s) return '?';
+  return Array.from(s)[0] || '?';
+}
+function avatarHTML(value, name, cls){
+  const src = safeSrc(value);
+  if (src) return '<img class="'+cls+'" src="'+esc(src)+'" loading="lazy" alt="">';
+  return '<span class="'+cls+' av-init" aria-hidden="true">'+esc(firstChar(name))+'</span>';
+}
 function isSelf(m){
   if (m.direction === 'outgoing') return true;
   if (m.direction === 'incoming') return false;
@@ -165,8 +188,8 @@ DATA.convs.forEach((c, i) => {
   const div = document.createElement('div');
   div.className = 'conv';
   div.dataset.i = i;
-  const avatar = safeSrc(c.avatar);
-  div.innerHTML = '<img '+(avatar ? 'src="'+esc(avatar)+'"' : '')+' loading="lazy" alt="">'+
+  const avatar = avatarHTML(c.avatar, c.name || c.uid, 'av');
+  div.innerHTML = avatar+
     '<div class="body"><div class="t"><span class="nm">'+esc(c.name || c.uid || '未命名')+
     (c.isGroup ? '<span class="tag">群</span>' : '')+'</span>'+
     '<span class="tm">'+(last ? fmtTime(last.ts) : '')+'</span></div>'+
@@ -177,6 +200,246 @@ DATA.convs.forEach((c, i) => {
 });
 
 let cur = -1;
+let vstate = null;
+function resetVirtual(){
+  if (vstate && vstate.raf) cancelAnimationFrame(vstate.raf);
+  if (vstate && vstate.resizeTimer) clearTimeout(vstate.resizeTimer);
+  const box = $('msgs');
+  box.onscroll = null;
+  box.onwheel = null;
+  box.ontouchmove = null;
+  box.onpointerdown = null;
+  vstate = null;
+}
+function estimateItemHeight(it){
+  if (it.day !== undefined) return 52;
+  const m = it.m;
+  if (m.recall) return 55;
+  const text = displayText(m);
+  const box = $('msgs');
+  const width = Math.max(260, (box.clientWidth || 860) - 48);
+  const colWidth = Math.min(640, width * 0.72) - 26;
+  const charsPerLine = Math.max(8, Math.floor(colWidth / 14));
+  let lines = 0;
+  for (const para of (text || ' ').split('\n')) lines += Math.max(1, Math.ceil(para.length / charsPerLine));
+  const pics = Array.isArray(m.pics) ? m.pics.filter(p => safeSrc(p)).length : 0;
+  let h = 14 + 20 + lines * 22.7;
+  if (!isSelf(m) && m.fromName) h += 19;
+  if (pics) h += pics * 170;
+  if (safeSrc(m.audio)) h += 40;
+  const audio = safeSrc(m.audio), audioRaw = safeSrc(m.audioRaw);
+  if (audioRaw && audioRaw !== audio) h += 20;
+  if (safeSrc(m.video)) h += 190;
+  if (!text && !pics && !safeSrc(m.audio) && !safeSrc(m.video) && !String(m.readStatus || '').trim()) h = 72;
+  return Math.max(48, h);
+}
+function renderMessageHTML(m){
+  const self = isSelf(m);
+  const readStatus = String(m.readStatus || '').trim();
+  const statusHTML = readStatus ? '<span class="status">'+esc(readStatus)+'</span>' : '';
+  let inner = '';
+  if (m.recall){
+    inner = '<div class="recall">该消息已被撤回</div>';
+  } else {
+    let body = '';
+    const text = displayText(m);
+    if (text) body = linkify(text);
+    const pics = Array.isArray(m.pics) ? m.pics : [];
+    for (const p of pics){
+      const src = safeSrc(p);
+      if (src) body += '<img class="pic" loading="lazy" src="'+esc(src)+'" onclick="zoom(this.getAttribute(\'src\'))">';
+    }
+    const audio = safeSrc(m.audio);
+    if (audio) body += '<audio class="voice" controls preload="metadata" src="'+esc(audio)+'"></audio>';
+    const audioRaw = safeSrc(m.audioRaw);
+    if (audioRaw && audioRaw !== audio) body += '<a class="rawfile" href="'+esc(audioRaw)+'" download>原始音频文件</a>';
+    const video = safeSrc(m.video);
+    if (video) body += '<video class="vid" controls preload="metadata" src="'+esc(video)+'"></video>';
+    if (body){
+      const bub = '<div class="bub">'+body+'</div>';
+      inner = statusHTML ? '<div class="line">'+(self ? statusHTML + bub : bub + statusHTML)+'</div>' : bub;
+    } else if (statusHTML){
+      inner = '<div class="line">'+statusHTML+'</div>';
+    } else {
+      inner = '<div class="bub"><span style="opacity:.65">[非文本消息]</span></div>';
+    }
+  }
+  const avatar = avatarHTML(m.avatar, self ? meLabel : (m.fromName || '消息'), 'av');
+  return '<div class="row'+(self ? ' self' : '')+'">'+
+    avatar+
+    '<div class="col">'+(self ? '' : '<div class="who">'+esc(m.fromName || '')+'</div>')+inner+'</div></div>';
+}
+function buildVirtualChunks(messages){
+  const chunks = [];
+  let items = [], h = 0;
+  const flush = () => {
+    if (!items.length) return;
+    chunks.push({items, h, est: h, el: null});
+    items = []; h = 0;
+  };
+  const push = (it) => {
+    items.push(it); h += it.h || 0;
+    if (items.length >= 60) flush();
+  };
+  let prevTs = 0, prevDay = '';
+  for (const m of messages){
+    const day = fmtDay(m.ts);
+    if (day !== prevDay){
+      push({day, h: 52}); prevDay = day; prevTs = 0;
+    } else if (m.ts - prevTs > 5*60*1000){
+      push({day: fmtTime(m.ts), h: 52});
+    }
+    prevTs = m.ts || prevTs;
+    const item = {m};
+    item.h = estimateItemHeight(item);
+    push(item);
+  }
+  flush();
+  return chunks;
+}
+function renderVirtualItem(it){
+  if (it.day !== undefined) return '<div class="day"><span>'+esc(it.day)+'</span></div>';
+  return renderMessageHTML(it.m);
+}
+function computeVirtualOffsets(){
+  const st = vstate;
+  if (!st) return;
+  let y = 0;
+  for (let i = 0; i < st.chunks.length; i++){
+    st.offsets[i] = y;
+    y += st.chunks[i].h;
+  }
+  st.total = y;
+  st.listEl.style.height = Math.max(1, y) + 'px';
+}
+function virtualChunkAt(y){
+  const offsets = vstate.offsets;
+  let lo = 0, hi = offsets.length - 1;
+  while (lo < hi){
+    const mid = (lo + hi + 1) >> 1;
+    if (offsets[mid] <= y) lo = mid; else hi = mid - 1;
+  }
+  return lo;
+}
+function positionVirtualChunks(){
+  const st = vstate;
+  if (!st) return;
+  for (const [i, el] of st.rendered) el.style.top = st.offsets[i] + 'px';
+}
+function virtualRenderPass(){
+  const st = vstate;
+  if (!st || !st.chunks.length) return false;
+  const box = st.box;
+  if (st.stickBottom) box.scrollTop = box.scrollHeight;
+  const top = Math.max(0, box.scrollTop - 20);
+  const view = box.clientHeight || 600;
+  const scanTop = Math.max(0, top - 700);
+  const scanBottom = top + view + 700;
+  const start = virtualChunkAt(scanTop);
+  const end = virtualChunkAt(scanBottom);
+  for (const [i, el] of Array.from(st.rendered)){
+    if (i < start || i > end){
+      el.remove();
+      st.rendered.delete(i);
+      st.chunks[i].el = null;
+    }
+  }
+  for (let i = start; i <= end; i++){
+    if (st.rendered.has(i)) continue;
+    const chunk = st.chunks[i];
+    const el = document.createElement('div');
+    el.className = 'vchunk';
+    el.style.top = st.offsets[i] + 'px';
+    el.innerHTML = chunk.items.map(renderVirtualItem).join('');
+    el.querySelectorAll('img,video').forEach(node => {
+      node.addEventListener('load', scheduleVirtual);
+      node.addEventListener('loadedmetadata', scheduleVirtual);
+    });
+    st.listEl.appendChild(el);
+    chunk.el = el;
+    st.rendered.set(i, el);
+  }
+  const anchorChunk = virtualChunkAt(top);
+  const anchorDelta = top - st.offsets[anchorChunk];
+  let changed = false;
+  for (const [i, el] of st.rendered){
+    const actual = el.offsetHeight;
+    const chunk = st.chunks[i];
+    if (Math.abs(actual - chunk.h) > 0.5){
+      chunk.h = actual;
+      changed = true;
+    }
+    el.style.top = st.offsets[i] + 'px';
+  }
+  if (changed){
+    computeVirtualOffsets();
+    if (st.stickBottom){
+      box.scrollTop = box.scrollHeight;
+    } else {
+      box.scrollTop = Math.max(0, st.offsets[anchorChunk] + anchorDelta + 20);
+    }
+    positionVirtualChunks();
+  }
+  return changed;
+}
+function renderVirtual(force){
+  const st = vstate;
+  if (!st) return;
+  if (st.busy){ st.pending = true; return; }
+  st.busy = true;
+  try {
+    let changed = false;
+    for (let pass = 0; pass < 3; pass++){
+      changed = virtualRenderPass();
+      if (!changed) break;
+    }
+    if (changed && !st.raf){
+      st.raf = requestAnimationFrame(() => {
+        st.raf = 0;
+        if (vstate === st) renderVirtual(false);
+      });
+    }
+  } finally {
+    st.busy = false;
+  }
+}
+function scheduleVirtual(){
+  const st = vstate;
+  if (!st || st.raf) return;
+  st.raf = requestAnimationFrame(() => {
+    st.raf = 0;
+    if (vstate === st) renderVirtual(false);
+  });
+}
+function resizeVirtualSoon(){
+  if (!vstate) return;
+  clearTimeout(vstate.resizeTimer);
+  vstate.resizeTimer = setTimeout(() => {
+    const st = vstate;
+    if (!st) return;
+    const box = st.box;
+    const atBottom = st.stickBottom || (box.scrollHeight - box.scrollTop - box.clientHeight < 80);
+    const top = Math.max(0, box.scrollTop - 20);
+    for (const [i, el] of st.rendered){
+      el.remove();
+      st.chunks[i].el = null;
+    }
+    st.rendered.clear();
+    for (const chunk of st.chunks) chunk.h = chunk.est;
+    computeVirtualOffsets();
+    st.stickBottom = atBottom;
+    box.scrollTop = atBottom ? box.scrollHeight : Math.min(top + 20, box.scrollHeight);
+    renderVirtual(true);
+    if (atBottom){
+      requestAnimationFrame(() => {
+        if (vstate !== st) return;
+        box.scrollTop = box.scrollHeight;
+        st.stickBottom = false;
+        renderVirtual(true);
+      });
+    }
+  }, 120);
+}
 function openConv(i){
   cur = i;
   document.querySelectorAll('.conv').forEach(e => e.classList.toggle('on', +e.dataset.i === i));
@@ -185,46 +448,41 @@ function openConv(i){
   $('title').innerHTML = esc(c.name || c.uid || '未命名')+(c.isGroup ? ' <span class="tag">群</span>' : '')+
     ' <span>'+(c.count || c.messages.length)+' 条</span>';
   const box = $('msgs');
+  resetVirtual();
   if (!c.messages.length){
     box.innerHTML = '<div class="empty">这个会话没有可导出的消息</div>';
     return;
   }
-  let h = '', prevTs = 0, prevDay = '';
-  for (const m of c.messages){
-    const day = fmtDay(m.ts);
-    if (day !== prevDay){ h += '<div class="day"><span>'+day+'</span></div>'; prevDay = day; prevTs = 0; }
-    else if (m.ts - prevTs > 5*60*1000){ h += '<div class="day"><span>'+fmtTime(m.ts)+'</span></div>'; }
-    prevTs = m.ts || prevTs;
-    const self = isSelf(m);
-    let inner = '';
-    if (m.recall){
-      inner = '<div class="recall">该消息已被撤回</div>';
-    } else {
-      let body = '';
-      const text = displayText(m);
-      if (text) body = linkify(text);
-      const pics = Array.isArray(m.pics) ? m.pics : [];
-      for (const p of pics){
-        const src = safeSrc(p);
-        if (src) body += '<img class="pic" loading="lazy" src="'+esc(src)+'" onclick="zoom(this.getAttribute(\'src\'))">';
-      }
-      const audio = safeSrc(m.audio);
-      if (audio) body += '<audio class="voice" controls preload="metadata" src="'+esc(audio)+'"></audio>';
-      const audioRaw = safeSrc(m.audioRaw);
-      if (audioRaw && audioRaw !== audio) body += '<a class="rawfile" href="'+esc(audioRaw)+'" download>原始音频文件</a>';
-      const video = safeSrc(m.video);
-      if (video) body += '<video class="vid" controls preload="metadata" src="'+esc(video)+'"></video>';
-      if (!body) body = '<span style="opacity:.65">[非文本消息]</span>';
-      inner = '<div class="bub">'+body+'</div>';
-    }
-    const avatar = safeSrc(m.avatar);
-    h += '<div class="row'+(self ? ' self' : '')+'">'+
-      (self || !avatar ? '' : '<img class="av" src="'+esc(avatar)+'" loading="lazy" alt="">')+
-      '<div class="col">'+(self ? '' : '<div class="who">'+esc(m.fromName || '')+'</div>')+inner+'</div></div>';
-  }
-  box.innerHTML = h;
+  const chunks = buildVirtualChunks(c.messages);
+  box.innerHTML = '<div class="vbox"></div>';
+  const listEl = box.firstElementChild;
+  const st = {
+    conv: i, box, listEl, chunks,
+    offsets: new Array(chunks.length).fill(0),
+    total: 0, rendered: new Map(), raf: 0, busy: false, pending: false,
+    stickBottom: true, resizeTimer: 0,
+  };
+  vstate = st;
+  computeVirtualOffsets();
   box.scrollTop = box.scrollHeight;
+  box.onscroll = scheduleVirtual;
+  box.onwheel = () => { if (vstate) vstate.stickBottom = false; };
+  box.ontouchmove = () => { if (vstate) vstate.stickBottom = false; };
+  box.onpointerdown = () => { if (vstate) vstate.stickBottom = false; };
+  renderVirtual(true);
+  requestAnimationFrame(() => {
+    if (vstate !== st) return;
+    box.scrollTop = box.scrollHeight;
+    renderVirtual(true);
+    requestAnimationFrame(() => {
+      if (vstate !== st) return;
+      box.scrollTop = box.scrollHeight;
+      st.stickBottom = false;
+      renderVirtual(true);
+    });
+  });
 }
+window.addEventListener('resize', resizeVirtualSoon);
 function zoom(src){ if (!src) return; $('lbi').src = src; $('lb').classList.add('on'); }
 $('lb').onclick = () => $('lb').classList.remove('on');
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('lb').classList.remove('on'); });
@@ -234,9 +492,10 @@ $('q').oninput = (e) => {
   clearTimeout(timer);
   const q = e.target.value.trim();
   timer = setTimeout(() => q ? doSearch(q) : (cur >= 0 ? openConv(cur) :
-    $('msgs').innerHTML = '<div class="empty">从左侧选择一个会话查看聊天记录</div>'), 180);
+    (resetVirtual(), $('msgs').innerHTML = '<div class="empty">从左侧选择一个会话查看聊天记录</div>')), 180);
 };
 function doSearch(q){
+  resetVirtual();
   const lq = q.toLowerCase();
   const hits = [];
   for (let ci = 0; ci < DATA.convs.length && hits.length < 300; ci++){
@@ -279,7 +538,9 @@ function convToText(c){
     const day = fmtDay(m.ts);
     if (day !== prevDay){ out += '\n---------- ' + day + ' ----------\n'; prevDay = day; }
     const who = isSelf(m) ? '我' : (m.fromName || c.name || '对方');
-    out += '[' + fmtTime(m.ts) + '] ' + who + '：' + (displayText(m) || '[非文本消息]') + '\n';
+    const readStatus = String(m.readStatus || '').trim();
+    out += '[' + fmtTime(m.ts) + '] ' + who + '：' + (displayText(m) || '[非文本消息]') +
+      (readStatus ? ' [' + readStatus + ']' : '') + '\n';
   }
   return out;
 }

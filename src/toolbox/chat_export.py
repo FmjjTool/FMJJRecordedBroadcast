@@ -6,7 +6,8 @@ Data storage contract:
   ``{"schema_version": 1, "remarks": {"<platform>": "<remark>"}}``.
   Contains only local display remarks (max 40 chars), never credentials.
 - Export output: registered category ``chat_export`` ("本地工具/聊天记录"),
-  one sub-directory per platform. ``raw.json`` is the primary baseline;
+  one sub-directory per platform. ``chat_export.db`` (SQLite) is the primary
+  baseline; legacy ``raw.json`` is migrated on first read and left untouched.
   ``{平台}聊天记录.html`` is derived and rewritten atomically. Retention is
   user-controlled (page delete action or removing the platform folder).
 - Credentials are read only through ``auth.cookie_identity_snapshot`` and are
@@ -17,25 +18,32 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
 from pathlib import Path
 
 import auth
+from . import chat_export_store as _store
 from . import config_manager
 from .chat_export_common import (
     ChatExportError,
-    MAX_BASELINE_BYTES,
     MAX_MESSAGES_PER_CONV,
     PLATFORM_ORDER,
     PLATFORMS,
     account_display_name,
+    enrich_conversation_avatars,
+    ensure_store,
+    hydrate_payload_avatars,
+    list_local_avatars,
+    normalize_conversation_options,
     normalize_conversations,
+    normalize_only_ids,
     normalize_remark,
     platform_meta,
     reread_viewer,
     safe_summary,
-    write_json_atomic,
+    write_baseline,
 )
 
 CATEGORY = "chat_export"
@@ -157,77 +165,143 @@ def viewer_path(platform: str) -> Path:
     return export_dir(platform, create=False) / platform_meta(platform)["viewer_name"]
 
 
+def avatar_catalog(platform: str) -> set[str]:
+    """Local avatar files available for one platform viewer (read-only)."""
+    _platform(platform)
+    try:
+        return list_local_avatars(export_dir(platform, create=False))
+    except (ChatExportError, OSError):
+        return set()
+
+
 def _read_payload(platform: str) -> dict:
     out_dir = export_dir(platform, create=False)
-    raw = out_dir / "raw.json"
-    if not raw.exists():
-        return {}
     try:
-        if raw.stat().st_size > MAX_BASELINE_BYTES:
-            raise ChatExportError("storage")
-        value = json.loads(raw.read_text(encoding="utf-8"))
-    except ChatExportError:
-        raise
-    except (OSError, ValueError, UnicodeError):
-        raise ChatExportError("storage", detail="本地聊天记录文件无法读取") from None
-    if not isinstance(value, dict) or not isinstance(value.get("convs"), list):
-        raise ChatExportError("storage", detail="本地聊天记录文件结构不合法")
-    if value.get("platform") not in (None, platform):
+        if not ensure_store(out_dir, platform):
+            return {}
+        payload = _store.read_payload(out_dir, platform)
+    except _store.StoreError as exc:
+        raise ChatExportError("storage", detail=str(exc)) from None
+    if not isinstance(payload, dict) or not isinstance(payload.get("convs"), list):
+        raise ChatExportError("storage", detail="本地聊天记录结构不合法")
+    if payload.get("platform") not in (None, platform):
         raise ChatExportError("storage", detail="本地聊天记录不属于当前平台")
-    return value
+    return payload
+
+
+def _empty_summary(platform: str, remark: str = "") -> dict:
+    return {
+        "platform": platform, "has_export": False, "conversations": 0,
+        "messages": 0, "exported_at": "", "me_name": "",
+        "viewer_exists": False, "remark": remark,
+    }
+
+
+def _lightweight_panel(platform: str, out_dir: Path) -> tuple[dict, dict]:
+    if not ensure_store(out_dir, platform):
+        return {}, {}
+    info = _store.read_panel(out_dir, platform)
+    if not info or info.get("fixed") is not True:
+        return {}, {}
+    me = info.get("me") if isinstance(info.get("me"), dict) else {}
+    convs = info.get("convs") if isinstance(info.get("convs"), list) else []
+    enrich_conversation_avatars(
+        out_dir, platform, convs,
+        lambda uids: _store.conversation_avatar_fallbacks(out_dir, platform, uids),
+    )
+    payload = {
+        "schema_version": info.get("schema_version"),
+        "platform": platform,
+        "platformName": info.get("platformName") or "",
+        "exportedAt": info.get("exportedAt") or "",
+        "me": me,
+        "fixed": True,
+        "total": int(info.get("total") or 0),
+        "convs": convs,
+    }
+    summary = {
+        "platform": platform,
+        "has_export": True,
+        "conversations": len(convs),
+        "messages": int(info.get("total") or 0),
+        "exported_at": str(info.get("exportedAt") or ""),
+        "me_name": str(me.get("name") or ""),
+        "viewer_exists": viewer_path(platform).is_file(),
+        "remark": get_remark(platform),
+    }
+    return summary, payload
 
 
 def summary(platform: str) -> dict:
     _platform(platform)
+    remark = get_remark(platform)
     try:
-        payload = _read_payload(platform)
-    except ChatExportError:
-        payload = {}
-    if not payload:
-        return {
-            "platform": platform, "has_export": False, "conversations": 0,
-            "messages": 0, "exported_at": "", "me_name": "",
-            "viewer_exists": False, "remark": get_remark(platform),
-        }
-    base = safe_summary(payload, platform)
-    base.update({
-        "has_export": True,
-        "viewer_exists": viewer_path(platform).is_file(),
-        "remark": get_remark(platform),
-    })
-    return base
+        out_dir = export_dir(platform, create=False)
+        summary_value, _payload = _lightweight_panel(platform, out_dir)
+    except (ChatExportError, _store.StoreError):
+        summary_value = {}
+    return summary_value or _empty_summary(platform, remark)
 
 
 def load_viewer_data(platform: str) -> dict:
     _platform(platform)
-    payload = _read_payload(platform)
+    out_dir = export_dir(platform, create=False)
+    try:
+        if not ensure_store(out_dir, platform):
+            return {}
+        payload = _store.read_payload(out_dir, platform)
+    except _store.StoreError as exc:
+        raise ChatExportError("storage", detail=str(exc)) from None
     if not payload or payload.get("fixed") is not True:
         return {}
     return payload
 
 
 def panel_data(platform: str) -> dict:
-    """Single read used by the desktop page refresh worker."""
+    """Single lightweight read used by the desktop page refresh worker."""
     _platform(platform)
+    remark = get_remark(platform)
     try:
-        payload = _read_payload(platform)
-    except ChatExportError:
+        out_dir = export_dir(platform, create=False)
+        summary_value, payload = _lightweight_panel(platform, out_dir)
+    except (ChatExportError, _store.StoreError):
+        summary_value, payload = {}, {}
+    if not summary_value:
+        summary_value = _empty_summary(platform, remark)
         payload = {}
-    if payload and payload.get("fixed") is True:
-        base = safe_summary(payload, platform)
-        summary = {
-            **base, "platform": platform, "has_export": True,
-            "viewer_exists": viewer_path(platform).is_file(),
-            "remark": get_remark(platform),
-        }
-    else:
-        payload = {}
-        summary = {
-            "platform": platform, "has_export": False, "conversations": 0,
-            "messages": 0, "exported_at": "", "me_name": "",
-            "viewer_exists": False, "remark": get_remark(platform),
-        }
-    return {"summary": summary, "payload": payload}
+    return {"summary": summary_value, "payload": payload}
+
+
+def load_conversation_messages(platform: str, conv_uid: str, *, limit: int = 120,
+                               search: str = "", max_results: int = 200,
+                               before_seq: int | None = None) -> dict:
+    """Read one conversation's visible message window from the SQLite store."""
+    _platform(platform)
+    if (type(conv_uid) is not str or not conv_uid or len(conv_uid) > 200
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in conv_uid)):
+        raise ChatExportError("input", detail="会话 ID 格式不正确")
+    if type(limit) is not int or not (1 <= limit <= 2000):
+        raise ChatExportError("input")
+    if before_seq is not None and (type(before_seq) is not int or before_seq < 0):
+        raise ChatExportError("input", detail="消息分页位置格式不正确")
+    if type(search) is not str or len(search) > 200 or any(
+            ord(ch) < 32 and ch not in "\t" or ord(ch) == 127 for ch in search):
+        raise ChatExportError("input", detail="搜索关键词格式不正确")
+    if type(max_results) is not int or not (1 <= max_results <= 2000):
+        raise ChatExportError("input")
+    out_dir = export_dir(platform, create=False)
+    try:
+        if not ensure_store(out_dir, platform):
+            raise ChatExportError("empty")
+        return _store.load_messages(
+            out_dir, platform, conv_uid, limit=limit,
+            search=search.strip(), max_results=max_results,
+            before_seq=before_seq,
+        )
+    except _store.StoreNotFound as exc:
+        raise ChatExportError("input", detail=str(exc)) from None
+    except _store.StoreError as exc:
+        raise ChatExportError("storage", detail=str(exc)) from None
 
 
 def delete_conversation(platform: str, conv_uid: str) -> dict:
@@ -246,18 +320,86 @@ def delete_conversation(platform: str, conv_uid: str) -> dict:
         payload["convs"] = normalize_conversations(convs)
         payload["total"] = sum(len(item.get("messages") or []) for item in payload["convs"])
         out_dir = export_dir(platform, create=True)
-        write_json_atomic(out_dir / "raw.json", payload)
+        write_baseline(out_dir, platform, payload)
         reread_viewer(out_dir, TEMPLATE_PATH, platform, payload)
         return safe_summary(payload, platform)
 
 
+def parse_only_ids_text(value: str) -> list[str]:
+    """Parse the unified comma/whitespace separated conversation ID input."""
+    if type(value) is not str or len(value) > 16000:
+        raise ChatExportError("input", detail="会话 ID 文本过长或格式不正确")
+    parts = [part.strip() for part in re.split(r"[,，\s]+", value) if part.strip()]
+    return normalize_only_ids(parts)
+
+
+def fetch_conversations(platform: str, *, log=None, progress=None, cancel_event=None) -> list[dict]:
+    """Read selectable conversation names and IDs without writing export files."""
+    _platform(platform)
+    log = log or (lambda _message: None)
+    progress = progress or (lambda _done, _total, _label: None)
+    try:
+        snapshot = auth.cookie_identity_snapshot(platform)
+    except Exception:
+        raise ChatExportError("auth") from None
+    if not snapshot.enabled or not snapshot.value:
+        raise ChatExportError("auth")
+    token = snapshot.token
+    cookie = snapshot.value
+
+    def identity_check() -> bool:
+        try:
+            return auth.cookie_identity_snapshot(platform).token == token
+        except Exception:
+            return False
+
+    should_stop = cancel_event.is_set if cancel_event is not None else None
+    lock = _OUTPUT_LOCKS[platform]
+    if not lock.acquire(blocking=False):
+        raise ChatExportError("blocked", detail="该平台已有任务在进行")
+    try:
+        if platform == "weibo":
+            from platforms.chat_export_weibo import fetch_conversations as fetch_list
+            raw = fetch_list(cookie, should_stop=should_stop, identity_check=identity_check,
+                             log=log, progress=progress)
+        elif platform == "bilibili":
+            from platforms.chat_export_bilibili import fetch_conversations as fetch_list
+            raw = fetch_list(cookie, should_stop=should_stop, identity_check=identity_check,
+                             log=log, progress=progress)
+        elif platform == "taobao":
+            from platforms.chat_export_taobao import fetch_conversations as fetch_list
+            raw = fetch_list(cookie, should_stop=should_stop, identity_check=identity_check,
+                             log=log, progress=progress)
+        else:
+            from platforms.chat_export_douyin import fetch_conversations as fetch_list
+            raw = fetch_list(cookie, should_stop=should_stop, identity_check=identity_check,
+                             log=log, progress=progress)
+    except ChatExportError:
+        raise
+    except OSError:
+        raise ChatExportError("storage") from None
+    except Exception:
+        raise ChatExportError("parse", detail="读取会话列表时出现异常，请稍后重试") from None
+    finally:
+        cookie = ""
+        lock.release()
+    if not identity_check():
+        raise ChatExportError("identity")
+    items = normalize_conversation_options(raw)
+    if not items:
+        raise ChatExportError("empty", detail="当前账号没有可选择的会话")
+    return items
+
+
 def run_export(platform: str, *, mode: str = "incremental", only_uid: str = "",
                urls: list[str] | None = None, only: str = "",
+               only_ids: list[str] | None = None,
                max_dm: int = MAX_MESSAGES_PER_CONV, max_group: int = 3000,
                max_messages: int = 50000, log=None, progress=None, cancel_event=None) -> dict:
     _platform(platform)
     if mode not in ("incremental", "full"):
         raise ChatExportError("input")
+    selected_ids = normalize_only_ids(only_ids, legacy=only_uid)
     log = log or (lambda _message: None)
     progress = progress or (lambda _done, _total, _label: None)
     try:
@@ -286,28 +428,28 @@ def run_export(platform: str, *, mode: str = "incremental", only_uid: str = "",
             from platforms.chat_export_weibo import export
             payload = export(
                 out_dir, cookie=cookie, mode=mode, max_dm=max_dm, max_group=max_group,
-                only_uid=only_uid, remark=remark, template_path=TEMPLATE_PATH,
+                only_ids=selected_ids, remark=remark, template_path=TEMPLATE_PATH,
                 should_stop=should_stop, identity_check=identity_check, log=log, progress=progress,
             )
         elif platform == "bilibili":
             from platforms.chat_export_bilibili import export
             payload = export(
                 out_dir, cookie=cookie, mode=mode, max_dm=max_dm, max_group=max_group,
-                only_uid=only_uid, remark=remark, template_path=TEMPLATE_PATH,
+                only_ids=selected_ids, remark=remark, template_path=TEMPLATE_PATH,
                 should_stop=should_stop, identity_check=identity_check, log=log, progress=progress,
             )
         elif platform == "taobao":
             from platforms.chat_export_taobao import export
             payload = export(
                 out_dir, cookie=cookie, mode=mode, urls=list(urls or []), only=only,
-                remark=remark, template_path=TEMPLATE_PATH,
+                only_ids=selected_ids, remark=remark, template_path=TEMPLATE_PATH,
                 should_stop=should_stop, identity_check=identity_check, log=log, progress=progress,
             )
         else:
             from platforms.chat_export_douyin import export
             payload = export(
-                out_dir, cookie=cookie, mode=mode, only=only, max_messages=max_messages,
-                remark=remark, template_path=TEMPLATE_PATH,
+                out_dir, cookie=cookie, mode=mode, only=only, only_ids=selected_ids,
+                max_messages=max_messages, remark=remark, template_path=TEMPLATE_PATH,
                 should_stop=should_stop, identity_check=identity_check, log=log, progress=progress,
             )
     except ChatExportError:
@@ -320,3 +462,56 @@ def run_export(platform: str, *, mode: str = "incremental", only_uid: str = "",
         cookie = ""
         lock.release()
     return safe_summary(payload, platform)
+
+
+def update_conversation(platform: str, conv_uid: str, *,
+                        max_dm: int = MAX_MESSAGES_PER_CONV, max_group: int = 3000,
+                        max_messages: int = 50000, log=None, progress=None,
+                        cancel_event=None) -> dict:
+    """Incrementally refresh one existing local conversation, preserving all others."""
+    _platform(platform)
+    selected = normalize_only_ids([conv_uid])
+    if len(selected) != 1:
+        raise ChatExportError("input", detail="请选择一个会话")
+    uid = selected[0]
+    out_dir = export_dir(platform, create=False)
+    try:
+        if not ensure_store(out_dir, platform):
+            raise ChatExportError("empty")
+        before_info = _store.read_panel(out_dir, platform)
+    except _store.StoreError as exc:
+        raise ChatExportError("storage", detail=str(exc)) from None
+    before_conv = next(
+        (item for item in (before_info.get("convs") or [])
+         if isinstance(item, dict) and str(item.get("uid")) == uid),
+        None,
+    )
+    if before_conv is None:
+        raise ChatExportError("input", detail="未找到要更新的本机会话")
+    before = int(before_conv.get("count") or 0)
+    summary = run_export(
+        platform, mode="incremental", only_ids=[uid],
+        max_dm=max_dm, max_group=max_group, max_messages=max_messages,
+        log=log, progress=progress, cancel_event=cancel_event,
+    )
+    try:
+        after_info = _store.read_panel(out_dir, platform)
+    except _store.StoreError as exc:
+        raise ChatExportError("storage", detail=str(exc)) from None
+    after_conv = next(
+        (item for item in (after_info.get("convs") or [])
+         if isinstance(item, dict) and str(item.get("uid")) == uid),
+        None,
+    )
+    if after_conv is None:
+        raise ChatExportError("storage", detail="更新后未找到该本机会话")
+    after = int(after_conv.get("count") or 0)
+    result = dict(summary)
+    result.update({
+        "uid": uid,
+        "name": str(after_conv.get("name") or uid),
+        "before": before,
+        "after": after,
+        "added": max(0, after - before),
+    })
+    return result

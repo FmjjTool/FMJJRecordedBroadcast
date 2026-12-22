@@ -16,6 +16,7 @@ from toolbox.chat_export_common import (
     load_baseline,
     merge_messages_by_id,
     message_direction,
+    normalize_only_ids,
     platform_meta,
 )
 from .chat_export_http import MediaStore, SafeHTTP
@@ -163,17 +164,118 @@ def _cards(http: SafeHTTP, uids: list[str], log, should_stop, *,
     return result
 
 
+def _collect_conversations(http: SafeHTTP, log, progress, should_stop) -> dict[str, dict]:
+    sessions = {}
+    for session_type in (1, 2):
+        cursor = 0
+        for _ in range(200):
+            http.check()
+            try:
+                data = _api(http, SESSIONS_API, {
+                    "session_type": session_type, "begin_ts": 0, "end_ts": cursor,
+                    "page_size": 20, "build": 0, "mobi_app": "web",
+                }, stage="sessions")
+            except ChatExportError as exc:
+                if exc.code in ("cancelled", "identity", "auth"):
+                    raise
+                if session_type == 1:
+                    raise
+                log("  ! 群会话列表暂不可用，继续处理私信列表中的群聊")
+                break
+            items = data.get("session_list") or [] if isinstance(data, dict) else []
+            if not items:
+                break
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                uid = str(item.get("talker_id") or (item.get("account_info") or {}).get("mid") or "")
+                if uid:
+                    item = dict(item)
+                    item.setdefault("session_type", session_type)
+                    sessions[(uid, item.get("session_type"))] = item
+            timestamps = []
+            for item in items:
+                if isinstance(item, dict):
+                    timestamp = item.get("session_ts") or (item.get("last_msg") or {}).get("timestamp") or 0
+                    if isinstance(timestamp, (int, float)) and timestamp > 0:
+                        timestamps.append(int(timestamp))
+            next_cursor = min(timestamps, default=0)
+            if not data.get("has_more") or not next_cursor or (cursor and next_cursor >= cursor):
+                break
+            cursor = next_cursor
+            _pause(0.2, should_stop)
+    convs = {}
+    for (uid, _), item in sessions.items():
+        if re.fullmatch(r"8444249301319\d+", uid):
+            continue
+        info = item.get("account_info") if isinstance(item.get("account_info"), dict) else {}
+        group = item.get("session_type") == 2 or item.get("group_type") == 1 or bool(item.get("group_name"))
+        convs[uid] = {
+            "uid": uid,
+            "name": (item.get("group_name") if group else (info.get("name") or info.get("username")
+                                                           or info.get("nickname") or "")) or "",
+            "isGroup": group,
+            "avatar": (item.get("group_cover") if group else (info.get("pic_url") or info.get("face"))) or "",
+        }
+    begin_stage(log, progress, "补全会话资料")
+    try:
+        groups = _api(http, GROUPS_API, stage="groups")
+        for group in (groups.get("list") if isinstance(groups, dict) else []) or []:
+            if not isinstance(group, dict):
+                continue
+            uid = str(group.get("group_id") or "")
+            if uid in convs:
+                convs[uid].update(isGroup=True, name=group.get("group_name") or f"群 {uid}",
+                                  avatar=group.get("group_cover") or "")
+    except ChatExportError as exc:
+        if exc.code in ("cancelled", "identity", "auth"):
+            raise
+        log("  ! 群资料暂不可用，尝试使用会话列表信息")
+    need_cards = [item["uid"] for item in convs.values()
+                  if not item["isGroup"] and (not item["name"] or not item["avatar"])]
+    profiles = (_cards(http, need_cards, log, should_stop, progress=progress,
+                       label="补全会话资料") if need_cards else {})
+    for uid, item in convs.items():
+        card = profiles.get(uid) or {}
+        item["name"] = item["name"] or card.get("name") or (f"群 {uid}" if item["isGroup"] else f"UID {uid}")
+        item["avatar"] = item["avatar"] or card.get("face") or ""
+    return convs
+
+
+def fetch_conversations(cookie: str, *, should_stop=None, identity_check=None,
+                        log=None, progress=None) -> list[dict]:
+    log = log or (lambda _message: None)
+    progress = progress or (lambda _done, _total, _label: None)
+    with SafeHTTP(cookie, hosts=_API_HOSTS, suffixes=("hdslb.com", "biliimg.com"),
+                  cookie_hosts=_API_HOSTS, should_stop=should_stop, identity_check=identity_check) as http:
+        http.check()
+        begin_stage(log, progress, "读取账号信息")
+        me = _identity(http)
+        log(f"账号：{me['name']} ({me['uid']})")
+        begin_stage(log, progress, "获取会话列表")
+        convs = _collect_conversations(http, log, progress, should_stop)
+        items = [{
+            "id": uid,
+            "name": item.get("name") or uid,
+            "is_group": bool(item.get("isGroup")),
+        } for uid, item in convs.items()]
+        log(f"会话数：{len(items)}")
+        progress(len(items), len(items), "获取会话列表")
+        return items
+
+
 def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int = MAX_MESSAGES_PER_CONV,
-           max_group: int = 3000, only_uid: str = "", remark: str = "", template_path: Path,
+           max_group: int = 3000, only_uid: str = "", only_ids: list[str] | None = None,
+           remark: str = "", template_path: Path,
            should_stop=None, identity_check=None, log=None, progress=None) -> dict:
     if mode not in ("incremental", "full"):
         raise ChatExportError("input")
     if type(max_dm) is not int or type(max_group) is not int or not (1 <= max_dm <= MAX_MESSAGES_PER_CONV) \
             or not (1 <= max_group <= MAX_MESSAGES_PER_CONV):
         raise ChatExportError("input")
-    only_uid = str(only_uid or "").strip()
-    if only_uid and (not only_uid.isdigit() or len(only_uid) > 32):
-        raise ChatExportError("input")
+    wanted = normalize_only_ids(only_ids, legacy=only_uid)
+    if any(not item.isdigit() or len(item) > 32 for item in wanted):
+        raise ChatExportError("input", detail="B站会话 ID 只能填写数字")
     platform_meta("bilibili")
     log = log or (lambda _message: None)
     progress = progress or (lambda _done, _total, _label: None)
@@ -185,88 +287,27 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
         me = _identity(http)
         log(f"账号：{me['name']} ({me['uid']})")
         begin_stage(log, progress, "获取会话列表")
-        sessions = {}
-        for session_type in (1, 2):
-            cursor = 0
-            for _ in range(200):
-                http.check()
-                try:
-                    data = _api(http, SESSIONS_API, {
-                        "session_type": session_type, "begin_ts": 0, "end_ts": cursor,
-                        "page_size": 20, "build": 0, "mobi_app": "web",
-                    }, stage="sessions")
-                except ChatExportError as exc:
-                    if exc.code in ("cancelled", "identity", "auth"):
-                        raise
-                    if session_type == 1:
-                        raise
-                    log("  ! 群会话列表暂不可用，继续处理私信列表中的群聊")
-                    break
-                items = data.get("session_list") or [] if isinstance(data, dict) else []
-                if not items:
-                    break
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    uid = str(item.get("talker_id") or (item.get("account_info") or {}).get("mid") or "")
-                    if uid:
-                        item = dict(item)
-                        item.setdefault("session_type", session_type)
-                        sessions[(uid, item.get("session_type"))] = item
-                timestamps = []
-                for item in items:
-                    if isinstance(item, dict):
-                        timestamp = item.get("session_ts") or (item.get("last_msg") or {}).get("timestamp") or 0
-                        if isinstance(timestamp, (int, float)) and timestamp > 0:
-                            timestamps.append(int(timestamp))
-                next_cursor = min(timestamps, default=0)
-                if not data.get("has_more") or not next_cursor or (cursor and next_cursor >= cursor):
-                    break
-                cursor = next_cursor
-                _pause(0.2, should_stop)
-        convs = {}
-        for (uid, _), item in sessions.items():
-            if re.fullmatch(r"8444249301319\d+", uid):
-                continue
-            info = item.get("account_info") if isinstance(item.get("account_info"), dict) else {}
-            group = item.get("session_type") == 2 or item.get("group_type") == 1 or bool(item.get("group_name"))
-            convs[uid] = {
-                "uid": uid,
-                "name": (item.get("group_name") if group else (info.get("name") or info.get("username")
-                                                               or info.get("nickname") or "")) or "",
-                "isGroup": group,
-                "avatar": (item.get("group_cover") if group else (info.get("pic_url") or info.get("face"))) or "",
-            }
-        begin_stage(log, progress, "补全会话资料")
-        try:
-            groups = _api(http, GROUPS_API, stage="groups")
-            for group in (groups.get("list") if isinstance(groups, dict) else []) or []:
-                if not isinstance(group, dict):
-                    continue
-                uid = str(group.get("group_id") or "")
-                if uid in convs:
-                    convs[uid].update(isGroup=True, name=group.get("group_name") or f"群 {uid}",
-                                      avatar=group.get("group_cover") or "")
-        except ChatExportError as exc:
-            if exc.code in ("cancelled", "identity", "auth"):
-                raise
-            log("  ! 群资料暂不可用，尝试使用会话列表信息")
-        need_cards = [item["uid"] for item in convs.values()
-                      if not item["isGroup"] and (not item["name"] or not item["avatar"])]
-        profiles = (_cards(http, need_cards, log, should_stop, progress=progress,
-                           label="补全会话资料") if need_cards else {})
-        for uid, item in convs.items():
-            card = profiles.get(uid) or {}
-            item["name"] = item["name"] or card.get("name") or (f"群 {uid}" if item["isGroup"] else f"UID {uid}")
-            item["avatar"] = item["avatar"] or card.get("face") or ""
-        if only_uid:
-            convs = {uid: item for uid, item in convs.items() if uid == only_uid}
-            if not convs:
-                raise ChatExportError("input", detail="未找到指定会话 UID")
+        convs = _collect_conversations(http, log, progress, should_stop)
         begin_stage(log, progress, "读取本地历史记录")
         baseline = load_baseline(out_dir, "bilibili")
         previous = {str(item["uid"]): item for item in baseline.get("convs", [])
                     if isinstance(item, dict) and item.get("uid") is not None} if baseline else {}
+        if wanted:
+            wanted_set = set(wanted)
+            convs = {uid: item for uid, item in convs.items() if uid in wanted_set}
+            for uid in wanted:
+                if uid in convs:
+                    continue
+                old = previous.get(uid)
+                if isinstance(old, dict):
+                    convs[uid] = {
+                        "uid": uid,
+                        "name": old.get("name") or uid,
+                        "isGroup": bool(old.get("isGroup")),
+                        "avatar": old.get("avatar") or "",
+                    }
+            if not convs:
+                raise ChatExportError("input", detail="未找到填写的会话 ID")
         incremental = mode != "full"
         use_previous = incremental and bool(previous)
         log(f"会话数：{len(convs)}；{'增量' if use_previous else '全量'}模式")
@@ -333,7 +374,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
             results.append(conv)
             log(f"[{index}/{len(convs)}] {conv['name']} -> +{len(normalized)} 条（共 {len(conv['messages'])}）")
             progress(index, len(convs), "导出会话消息")
-        if only_uid or use_previous:
+        if wanted or use_previous:
             results.extend(item for uid, item in previous.items() if uid not in convs)
         group_uids = sorted({
             item["from"] for conv in results if conv["isGroup"]

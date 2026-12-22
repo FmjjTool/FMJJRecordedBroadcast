@@ -24,6 +24,7 @@ from toolbox.chat_export_common import (
     ensure_within,
     finish_export,
     load_baseline,
+    normalize_only_ids,
     platform_meta,
 )
 from .chat_export_http import cookie_pairs
@@ -142,6 +143,35 @@ def _goto(page, url: str, should_stop):
             raise ChatExportError("network", detail="聊天页面打开失败") from None
 
 
+_DATE_LINE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_READ_LINE = re.compile(r"^(?:已读|未读)$")
+
+
+def clean_message_text(text: str) -> tuple[str, str]:
+    """Split Taobao UI date/read markers from the message body.
+
+    The web chat DOM renders the date at the top and the read receipt at the
+    bottom inside the same bubble text node.  Dates are shown by the viewer's
+    day divider; the read receipt is stored separately so viewers can render
+    it beside the bubble instead of leaking it into the message text.
+    """
+    lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    while lines and _DATE_LINE.fullmatch(lines[0].strip()):
+        lines.pop(0)
+        while lines and not lines[0].strip():
+            lines.pop(0)
+    read_status = ""
+    if lines and _READ_LINE.fullmatch(lines[-1].strip()):
+        read_status = lines.pop().strip()
+        while lines and not lines[-1].strip():
+            lines.pop()
+    return "\n".join(lines).strip(), read_status
+
+
 def to_viewer_message(raw: dict, context: dict) -> dict:
     date = raw.get("date") or context.get("lastDate") or datetime.now().strftime("%Y-%m-%d")
     if raw.get("date"):
@@ -155,8 +185,13 @@ def to_viewer_message(raw: dict, context: dict) -> dict:
     if not stamp:
         stamp = (context.get("lastTs", 0) + 1) if context.get("lastTs") else int(time.time() * 1000)
     context["lastTs"] = stamp
+    body, read_status = clean_message_text(raw.get("text") or "")
+    if not read_status and isinstance(raw.get("readStatus"), str):
+        candidate = raw.get("readStatus").strip()
+        if _READ_LINE.fullmatch(candidate):
+            read_status = candidate
     audio, video, kept = "", "", []
-    for line in str(raw.get("text") or "").splitlines():
+    for line in body.splitlines():
         stripped = line.strip()
         if stripped.startswith("[视频] "):
             video = stripped[5:].strip()
@@ -174,6 +209,7 @@ def to_viewer_message(raw: dict, context: dict) -> dict:
         "direction": direction,
         "avatar": "" if mine else context.get("avatar", ""),
         "text": "\n".join(kept).strip(),
+        "readStatus": read_status,
         "ts": stamp,
         "pics": [raw["imgUrl"]] if raw.get("imgUrl") else [],
         "audio": audio, "audioRaw": audio,
@@ -183,7 +219,8 @@ def to_viewer_message(raw: dict, context: dict) -> dict:
 
 
 def message_key(message: dict):
-    return (message.get("ts", 0), message.get("from", ""), message.get("text", ""),
+    text, _status = clean_message_text(message.get("text") or "")
+    return (message.get("ts", 0), message.get("from", ""), text,
             tuple(message.get("sourcePics", message.get("pics", [])) or []),
             message.get("audioRaw", message.get("audio", "")),
             message.get("videoRaw", message.get("video", "")))
@@ -196,12 +233,17 @@ def merge_conv(conversations: list[dict], conversation: dict) -> dict:
     if existing is None:
         conversations.append(conversation)
         return conversation
-    seen = {message_key(m) for m in existing.get("messages", [])}
+    by_key = {message_key(m): m for m in existing.get("messages", [])}
     for message in conversation.get("messages", []):
         key = message_key(message)
-        if key not in seen:
-            existing["messages"].append(message)
-            seen.add(key)
+        if key in by_key:
+            old = by_key[key]
+            status = str(message.get("readStatus") or "").strip()
+            if status and old.get("readStatus") != status:
+                old["readStatus"] = status
+            continue
+        existing["messages"].append(message)
+        by_key[key] = message
     existing["messages"].sort(key=lambda m: m.get("ts", 0))
     existing["count"] = len(existing["messages"])
     if not existing.get("avatar"):
@@ -235,6 +277,95 @@ def discover_conversations(frame, should_stop) -> list[dict]:
         if not added and moved.get("atBottom", True):
             break
     return list(seen.values())
+
+
+def _stable_from_item(item: dict) -> str:
+    raw_id = str(item.get("rawId") or "")
+    match = re.search(r"-(\d+)\.\d+#", raw_id)
+    if match:
+        return match.group(1)
+    return hashlib.md5((raw_id or str(item.get("name") or "")).encode("utf-8")).hexdigest()[:12]
+
+
+def _id_from_item(item: dict) -> str:
+    return "tb:" + _stable_from_item(item)
+
+
+def _target_uid_from_item(item: dict, wanted: set[str]) -> str:
+    current = _id_from_item(item)
+    if not wanted or current in wanted:
+        return current
+    legacy = "tb:" + str(item.get("name") or "")
+    return legacy if legacy in wanted else current
+
+
+def fetch_conversations(cookie: str, *, should_stop=None, identity_check=None,
+                        log=None, progress=None) -> list[dict]:
+    log = log or (lambda _message: None)
+    progress = progress or (lambda _done, _total, _label: None)
+    platform_meta("taobao")
+    cookies = _cookie_list(cookie)
+    with sync_playwright() as pw:
+        browser = context = None
+        try:
+            begin_stage(log, progress, "检查统一登录态")
+            if identity_check and not identity_check():
+                raise ChatExportError("identity")
+            begin_stage(log, progress, "启动无头浏览器")
+            try:
+                browser = pw_launch(pw, headless=True, args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--disable-dev-shm-usage",
+                ])
+            except Exception:
+                raise ChatExportError("unsupported", detail="当前环境缺少可用的无头浏览器组件") from None
+            context = browser.new_context(viewport={"width": 1280, "height": 880}, locale="zh-CN",
+                                          user_agent=UA)
+            context.add_init_script("Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
+            context.add_cookies(cookies)
+            page = context.new_page()
+
+            def route_handler(route, request):
+                if request.is_navigation_request() and request.resource_type == "document":
+                    host = (urlparse(request.url).hostname or "").lower()
+                    if not (host == "taobao.com" or host.endswith(".taobao.com")):
+                        route.abort()
+                        return
+                route.continue_()
+
+            page.route("**/*", route_handler)
+            begin_stage(log, progress, "检查平台登录状态")
+            if not login_info(context):
+                raise ChatExportError("auth")
+            begin_stage(log, progress, "获取会话列表")
+            _goto(page, CHAT_ENTRY, should_stop)
+            frame = wait_for_frame(page, ".conversation-item", 25, should_stop)
+            if frame is None:
+                if not login_info(context):
+                    raise ChatExportError("auth")
+                raise ChatExportError("parse", detail="没有找到淘宝会话列表，页面结构可能已变化")
+            items = discover_conversations(frame, should_stop)
+            result = [{
+                "id": _id_from_item(item),
+                "name": item.get("name") or "",
+                "is_group": False,
+            } for item in items]
+            if not result:
+                raise ChatExportError("empty", detail="当前账号没有可选择的淘宝会话")
+            log(f"会话数：{len(result)}")
+            progress(len(result), len(result), "获取会话列表")
+            return result
+        finally:
+            try:
+                if context is not None:
+                    context.close()
+            except Exception:
+                pass
+            try:
+                if browser is not None:
+                    browser.close()
+            except Exception:
+                pass
 
 
 def open_conversation(frame, conversation: dict, should_stop) -> bool:
@@ -286,7 +417,6 @@ def add_extracted(conversations: list[dict], result: dict, stable: str, name: st
     context = {"convId": conv_id, "partner": name or result.get("partner") or "淘宝卖家",
                "avatar": result.get("avatar") or avatar}
     messages = [to_viewer_message(row, context) for row in rows if isinstance(row, dict)]
-    messages = [m for m in messages if m["text"] or m["pics"] or m["audio"] or m["video"]]
     if not messages:
         raise ChatExportError("parse", detail="没有解析到消息")
     messages.sort(key=lambda m: m["ts"])
@@ -425,12 +555,14 @@ def localize_media(context, out_dir: Path, conversations: list[dict], should_sto
 
 
 def export(out_dir: Path, *, cookie: str, mode: str = "incremental", urls: list[str] | None = None,
-           only: str = "", remark: str = "", template_path: Path, should_stop=None,
+           only: str = "", only_ids: list[str] | None = None, remark: str = "",
+           template_path: Path, should_stop=None,
            identity_check=None, log=None, progress=None) -> dict:
     if mode not in ("incremental", "full"):
         raise ChatExportError("input")
     if type(only) is not str or len(only) > 120:
         raise ChatExportError("input")
+    wanted = set(normalize_only_ids(only_ids))
     log = log or (lambda _message: None)
     progress = progress or (lambda _done, _total, _label: None)
     out_dir = Path(out_dir)
@@ -502,6 +634,9 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", urls: list[
                         result = frame.evaluate(frame_js) or {}
                         stable = _uid_from_url(url) or hashlib.md5(
                             str(result.get("partner") or url).encode("utf-8")).hexdigest()[:12]
+                        if wanted and ("tb:" + stable) not in wanted:
+                            progress(index, len(url_list), "导出链接会话")
+                            continue
                         add_extracted(conversations, result, stable, log=log)
                         exported += 1
                     except ChatExportError as exc:
@@ -521,9 +656,33 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", urls: list[
                     if not login_info(context):
                         raise ChatExportError("auth")
                     raise ChatExportError("parse", detail="没有找到淘宝会话列表，页面结构可能已变化")
-                items = ([{"name": only.strip(), "rawId": ""}] if only.strip()
-                         else discover_conversations(frame, should_stop))
+                items = discover_conversations(frame, should_stop)
+                if wanted:
+                    matched = [(item, _target_uid_from_item(item, wanted)) for item in items]
+                    matched = [(item, uid) for item, uid in matched if uid in wanted]
+                    found = {uid for _item, uid in matched}
+                    for uid in wanted:
+                        if uid in found:
+                            continue
+                        old = next((c for c in conversations
+                                    if isinstance(c, dict) and str(c.get("uid")) == uid), None)
+                        if isinstance(old, dict) and old.get("name"):
+                            matched.append(({
+                                "name": str(old["name"]),
+                                "rawId": "",
+                                "avatar": str(old.get("avatar") or ""),
+                                "_target_uid": uid,
+                            }, uid))
+                    items = [item for item, _uid in matched]
+                    targets = {id(item): uid for item, uid in matched}
+                elif only.strip():
+                    items = [{"name": only.strip(), "rawId": ""}]
+                    targets = {}
+                else:
+                    targets = {}
                 if not items:
+                    if wanted:
+                        raise ChatExportError("input", detail="未找到填写的会话 ID")
                     raise ChatExportError("empty")
                 begin_stage(log, progress, "导出会话消息")
                 for index, item in enumerate(items, 1):
@@ -536,9 +695,9 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", urls: list[
                             raise ChatExportError("parse", detail="会话列表中未找到这一项")
                         frame.wait_for_selector(".message-list", timeout=15000)
                         result = frame.evaluate(frame_js) or {}
-                        match = re.search(r"-(\d+)\.\d+#", item.get("rawId", ""))
-                        stable = (match.group(1) if match else
-                                  hashlib.md5((item.get("rawId") or item.get("name") or "").encode("utf-8")).hexdigest()[:12])
+                        target_uid = targets.get(id(item)) or (
+                            item.get("_target_uid") or _target_uid_from_item(item, wanted))
+                        stable = target_uid[3:] if target_uid.startswith("tb:") else _stable_from_item(item)
                         add_extracted(conversations, result, stable, item.get("name", ""),
                                       item.get("avatar", ""), log=log)
                         exported += 1
@@ -552,6 +711,8 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", urls: list[
                         log("  ! 导出失败：淘宝聊天页面操作失败")
                     progress(index, len(items), "导出会话消息")
             if exported == 0:
+                if wanted:
+                    raise ChatExportError("input", detail="未找到填写会话 ID 对应的聊天")
                 if last_error and last_error.code in ("auth", "input"):
                     raise last_error
                 raise ChatExportError("parse", detail="本次没有成功导出任何会话，原有导出文件未更改")

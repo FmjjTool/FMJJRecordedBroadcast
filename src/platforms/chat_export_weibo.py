@@ -5,6 +5,7 @@ from __future__ import annotations
 import email.utils
 import io
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -19,6 +20,7 @@ from toolbox.chat_export_common import (
     load_baseline,
     merge_messages_by_id,
     message_direction,
+    normalize_only_ids,
     platform_meta,
     safe_name,
 )
@@ -119,6 +121,43 @@ def _identity(http: SafeHTTP) -> dict:
         "name": profile.get("screen_name") or "",
         "avatar": profile.get("profile_image_url") or profile.get("avatar_large") or "",
     }
+
+
+def _contacts(http: SafeHTTP, *, log=None) -> list[dict]:
+    payload = _api(http, "/webim/2/direct_messages/contacts.json", {
+        "special_source": 3, "add_virtual_user": "3,4", "is_include_group": 1,
+        "need_back": "0,0", "is_include_folder": 1, "count": 200,
+    }, log=log)
+    return [item for item in payload.get("contacts") or []
+            if isinstance(item, dict) and isinstance(item.get("user"), dict) and item["user"].get("id")]
+
+
+def fetch_conversations(cookie: str, *, should_stop=None, identity_check=None,
+                        log=None, progress=None) -> list[dict]:
+    log = log or (lambda _message: None)
+    progress = progress or (lambda _done, _total, _label: None)
+    with SafeHTTP(cookie, hosts=(API_HOST, MEDIA_HOST),
+                  suffixes=("sinaimg.cn",), cookie_hosts=(API_HOST, MEDIA_HOST),
+                  should_stop=should_stop, identity_check=identity_check) as http:
+        http.check()
+        begin_stage(log, progress, "读取账号信息")
+        me = _identity(http)
+        log(f"账号：{me['name']} ({me['uid']})")
+        begin_stage(log, progress, "获取会话列表")
+        contacts = _contacts(http, log=log)
+        items = []
+        for contact in contacts:
+            user = contact["user"]
+            uid = str(user["id"])
+            group = user.get("type") == 2 or user.get("group_type") == 1
+            items.append({
+                "id": uid,
+                "name": user.get("remark") or user.get("name") or uid,
+                "is_group": group,
+            })
+        log(f"会话数：{len(items)}")
+        progress(len(items), len(items), "获取会话列表")
+        return items
 
 
 def _timestamp(value) -> int:
@@ -304,7 +343,8 @@ def _localize(http: SafeHTTP, out_dir: Path, convs: list[dict], me: dict, *,
 
 
 def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int = MAX_MESSAGES_PER_CONV,
-           max_group: int = 3000, only_uid: str = "", remark: str = "", template_path: Path,
+           max_group: int = 3000, only_uid: str = "", only_ids: list[str] | None = None,
+           remark: str = "", template_path: Path,
            should_stop=None, identity_check=None, log=None, progress=None) -> dict:
     meta = platform_meta("weibo")
     log = log or (lambda _message: None)
@@ -314,9 +354,9 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
     if type(max_dm) is not int or type(max_group) is not int or not (1 <= max_dm <= MAX_MESSAGES_PER_CONV) \
             or not (1 <= max_group <= MAX_MESSAGES_PER_CONV):
         raise ChatExportError("input")
-    only_uid = str(only_uid or "").strip()
-    if only_uid and (not only_uid.isdigit() or len(only_uid) > 32):
-        raise ChatExportError("input")
+    wanted = normalize_only_ids(only_ids, legacy=only_uid)
+    if any(not re.fullmatch(r"-?\d{1,32}", item) for item in wanted):
+        raise ChatExportError("input", detail="微博会话 ID 只能填写数字")
     out_dir = Path(out_dir)
     with SafeHTTP(cookie, hosts=(API_HOST, MEDIA_HOST),
                   suffixes=("sinaimg.cn",), cookie_hosts=(API_HOST, MEDIA_HOST),
@@ -326,20 +366,29 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
         me = _identity(http)
         log(f"账号：{me['name']} ({me['uid']})")
         begin_stage(log, progress, "获取会话列表")
-        payload = _api(http, "/webim/2/direct_messages/contacts.json", {
-            "special_source": 3, "add_virtual_user": "3,4", "is_include_group": 1,
-            "need_back": "0,0", "is_include_folder": 1, "count": 200,
-        })
-        contacts = [item for item in payload.get("contacts") or []
-                    if isinstance(item, dict) and isinstance(item.get("user"), dict) and item["user"].get("id")]
-        if only_uid:
-            contacts = [item for item in contacts if str(item["user"]["id"]) == only_uid]
-            if not contacts:
-                raise ChatExportError("input", detail="未找到指定会话 UID")
+        contacts = _contacts(http, log=log)
         begin_stage(log, progress, "读取本地历史记录")
         baseline = load_baseline(out_dir, "weibo")
         previous = {str(item["uid"]): item for item in baseline.get("convs", [])
                     if isinstance(item, dict) and item.get("uid") is not None} if baseline else {}
+        if wanted:
+            wanted_set = set(wanted)
+            contacts = [item for item in contacts if str(item["user"]["id"]) in wanted_set]
+            found = {str(item["user"]["id"]) for item in contacts}
+            for uid in wanted:
+                if uid in found:
+                    continue
+                old = previous.get(uid)
+                if isinstance(old, dict):
+                    contacts.append({"user": {
+                        "id": uid,
+                        "name": old.get("name") or uid,
+                        "type": 2 if old.get("isGroup") else 0,
+                        "avatar_large": old.get("avatar") or "",
+                        "profile_image_url": old.get("avatar") or "",
+                    }})
+            if not contacts:
+                raise ChatExportError("input", detail="未找到填写的会话 ID")
         incremental = mode != "full"
         use_previous = incremental and bool(previous)
         log(f"会话数：{len(contacts)}；{'增量' if use_previous else '全量'}模式")
@@ -440,7 +489,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
             })
             log(f"[{index}/{total_convs}] {name} -> +{len(messages)} 条（共 {len(merged)}）")
             progress(index, total_convs, f"导出会话消息：{name} 完成")
-        if only_uid or use_previous:
+        if wanted or use_previous:
             updated = {item["uid"] for item in convs}
             convs.extend(item for uid, item in previous.items() if uid not in updated)
         if not convs and skipped_error is not None:
