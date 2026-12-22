@@ -7,13 +7,11 @@ platform cookie is attached only to the platform API hosts.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import tempfile
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -202,26 +200,6 @@ class SafeHTTP:
                 except OSError:
                     pass
 
-    def get_bytes(self, url: str, *, headers=None, max_bytes: int = MAX_MEDIA_BYTES) -> bytes:
-        response = self._request(url, headers=headers, stream=True)
-        try:
-            declared = response.headers.get("content-length")
-            if declared and declared.isdigit() and int(declared) > max_bytes:
-                raise ChatExportError("limit")
-            data = bytearray()
-            for chunk in response.iter_bytes(64 * 1024):
-                self.check()
-                self.received += len(chunk)
-                if len(data) + len(chunk) > max_bytes or self.received > self.max_bytes:
-                    raise ChatExportError("limit")
-                data.extend(chunk)
-            return bytes(data)
-        except ChatExportError:
-            raise
-        except httpx.HTTPError as exc:
-            raise ChatExportError("network", detail=f"读取响应失败（{type(exc).__name__}）") from None
-        finally:
-            response.close()
 
 
 _IMAGE_EXT_BY_TYPE = {
@@ -249,9 +227,6 @@ def _extension_for(content_type: str, fallback: str) -> str:
     return _IMAGE_EXT_BY_TYPE.get(content_type) or _AUDIO_EXT_BY_TYPE.get(content_type) or fallback
 
 
-def safe_media_extension(value: str, allowed: tuple[str, ...], fallback: str) -> str:
-    ext = (value or "").strip().lstrip(".").lower()
-    return ext if ext in allowed else fallback
 
 
 class MediaStore:
@@ -370,8 +345,3 @@ def cookie_pairs(cookie: str) -> list[tuple[str, str]]:
             continue
         pairs.append((name, value))
     return pairs
-
-
-def origin_of(url: str) -> str:
-    parts = urlsplit(url)
-    return f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else ""

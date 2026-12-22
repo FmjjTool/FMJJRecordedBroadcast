@@ -9,7 +9,6 @@
 """
 
 import os
-import re
 import time
 from contextlib import contextmanager
 from typing import Optional
@@ -518,7 +517,7 @@ class MusicDownloader:
                     part_path.replace(file_path)
                     part_started = False
                     break
-                except (_MediaTransferInterrupted, _IncompleteMediaTransfer) as e:
+                except (_MediaTransferInterrupted, _IncompleteMediaTransfer):
                     if part_started:
                         part_path.unlink(missing_ok=True)
                         part_started = False

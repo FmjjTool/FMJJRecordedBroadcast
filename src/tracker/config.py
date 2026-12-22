@@ -5,11 +5,6 @@ DOUYIN_SEC_UID = "MS4wLjABAAAA0Wk4gxp3AYFnqoqo-IBF6lbdLnrxgjy__DdhPBNBkws"
 WEIBO_UID = "3056354293"
 
 OUTPUT_DIR = Path(__file__).parent / "data"
-OUTPUT_PATHS = {
-    "bilibili": OUTPUT_DIR / "bilibili",
-    "weibo":    OUTPUT_DIR / "weibo",
-    "douyin":   OUTPUT_DIR / "douyin",
-}
 
 REQUEST_TIMEOUT = 20
 PLAYWRIGHT_TIMEOUT = 35000

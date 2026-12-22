@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import csv
 import hashlib
 import json
 import math
@@ -363,43 +362,8 @@ def read_source_playlist(platform: str, url_or_id: str) -> tuple[list[SourceSong
     return songs, playlist.name or playlist_id
 
 
-def read_source_complete_songs(path: str | Path | None = None) -> tuple[list[SourceSong], str]:
-    """从腾讯文档「完整歌曲」本地快照取歌。
-
-    快照里的平台链接是官方歌曲 ID，匹配时优先直连，比纯搜索稳定；
-    链接缺失的平台才回退官方搜索接口。
-    """
-    from toolbox.music_complete_songs import load_complete_songs
-
-    rows = load_complete_songs(path)
-    if not rows:
-        raise ValueError("本地没有「完整歌曲」快照，请先在腾讯文档页完成一次同步")
-
-    sources: list[SourceSong] = []
-    seen: set[tuple[str, str]] = set()
-    for row in rows:
-        title = (row.get("title") or "").strip()
-        if not title:
-            continue
-        artist = (row.get("singer") or "").strip()
-        key = (title.lower(), artist.lower())
-        if key in seen:
-            continue
-        seen.add(key)
-        links = {platform: str(url).strip()
-                 for platform, url in (row.get("links") or {}).items() if url}
-        sources.append(SourceSong(
-            title=title,
-            artist=artist,
-            album=(row.get("album") or "").strip(),
-            links=links,
-        ))
-    if not sources:
-        raise ValueError("「完整歌曲」快照中没有可用歌曲")
-    return sources, f"完整歌曲快照（{len(sources)} 首）"
 
 
-OFFLINE_EVENT_DOC = "DRnd3bkhkQUR1aEJr"
 OFFLINE_EVENT_TAB = "ss_e1kkm2"
 _SONG_NO_RE = re.compile(r"^\s*\d+\s*[.、,，:：]\s*")
 
@@ -1105,32 +1069,8 @@ def _sources_from_json(data: list) -> list[SourceSong]:
     return sources
 
 
-def _rows_from_xlsx(path: Path) -> list[list[str]]:
-    try:
-        from openpyxl import load_workbook
-    except ImportError as exc:
-        raise ValueError("读取 Excel 需要 openpyxl") from exc
-    workbook = load_workbook(path, read_only=True, data_only=True)
-    try:
-        sheet = workbook.active
-        return [
-            ["" if cell is None else str(cell).strip() for cell in row]
-            for row in sheet.iter_rows(values_only=True)
-        ]
-    finally:
-        workbook.close()
 
 
-def _rows_from_text(path: Path) -> list[list[str]]:
-    rows = []
-    with path.open("r", encoding="utf-8-sig") as stream:
-        for line in stream:
-            value = line.strip()
-            if not value or value.startswith("#"):
-                continue
-            parts = re.split(r"\t|\s+\|\s+|\s+-\s+|\s+—\s+", value, maxsplit=2)
-            rows.append([part.strip() for part in parts])
-    return rows
 
 
 def _rows_to_sources(rows: list[list[str]]) -> list[SourceSong]:

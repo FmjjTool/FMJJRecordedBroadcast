@@ -13,7 +13,7 @@ import time
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
 
-from toolbox.output_privacy import clean_text, json_bytes, final_log_text
+from toolbox.output_privacy import clean_text, final_log_text
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_LINE_BYTES = 16 * 1024

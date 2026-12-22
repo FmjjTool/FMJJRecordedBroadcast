@@ -16,15 +16,8 @@ from typing import Callable, Dict, List, Optional, Set
 
 from PySide6.QtCore import QThread, Signal
 
-from image_sorter.core.media_fingerprints import (
-    detect_duplicate_groups,
-    final_fingerprint,
-    hash_head_tail,
-)
+from image_sorter.core.media_fingerprints import detect_duplicate_groups
 from image_sorter._log import logger
-
-# 头尾抽样哈希的读取量（各 64KB）
-HEAD_TAIL_CHUNK = 64 * 1024
 
 
 class DuplicateDetector:
@@ -71,23 +64,9 @@ class DuplicateDetector:
 
     # ==================== 各层哈希 ====================
 
-    @staticmethod
-    def _hash_head_tail(file_path: Path) -> str:
-        """第②层：读头 64KB + 尾 64KB 计算抽样哈希（文件不足 64KB 时只读一次）。"""
-        return hash_head_tail(file_path)
 
-    def _final_fingerprint(self, file_path: Path) -> str:
-        """第③层最终指纹：图片全量 MD5；视频 ffprobe 时长+分辨率组合。"""
-        return final_fingerprint(file_path, sqlite_store=self._sqlite_store)
 
-    def _image_md5(self, file_path: Path) -> str:
-        """图片全量 MD5；持有 sqlite_store 时走 MediaHashManager（④层持久缓存）。"""
-        return final_fingerprint(file_path, sqlite_store=self._sqlite_store)
 
-    @staticmethod
-    def _video_fingerprint(file_path: Path) -> str:
-        """视频指纹：ffprobe 时长+分辨率（ffprobe 不在场时退化为头尾哈希已有信息）。"""
-        return final_fingerprint(file_path)
 
     @staticmethod
     def _safe_ctime(file_path: Path) -> float:
@@ -104,10 +83,6 @@ class DuplicateDetector:
         """获取重复文件组"""
         return self._duplicate_groups
 
-    @property
-    def duplicate_files(self) -> Set[Path]:
-        """获取所有重复文件"""
-        return self._duplicate_files
 
 
 class DuplicateDetectionThread(QThread):

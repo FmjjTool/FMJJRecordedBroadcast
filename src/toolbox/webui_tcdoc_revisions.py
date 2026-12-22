@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from toolbox.tcdoc import job_runtime
 from toolbox.webui_tcdoc_docs import (
-    _archive_guard, _artifact, _check_cancelled, _confirmed, _key, _operation, _same_document, _status,
+    _artifact, _check_cancelled, _confirmed, _key, _operation, _same_document, _status,
     validate_document,
 )
 

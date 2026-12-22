@@ -11,10 +11,9 @@ import io
 import json
 import os
 import re
-import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 import requests
@@ -233,8 +232,6 @@ class TdClient:
     def update_records(self, file_id: str, sheet_id: str, records: list[dict]) -> dict:
         return self._action(file_id, sheet_id, {"updateRecords": {"records": records}})
 
-    def delete_records(self, file_id: str, sheet_id: str, record_ids: list[str]) -> dict:
-        return self._action(file_id, sheet_id, {"deleteRecords": {"recordIDs": record_ids}})
 
 
 # ==================== 值编码 / 展示 ====================
@@ -462,96 +459,3 @@ def load_table(path: str) -> tuple[list[str], list[dict]]:
 
 
 # ==================== 差异计算 / 写入 ====================
-
-def build_actions(headers: list[str], rows: list[dict], mapping: dict[str, str],
-                  field_by_id: dict[str, dict], key_col: str,
-                  records: list[dict]) -> list[dict]:
-    key_field = field_by_id.get(mapping.get(key_col, ""))
-    if key_field is None:
-        raise ValueError("请选择已映射的主键列")
-    field_by_title = {f.get("fieldTitle"): f for f in field_by_id.values()}
-    index: dict[str, dict] = {}
-    for record in records:
-        key = value_key(key_field, (record.get("values") or {}).get(key_field["fieldTitle"]))
-        if key and key not in index:
-            index[key] = record
-
-    actions: list[dict] = []
-    for row_no, row in enumerate(rows, start=1):
-        key = str(row.get(key_col, "") or "").strip()
-        base = {"row_no": row_no, "key": key}
-        if not key:
-            actions.append({**base, "op": "错误", "message": "主键为空"})
-            continue
-        values: dict[str, Any] = {}
-        errors: list[str] = []
-        for col, field_id in mapping.items():
-            field = field_by_id.get(field_id)
-            if field is None:
-                continue
-            ok, encoded = encode_value(field, row.get(col))
-            if not ok:
-                errors.append(str(encoded))
-            elif encoded is not None:
-                values[field["fieldTitle"]] = encoded
-        if errors:
-            actions.append({**base, "op": "错误", "message": "；".join(errors)})
-            continue
-        record = index.get(key)
-        if record is None:
-            actions.append({**base, "op": "新增", "values": values,
-                            "message": "腾讯表格中无此主键"})
-            continue
-        existing = record.get("values") or {}
-        changed: dict[str, Any] = {}
-        for field_title, encoded in values.items():
-            field = field_by_title.get(field_title)
-            if field is None:
-                continue
-            if value_key(field, existing.get(field_title)) != value_key(field, encoded):
-                changed[field_title] = encoded
-        if changed:
-            actions.append({**base, "op": "更新", "record_id": record.get("recordID"),
-                            "values": changed,
-                            "message": "变更：" + "、".join(changed.keys())})
-        else:
-            actions.append({**base, "op": "不变", "message": "值一致"})
-    return actions
-
-
-def execute_actions(client: TdClient, file_id: str, sheet_id: str,
-                    actions: list[dict], log: Callable[[str], None]) -> dict:
-    client.validate_write_target(file_id, sheet_id)
-    adds = [{"values": action["values"]} for action in actions
-            if action["op"] == "新增"]
-    updates = [{"recordID": action["record_id"], "values": action["values"]}
-               for action in actions if action["op"] == "更新"]
-    from toolbox.tcdoc import protection_rules, protection_store
-    if adds or updates:
-        try:
-            rules = protection_store.read()[0]
-            protection_rules.validate_batch_count(len(adds) + len(updates), rules)
-            fields = client.get_fields(file_id, sheet_id)
-            payload = {}
-            if adds:
-                payload["addRecords"] = {"records": adds}
-            if updates:
-                payload["updateRecords"] = {"records": updates}
-            protection_rules.validate_payload(
-                client._doc_keys.get(file_id, ""), sheet_id, payload, fields=fields, rules=rules)
-        except protection_store.ProtectionError:
-            raise
-    done_add = done_update = 0
-    for start in range(0, len(adds), BATCH):
-        chunk = adds[start:start + BATCH]
-        client.add_records(file_id, sheet_id, chunk)
-        done_add += len(chunk)
-        log(f"新增 {done_add}/{len(adds)}")
-        time.sleep(0.2)
-    for start in range(0, len(updates), BATCH):
-        chunk = updates[start:start + BATCH]
-        client.update_records(file_id, sheet_id, chunk)
-        done_update += len(chunk)
-        log(f"更新 {done_update}/{len(updates)}")
-        time.sleep(0.2)
-    return {"added": done_add, "updated": done_update}

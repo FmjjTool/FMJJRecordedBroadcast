@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 from urllib.parse import urlsplit
 
 
@@ -69,12 +68,6 @@ def _sniff_ext(data):
     return ".bin"
 
 
-def _unique_path(out_dir: Path, stem: str, ext: str, used: dict):
-    """同名表情按出现顺序加序号：点赞.webp / 点赞_2.webp。"""
-    n = used.get(stem, 0) + 1
-    used[stem] = n
-    name = stem if n == 1 else f"{stem}_{n}"
-    return out_dir / (name + ext)
 
 
 def download_items(items, out_dir, *, on_progress=None, stop=None):

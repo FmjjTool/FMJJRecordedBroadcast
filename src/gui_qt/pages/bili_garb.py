@@ -8,19 +8,16 @@ lottery_home_detail(卡牌图/卡牌视频镜像/兑换内容/权益资源)。
 """
 
 import json
-from datetime import datetime
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton,
-    QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
+    QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton, QSplitter, QTableWidget,
+    QTableWidgetItem, QTabWidget, QVBoxLayout,
 )
 
 from bili import api
-from bili.download import DownloadTask
-from toolbox.config_manager import get_export_dir
 from gui_qt import table_sort
-from gui_qt.common import post_to_main, run_bg
+from gui_qt.common import run_bg
 from gui_qt.pages.base import BasePage
 from gui_qt.pages.bili_emoji import _padded, render_files
 

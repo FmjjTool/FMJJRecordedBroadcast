@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import os
 import re
 import secrets
@@ -474,7 +473,7 @@ class Drive115Client:
             if secure_download:
                 kwargs["allow_redirects"] = False
             resp = self.session.request(method, url, timeout=timeout, **kwargs)
-        except (requests.RequestException, OSError) as exc:
+        except (requests.RequestException, OSError):
             if secure_download:
                 raise Drive115Error(-1, "下载链接接口连接失败", path) from None
             raise Drive115Error(-1, '网络连接失败', path) from None
@@ -1017,34 +1016,7 @@ class Drive115Client:
             raise Drive115Error(-1, '上传后未确认同一文件和长度，须人工核对')
         return matches[0]
 
-    def _probe_filename(self, path: Path, sha1: str, size: int, target: str,
-                        user_id: int, userkey: str, app_ver: str) -> str:
-        """诊断用：换一个 ASCII 临时文件名再申请一次初始化（不上传文件）。
 
-        通过 → 说明 115 拒绝的是原文件名；仍失败 → 与文件名无关。
-        """
-        suffix = path.suffix or ""
-        probe_name = f"qw_probe_{sha1[:8]}{suffix}"
-        try:
-            _payload, _data, status, _pick, _b, _o, _c = self._init_upload(
-                path, sha1, size, target, user_id, userkey, app_ver, None,
-                filename=probe_name)
-            return f"临时名通过（status={status}）"
-        except Drive115Error as exc:
-            text = str(exc)
-            if "被 115 拒绝" in text:
-                return f"临时名仍失败：{text[:120]}"
-            return f"临时名异常：{text[:120]}"
-
-    def _same_name_entry(self, cid: str, name: str) -> dict | None:
-        """目标目录里与本地同名的文件（用于清理残留下同名条目）。"""
-        try:
-            for entry in self.list_entries(cid):
-                if not entry.get("dir") and entry.get("file_name") == name:
-                    return entry
-        except Drive115Error:
-            return None
-        return None
 
     def _init_upload(self, path: Path, sha1: str, size: int, target: str,
                      user_id: int, userkey: str, app_ver: str, on_stage,
@@ -1088,7 +1060,7 @@ class Drive115Client:
                     headers={**self._upload_headers(),
                              "Content-Type": "application/x-www-form-urlencoded"},
                     timeout=TIMEOUT * 2)
-            except (requests.RequestException, OSError) as exc:
+            except (requests.RequestException, OSError):
                 raise Drive115Error(-1, '上传初始化请求失败', '/initupload') from None
             if resp.status_code != 200:
                 raise Drive115Error(resp.status_code,
@@ -1098,7 +1070,7 @@ class Drive115Client:
                 payload = load_json_object(cipher.decrypt(resp.content))
             except Drive115Error:
                 raise
-            except Exception as exc:  # noqa: BLE001 - 解密/JSON 失败都算协议异常
+            except Exception:  # noqa: BLE001 - 解密/JSON 失败都算协议异常
                 raise Drive115Error(-1, '上传初始化响应无法解析', '/initupload') from None
             if not isinstance(payload, dict):
                 raise Drive115Error(-1, '上传初始化响应结构异常')
@@ -1330,7 +1302,7 @@ class Drive115Client:
 
         try:
             resp = _send()
-        except (requests.RequestException, OSError) as exc:
+        except (requests.RequestException, OSError):
             raise Drive115Error(-1, 'OSS 上传中断，结果须人工核对', '/oss') from None
         if resp.status_code == 200:
             transfer.finish(0, size)

@@ -1,6 +1,7 @@
-from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, 
-                             QPushButton, QLineEdit, QGroupBox, QMessageBox,
-                             QKeySequenceEdit)
+from PySide6.QtWidgets import (
+    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QGroupBox, QMessageBox,
+    QKeySequenceEdit,
+)
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeySequence
 from toolbox.quiz.shortcut_defaults import DEFAULT_SHORTCUTS

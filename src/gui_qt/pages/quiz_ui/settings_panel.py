@@ -371,8 +371,6 @@ class SettingsPanel(QWidget):
         if btn is not None:
             btn.setEnabled(count > 0)
 
-    def is_wrong_mode(self):
-        return self.practice_mode_combo.currentText() == "错题本模式"
 
     def _on_type_filter_toggled(self, checked: bool):
         """「按题型筛选」开关：未勾选 = 全部题型，隐藏复选框"""

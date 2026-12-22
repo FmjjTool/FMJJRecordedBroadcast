@@ -21,7 +21,6 @@ from toolbox.chat_export_common import (
     merge_messages_by_id,
     message_direction,
     normalize_only_ids,
-    platform_meta,
     safe_name,
 )
 from toolbox.utils import find_ffmpeg_exe
@@ -191,15 +190,6 @@ def normalize(message: dict, group: bool, me_uid: str = "") -> dict:
     }
 
 
-def _media_ext(content_type: str, fallback: str) -> str:
-    table = {
-        "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp",
-        "image/heic": "heic", "image/heif": "heif",
-        "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/mp4": "m4a", "audio/amr": "amr",
-        "audio/aac": "aac", "audio/ogg": "ogg",
-        "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm",
-    }
-    return table.get((content_type or "").split(";", 1)[0].strip().lower(), fallback)
 
 
 def _convert_audio(out_dir: Path, relative: str) -> str:
@@ -346,7 +336,6 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", max_dm: int
            max_group: int = 3000, only_uid: str = "", only_ids: list[str] | None = None,
            remark: str = "", template_path: Path,
            should_stop=None, identity_check=None, log=None, progress=None) -> dict:
-    meta = platform_meta("weibo")
     log = log or (lambda _message: None)
     progress = progress or (lambda _done, _total, _label: None)
     if mode not in ("incremental", "full"):

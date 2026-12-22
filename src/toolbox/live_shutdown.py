@@ -44,7 +44,6 @@ def base_stem(path) -> str:
 def collect_segments(path) -> list[Path]:
     """同一场的全部分段（含主干文件），按文件名排序。"""
     path = Path(path)
-    stem = path.stem
     base = base_stem(path)
     folder = path.parent
     if not folder.is_dir():

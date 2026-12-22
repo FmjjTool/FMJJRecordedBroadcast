@@ -7,10 +7,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from ..config import DOUYIN_SEC_UID
-from ._http_safety import (
-    ResponseValidationError,
-    parse_json_response,
-)
+from ._http_safety import ResponseValidationError
 from toolbox.browser import launch as pw_launch
 
 # 统计有效性的最低要求：粉丝/获赞/作品至少一项有数字，否则整条记录不算成功。
@@ -119,24 +116,6 @@ def _validate_playwright_profile_metadata(
     return entries
 
 
-def _parse_http_profile_response(response, expected_sec_uid: str, *, shared=False) -> dict:
-    raw_headers = getattr(getattr(response, "raw", None), "headers", None)
-    headers = raw_headers if hasattr(raw_headers, "items") else getattr(response, "headers", None)
-    entries = list(headers.items()) if hasattr(headers, "items") else headers
-    entries = _validate_playwright_profile_metadata(
-        getattr(response, "url", None), getattr(response, "status_code", None),
-        entries, expected_sec_uid,
-        expected_host="www.iesdouyin.com" if shared else "www.douyin.com",
-        expected_path="/web/api/v2/user/info/" if shared else _PLAYWRIGHT_PROFILE_PATH,
-        user_query_key="sec_uid" if shared else "sec_user_id",
-    )
-    encodings = [value.lower() for name, value in entries if name.lower() == "content-encoding"]
-    if len(encodings) > 1 or encodings and encodings != ["identity"]:
-        raise ResponseValidationError("unexpected profile response encoding")
-    data = parse_json_response(response, max_bytes=_PLAYWRIGHT_PROFILE_MAX_BYTES)
-    if type(data.get("status_code")) is not int or data["status_code"] != 0:
-        raise ResponseValidationError("profile API status is invalid")
-    return _record_from_user(data.get("user_info" if shared else "user"), expected_sec_uid)
 
 
 def _validated_profile_user(value: dict, expected_sec_uid: str | None = None) -> dict:

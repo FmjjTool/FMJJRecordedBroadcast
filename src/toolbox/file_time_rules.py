@@ -103,13 +103,6 @@ def compute_times(path: str, mode: str, value: str = "",
     return "未知的时间修改方式"
 
 
-def set_file_times(path: str, atime: float, mtime: float,
-                   ctime: float | None) -> None:
-    """通过持有的无链接 NTFS 句柄一次写入并核查三个时间。"""
-    from toolbox.file_time_store import timestamp_target
-
-    with timestamp_target(path) as target:
-        target.set(atime, mtime, ctime)
 
 
 def apply_time_rule(path: str, mode: str, value: str = "", offset: str = "",

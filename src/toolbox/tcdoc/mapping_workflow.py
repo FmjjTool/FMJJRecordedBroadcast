@@ -210,9 +210,6 @@ def prepare_cloud_updates(field_by_id: dict[str, dict], records: list[dict],
     return plans
 
 
-def _cloud_edit_fingerprint(action):
-    return {key: action.get(key) for key in
-            ("record_id", "values", "changes", "_snapshot", "_fields")}
 
 
 def compare(headers: list[str], rows: list[dict], mapping: dict[str, str],

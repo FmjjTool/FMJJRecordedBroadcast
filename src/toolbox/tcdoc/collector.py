@@ -553,7 +553,6 @@ def _clean_preview_text(text: str) -> str:
 # 展开整棵树后逐页点击读取，才能拿到用户真正需要的全部正文。
 
 AIO_SIDEBAR = "#sc-sidebar-section"
-AIO_TREE_NODE = f"{AIO_SIDEBAR} .sc-tree-node"
 _AIO_TOGGLE = (':scope > div > [data-tid="sc-button"], '
                '[data-tid="sc-tree-expand"], [aria-expanded], '
                '.sc-tree-switcher')
@@ -1194,7 +1193,7 @@ def _collect_one(context, doc: dict, debug: bool) -> dict:
                       readers=api.get("readers"), source=source, title=page.title())
     except SessionStopped:
         raise
-    except Exception as exc:  # noqa: BLE001 - 单文档失败只记录原因
+    except Exception:  # noqa: BLE001 - 单文档失败只记录原因
         check_active()
         result["error"] = "文档指标未能完成读取，请稍后重试"
         if debug:

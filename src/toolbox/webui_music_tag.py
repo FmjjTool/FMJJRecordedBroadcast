@@ -13,8 +13,9 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from toolbox.config_manager import (get_config_dir_readonly, get_music_download_dir,
-                                    load_convert_config)
+from toolbox.config_manager import (
+    get_config_dir_readonly, get_music_download_dir,
+)
 from toolbox.public_json import checked_public, public_json
 
 _AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".wav", ".ogg", ".ape", ".wv",

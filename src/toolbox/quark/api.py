@@ -401,7 +401,6 @@ class QuarkClient:
         if params:
             query.update(params)
         url = f"{API_BASE}{path}"
-        last_error: Exception | None = None
         for attempt in range(retries + 1):
             try:
                 resp = self.session.request(
@@ -428,8 +427,7 @@ class QuarkClient:
                 return payload
             except QuarkError:
                 raise
-            except (requests.RequestException, OSError) as exc:
-                last_error = exc
+            except (requests.RequestException, OSError):
                 if attempt >= retries:
                     break
                 time.sleep(1.5 * (attempt + 1))
@@ -681,9 +679,6 @@ class QuarkClient:
         self._dir_cache.update(resolved)
         return fid
 
-    def list_names(self, remote_dir: str) -> dict[str, int]:
-        """云端某目录下的 `文件名 → 大小`（不含子目录），用于补记录判定。"""
-        return {name: item["size"] for name, item in self.list_index(remote_dir).items()}
 
     def list_index(self, remote_dir: str) -> dict[str, dict]:
         """云端某目录下的 `文件名 → {fid, size}`（不含子目录）。

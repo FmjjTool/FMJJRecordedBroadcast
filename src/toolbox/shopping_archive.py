@@ -221,7 +221,6 @@ def find_archive(root, item_id, *, legacy_names=(), output=None):
 def archive_dir(root, item_id, title="", *, create=True, legacy_names=(), preferred=None,
                 output=None):
     """Resolve a directory. Writers should hold item_archive for all writes."""
-    from toolbox.utils import sanitize_filename
     key = item_key(item_id)
     root = inside(root, root)
     folder = find_archive(root, key, legacy_names=legacy_names, output=output)

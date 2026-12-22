@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import re
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 from .models import SongInfo
@@ -502,16 +502,6 @@ def _find_on(platform: str, song: SongInfo, *, strict: bool = False):
     return scored[0][1]
 
 
-def _file_is_preview(path: str, expected_seconds: int) -> bool:
-    """网易云游客对 VIP 歌只给 30s 试听：实际时长不足原曲一半即视为试听。"""
-    if expected_seconds <= 30:
-        return False
-    try:
-        import mutagen
-        real = mutagen.File(path).info.length
-        return real + 5 < expected_seconds * 0.5
-    except Exception:
-        return False
 
 
 def _try_netease(song: SongInfo, out_dir: str, quality: str = "highest",

@@ -34,8 +34,8 @@ from PySide6.QtWidgets import (
 
 from image_sorter.core.media_compress_thread import MediaCompressThread
 from toolbox.concat_engine import (
-    MODE_COPY, MODE_ENCODE, MAX_MERGE_FILES, check_compatibility, find_videos_in,
-    concat_selected_media as concat_media, probe_media, unique_output_path,
+    MODE_COPY, MODE_ENCODE, MAX_MERGE_FILES, find_videos_in, concat_selected_media as concat_media,
+    probe_media, unique_output_path,
 )
 from toolbox.config_manager import (
     load_convert_cache, load_convert_config, save_convert_cache, save_convert_config,
@@ -2338,7 +2338,7 @@ class EditorPage(BasePage):
                                 progress=lambda p, m: post_to_main(self._on_progress, p, m),
                                 cancel=self._cancel.is_set)
 
-        self._run(work, lambda r: f"切割完成: " + ", ".join(p.name for p in r))
+        self._run(work, lambda r: "切割完成: " + ", ".join(p.name for p in r))
 
     # ==================== 自动检测 / 片段导出 ====================
 

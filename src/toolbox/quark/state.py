@@ -115,9 +115,6 @@ def put_record(mapping_id: str, local_path: str, remote_dir: str, size: int,
         )
 
 
-def drop_record(local_path: str) -> None:
-    with connect() as conn:
-        conn.execute("DELETE FROM uploaded WHERE local_path=?", (local_path,))
 
 
 def forget_mapping(mapping_id: str) -> int:
@@ -274,12 +271,3 @@ class ResumeHandle:
     def clear(self) -> None:
         with connect() as conn:
             conn.execute("DELETE FROM resume WHERE token=?", (self.token,))
-
-
-def purge_resume(days: int = 7) -> int:
-    """清掉过期的续传记录（默认 7 天），返回删除条数。"""
-    with connect() as conn:
-        cur = conn.execute(
-            "DELETE FROM resume WHERE updated_at < datetime('now', 'localtime', ?)",
-            (f"-{int(days)} days",))
-        return cur.rowcount or 0

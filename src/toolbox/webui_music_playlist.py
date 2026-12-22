@@ -407,28 +407,6 @@ def preview(payload: dict, on_log=None, is_cancelled=None) -> dict:
     }, _PREVIEW_CONTROLS)
 
 
-def _journal_identity(platform: str, cookie: dict) -> dict:
-    """Read-only proof for a new journal; never refresh App credentials."""
-    try:
-        if platform == "kugou":
-            from music.kugou_app_auth import recovery_identity
-            return recovery_identity()
-        if platform == "kuwo":
-            from music.kuwo_app_auth import recovery_identity
-            return recovery_identity()
-        if platform == "5sing":
-            from tracker.whoami import fivesing_identity as verify
-        elif platform == "qq":
-            from tracker.whoami import qq_identity as verify
-        elif platform == "netease":
-            from tracker.whoami import netease_identity as verify
-        else:
-            return {}
-        identity = verify("; ".join(f"{key}={value}" for key, value in cookie.items()))
-        return identity if isinstance(identity, dict) else {}
-    except Exception:
-        # No raw response, account material or exception text enters UI/logs.
-        return {}
 
 
 def apply(payload: dict, on_log=None, is_cancelled=None) -> dict:

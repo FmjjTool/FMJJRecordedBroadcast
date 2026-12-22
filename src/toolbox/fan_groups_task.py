@@ -56,7 +56,6 @@ class TargetSession:
 
     def upsert_qq(self, no, value, name):
         from platforms.fan_groups import extract_qq_group_no
-        from toolbox.fan_groups_store import encoded
         items=[dict(row) for row in self.items]
         existing=next((row for row in items if row['platform']=='qqgroup'
                        and extract_qq_group_no(row['input'])==no),None)

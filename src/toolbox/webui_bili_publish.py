@@ -7,8 +7,6 @@ again, and never replays an unknown external write.
 from __future__ import annotations
 from contextlib import ExitStack
 import copy
-import hashlib
-from io import BytesIO
 import json
 import os
 from pathlib import Path, PureWindowsPath

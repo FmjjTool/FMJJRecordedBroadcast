@@ -461,7 +461,7 @@ class Tree:
         try:
             self._start()
             return self
-        except BaseException as exc:
+        except BaseException:
             self.close()
             if self.close_status != 'verified':
                 error = TreeDeleteError('close_unknown')

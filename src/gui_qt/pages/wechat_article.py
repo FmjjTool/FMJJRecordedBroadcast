@@ -633,7 +633,6 @@ class WechatArticlePage(BasePage):
 
     def _finish_library_job(self, result, error):
         """主线程处理 Qt PDF；PDF 结果通过服务层登记。"""
-        from toolbox import wechat_library
         result = result or {}
         pdf_failed = 0
         pdf_jobs = result.get("pdf_jobs") or []

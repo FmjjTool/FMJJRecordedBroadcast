@@ -18,11 +18,10 @@ import threading
 from PySide6.QtCore import Qt, QTimer, QAbstractTableModel
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
-    QDialogButtonBox, QCompleter, QFormLayout, QFrame, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QStackedWidget,
-    QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+    QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit,
+    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTableView, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from gui_qt import common, table_sort
@@ -1094,22 +1093,6 @@ class TcDocBridgePanel(QWidget):
 
     # ==================== 目标 / 配置 ====================
 
-    def set_doc_key(self, doc_key: str) -> None:
-        """页签模式下跟随腾讯文档页当前选中的文档。"""
-        if not doc_key:
-            return
-        current = self.target_combo.currentData()
-        if current and current.get("doc_key") == doc_key:
-            return
-        indexes = [index for index in range(self.target_combo.count())
-                   if (self.target_combo.itemData(index) or {}).get("doc_key") == doc_key]
-        if indexes:
-            index = next((i for i in indexes
-                          if (self.target_combo.itemData(i) or {}).get("profile") == "posts"),
-                         indexes[0])
-            self.target_combo.setCurrentIndex(index)
-            return
-        self.refresh(reload_targets=True, prefer_doc_key=doc_key)
 
     def refresh(self, reload_targets: bool = False, prefer_doc_key: str = "") -> None:
         """手动/切回页签时重新比对；reload_targets=True 时同时刷新表格清单。"""
@@ -1949,101 +1932,7 @@ class TcDocBridgePanel(QWidget):
             self.status.setText("上传准备任务未启动，请重试")
             self._maybe_run_pending_compare()
 
-    def _prepare_upload_review(self, target, rows, *, source, single=False):
-        """Read source outputs and prepare media, then open the reviewer."""
-        if self._closed or self._busy or self._uploading:
-            return
-        self.invalidate_proofread_upload()
-        token = self._proofread_generation
-        target = copy.deepcopy(target)
-        days = int(self.days_combo.currentData() or 0)
-        collected = list(common.COLLECTED)
-        self._busy = True
-        self._compare_owner = 0
-        self.target_combo.setEnabled(False)
-        self.upload_btn.setEnabled(False)
-        self._progress_start()
-        self.status.setText("正在准备校对来源、封面和评论区图片…")
 
-        def work():
-            return self._prepare_records(copy.deepcopy(rows), target, days, collected)
-
-        def done(result, err):
-            self._busy = False
-            self._hide_progress()
-            self.target_combo.setEnabled(True)
-            if self._closed or token != self._proofread_generation:
-                return
-            self._restore_buttons()
-            if err:
-                self.status.setText(f"校对准备失败：{err}")
-                QMessageBox.warning(self, "准备失败", str(err))
-                return
-            records = result.get("records") or []
-            if not records:
-                self.status.setText("没有可校对记录。")
-                return
-            dialog = _UploadDialog(records, self, profile=str(target.get("profile") or "posts"))
-            dialog.setWindowTitle("选择送入校对层的业务记录")
-            dialog.ok_btn.setText("下一步：校对字段")
-            if dialog.exec() != QDialog.Accepted:
-                self.status.setText("已取消校对。")
-                return
-            chosen = dialog.selected_records()
-            if chosen and token == self._proofread_generation and not self._closed:
-                self._freeze_upload_review(target, chosen, fields=result["fields"],
-                                           source=source, fetch_missing=dialog.fetch_missing,
-                                           missing=result.get("missing") or [])
-
-        if run_bg(work, done, owner=self) is None:
-            self._busy = False
-            self._hide_progress()
-            self.target_combo.setEnabled(True)
-            self._restore_buttons()
-            self.status.setText("校对准备任务未启动，请重试")
-
-    def _freeze_upload_review(self, target, records, *, fields, source,
-                              fetch_missing=False, missing=None):
-        self._busy = True
-        self.target_combo.setEnabled(False)
-        self._progress_start()
-        token = self._proofread_generation
-        cancelled = lambda: self._closed or token != self._proofread_generation
-
-        def work():
-            from toolbox.tcdoc import import_pending as pending
-            from toolbox.tcdoc.proofreading import business
-            if cancelled():
-                raise InterruptedError("校对准备已取消")
-            if fetch_missing and missing:
-                pending.fetch_missing_images(records, missing)
-            return business.create_request(target, records, fields=fields,
-                                           profile=str(target.get("profile") or "posts"),
-                                           source=source, cancel=cancelled)
-
-        def done(request, err):
-            self._busy = False
-            self._hide_progress()
-            self.target_combo.setEnabled(True)
-            if cancelled():
-                return
-            self._restore_buttons()
-            if err:
-                self.status.setText(f"冻结校对来源失败：{err}")
-                QMessageBox.warning(self, "准备失败", str(err))
-                return
-            opener = getattr(self._task_owner, "open_business_proofread", None)
-            if not callable(opener) or not opener(request):
-                self.status.setText("未能打开校对窗口，请从腾讯文档页面重试。")
-                return
-            self.status.setText("已送入独立校对窗口；确认最终值后再交给中间层。")
-
-        if run_bg(work, done, owner=self) is None:
-            self._busy = False
-            self._hide_progress()
-            self.target_combo.setEnabled(True)
-            self._restore_buttons()
-            self.status.setText("冻结校对任务未启动，请重试")
 
     def invalidate_proofread_upload(self, request_id=None):
         staged = self._proofread_upload
@@ -3445,18 +3334,6 @@ class TcDocBridgePanel(QWidget):
             opener(target, rows)
         else:
             self.status.setText("请从腾讯文档页面的“校对”入口核对字段")
-
-    def _on_field_map_saved(self, target) -> None:
-        """映射保存后按新列名重跑比对（上传/复制都会用它）。"""
-        if self._closed:
-            return
-        if self._songs_mode:
-            # 完整歌曲是检索行，不重新比对；按新列名重画当前结果即可
-            self._fill_table(self._rows, (self._result or {}).get("columns"))
-            self.status.setText("字段映射已保存，立即生效。")
-            return
-        self.status.setText("字段映射已保存，正在按新列名重新比对…")
-        self._run_compare()
 
     def _open_push_history(self) -> None:
         """打开推送历史（非模态，可一边查看一边操作主界面）。"""

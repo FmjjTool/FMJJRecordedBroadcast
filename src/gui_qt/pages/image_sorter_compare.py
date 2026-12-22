@@ -260,9 +260,6 @@ class ImageCompareWindow(QWidget):
     def reference_path(self) -> Optional[Path]:
         return self._reference_path
 
-    @property
-    def candidate_path(self) -> Optional[Path]:
-        return self._candidate_path
 
     def _build_ui(self):
         root = QVBoxLayout(self)

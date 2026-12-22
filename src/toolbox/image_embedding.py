@@ -10,12 +10,10 @@ from __future__ import annotations
 
 import io
 import os
-import re
 import threading
 import warnings
 import weakref
 from pathlib import Path, PureWindowsPath
-from urllib.parse import urlsplit
 
 import numpy as np
 from PIL import Image, ImageFile, ImageOps
@@ -36,7 +34,6 @@ _MAX_TARGET_SIZE = 1024
 _REPARSE_POINT = 0x400
 
 # 发布者固定 revision / SHA-256 未完成验收前，不接受推荐源或任意替换 URL。
-MODEL_DOWNLOAD_URLS = ()
 MODEL_MIN_BYTES = 20 * 1024 * 1024
 _DOWNLOAD_CHUNK = 256 * 1024
 
@@ -76,12 +73,6 @@ def default_model_dir_readonly() -> Path:
     return get_config_dir_readonly() / "models"
 
 
-def bundled_model_dir() -> Path | None:
-    """FULL 版随包的 CLIP 模型目录（models/clip），标准版返回 None。"""
-    from toolbox import edition
-
-    path = edition.bundled_dir("models") / "clip"
-    return path if path.is_dir() else None
 
 
 def find_model_files(root: Path | None = None) -> list[Path]:

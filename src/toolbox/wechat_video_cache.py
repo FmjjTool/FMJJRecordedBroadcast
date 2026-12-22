@@ -143,19 +143,6 @@ def _dtos(candidates, keys):
     return found
 
 
-def parse_cache_text(text, key_map=None) -> list[dict]:
-    """Parse bounded text without IO; update only the optional in-memory map.
-
-    A new seed association requires an entire comma-separated URL field and
-    its immediately following ASCII decimal field on the same physical line.
-    Other occurrences may reuse a validated seed only for the exact media
-    path and decoded encfilekey, and only while that association is unambiguous.
-    Direct URL/seed pairs never inherit a later record's seed. Malformed,
-    empty or overflowing seeds cannot create a downloadable DTO. At most
-    200 DTOs and 512 seed entries survive.
-    """
-    keys = {} if key_map is None else key_map
-    return _dtos(_cache_candidates(text, keys), keys)
 
 
 def _linked(info):

@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
 from pathlib import Path
 
 from toolbox import task_file_log, task_run_store
 
-from . import (browse, config as cfg_mod, http_api, images, members, report,
-               job_runtime, metrics_generations as metrics_store, resource_guard, revision, schedule_settings, session, storage, storage_guard, tables)
+from . import (
+    config as cfg_mod, http_api, images, job_runtime, metrics_generations as metrics_store,
+    resource_guard, schedule_settings, storage, storage_guard, tables,
+)
 
 LOG_MAX_BYTES = 2 * 1024 * 1024
 PARALLEL_WORKERS = 2   # 定时任务并发路数（历史/表格混合，HTTP 请求）
@@ -36,9 +37,6 @@ def log(message: str) -> None:
 
 # ==================== 首次就绪：导旧数据 + 建库 ====================
 
-def _migrate_legacy_once() -> str:
-    """Legacy roots remain unbound; collection never adopts or marks them."""
-    return ""
 
 
 def ensure_ready() -> str:
@@ -73,9 +71,6 @@ def collect_all(*, docs=None, on_status=None) -> list[dict]:
     return _store_history_results(samples)
 
 
-def _collect_browse(*args, **kwargs):
-    """Unsealed raw browse maps cannot acquire metrics write authority."""
-    raise metrics_store._error()
 
 
 def _store_history_results(samples) -> list[dict]:
@@ -351,12 +346,6 @@ def sync_tables(docs: list[dict] | None = None, on_status=None, cancel=None, *,
                                 light=light)
 
 
-def tables_excel_path(doc: dict) -> Path:
-    """取（或按库里数据即时生成）该文档的表格 Excel。"""
-    path = cfg_mod.table_file(doc)
-    if not path.exists():
-        tables.export_excel(doc["key"], doc["name"], target=path)
-    return path
 
 
 def rebuild_reports(*, docs=None) -> int:

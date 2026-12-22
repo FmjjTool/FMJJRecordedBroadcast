@@ -30,8 +30,9 @@ from .rename_engine import (companion_name_plan, extract_file_title, extract_tim
                             is_standard_recording_name)
 from .sidecar_merge import _decode_bounded
 from .timecode import probe
-from .utils import (clean_special_chars, extract_date_range_from_filename,
-                    extract_start_datetime, video_end_date)
+from .utils import (
+    clean_special_chars, extract_date_range_from_filename, video_end_date,
+)
 from .webui_rename_settings import FIELDS, validate_settings
 
 _TTL = 300

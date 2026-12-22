@@ -8,7 +8,6 @@
 import re
 from datetime import datetime
 from typing import Optional
-from urllib.parse import urlparse, parse_qs
 
 from .base import PlatformBase, VideoInfo, now_str
 from .page_http import PageHTTPError, fetch_html

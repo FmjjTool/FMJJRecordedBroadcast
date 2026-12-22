@@ -86,10 +86,6 @@ def capture_ticket(doc_key: str, path=None) -> int:
     return ticket
 
 
-def _backup_before_images(conn, path: Path) -> None:
-    guard.migration_backup(conn, path, ".pre-sec17-body-images.bak",
-        lambda source: guard.validate_schema(source, (_SCHEMA + guard.CAPTURE_SCHEMA, _SCHEMA, *_legacy_schemas()),
-            2, meta_version=True))
 
 
 # ==================== 写入 ====================
@@ -736,19 +732,6 @@ def preview_pages(doc_key: str, path=None) -> list[dict]:
         _check_active()
     return pages
 
-def pages_of(doc_key: str, path=None) -> list[dict]:
-    """该文档本地存档的全部页面（按侧栏顺序）。"""
-    path = init_db(path)
-    with closing(guard.connect(path)) as conn:
-        conn.execute("BEGIN")
-        rows = conn.execute(
-            "SELECT page_id, title, level, page_order, page_url, content, fetched_at "
-            "FROM pages WHERE doc_key=? ORDER BY page_order", (doc_key,)).fetchall()
-        assets = {row[0]: _decode_images(row[1]) for row in conn.execute(
-            "SELECT page_id, images_json FROM page_assets WHERE doc_key=?", (doc_key,))}
-    return [{"id": r[0], "title": r[1], "level": r[2], "order": r[3],
-             "url": r[4], "text": r[5], "fetched_at": r[6],
-             "images": assets.get(r[0], []), "images_captured": r[0] in assets} for r in rows]
 
 
 def recent_changes(doc_key: str, limit: int = 100, path=None) -> list[dict]:

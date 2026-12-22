@@ -21,9 +21,6 @@ IMG_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                              "AppleWebKit/537.36 (KHTML, like Gecko) "
                              "Chrome/134.0.0.0 Safari/537.36",
               "Referer": "https://weibo.com/"}
-M_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15"
-M_COMMENTS_API = "https://m.weibo.cn/api/comments/show"
-HOTFLOW_API = "https://m.weibo.cn/comments/hotflow"
 
 _FID_RE = re.compile(r'[0-9]{1,8}:[0-9]{1,24}\Z')
 _BID_RE = re.compile(r'[A-Za-z0-9]{8,24}\Z')

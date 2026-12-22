@@ -29,16 +29,6 @@ def _cookie(platform: str) -> str:
         return ""
 
 
-def parse_url_of(info: VideoInfo) -> str:
-    """搜索结果条目 → 标准可解析链接（单独获取页解析复用）。"""
-    vid = (info.video_id or "").strip()
-    if info.platform == "bilibili" and vid:
-        return f"https://www.bilibili.com/video/{vid}"
-    if info.platform == "douyin" and vid:
-        return f"https://www.douyin.com/video/{vid}"
-    if info.platform == "weibo" and vid:
-        return f"https://m.weibo.cn/detail/{vid}"
-    return info.video_url or info.raw_url
 
 
 # ==================== B站 ====================

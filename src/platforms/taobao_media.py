@@ -7,7 +7,6 @@ allocated product archive, and only files created by this call are removed.
 
 from __future__ import annotations
 
-import os
 import re
 import stat
 import time
@@ -89,14 +88,6 @@ def plain_chain(path):
             continue
 
 
-def ensure_directory(path):
-    path = Path(path)
-    plain_chain(path)
-    path.mkdir(parents=True, exist_ok=True)
-    plain_chain(path)
-    if not path.is_dir():
-        raise TaobaoMediaError("导出位置不可用，请调整导出目录后重试")
-    return path
 
 
 def below(path, root):

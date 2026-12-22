@@ -1449,7 +1449,7 @@ def execute(raw, *, is_cancelled=None, on_progress=None):
                 save_image_sorter_settings({'classified_target_folders':[value for value in changed if value is not None]},revision)
         except Exception:
             result.update(status='partial',reason='目录已变化，但分类目录记录未同步；请核对设置')
-            result['summary']=f'目录已变化；分类目录记录未同步，状态 partial'
+            result['summary']='目录已变化；分类目录记录未同步，状态 partial'
     with _LOCK:
         stored['running']=False
         stored['receipt']=copy.deepcopy(result)

@@ -689,7 +689,7 @@ class TicketsPage(BasePage):
         tags = d.get("标签") or []
         if tags:
             lines.append("")
-            lines.append(f"═══ 标签 ═══")
+            lines.append("═══ 标签 ═══")
             lines.append(" / ".join(tags[:15]))
         # 嘉宾明细（头像+简介）
         guests = d.get("嘉宾明细") or []

@@ -218,7 +218,6 @@ _VISUAL_ART_TYPES = frozenset(("曲绘/插画", "封面设计", "海报"))
 
 # 认证号 / 协议编号 / 证书编号格式
 # 内部认证号：FMJJ-DB-ART-<年份>-<6 位序号>-<8 位校验哈希>
-ARCHIVE_PREFIX = "FMJJ-DB-ART"
 ARCHIVE_PREFIX_PARTS = ("FMJJ", "DB", "ART")   # 前三段默认值（页面可分别改）
 ARCHIVE_SERIAL_DIGITS = 6
 ARCHIVE_HASH_LEN = 8
@@ -1002,18 +1001,6 @@ def next_serial(year: int | None = None, existing: Iterable[str] = ()) -> int:
     return serial
 
 
-def suggest_numbers(year: int | None = None, existing: Iterable[str] = (),
-                    data: CertificateData | None = None,
-                    prefixes: Sequence[str] = ARCHIVE_PREFIX_PARTS) -> dict[str, str]:
-    """按年份给出下一个内部认证号（五段 + 校验哈希）。
-
-    `existing` 可以是历史认证号、证书文件夹名或任何含编号的字符串；
-    序号按「该年份已有最大值 + 1」顺延。传入 `data` 时追加校验哈希。
-    """
-    year = int(year or default_year())
-    base = compose_archive_no(*prefixes, year, next_serial(year, existing))
-    code = f"{base}-{archive_fingerprint(base, data)}" if data is not None else base
-    return {"archive_no": code}
 
 
 def missing_fields(data: CertificateData) -> list[str]:

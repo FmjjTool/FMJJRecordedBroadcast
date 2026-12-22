@@ -224,8 +224,3 @@ def pull_repositories(repositories, token: str, log, root: Path | None = None,
         state = repo_state(name, root)
         parts.append(f"{config.REPO_LABELS[name]}@{state.get('commit') or '?'}")
     return " · ".join(parts)
-
-
-def pull_all(token: str, log, root: Path | None = None) -> str:
-    """兼容入口：更新全部仓库，不构建 / 启动服务。"""
-    return pull_repositories("all", token, log, root)

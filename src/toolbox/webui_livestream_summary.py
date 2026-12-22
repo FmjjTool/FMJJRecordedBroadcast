@@ -18,7 +18,6 @@ from datetime import datetime
 from dataclasses import replace
 from pathlib import Path
 
-from toolbox import livestream_summary_rule as rule
 from toolbox.config_manager import get_export_subdir, load_convert_config
 from toolbox.livestream_summary import config as ls_config
 from toolbox.livestream_summary import pipeline
@@ -495,27 +494,8 @@ def fetch_models(payload: dict, is_cancelled=None) -> dict:
     return _public_response(result, controls=_FETCH_MODELS_OUTPUT_CONTROLS)
 
 
-def _transcript_path(rel: str) -> Path:
-    cfg = load_convert_config()
-    work = str(cfg.get("work_dir") or "").strip()
-    if not work:
-        raise ValueError("还没有设置工作目录（系统设置 → 目录）")
-    base = Path(work).resolve()
-    value = str(rel or "").strip()
-    if not value or value.startswith("/") or ":" in value:
-        raise ValueError("请选择转录文件")
-    target = (base / value).resolve()
-    try:
-        target.relative_to(base)
-    except ValueError:
-        raise ValueError("转录文件不在工作目录内") from None
-    if not target.is_file() or target.suffix.lower() not in (".txt", ".srt"):
-        raise ValueError("转录文件不存在")
-    return target
 
 
-def check_transcript(rel: str) -> None:
-    _transcript_path(rel)
 
 
 def prepare_tcdoc(payload: dict) -> dict:

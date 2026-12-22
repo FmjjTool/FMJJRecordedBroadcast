@@ -484,15 +484,6 @@ def install():
             _ensure_default_sizing(widget)
 
 
-def current_table():
-    """当前显示中的表格（测试与嵌入场景用，不参与按钮位置）。"""
-    app = QApplication.instance()
-    if app is None:
-        return None
-    focus = app.focusWidget()
-    while focus is not None and not isinstance(focus, _TABLE_TYPES):
-        focus = focus.parentWidget()
-    return focus if isinstance(focus, _TABLE_TYPES) else None
 
 
 class _ColumnButton(QToolButton):

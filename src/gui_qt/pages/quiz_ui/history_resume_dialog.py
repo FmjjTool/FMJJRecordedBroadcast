@@ -14,7 +14,6 @@ from datetime import datetime
 
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                              QPushButton, QFrame)
-from PySide6.QtCore import Qt
 
 from toolbox.quiz.progress import STATUS_COMPLETED
 from .style import apply_style

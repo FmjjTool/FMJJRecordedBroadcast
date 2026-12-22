@@ -748,7 +748,6 @@ class LocalWikiPage(BasePage):
         web_ok = (wiki_cfg.web_dir() / ".git").is_dir()
         mini_ok = (wiki_cfg.miniapp_api_dir() / "requirements.txt").is_file()
         venv_ok = wiki_cfg.venv_python().is_file()
-        dist_ok = (wiki_cfg.dist_dir() / "index.html").is_file()
         node_ok = (wiki_cfg.web_dir() / "node_modules").is_dir()
         running = self.service.running
         mini_running = self.miniapp_api.running
@@ -897,25 +896,6 @@ class LocalWikiPage(BasePage):
         root = wiki_cfg.root_dir()
         self._start_task("构建前端", lambda log: str(deploy.build_frontend(root, log)))
 
-    def _start_service(self):
-        root = wiki_cfg.root_dir()
-        if self.service.root != root:
-            self.service = server.SiteService(root)
-
-        def work(log):
-            try:
-                deploy.warm_covers(root, log)
-            except Exception as exc:  # noqa: BLE001 - 预热失败不影响启动
-                log(f"封面预热跳过：{exc}")
-            return self.service.start(log)
-
-        def after(url):
-            if self.auto_open.isChecked():
-                server.open_site(url)
-            self._update_service_label()
-            self._refresh_actions()
-
-        self._start_task("启动 Wiki 网站 + API", work, on_ok=after)
 
     def _start_selected_projects(self):
         scope = self.start_scope.currentData()

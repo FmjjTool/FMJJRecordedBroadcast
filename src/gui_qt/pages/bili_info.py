@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
 )
 
 from bili import api
-from toolbox.config_manager import get_export_dir
 from gui_qt import table_sort
 from gui_qt.common import refresh_browser_colors, run_bg
 from gui_qt.pages.base import BasePage

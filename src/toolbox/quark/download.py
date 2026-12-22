@@ -119,8 +119,6 @@ def human_size(num: float) -> str:
     return f"{num:.1f} TB"
 
 
-def human_speed(bps: float) -> str:
-    return f"{human_size(bps)}/s" if bps > 0 else "-"
 
 
 @dataclass
@@ -340,7 +338,6 @@ class Downloader:
 
         attempt = 0
         speed = 0.0
-        last_error = ""
         while attempt <= MAX_RETRY:
             if self._stopped():
                 raise DownloadError("已停止")
@@ -350,8 +347,7 @@ class Downloader:
                 url = self._link(item, refresh=attempt > 0)
                 done, speed = self._stream(url, part, item, done)
                 break
-            except _LinkExpired as exc:
-                last_error = str(exc)
+            except _LinkExpired:
                 attempt += 1
                 self._link_cache.pop(item.link_id, None)
                 if attempt > MAX_RETRY:

@@ -14,11 +14,6 @@ from .component_trust import AssetSpec, ComponentTrustError
 # authenticated the whole MSI before read-only MSI/CAB decoding (2026-12-02).
 # These two hashes come from that authenticated package, never a local receipt
 # or the candidate application directory. This does not verify a DLL closure.
-SEVENZIP_PACKAGE = AssetSpec(
-    '7zip-msi-x64', '26.06',
-    'https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.msi',
-    2003456, '6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f',
-)
 # MSI File IDs _7z.exe / _7z.dll, sequences 6 / 5 in embedded product.cab.
 SEVENZIP_MEMBERS = MappingProxyType({
     '7z.exe': (574464, 'dc0493429fe28136fcb177a0e77c9875cbb3b0bff5f2f8eeba4df302e98cef76'),

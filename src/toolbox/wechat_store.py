@@ -196,8 +196,6 @@ def get_article(key, path=None):
         return dict(row) if row else None
 
 
-def has_article(url, path=None):
-    return get_article(article_id(url), path) is not None
 
 
 def has_metadata(url, path=None):

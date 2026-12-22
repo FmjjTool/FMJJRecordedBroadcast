@@ -16,7 +16,6 @@ from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
-import secrets
 import sys
 import threading
 
@@ -299,7 +298,6 @@ class _Snapshot:
             sddl = f"O:{n.sid}D:P(A;;FA;;;{n.sid})(A;;FA;;;SY)"
             if not n.a.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(descriptor), None):
                 raise SnapshotError()
-            attributes = _Security(ctypes.sizeof(_Security), descriptor.value, False)
             # Retain this same handle from CREATE_NEW through the full session.
             # No close/reopen gap in which a writable mapping could be planted.
             # Go's normal reader shares READ|WRITE; DELETE access is not held.

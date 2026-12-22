@@ -11,7 +11,6 @@
 """
 
 import os
-import re
 import shutil
 import time
 from collections import deque
@@ -1591,14 +1590,6 @@ class ImageSorterPage(LazyLoadMixin, BasePage):
             return info
         return {}
 
-    @staticmethod
-    def _sanitize_filename_token(
-        value: str,
-        preserve_delimiter: bool = False,
-        max_len: Optional[int] = 48,
-    ) -> str:
-        from image_sorter.core.classification import sanitize_filename_token
-        return sanitize_filename_token(value, preserve_delimiter=preserve_delimiter, max_len=max_len)
 
     @staticmethod
     def _ensure_unique_file_path(path: Path) -> Path:

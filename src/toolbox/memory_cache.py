@@ -14,10 +14,6 @@ class ByteLRU(MutableMapping):
         self._bytes = 0
         self._lock = RLock()
 
-    @property
-    def bytes_used(self):
-        with self._lock:
-            return self._bytes
 
     def __getitem__(self, key):
         with self._lock:

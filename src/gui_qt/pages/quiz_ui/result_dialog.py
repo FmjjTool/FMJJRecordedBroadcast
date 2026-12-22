@@ -1,11 +1,9 @@
-from PySide6.QtWidgets import (QDialog, QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, 
-                             QTableWidgetItem, QPushButton, QLabel, QHeaderView,
-                             QFileDialog, QMessageBox, QFrame, QSizePolicy)
+from PySide6.QtWidgets import (
+    QDialog, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem, QPushButton, QLabel,
+    QHeaderView, QFileDialog, QMessageBox, QFrame, QSizePolicy,
+)
 from PySide6.QtCore import Qt, QRectF, Signal
 from PySide6.QtGui import QFont, QFontDatabase, QColor, QPainter, QPixmap, QPen
-import openpyxl
-from openpyxl.styles import Font, PatternFill, Alignment
-import os
 from datetime import datetime
 from toolbox.quiz.result_export import export_result
 from toolbox.quiz.exchange import output_file, suggested_path
@@ -344,10 +342,10 @@ class ResultDialog(QDialog):
             ("错误题数", f"{wrong} 题", "#C62828"),
             ("正确率", f"{accuracy:.1f}%", "#333333"),
         ]
-        for label, value, color in stat_items:
+        for label, value, color_hex in stat_items:
             painter.setPen(QColor("#888888"))
             painter.drawText(QRectF(80, y, 200, 40), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
-            painter.setPen(QColor(color))
+            painter.setPen(QColor(color_hex))
             painter.drawText(QRectF(300, y, 420, 40), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, value)
             y += 48
         

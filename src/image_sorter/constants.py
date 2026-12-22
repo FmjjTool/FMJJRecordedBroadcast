@@ -63,12 +63,8 @@ STATUS_COLORS = {
 # 缩略图配置
 # 列表显示约为 176x176，缓存按约 1.8x 生成，兼顾清晰度与体积
 THUMBNAIL_SIZE = (320, 320)
-THUMBNAIL_COLUMNS = 3
 
 
-# 提示消息显示时长(秒)
-MESSAGE_DURATION = 3
-TOOLTIP_DURATION = 2
 
 
 # 文件大小单位换算

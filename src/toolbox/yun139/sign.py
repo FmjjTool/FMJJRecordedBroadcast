@@ -68,12 +68,3 @@ def make_sign(data_str: str, ts: str | None = None,
     stamp = ts or time.strftime("%Y-%m-%d %H:%M:%S")
     nonce = rand or random_string(16)
     return f"{stamp},{nonce},{new_sign(data_str, stamp, nonce)}"
-
-
-def sign_headers(data_str: str) -> dict:
-    """给请求用的最小签名头（其余固定头由客户端统一补）。"""
-    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    nonce = random_string(16)
-    return {
-        "mcloud-sign": f"{stamp},{nonce},{new_sign(data_str, stamp, nonce)}",
-    }

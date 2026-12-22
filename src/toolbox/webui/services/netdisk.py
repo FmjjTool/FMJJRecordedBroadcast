@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from toolbox import webui_netdisk
-from toolbox.webui.jobs import JobCancelled
 
 
 class NetdiskService:

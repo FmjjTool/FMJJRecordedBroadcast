@@ -54,7 +54,6 @@ XHS_MOBILE_UA = "ios/7.830 (ios 17.0; ; iPhone 15 (A2846/A3089/A3090/A3092))"
 EMPTY_TTL = 6 * 3600
 # 抖音 / 微博 / 小红书：房间号依赖当前是否开播，10 分钟后即可重试
 LIVE_STATE_EMPTY_TTL = 10 * 60
-DOUYIN_EMPTY_TTL = LIVE_STATE_EMPTY_TTL
 # 解析算法版本：升级后旧缓存（可能是空结果/旧短号）会自动重解析一次
 CACHE_VERSION = 3
 
@@ -543,7 +542,7 @@ def _douyin_enter(unique_id, expect_sec_uid="", timeout=8):
         with httpx.Client(headers={"User-Agent": UA, "Referer": page_url},
                           follow_redirects=False, timeout=timeout) as client:
             try:
-                with client.stream("GET", page_url) as warm:
+                with client.stream("GET", page_url):
                     pass
             except Exception:
                 return "", "", ""
@@ -592,10 +591,6 @@ def _douyin_enter(unique_id, expect_sec_uid="", timeout=8):
     return room_id, owner_sec, nick
 
 
-def douyin_room_id(unique_id, timeout=8, expect_sec_uid=""):
-    """抖音号当 web_rid 请求 room/enter：有房间返回 19 位 roomId（未开播也算）。"""
-    return _douyin_enter(unique_id, expect_sec_uid=expect_sec_uid,
-                         timeout=timeout)[0]
 
 
 def douyin_reflow_owner(room_id, timeout=8):

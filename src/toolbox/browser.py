@@ -11,7 +11,6 @@
 
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -44,12 +43,6 @@ def browsers_dir() -> Path:
     return base / _APP_DIR_NAME / "browsers"
 
 
-def ensure_env() -> None:
-    """Compatibility no-op: the owned context builds each driver's environment.
-
-    Never mutate the shared parent environment while another browser operation
-    may be starting. Unverified downloaded browser caches remain disabled.
-    """
 
 
 def _selected_system_executable(owner, channel):

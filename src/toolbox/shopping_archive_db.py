@@ -249,7 +249,7 @@ def reindex(export_root=None, *, dry_run=True) -> dict:
             try:
                 payload = json.loads(path.read_text(encoding="utf-8"))
                 if dry_run:
-                    data = _payload_bytes(payload)
+                    _payload_bytes(payload)
                     item = _item_values(platform, payload, _relative(path, root))
                     shop = _shop_values(platform, payload)
                     stats["items" if item else "shops" if shop else "batches"] += 1

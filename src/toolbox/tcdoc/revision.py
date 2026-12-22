@@ -38,12 +38,10 @@ from urllib.parse import urlencode
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import config as cfg_mod
 from . import http_api
 from . import history_generations as history_store
 from . import storage_guard as guard
 from . import tables as t
-from .resource_guard import reserve_output
 
 CST = timezone(timedelta(hours=8))
 HISTORY_URL = "https://docs.qq.com/dop-api/get/history"
@@ -392,12 +390,6 @@ def _append(sheet, values):
     _check_active()
 
 
-@_storage_step
-def _migration_backup(conn, path):
-    return guard.migration_backup(conn, path, ".pre-sec17-history-storage.bak",
-        lambda source: guard.validate_schema(source,
-            (_SCHEMA + guard.CAPTURE_SCHEMA, _SCHEMA, _legacy_schema(),
-             _legacy_schema() + guard.CAPTURE_SCHEMA), 2))
 
 
 def _legacy_schema():
@@ -946,16 +938,6 @@ def _read_meta(conn, doc_key: str) -> dict:
             "complete": bool(row[7]), "fetched_at": row[8]}
 
 
-@_storage_step
-def load_rows(doc_key: str, limit: int = 2000, offset: int = 0,
-              path=None, *, view=None, legacy_unbound=False) -> tuple[list[dict], int]:
-    """本地修订记录（时间倒序），返回同一读快照的 (rows, total)。"""
-    _read_limits(limit, offset)
-    with history_store.reader("revisions", doc_key, view=view, path=path,
-                              legacy_unbound=legacy_unbound) as conn:
-        if conn is None:
-            return [], 0
-        return _read_rows(conn, doc_key, limit, offset)
 
 
 @_storage_step

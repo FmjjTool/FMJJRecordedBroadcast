@@ -5,7 +5,6 @@
 
 对外的交互全部通过信号，不直接持有 MainWindow。
 """
-import os
 import logging
 
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
@@ -16,7 +15,6 @@ from PySide6.QtCore import Qt, Signal, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtGui import QCursor
 
-from toolbox.quiz.models import QuestionBank
 
 logger = logging.getLogger("quiz.bank_panel")
 
@@ -491,8 +489,6 @@ class BankPanel(QWidget):
         self.bank_deleted.emit(file_path)
         QMessageBox.information(self, "成功", "题库已移入题库回收区！")
 
-    def delete_selected_bank(self):
-        self.delete_bank(None)
 
     def open_recycle_bin(self):
         """从回收区选择并恢复已删除的题库（题目与历史保留）。"""

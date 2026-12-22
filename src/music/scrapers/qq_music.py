@@ -391,7 +391,6 @@ class QQMusicScraper(BaseScraper):
 
     def get_artist(self, artist_id: str, name: str = "", *, max_songs: int | None = None) -> Optional[dict]:
         """歌手主页：名称/头像取歌手详情，歌曲与专辑用同名搜索结果按歌手过滤。"""
-        info = {}
         with get_client() as client:
             resp = client.get(
                 "https://c.y.qq.com/v8/fcg-bin/fcg_v8_singer_detail_cp.fcg",

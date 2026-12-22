@@ -28,7 +28,6 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import chat_export_store as _store
-from .utils import sanitize_filename
 
 SCHEMA_VERSION = 1
 DB_NAME = _store.DB_NAME
@@ -214,8 +213,6 @@ def image_stem(url: str) -> str:
     return hashlib.md5(str(url).split("?")[0].encode("utf-8")).hexdigest()[:16]
 
 
-def safe_file_stem(value, *, fallback: str = "conversation", max_len: int = 60) -> str:
-    return sanitize_filename(str(value or ""), max_len=max_len, fallback=fallback)
 
 
 def ensure_within(base: Path, target: Path) -> Path:
@@ -281,8 +278,6 @@ def atomic_write_text(path: Path, text: str) -> None:
     atomic_write_bytes(path, text.encode("utf-8"))
 
 
-def write_json_atomic(path: Path, value) -> None:
-    atomic_write_text(path, json.dumps(value, ensure_ascii=False, indent=1))
 
 
 def _load_legacy_raw(out_dir: Path, platform: str) -> dict:

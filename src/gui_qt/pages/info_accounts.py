@@ -7,8 +7,6 @@
 - 账号与分组由统一账号配置维护，本页只保留采集参数与运行状态
 """
 
-import json
-import os
 import re
 import threading
 from collections import deque
@@ -27,7 +25,7 @@ from PySide6.QtWidgets import (
 from toolbox import download_ops
 from toolbox.platform_names import MEDIA_PLATFORM_NAMES
 from gui_qt import theme
-from gui_qt.common import FlowLayout, _collect, icon_button, post_to_main, refresh_results_count, run_bg
+from gui_qt.common import FlowLayout, _collect, post_to_main, refresh_results_count, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from gui_qt.row_widgets import ElidedLabel
@@ -727,10 +725,6 @@ class InfoAccountsPage(BasePage):
 
     # ---------- 批量处理（账号添加 / 作品解析） ----------
 
-    def open_url(self, url: str):
-        """供其他页跳转：填入批量框并立即处理（如 B站综合搜索的视频结果）。"""
-        self.batch_text.setPlainText(url)
-        self._process_batch()
 
     def _toggle_batch_pause(self):
         if not self._batch_running:
@@ -1613,10 +1607,3 @@ class InfoAccountsPage(BasePage):
         else:
             self.app.toast("该账号已不在采集列表，已刷新", "info")
         self.refresh_accounts()
-
-    def _move_account_row(self, url, delta):
-        """上移/下移已配置账号（顺序即采集顺序，保存后立即生效）。"""
-        from accounts_manager import move_account
-        if move_account(url, delta):
-            self.app.toast("账号顺序已更新", "success")
-            QTimer.singleShot(150, self._reload_account_list)

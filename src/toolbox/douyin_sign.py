@@ -190,8 +190,6 @@ def sign_detail(params: str, user_agent: str) -> str:
     return sign(params, user_agent, (0, 1, 14))
 
 
-def sign_reply(params: str, user_agent: str) -> str:
-    return sign(params, user_agent, (0, 1, 8))
 
 
 def _encode_component(value) -> str:

@@ -19,7 +19,6 @@ import re
 import threading
 import time
 from collections import Counter
-from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -3891,27 +3890,6 @@ class AssetPage(BasePage):
             return (d + "0" * 14)[:14] if d else placeholder
         return sorted(items, key=_sort_key, reverse=desc)
 
-    def _reload_from_memory(self, keep_page=False):
-        """不重扫磁盘，按当前筛选条件重算列表（下载完成后的即时归类）。
-
-        单条下载完成后媒体已挂到条目上，「未下载/已下载/下载不完整」的归属
-        已经变化——立即重算筛选并渲染，条目当场移出/进入列表，无需等下次刷新。
-        """
-        if getattr(self, "_view_mode", "entries") != "entries":
-            return
-        plat = _CN2EN.get(self.plat_sel.currentText(), self.plat_sel.currentText())
-        status = self.status_sel.currentText()
-        desc = self._time_desc
-        kw = (self._search_var or "").strip().lower()
-        self._collected_all_items = self._apply_item_filters(
-            self._disk_items, plat, status, desc, kw)
-        if not keep_page:
-            self._collected_page = 1
-        if keep_page:
-            self._render_collected_batch_keep_scroll()
-        else:
-            self._render_collected_batch()
-            self.collected_scroll.verticalScrollBar().setValue(0)
 
     def _backfill_bili_covers(self):
         """补齐已下载 B站视频的官方封面（旧版下载的视频没有同名 .jpg 索引）。
@@ -4137,7 +4115,7 @@ class AssetPage(BasePage):
         tab_outer.setContentsMargins(4, 4, 4, 4)
         tab_outer.setSpacing(0)
         tab_inner = QWidget()
-        tab_flow = _FlowLayout(tab_inner, spacing=4)
+        _FlowLayout(tab_inner, spacing=4)
         tab_outer.addWidget(tab_inner)
         tab_frame.hide()
         v.addWidget(tab_frame)
@@ -6644,7 +6622,7 @@ class AssetPage(BasePage):
                                 + (f" + 封面 {stats.get('covers', 0)} 张"
                                    if stats.get("covers") else ""))
                 elif ok_vid:
-                    card.finish(f"视频 1 个"
+                    card.finish("视频 1 个"
                                 + (f" + 封面 {stats.get('covers', 0)} 张"
                                    if stats.get("covers") else ""))
                 else:
@@ -6672,7 +6650,7 @@ class AssetPage(BasePage):
                 elif n_skip and not cancelled:
                     # 视频本体已下载过自动跳过（skip_existing），封面可能补齐
                     self._dl_state[self._dl_key(it)] = "done"
-                    self.app.toast(f"视频已下载过，自动跳过"
+                    self.app.toast("视频已下载过，自动跳过"
                                    + (f"（补齐封面 {n_cov} 张）" if n_cov else ""), "success")
                 else:
                     self._dl_state[self._dl_key(it)] = None  # 失败可重试
@@ -7531,12 +7509,6 @@ class AssetPage(BasePage):
         return _norm_dy_source_link(self._db_platform(),
                                     str(row[3] or ""), row[17] or "")
 
-    def _db_open_link(self, index):
-        row = self._db_rows[index.row()] if 0 <= index.row() < len(self._db_rows) else None
-        if row:
-            link = self._db_link(row)
-            if link:
-                QDesktopServices.openUrl(QUrl(link))
 
     def _db_show_detail_by_index(self, index):
         """双击表格行 → 内容详情二级弹窗（作者列双击仍是快速筛选）。"""

@@ -9,7 +9,6 @@ from __future__ import annotations
 import http.client
 import json
 import mimetypes
-import os
 import re
 import subprocess
 import sys
@@ -26,7 +25,6 @@ from toolbox.subprocess_guard import ProcessError, run as run_guarded
 
 from . import config, imgcache, localimages
 
-UI_HINT = "本地资料站"
 _MAX_PROXY_BODY = 4 * 1024 * 1024
 _SAFE_PROXY_HEADERS = frozenset({
     "cache-control", "etag", "last-modified", "expires", "vary",
@@ -466,8 +464,3 @@ def open_site(url: str) -> bool:
         return webbrowser.open(url, new=2)
     except Exception:  # noqa: BLE001
         return False
-
-
-def open_external(url: str) -> bool:
-    """用系统默认浏览器打开任意链接（腾讯文档预览等）。"""
-    return open_site(url)

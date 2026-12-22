@@ -42,7 +42,7 @@ def locked_executable(value: str):
     """Deny file writes/replacement and ancestor renames until launch completes."""
     global _blocked
     target = local_path(value)
-    handles, close, completed = [], None, False
+    handles, close = [], None
     handle = None
     owner = {"handles": handles, "unknown": []}
     with _owners_lock:
@@ -103,7 +103,6 @@ def locked_executable(value: str):
                 raise LaunchGuardError("代理启动路径发生变化或包含别名，已停止操作")
             handle = None
         yield target
-        completed = True
     except (OSError, AttributeError, ImportError):
         raise LaunchGuardError("当前环境无法安全固定代理启动文件，已停止操作") from None
     finally:

@@ -480,7 +480,6 @@ class TcDocMappingPanel(QWidget):
         if not check or check.checkState() != Qt.Checked:
             QMessageBox.information(self, "先选择记录", "请先勾选需要修改的云端记录")
             return
-        rid = str(check.data(Qt.UserRole + 2) or "")
         fid = self._cloud_field_ids()[column - 1]
         field = self.field_by_id.get(fid)
         if self._cloud_needs_refresh:

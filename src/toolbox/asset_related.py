@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 
 from toolbox.config_manager import (
-    EXPORT_CATEGORIES, export_category_path, get_export_dir_readonly,
+    export_category_path, get_export_dir_readonly,
 )
 
 # 评论 / 弹幕导出目录使用的中文平台名（与评论页、抓取任务保持一致）

@@ -377,7 +377,6 @@ class Yun139Client:
               secure_download: bool = False, timeout=TIMEOUT) -> dict:
         data = ysign.json_body(body)
         url = f"{BASE}{path}"
-        last_error: Exception | None = None
         for attempt in range(retries + 1):
             try:
                 resp = self.session.post(url, headers=self._headers(data),
@@ -398,8 +397,7 @@ class Yun139Client:
                 raise Yun139Error(-1, '平台拒绝请求', path)
             except Yun139Error:
                 raise
-            except (requests.RequestException, OSError, ValueError) as exc:
-                last_error = exc
+            except (requests.RequestException, OSError, ValueError):
                 if attempt >= retries:
                     break
                 time.sleep(1.5)

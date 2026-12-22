@@ -64,7 +64,6 @@ def preview(tab: str, query: str = "", limit: int = MAX_ROWS) -> dict:
     fields, records = _read_all(client)
     text_fields = [field for field in fields
                    if int(field.get("fieldType") or 0) in EDITABLE_TYPES]
-    by_id = {str(field.get("fieldID")): field for field in fields}
     rows = []
     for record in records:
         values = record.get("values") or {}

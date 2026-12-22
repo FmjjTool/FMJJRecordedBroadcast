@@ -81,14 +81,6 @@ def collect_images(entries) -> list[tuple[int, str, float, int]]:
     return images
 
 
-def build_index(entries, embedder, progress=None, cancel=None,
-                use_cache: bool = True, on_ready=None) -> dict:
-    """收集并缓存条目图片特征，返回矩阵与归属。
-
-    on_ready(vectors, owners, paths, stats) 在读取缓存后和每个批次结束时回调，
-    调用方可用已提取部分做暂定匹配；回调只读，不要修改传入列表。
-    """
-    return _build_index(entries, embedder, progress, cancel, use_cache, on_ready)
 
 
 def _build_index(entries, embedder, progress=None, cancel=None,

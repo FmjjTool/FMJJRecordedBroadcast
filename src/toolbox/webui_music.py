@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import json
-from typing import Callable, Iterable
+from typing import Callable
 
 from toolbox.output_privacy import json_bytes, public_payload
 from toolbox.task_file_log import clean_message

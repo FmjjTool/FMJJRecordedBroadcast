@@ -27,7 +27,6 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
 API = "https://webcast.amemv.com/webcast/moment/audience_show/"
 
-SEC_UID_RE = re.compile(r"MS4wLjABAAAA[\w-]+")
 
 _MAX_JSON_BYTES = 1024 * 1024
 _MAX_HTML_BYTES = 2 * 1024 * 1024
@@ -297,11 +296,6 @@ def _resolve_by_sec_uid(session, sec_uid, deadline):
     _invalid("抖音用户标识暂时无法解析，请稍后重试")
 
 
-def resolve_by_douyin_id(douyin_id: str) -> str:
-    """抖音号 → 数字 uid（直播间页 HTML anchor 块直解，游客稳定；room/enter 兜底）。"""
-    douyin_id = _identifier(douyin_id, _ROOM_RE, "抖音直播间标识无效")
-    with closing(_session()) as session:
-        return _resolve_by_douyin_id(session, douyin_id, time.monotonic() + _RESOLVE_SECONDS)
 
 
 def _resolve_by_douyin_id(session, douyin_id, deadline):

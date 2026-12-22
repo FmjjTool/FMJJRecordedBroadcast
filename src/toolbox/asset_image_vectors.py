@@ -47,10 +47,6 @@ def db_path() -> Path:
     return _db_path
 
 
-def set_db_path(path) -> None:
-    """测试或迁移时指定缓存库位置；None 恢复默认。"""
-    global _db_path
-    _db_path = Path(path) if path else None
 
 
 def _key(path) -> str:

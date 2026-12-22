@@ -7,17 +7,15 @@
 """
 
 import os
-import re
-import shutil
 import threading
 from datetime import datetime
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QRadioButton, QTableWidget,
-    QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QLineEdit, QMessageBox, QProgressBar, QPushButton, QTableWidget, QTableWidgetItem, QTextEdit,
+    QVBoxLayout, QWidget,
 )
 
 from gui_qt import table_sort
@@ -908,7 +906,6 @@ class RenameBatchPage(BasePage):
         if self._busy:
             e.ignore()
             return
-        from PySide6.QtCore import QUrl
         added = False
         for u in e.mimeData().urls():
             p = u.toLocalFile()

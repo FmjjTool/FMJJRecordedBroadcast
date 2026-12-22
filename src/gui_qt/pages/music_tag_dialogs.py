@@ -10,17 +10,14 @@ import os
 import re
 import threading
 import time
-from io import BytesIO
-from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGroupBox,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
+    QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
+    QVBoxLayout,
 )
 
 from gui_qt import table_sort, theme
@@ -108,17 +105,8 @@ def _fmt_size(size: int) -> str:
     return f"{max(0, size) / 1024:.0f} kB"
 
 
-def _sibling_image(stem: str, folder: str) -> str:
-    for ext in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"):
-        p = os.path.join(folder, stem + ext)
-        if os.path.isfile(p):
-            return p
-    return ""
 
 
-def _sibling_lyric(stem: str, folder: str) -> str:
-    p = os.path.join(folder, stem + ".lrc")
-    return p if os.path.isfile(p) else ""
 
 
 def _write_sidecar(path: str, data: bytes):
@@ -253,8 +241,6 @@ class AutoMatchDialog(QDialog):
     def _mode(self, key: str) -> int:
         return self.field_modes[key].currentIndex()
 
-    def _overwrite(self, key: str) -> bool:
-        return self.field_overwrite[key].isChecked()
 
     def _log(self, text: str):
         if self._closed:

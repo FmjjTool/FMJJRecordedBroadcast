@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import threading
 
-from toolbox.tcdoc import config, members as members_mod
-from toolbox.tcdoc import display_config, metrics_reader, push_history, revision, table_cache
+from toolbox.tcdoc import config
+from toolbox.tcdoc import display_config, metrics_reader, push_history, table_cache
 from toolbox.tcdoc import job as tcdoc_job
 from toolbox.webui.errors import Conflict
 from toolbox.webui.jobs import JobCancelled
@@ -617,12 +617,3 @@ def _edit_module():
 def _image_module():
     from toolbox import webui_tcdoc_image
     return webui_tcdoc_image
-
-
-def _row_dict(row) -> dict:
-    if row is None:
-        return {}
-    try:
-        return {key: row[key] for key in row.keys()}
-    except Exception:
-        return {}

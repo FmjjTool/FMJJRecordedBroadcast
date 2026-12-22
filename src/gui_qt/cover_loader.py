@@ -20,7 +20,7 @@ from collections import OrderedDict
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt
-from PySide6.QtGui import QImage, QImageReader, QPixmap
+from PySide6.QtGui import QImageReader, QPixmap
 
 from gui_qt.common import post_to_main
 

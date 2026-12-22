@@ -271,13 +271,6 @@ def _discovered(record, output_root):
     return [path for path in candidates if os.path.lexists(path)]
 
 
-def plan_export(record_id, *, output_root=None, extra_files=(), history_path=None,
-                is_cancelled=lambda: False) -> dict:
-    """Return a PRIVATE plan with source paths. Never expose it as a Web DTO."""
-    _cancel(is_cancelled)
-    record = _select(record_id, history_path)
-    return _plan_record(record, output_root=output_root, extra_files=extra_files,
-                        is_cancelled=is_cancelled)
 
 
 def _plan_record(record, *, output_root=None, extra_files=(), is_cancelled=lambda: False):

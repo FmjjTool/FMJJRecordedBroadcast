@@ -98,8 +98,6 @@ class QuestionBank:
                 return q
         return None
 
-    def get_questions_by_type(self, question_type: QuestionType) -> List[Question]:
-        return [q for q in self.questions if q.question_type == question_type]
 
     def get_all_questions(self) -> List[Question]:
         return self.questions.copy()

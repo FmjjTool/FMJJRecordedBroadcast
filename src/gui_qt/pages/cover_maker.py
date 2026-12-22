@@ -16,7 +16,6 @@
 """
 
 import json
-import os
 import random
 import re
 import time
@@ -369,9 +368,6 @@ def _sanitize_template_name(name: str) -> str:
     return cleaned[:60] or "模板"
 
 
-def template_dict_from_states(states: Dict[str, FieldState]) -> Dict[str, Dict[str, Any]]:
-    """模板负载：三字段样式与位置比例（不含底图与文字内容）。"""
-    return {k: states[k].to_dict(include_text=False) for k in FIELD_KEYS if k in states}
 
 
 def apply_template_to_states(states: Dict[str, FieldState],

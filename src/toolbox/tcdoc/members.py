@@ -27,15 +27,14 @@ from urllib.parse import urlencode
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import config as cfg_mod
 from . import http_api
 from . import history_generations as history_store
 from . import storage_guard as guard
 from . import tables as t
-from .revision import (RevisionError, _login_user, _check_active, _storage_step,
-                       _connection, _sql, _commit, _json_snapshot, _save_workbook,
-                       _append, _output_path, _history_dir,
-                       _MAX_STORAGE_ROWS, _read_limits)
+from .revision import (
+    RevisionError, _login_user, _check_active, _storage_step, _connection, _sql, _commit,
+    _json_snapshot, _save_workbook, _append, _history_dir, _MAX_STORAGE_ROWS, _read_limits,
+)
 
 CST = timezone(timedelta(hours=8))
 LIST_URL = "https://docs.qq.com/api/collaboratorsearch/list"
@@ -350,16 +349,6 @@ def _read_users(conn, doc_key: str, limit: int) -> tuple[list[dict], int]:
     return users, total
 
 
-@_storage_step
-def load_users(doc_key: str, limit: int = 5000, path=None, *, view=None,
-               legacy_unbound=False) -> tuple[list[dict], int]:
-    """当前名单快照（权限高→低、昵称排序），返回 (users, total)。"""
-    _read_limits(limit)
-    with history_store.reader("members", doc_key, view=view, path=path,
-                              legacy_unbound=legacy_unbound) as conn:
-        if conn is None:
-            return [], 0
-        return _read_users(conn, doc_key, limit)
 
 
 def _read_meta(conn, doc_key: str) -> dict:

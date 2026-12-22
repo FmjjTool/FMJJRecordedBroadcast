@@ -131,7 +131,6 @@ SPECS = {
     },
 }
 
-NEW_PLATFORMS = tuple(SPECS)
 
 _MEDIA_RE = re.compile(
     r"https?://[^\s\"'<>\\]+?\.(?:m3u8|flv)(?:\?[^\s\"'<>\\]*)?", re.I)

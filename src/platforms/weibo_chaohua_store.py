@@ -20,7 +20,6 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from datetime import datetime
 from pathlib import Path
 
 SCHEMA = """
@@ -123,11 +122,6 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
-def _fmt_ts(value) -> str:
-    try:
-        return datetime.fromtimestamp(float(value)).strftime("%Y-%m-%d %H:%M:%S")
-    except (TypeError, ValueError, OSError):
-        return ""
 
 
 def save_overview(info: dict, captured_at: float | None = None) -> dict:
@@ -421,67 +415,6 @@ def save_crawl(info: dict, data: dict[str, list[dict]], started_at: float,
     }
 
 
-def load_analysis(topic_id: str, days: int = 90) -> dict:
-    """读取某个超话在库中的长期积累数据（累计、批次、快照、每日新增、增长榜）。"""
-    conn = _connect()
-    try:
-        topic = conn.execute(
-            "SELECT * FROM topics WHERE topic_id = ?", (topic_id,)).fetchone()
-        total_posts = conn.execute(
-            "SELECT COUNT(*) FROM posts WHERE topic_id = ?", (topic_id,)).fetchone()[0]
-        total_runs = conn.execute(
-            "SELECT COUNT(*) FROM runs WHERE topic_id = ?", (topic_id,)).fetchone()[0]
-        snapshot_count = conn.execute(
-            "SELECT COUNT(*) FROM topic_snapshots WHERE topic_id = ?",
-            (topic_id,)).fetchone()[0]
-        span = conn.execute(
-            "SELECT MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen"
-            " FROM posts WHERE topic_id = ?", (topic_id,)).fetchone()
-        last_run = conn.execute(
-            "SELECT * FROM runs WHERE topic_id = ? ORDER BY run_id DESC LIMIT 1",
-            (topic_id,)).fetchone()
-        runs = conn.execute(
-            "SELECT * FROM runs WHERE topic_id = ? ORDER BY run_id DESC LIMIT 20",
-            (topic_id,)).fetchall()
-        snapshots = conn.execute(
-            "SELECT * FROM topic_snapshots WHERE topic_id = ?"
-            " ORDER BY captured_at DESC LIMIT 60", (topic_id,)).fetchall()[::-1]
-        cutoff = time.time() - max(1, days) * 86400
-        daily_new = conn.execute(
-            "SELECT date(first_seen, 'unixepoch', 'localtime') AS day, COUNT(*) AS count"
-            " FROM posts WHERE topic_id = ? AND first_seen >= ?"
-            " GROUP BY day ORDER BY day", (topic_id, cutoff)).fetchall()
-        top_posts = conn.execute(
-            "SELECT author, dt, text, last_likes, last_comments, last_reposts, url"
-            " FROM posts WHERE topic_id = ? ORDER BY last_likes DESC LIMIT 10",
-            (topic_id,)).fetchall()
-        growth = conn.execute(
-            "SELECT p.author, p.dt, p.text, p.last_likes,"
-            " MIN(m.likes) AS min_likes, MAX(m.likes) AS max_likes, COUNT(m.id) AS captures"
-            " FROM posts p JOIN post_metrics m"
-            " ON m.topic_id = p.topic_id AND m.post_id = p.post_id"
-            " WHERE p.topic_id = ? GROUP BY p.topic_id, p.post_id"
-            " HAVING COUNT(m.id) >= 2 AND MAX(m.likes) > MIN(m.likes)"
-            " ORDER BY (MAX(m.likes) - MIN(m.likes)) DESC LIMIT 10",
-            (topic_id,)).fetchall()
-    finally:
-        conn.close()
-
-    return {
-        "topic": dict(topic) if topic else None,
-        "total_posts": int(total_posts),
-        "total_runs": int(total_runs),
-        "snapshot_count": int(snapshot_count),
-        "first_seen": span["first_seen"] if span else None,
-        "last_seen": span["last_seen"] if span else None,
-        "last_run": dict(last_run) if last_run else None,
-        "runs": [dict(row) for row in runs],
-        "snapshots": [dict(row) for row in snapshots],
-        "daily_new": [(row["day"], int(row["count"])) for row in daily_new],
-        "top_posts": [dict(row) for row in top_posts],
-        "growth": [dict(row) for row in growth],
-        "db_path": str(db_path()),
-    }
 
 
 def _readonly_schema(conn):
@@ -598,76 +531,3 @@ def load_analysis_readonly(topic_id, days=90):
             "top_posts": [dict(row) for row in top],
             "growth": [dict(row) for row in growth],
         }
-
-
-def format_history(result: dict) -> str:
-    """把 load_analysis 结果格式化成历史分析页文本。"""
-    if not result or not result.get("topic"):
-        return "数据库中暂无该超话记录。\n完成一次采集后会自动入库，此页显示累计数据与长期趋势。"
-
-    topic = result["topic"]
-    lines = [
-        f'超话：{topic.get("nick") or "-"}（{topic.get("topic_id") or "-"}）',
-        f'数据库累计：{result["total_posts"]} 个帖子 ｜ {result["total_runs"]} 次帖子采集'
-        f' ｜ {result.get("snapshot_count", 0)} 次运营快照',
-        f'首次入库：{_fmt_ts(result.get("first_seen")) or "-"}',
-        f'最近入库：{_fmt_ts(result.get("last_seen")) or "-"}',
-        f'数据库：{result.get("db_path") or "-"}',
-    ]
-    last_run = result.get("last_run")
-    if last_run:
-        lines.append(
-            f'最近一次：{_fmt_ts(last_run.get("finished_at"))} ｜ '
-            f'新增 {last_run.get("new_posts") or 0} 条 ｜ '
-            f'去重后 {last_run.get("unique_total") or 0} 条 ｜ '
-            f'状态 {last_run.get("status") or "-"}'
-        )
-
-    snapshots = result.get("snapshots") or []
-    if snapshots:
-        lines.extend(["", "【超话指标快照（最近 60 次）】"])
-        for row in snapshots[-30:]:
-            parts = [row.get("checkin_text") or "", row.get("category_text") or "",
-                     f'帖子 {row.get("post_count_str") or "-"}',
-                     f'{row.get("fans_label") or "粉丝"} {row.get("fans_str") or "-"}']
-            lines.append(f'{_fmt_ts(row.get("captured_at"))}  ' + " ｜ ".join(p for p in parts if p))
-
-    daily = result.get("daily_new") or []
-    if daily:
-        lines.extend(["", "【每日新增帖子（首次入库口径）】"])
-        for day, count in daily[-30:]:
-            lines.append(f"{day}  +{count}")
-
-    growth = result.get("growth") or []
-    if growth:
-        lines.extend(["", "【互动增长 TOP10（多次采集的点赞增量）】"])
-        for index, row in enumerate(growth, 1):
-            gain = (row.get("max_likes") or 0) - (row.get("min_likes") or 0)
-            text = (row.get("text") or "").replace("\n", " ")[:42]
-            lines.append(
-                f'{index:>2}. +{gain} 赞（{row.get("min_likes")} → {row.get("max_likes")}，'
-                f'{row.get("captures")} 次）  {row.get("author") or "-"}  {text}'
-            )
-
-    top = result.get("top_posts") or []
-    if top:
-        lines.extend(["", "【库内高赞 TOP10（最近一次指标）】"])
-        for index, row in enumerate(top, 1):
-            text = (row.get("text") or "").replace("\n", " ")[:42]
-            lines.append(
-                f'{index:>2}. {row.get("last_likes") or 0} 赞 / '
-                f'{row.get("last_comments") or 0} 评 / {row.get("last_reposts") or 0} 转  '
-                f'{row.get("author") or "-"}  {text}'
-            )
-
-    runs = result.get("runs") or []
-    if runs:
-        lines.extend(["", "【最近 20 次采集记录】"])
-        for row in runs:
-            lines.append(
-                f'{_fmt_ts(row.get("started_at"))} ｜ 新增 {row.get("new_posts") or 0} ｜ '
-                f'去重 {row.get("unique_total") or 0} ｜ 原始 {row.get("raw_total") or 0} ｜ '
-                f'{row.get("status") or "-"}'
-            )
-
-    return "\n".join(lines)

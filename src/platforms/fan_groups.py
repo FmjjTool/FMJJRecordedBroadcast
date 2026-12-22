@@ -891,14 +891,6 @@ def save_snapshot(platform: str, owner_id: str, groups: list[FanGroup],
     return publish(platform, owner_id, payload)
 
 
-def update_latest(platform: str, owner_id: str, groups: list[FanGroup],
-                  note: str = "") -> None:
-    from toolbox.fan_groups_store import save_snapshot as publish, safe_groups
-    safe_groups(platform, owner_id, groups)
-    payload = _snapshot_payload(platform, owner_id, groups, note)
-    from toolbox.fan_groups_store import encoded
-    _http.reserve_output(len(encoded(payload)))
-    publish(platform, owner_id, payload, new_snapshot=False)
 
 
 # ==================== 群头像 ====================
@@ -919,19 +911,6 @@ def avatar_dir(platform: str, owner_id: str, create: bool = True) -> Path:
     return d
 
 
-def _avatar_ext(url: str, data: bytes) -> str:
-    m = _IMG_EXT_RE.search(url or "")
-    if m:
-        return "." + m.group(1).lower().replace("jpeg", "jpg")
-    if data[:2] == b"\xff\xd8":
-        return ".jpg"
-    if data[:8] == b"\x89PNG\r\n\x1a\n":
-        return ".png"
-    if data[:4] == b"GIF8":
-        return ".gif"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return ".webp"
-    return ".jpg"
 
 
 def _fetch_avatar(url: str, platform: str, timeout: float = 15.0) -> tuple[bytes, str]:
@@ -966,12 +945,6 @@ def normalize_avatar(data):
         raise ValueError("头像格式或像素超过限制") from None
 
 
-def _find_avatars(d: Path, group_id: str) -> list[Path]:
-    """按文件名后缀 _<group_id> 找已下载头像（重复查询时复用）。"""
-    if not group_id or not d.exists():
-        return []
-    suffix = "_" + _safe_name(group_id, 40)
-    return [p for p in d.iterdir() if p.is_file() and p.stem.endswith(suffix)]
 
 
 @_http.bounded

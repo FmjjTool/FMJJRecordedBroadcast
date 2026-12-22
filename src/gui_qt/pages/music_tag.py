@@ -37,7 +37,7 @@ from music import tag_history, tag_search, tags_io
 from music.tag_settings import DEFAULTS as _TAG_DEFAULTS
 from music.picture_import import PictureImportError, import_picture_files
 from toolbox.music_tag_match import (
-    XLSX_FIELD_LABELS, XLSX_MATCH_MIN, auto_map_field, cell_str, xlsx_match_score,
+    XLSX_FIELD_LABELS, auto_map_field,
 )
 
 # 表格列：(字段键, 标题, 默认宽度)

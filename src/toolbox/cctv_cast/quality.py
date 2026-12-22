@@ -1,9 +1,5 @@
 """Prefer an explicitly advertised native 8K rendition; inspect forwarded bytes only."""
-import hashlib
-import json
 import re
-import subprocess
-import threading
 
 
 def rendition_info(item):

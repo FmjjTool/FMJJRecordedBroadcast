@@ -5,9 +5,8 @@ import os
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QLabel, QListWidgetItem, QMessageBox,
-    QPlainTextEdit, QPushButton, QRadioButton, QTabWidget, QTextEdit,
-    QVBoxLayout, QWidget,
+    QFileDialog, QHBoxLayout, QLabel, QListWidgetItem, QPlainTextEdit, QPushButton, QRadioButton,
+    QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from toolbox.lyrics_engine import LyricConverter

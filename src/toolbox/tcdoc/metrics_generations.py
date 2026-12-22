@@ -733,18 +733,6 @@ def rebuild(doc_key, *, view, doc_name=""):
     return _publish(g.storage_context(), doc_key, metadata, metadata["ts"], metadata["day"], base=view, refresh=True)
 
 
-def export_report(doc_key, target, *, view):
-    _view_metadata(view, doc_key)
-    with atomic_output(target) as output:
-        with (view._path / FILES[2]).open("rb") as source:
-            while True:
-                view.check()
-                data = source.read(g.READ_CHUNK)
-                if not data:
-                    break
-                output.write(data)
-        view.check()
-    return Path(target)
 
 
 class _Catalog:

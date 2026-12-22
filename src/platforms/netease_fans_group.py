@@ -31,7 +31,6 @@ _TIMEOUT = (10, 20)
 _RETRIES = 3
 _ALLOWED_ARTIST_HOSTS = frozenset({"music.163.com", "y.music.163.com"})
 _KNOWN_ARTIST_NAMES = {"封茗囧菌": "12172529"}
-DEFAULT_ARTIST_NAME = "封茗囧菌"
 _SCHEMA_VERSION = 1
 
 

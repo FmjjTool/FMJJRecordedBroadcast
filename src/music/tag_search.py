@@ -22,7 +22,6 @@ import math
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
-import httpx
 from music import tag_transport as _tag_transport
 
 try:
@@ -186,25 +185,8 @@ def _netease_encrypt(payload: dict) -> tuple[str, str]:
     return params, _rsa_encrypt(secret)
 
 
-def encode_netease_comment(text: str) -> str:
-    """写 163 key 注释（musictag 的 CommentTagWrite163Key 行为）。"""
-    if AES is None:
-        raise RuntimeError("缺少 pycryptodome，无法调用网易云加密接口")
-    pad = 16 - len(text.encode("utf-8")) % 16
-    data = text.encode("utf-8") + bytes([pad]) * pad
-    cipher = AES.new(_NE_COMMENT_KEY, AES.MODE_ECB).encrypt(data)
-    return _NE_COMMENT_PREFIX + base64.b64encode(cipher).decode()
 
 
-def decode_netease_comment(comment: str) -> str:
-    if AES is None or not comment or not comment.startswith(_NE_COMMENT_PREFIX):
-        return ""
-    try:
-        cipher = base64.b64decode(comment[len(_NE_COMMENT_PREFIX):])
-        plain = AES.new(_NE_COMMENT_KEY, AES.MODE_ECB).decrypt(cipher)
-        return plain[:-plain[-1]].decode("utf-8", "replace")
-    except Exception:
-        return ""
 
 
 def _ne_headers() -> dict:
@@ -295,7 +277,6 @@ def _qq_search_raw(query: str, limit: int, retries: int = 4) -> list[dict]:
                       "num_per_page": limit},
         }
     }
-    import time as _time
     for attempt in range(retries):
         with _client(headers=_qq_headers()) as client:
             resp = client.post("https://u.y.qq.com/cgi-bin/musicu.fcg", json=payload)
@@ -864,7 +845,6 @@ def _promote_best(ranked: list[TagCandidate], title: str, artist: str,
     best_title = normalize_for_match(best.title)
     best_comp = normalize_for_match(best.original_title or best.title)
     best_artist = normalize_for_match(best.artist)
-    best_album = normalize_for_match(best.album)
 
     def move_to_front(idx: int) -> list[TagCandidate]:
         return [ranked[idx]] + ranked[:idx] + ranked[idx + 1:]
@@ -1124,17 +1104,3 @@ def format_duration(ms: int) -> str:
     total = max(0, int(ms or 0)) // 1000
     m, s = divmod(total, 60)
     return f"{m:02d}:{s:02d}"
-
-
-def build_search_keyword(title: str, artist: str) -> str:
-    """网络搜索关键词：标题 + 艺术家。"""
-    return f"{title} {artist}".strip()
-
-
-def clean_filename_keyword(stem: str) -> str:
-    """按 musictag 的文件名回退：去掉音质后缀，'艺术家 - 标题' → '标题 艺术家'。"""
-    s = re.sub(r"\s*[\[(](FLAC|320K|320kbps|24bit|96kHz|44\.1kHz)[\])]\s*", "", stem or "", flags=re.I)
-    parts = [p.strip() for p in re.split(r"\s+-\s+", s) if p.strip()]
-    if len(parts) >= 2:
-        return f"{parts[1]} {parts[0]}"
-    return s

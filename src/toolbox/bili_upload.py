@@ -1,15 +1,11 @@
 """B站创作中心 UPOS 分片上传与可配置投稿。网页内部接口可能随站点变更。"""
 import base64
-from io import BytesIO
 import hashlib
 import json
 import math
 import os
 import re
-import sqlite3
-import subprocess
 from .media_process import run_media
-import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -26,7 +22,7 @@ from toolbox.date_folders import (
     DATE_RANGE_SEP, date_folder_range, format_date_range, split_date_range,
 )
 from toolbox.durable_io import atomic_write_json
-from toolbox.organize_engine import VIDEO_EXTS, _locked_reader
+from toolbox.organize_engine import VIDEO_EXTS
 from toolbox.utils import (
     extract_date_from_filename, extract_date_range_from_filename,
 )
@@ -61,8 +57,6 @@ ARCHIVE_WINDOW = 900    # 只认投稿尝试前 15 分钟之后创建的稿件�
 UPLOAD_CDNS = ("bda2", "alia", "cos")
 UPLOAD_THREADS = 3       # 并行分片线程数默认值（与 biliup 默认一致）
 MAX_UPLOAD_THREADS = 8   # 并行上限：再多只会互相抢带宽，还容易触发风控
-UPLOAD_ATTEMPTS = 10     # 单个分片最多尝试次数
-UPLOAD_BACKOFF = 1.0     # 重试退避起点（秒），逐次翻倍、上限 8 秒
 
 
 def upload_threads(value=None):

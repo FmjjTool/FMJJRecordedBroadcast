@@ -7,7 +7,6 @@ path strings, own reads and mutations; output publication never replaces data.
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
-import ctypes
 import hashlib
 import os
 from pathlib import Path, PureWindowsPath

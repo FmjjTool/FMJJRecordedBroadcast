@@ -586,7 +586,7 @@ class CoverAutomationDialog(QDialog):
         confirm.setText(f"为「{self._scope_label or self._root.name}」中勾选的 {len(rows)} 条视频生成封面？")
         confirm.setInformativeText("封面按识别到的标题和日期套用当前样式，保存到视频旁；已有封面跳过。")
         cancel = confirm.addButton("取消", QMessageBox.ButtonRole.RejectRole)
-        go = confirm.addButton("生成封面", QMessageBox.ButtonRole.AcceptRole)
+        confirm.addButton("生成封面", QMessageBox.ButtonRole.AcceptRole)
         confirm.setDefaultButton(cancel)
         confirm.setEscapeButton(cancel)
         confirm.exec()

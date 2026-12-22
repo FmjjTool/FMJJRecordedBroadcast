@@ -328,7 +328,6 @@ def move_companions(video_item, video_target) -> Tuple[List[str], List[str]]:
     附属文件失败只记录，不回滚已完成的视频迁移；返回 (已搬列表, 跳过原因列表)。
     """
     source_video = Path(video_item["path"])
-    target_dir = Path(video_target).parent
     moved, skipped = [], []
     handled = set()
     for companion in companion_candidates(source_video, include_timeline_temps=True):

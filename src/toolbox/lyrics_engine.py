@@ -133,8 +133,6 @@ class LyricConverter:
             if not body:
                 continue
             # 逐字拆解：<start,dur,flag>字 <start,dur,flag>字
-            words = []
-            plain = word_re.sub("", body)
             for wm in word_re.finditer(body):
                 pass
             # 重新逐字解析：用 finditer 分割

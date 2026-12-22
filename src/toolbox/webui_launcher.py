@@ -27,8 +27,9 @@ import time
 import webbrowser
 from pathlib import Path
 
-from toolbox.config_manager import (get_app_root, get_config_dir,
-                                    load_convert_config, save_convert_config)
+from toolbox.config_manager import (
+    get_app_root, load_convert_config, save_convert_config,
+)
 from toolbox.process_tree import (assign_job, close_job, create_kill_job,
                                   terminate_job_preserving_handle)
 from toolbox.subprocess_guard import _resume_windows

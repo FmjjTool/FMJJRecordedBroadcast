@@ -283,10 +283,6 @@ class PracticeSession:
                 earned += int(self.question_scores.get(qid, 0))
         return earned
 
-    def get_score_rate(self) -> float:
-        """得分率（百分比）。"""
-        total = self.get_total_score()
-        return (self.get_earned_score() / total * 100) if total > 0 else 0.0
 
     def get_statistics(self) -> dict:
         total_score = self.get_total_score()

@@ -8,20 +8,13 @@
 """
 
 import json
-import os
 import re
 import random
-import shutil
-import stat
-import subprocess
 import threading
-from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 import httpx
 
-from toolbox.component_trust import _checked_path
-from toolbox.subprocess_guard import run as _bounded_process_run
 
 # 域名 → 平台名
 DOMAIN_TO_NAME = {
@@ -56,20 +49,6 @@ _ABOGUS_NODE_WRAPPER = (
 )
 
 
-def _abogus_child_env(node: str, query: str, user_agent: str) -> dict[str, str]:
-    """Pass only OS runtime variables and per-call inputs to the signer."""
-    allowed = ({"systemroot", "windir", "systemdrive", "temp", "tmp", "userprofile",
-                "localappdata", "appdata", "processor_architecture", "number_of_processors"}
-               if os.name == "nt" else {"home", "tmpdir"})
-    child = {key: value for key, value in os.environ.items()
-             if key.casefold() in allowed and "\0" not in value and len(value) <= 32760}
-    child.update({
-        "PATH": str(Path(node).parent),
-        "FMJJ_ABOGUS_CLI": str((Path(__file__).parent / "toolbox" / "abogus_cli.js").resolve(strict=True)),
-        "FMJJ_ABOGUS_QUERY": query,
-        "FMJJ_ABOGUS_UA": user_agent,
-    })
-    return child
 
 
 def _douyin_abogus(query: str, user_agent: str = UA_PC) -> str:

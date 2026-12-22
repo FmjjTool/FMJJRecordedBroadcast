@@ -31,11 +31,9 @@ from threading import Event
 from PySide6.QtCore import QEvent, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
-    QProgressBar, QPushButton, QSizePolicy, QStackedWidget, QTableWidget,
-    QTextBrowser,
-    QTableWidgetItem, QTabBar, QTabWidget, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
+    QStackedWidget, QTableWidget, QTableWidgetItem, QTabBar, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from gui_qt import table_columns, table_sort
@@ -45,7 +43,7 @@ from gui_qt.pages.tcdoc_bridge import TcDocBridgePanel
 from gui_qt.skeleton import LoadingSkeleton
 from toolbox import tcdoc as tc_engine
 from toolbox.tcdoc import config as tc_cfg, metrics_reader, tables
-from toolbox.tcdoc import display_config, preview_content, table_cache, table_preview
+from toolbox.tcdoc import display_config, preview_content, table_cache
 from toolbox.tcdoc.preview_images import PreviewBatch, PreviewStopped, cached_body_resources
 from gui_qt.tcdoc_image_resources import RasterTextBrowser
 
@@ -456,7 +454,6 @@ class _DocPreviewPanel(QWidget):
             self.status.setText(self._summary)
         else:
             item = self._pages[idx]
-            body = item.get("error") or item.get("text") or "（空白页）"
             if item.get("error"):
                 note = "抓取失败"
             elif not (item.get("text") or "").strip() and not item.get("images"):
@@ -1404,16 +1401,6 @@ class TcDocPage(BasePage):
                   if doc_key and getattr(self, "_sheet_doc_key", "") == doc_key else "")
         return panel.set_document_context(doc, tab_id=tab_id)
 
-    def open_business_proofread(self, request):
-        """只打开本次业务校对，云端比对和写入仍由业务中间层负责。"""
-        if self._closed:
-            return False
-        if self.proofread_window is None:
-            from gui_qt.pages.tcdoc_proofread import TcDocProofreadWindow
-            self.proofread_window = TcDocProofreadWindow(self)
-            self.proofread_panel = self.proofread_window.panel
-        self.proofread_window.present()
-        return self.proofread_panel.set_business_context(request)
 
     def open_tcdoc_cloud(self):
         if self._closed:
@@ -1862,8 +1849,6 @@ class TcDocPage(BasePage):
         self._reload_docs(prefer, then=self._continue_reload)
 
 
-    def _bridge_loaded(self) -> bool:
-        return getattr(self, "bridge_panel", None) is not None
 
     def _has_business_handoff(self) -> bool:
         panel = getattr(self, "bridge_panel", None)

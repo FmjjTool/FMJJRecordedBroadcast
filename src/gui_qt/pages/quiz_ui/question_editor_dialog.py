@@ -1,11 +1,12 @@
-from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-                             QLineEdit, QTextEdit, QComboBox, QPushButton,
-                             QGroupBox, QMessageBox, QGridLayout, QDoubleSpinBox,
-                             QSpinBox, QScrollArea, QWidget, QFrame, QDialogButtonBox)
+from PySide6.QtWidgets import (
+    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QTextEdit, QComboBox, QGroupBox,
+    QGridLayout, QDoubleSpinBox, QSpinBox, QScrollArea, QWidget, QFrame, QDialogButtonBox,
+)
 from PySide6.QtCore import Qt
-from toolbox.quiz.models import (Question, QuestionType,
-                      FILL_MATCH_EXACT, FILL_MATCH_FUZZY,
-                      DEFAULT_FILL_MATCH_MODE, DEFAULT_FUZZY_THRESHOLD)
+from toolbox.quiz.models import (
+    QuestionType, FILL_MATCH_EXACT, FILL_MATCH_FUZZY, DEFAULT_FILL_MATCH_MODE,
+    DEFAULT_FUZZY_THRESHOLD,
+)
 from toolbox.quiz.practice import MAX_ANSWER
 from .style import apply_style
 

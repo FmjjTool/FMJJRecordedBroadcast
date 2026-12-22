@@ -436,7 +436,6 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
     except Exception as exc:  # noqa: BLE001 - 网络 / 接口错误
         return setup_failed(f"连接{mapping.provider_label()}失败：{exc}")
 
-    remote_cache: dict[str, dict] = {}
     index_cache: dict[str, dict] = {}
     total = len(files)
     # 总字节数用来算全局进度：大文件（几 GB 的视频）靠文件计数看不出进展

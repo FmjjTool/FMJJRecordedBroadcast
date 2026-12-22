@@ -11,7 +11,6 @@ import json
 import os
 import shutil
 import socket
-import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -106,8 +105,6 @@ def miniapp_api_dir(root: Path | None = None) -> Path:
 MINIAPP_API_PORT = 8010
 
 
-def miniapp_api_url() -> str:
-    return f"http://127.0.0.1:{MINIAPP_API_PORT}/"
 
 
 def miniapp_api_venv_dir(root: Path | None = None) -> Path:
@@ -187,21 +184,10 @@ def set_analytics_scope(scope: str) -> None:
     save_convert_config(cfg)
 
 
-def analytics_time() -> str:
-    return str(load_convert_config().get("webwiki_analytics_time") or "09:10")
 
 
-def set_analytics_time(text: str) -> None:
-    cfg = load_convert_config()
-    cfg["webwiki_analytics_time"] = str(text or "09:10").strip()
-    save_convert_config(cfg)
 
 
-def set_analytics_api(url: str) -> None:
-    """留空表示用内置的官方接口地址。"""
-    cfg = load_convert_config()
-    cfg["webwiki_analytics_api"] = str(url or "").strip()
-    save_convert_config(cfg)
 
 
 # ==================== GitHub 旧登录态（只读兼容） ====================

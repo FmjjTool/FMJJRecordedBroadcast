@@ -11,15 +11,12 @@ from __future__ import annotations
 from contextlib import contextmanager, ExitStack
 import ctypes
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 import stat
 import time
-import zipfile
 
 from . import config_manager
 from .convert_cache_store import (_WindowsApi, _PinnedDirectory,
@@ -266,45 +263,3 @@ def configure_query(connection):
         calls[0] += 1
         return int(time.monotonic()>deadline or calls[0]>2000)
     connection.set_progress_handler(progress, 1000)
-
-
-def workbook_rows(data, budget=None):
-    """Reject unsafe/expanded workbooks before read-only openpyxl parsing."""
-    if type(data) is not bytes or len(data)>8*1024**2: raise DashboardReadError("历史工作簿超过读取预算")
-    try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            entries = archive.infolist()
-            if len(entries)>128: raise DashboardReadError()
-            expanded, names = 0, set()
-            for entry in entries:
-                name = entry.filename
-                if (name in names or name.startswith(("/", "\\")) or ".." in name.split("/")
-                        or "\\" in name or ":" in name or entry.flag_bits & 1
-                        or (entry.external_attr >> 16) & 0o170000 == 0o120000): raise DashboardReadError()
-                names.add(name); expanded += entry.file_size
-                if entry.file_size>16*1024**2 or expanded>32*1024**2 or entry.file_size>max(4096,entry.compress_size*200): raise DashboardReadError()
-                raw = archive.read(entry)
-                if len(raw)!=entry.file_size: raise DashboardReadError()
-                if name.endswith((".xml", ".rels")):
-                    # Inspect ASCII markup in UTF-8/16/32 before the XML reader.
-                    upper = raw.replace(b"\0", b"").upper()
-                    if (b"<!DOCTYPE" in upper or b"<!ENTITY" in upper
-                            or re.search(rb"TARGETMODE\s*=\s*['\"]EXTERNAL['\"]", upper)):
-                        raise DashboardReadError()
-            if budget is not None:
-                budget["expanded"] = budget.get("expanded", 0) + expanded
-                if budget["expanded"] > 64*1024**2: raise DashboardReadError("历史工作簿达到累计展开预算")
-        import openpyxl
-        workbook = openpyxl.load_workbook(io.BytesIO(data),read_only=True,data_only=True,keep_links=False)
-        try:
-            sheet = workbook.active
-            if sheet is None or sheet.max_row>10001 or sheet.max_column>64: raise DashboardReadError()
-            rows, deadline = [], time.monotonic()+3
-            for row in sheet.iter_rows(values_only=True):
-                if len(rows)>10000 or len(row)>64 or time.monotonic()>deadline: raise DashboardReadError()
-                if any(type(value) is str and len(value)>8192 for value in row): raise DashboardReadError()
-                rows.append(list(row))
-            return rows
-        finally: workbook.close()
-    except DashboardReadError: raise
-    except Exception: raise DashboardReadError("历史工作簿暂时无法安全读取") from None

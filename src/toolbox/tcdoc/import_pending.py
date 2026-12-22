@@ -33,7 +33,7 @@ from toolbox.tcdoc import bridge, comment_images, config as tc_cfg, data_protect
 from toolbox.tcdoc.import_local import (
     ALIASES, BEIJING, CHOICE_COLUMNS, MAX_IMAGE_BYTES, ImportErrorDetail, LocalImage,
     LocalImportClient, ManagedAuth, TEST_TARGET, UnknownWriteResult, field_options,
-    _ImageOperation, image_mime, install_readonly_guard, managed_cookie_reader, validate_target, weibo_key,
+    _ImageOperation, install_readonly_guard, managed_cookie_reader, validate_target, weibo_key,
 )
 from toolbox.tcdoc.image_delivery import DeliveryBatch, MAX_IMAGES, fetch_source
 from toolbox.tcdoc.resource_guard import ResourceLimitError
@@ -2381,19 +2381,6 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
     return receipt
 
 
-def proofread_target_fields(target, *, client=None):
-    """Read target fields before review without giving the GUI auth ownership."""
-    validate_target(str(target.get("doc_key") or ""), str(target.get("tab_id") or ""))
-    if client is None:
-        import auth as auth_module
-        client = LocalImportClient(
-            ManagedAuth(lambda: auth_module.get_cookie("tcdoc_openapi")),
-            str(target["doc_key"]), str(target["tab_id"]))
-        client.connect()
-    if (str(client.doc_key), str(client.tab_id)) != (
-            str(target["doc_key"]), str(target["tab_id"])):
-        raise ImportErrorDetail("目标与中间层连接不一致")
-    return client.get_fields()
 
 
 def _proofread_client(payload, client=None):

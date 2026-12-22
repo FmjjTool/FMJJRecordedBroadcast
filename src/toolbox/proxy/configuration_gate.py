@@ -10,7 +10,6 @@ import ctypes
 from ctypes import wintypes as w
 import hashlib
 import os
-from pathlib import Path
 import sys
 
 from .storage import StorageError, checked

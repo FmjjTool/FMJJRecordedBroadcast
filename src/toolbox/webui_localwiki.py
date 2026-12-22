@@ -461,9 +461,6 @@ def stop_service() -> dict:
     return {"status": svc.status(), "summary": "服务已停止"}
 
 
-def collect_today(payload: dict, on_log=None, is_cancelled=None) -> dict:
-    from toolbox import webui_analytics
-    return webui_analytics.collect(payload,on_log,is_cancelled)
 
 
 def save_password(payload: dict) -> dict:

@@ -24,7 +24,6 @@ import hashlib
 import json
 import math
 import re
-import sqlite3
 import threading
 import zlib
 from contextlib import closing, contextmanager
@@ -434,9 +433,6 @@ def _iter_ids(val):
         yield val
 
 
-@_render_limited
-def _ids(val) -> list[str]:
-    return list(_iter_ids(val))
 
 
 def _to_date(ms, with_time=False) -> str:
@@ -762,13 +758,6 @@ def validate_rendered_document(result):
 
 # ==================== 抓取 ====================
 
-def _browser_entry(function):
-    # 延迟导入，避免 http_api→tables→browser_identity 的模块初始化循环。
-    @wraps(function)
-    def guarded(*args, **kwargs):
-        from .browser_identity import browser_task
-        return browser_task(function, safe_errors=(RenderLimitError,))(*args, **kwargs)
-    return guarded
 
 
 def _emit(on_status, text: str) -> None:
@@ -799,48 +788,8 @@ def _fetch_json(page, url: str) -> dict:
     return value
 
 
-def _list_tabs(page, base: str, tag: str, on_status=None) -> list[dict]:
-    """文档骨架 → 工作表清单；大文档首次可能为空，重试 8 轮。"""
-    tabs: list[dict] = []
-    for attempt in range(8):
-        if attempt:
-            _emit(on_status, "等待文档初始化……")
-            page.wait_for_timeout(2500)
-        data = _fetch_json(page, base)
-        cc = (data.get("clientVars") or {}).get("collab_client_vars") or {}
-        tabs = [tab for head in cc.get("header") or [] for tab in head.get("d") or []]
-        if tabs:
-            return tabs
-    raise RuntimeError(f"文档「{tag}」没有返回任何工作表（可能已删除 / 无权限 / 是旧版文档）")
 
 
-@_render_limited
-def collect_in_page(page, doc: dict, on_status=None) -> dict:
-    """在一个已打开的文档页上抓取全部智能表格；page 必须已停在本文档。"""
-    from .browser_identity import require_browser_context, validate_document
-    identity = require_browser_context(page.context)
-    validate_document(doc)
-    key = doc.get("key") or doc_key_of(doc.get("url"))
-    base = API_BASE.format(key=key)
-    _emit(on_status, f"读取表格清单：{doc['name']}")
-    tabs = _list_tabs(page, base, doc["name"], on_status)
-
-    sheets, skipped = [], []
-    total = len(tabs)
-    for index, tab in enumerate(tabs, start=1):
-        if tab.get("type") != "smartsheet":
-            skipped.append({"tab_id": tab.get("id"), "name": tab.get("name"),
-                            "kind": tab.get("type")})
-            continue
-        _emit(on_status, f"读取表格 {tab.get('name')}（{index}/{total}）")
-        sheet = _fetch_sheet(page, base, tab)
-        sheet["doc_key"] = key
-        sheets.append(sheet)
-    resolve_links(sheets)
-    result = {"doc_key": key, "name": doc["name"], "sheets": sheets, "skipped": skipped}
-    validate_rendered_document(result)
-    identity.check()
-    return result
 
 
 @_render_limited
@@ -875,104 +824,8 @@ def _fetch_sheet(page, base: str, tab: dict) -> dict:
             "expected_rows": expected}
 
 
-@_render_limited
-def collect_in_context(context, docs: list[dict], on_status=None,
-                       on_doc=None) -> list[dict]:
-    """只复用已绑定当前任务且安装路由边界的 context。"""
-    from .browser_identity import require_browser_context, validate_document
-    from .http_api import SessionStopped
-    identity = require_browser_context(context)
-    for doc in docs:
-        validate_document(doc)
-    results = []
-    for doc in docs:
-        page = None
-        try:
-            identity.check()
-            page = context.new_page()
-            identity.check()
-            page.set_default_timeout(20_000)
-            page.goto(doc["url"], wait_until="domcontentloaded", timeout=PAGE_TIMEOUT)
-            identity.check()
-            page.wait_for_timeout(4000)
-            identity.check()
-            item = collect_in_page(page, doc, on_status)
-            identity.check()
-            item["ok"] = True
-        except (RenderLimitError, SessionStopped):
-            raise
-        except Exception:
-            identity.check()
-            item = {"doc_key": doc.get("key"), "name": doc.get("name"),
-                    "sheets": [], "skipped": [], "ok": False, "error": "文档读取失败，请稍后重试"}
-        finally:
-            if page is not None:
-                try:
-                    page.close()
-                except SessionStopped:
-                    raise
-                except Exception:
-                    identity.check()
-        identity.check()
-        if on_doc:
-            try:
-                on_doc(item)
-            except SessionStopped:
-                raise
-            except Exception:
-                identity.check()
-            identity.check()
-        results.append(item)
-    identity.check()
-    return results
 
 
-@_browser_entry
-@_render_limited
-def collect_docs(docs: list[dict], headless: bool = True, on_status=None,
-                 state=None) -> list[dict]:
-    """全新任务身份抓表格；state 只兼容签名，不读取旧浏览器状态。"""
-    from toolbox.browser_process import sync_playwright
-    from toolbox.browser import launch as pw_launch
-    from .browser_identity import BrowserIdentityGuard, current_scope, validate_document
-    from .http_api import SessionStopped
-
-    scope = current_scope()
-    if type(docs) is not list or not docs:
-        raise RuntimeError("尚未配置任何腾讯文档")
-    for doc in docs:
-        validate_document(doc)
-    with sync_playwright() as p:
-        scope.check()
-        browser = pw_launch(p, headless=headless,
-                            args=["--disable-blink-features=AutomationControlled",
-                                  "--disable-notifications"])
-        kwargs = {"locale": "zh-CN", "timezone_id": "Asia/Shanghai",
-                  "viewport": {"width": 1500, "height": 950},
-                  "service_workers": "block", "accept_downloads": False,
-                  "ignore_https_errors": False}
-        context = None
-        try:
-            scope.check()
-            try:
-                context = browser.new_context(**kwargs)
-            except SessionStopped:
-                raise
-            except Exception:
-                scope.check()
-                raise RuntimeError("无法创建文档浏览器会话") from None
-            BrowserIdentityGuard(scope).install(context)
-            scope.check()
-            result = collect_in_context(context, docs, on_status)
-            scope.check()
-            return result
-        finally:
-            try:
-                if context is not None:
-                    context.close()
-            finally:
-                browser.close()
-                scope.check()
 
 
 # ==================== 存储 ====================
@@ -1233,25 +1086,6 @@ def sheets_of(doc_key: str, path=None) -> list[dict]:
     return out
 
 
-def rows_page(doc_key: str, tab_id: str, offset: int = 0, limit: int = 200, path=None):
-    """分页取行，返回 (rows[{row_no, values}], 总数)。"""
-    path = init_db(path)
-    with closing(guard.connect(path)) as conn:
-        conn.execute("BEGIN")
-        total = conn.execute(
-            "SELECT COUNT(*) FROM rows WHERE doc_key=? AND tab_id=?",
-            (doc_key, tab_id)).fetchone()[0]
-        data = conn.execute(
-            "SELECT row_no, data_json FROM rows WHERE doc_key=? AND tab_id=? "
-            "ORDER BY row_no LIMIT ? OFFSET ?", (doc_key, tab_id, limit, offset)).fetchall()
-    rows = []
-    for row_no, payload in data:
-        try:
-            values = json.loads(payload)
-        except json.JSONDecodeError:
-            values = {}
-        rows.append({"row_no": row_no, "values": values})
-    return rows, total
 
 
 def recent_changes(doc_key: str, limit: int = 100, tab_id: str | None = None,

@@ -30,8 +30,6 @@ from . import protection_rules
 
 EVENT_DOC = "DRnd3bkhkQUR1aEJr"
 EVENT_TAB = "ss_e1kkm2"
-NAME_COLUMN = "活动名称"
-DATE_COLUMN = "活动日期"
 _PROBE_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 STATUS_LABELS = {

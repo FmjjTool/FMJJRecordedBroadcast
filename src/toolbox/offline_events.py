@@ -20,9 +20,6 @@ from typing import Callable, Iterable
 from toolbox.config_manager import get_export_subdir, get_export_subdir_path
 from toolbox.tcdoc import tables as tcdoc_tables
 
-TCDOC_DOC_KEY = "DRnd3bkhkQUR1aEJr"
-TCDOC_TAB_NAME = "线下活动"
-TCDOC_TAB_ID_FALLBACK = "ss_e1kkm2"
 LIVE_FIELDS = ("现场LIVE 1", "现场LIVE 2", "现场LIVE 3")
 DOUYIN_ARCHIVE_SUBDIR = "抖音_文件"
 

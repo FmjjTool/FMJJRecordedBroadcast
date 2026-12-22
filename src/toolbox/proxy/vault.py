@@ -65,7 +65,6 @@ def _dpapi_owned(data, purpose, *, decrypt):
     entropy_buffer = (ctypes.c_ubyte * len(context)).from_buffer_copy(context)
     source, entropy = Blob(len(data), source_buffer), Blob(len(context), entropy_buffer)
     output = Blob()
-    completed = False
     kernel = None
     try:
         crypt = ctypes.WinDLL("crypt32", use_last_error=True)
@@ -82,7 +81,6 @@ def _dpapi_owned(data, purpose, *, decrypt):
         if not output.data or not 0 < output.size <= _LIMITS[purpose] + _OVERHEAD:
             raise VaultError(_ERROR)
         result = ctypes.string_at(output.data, output.size)
-        completed = True
         return result
     except Exception:
         raise VaultError(_ERROR) from None

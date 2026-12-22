@@ -12,9 +12,7 @@ GitHub 会返回 401，界面会给出明确提示。
 
 from __future__ import annotations
 
-import os
 import re
-import subprocess
 import json
 from pathlib import Path
 

@@ -28,7 +28,7 @@ import hashlib
 import json
 import re
 import urllib.parse
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -343,19 +343,6 @@ def preview_image(url: str) -> bytes:
     return fetch_image_bytes(url, allowed_domains=IMAGE_DOMAINS, user_agent=UA_MOBILE)
 
 
-def save_products_json(products: list[DouyinProduct], path: Path | None = None) -> Path:
-    """保存整批商品 JSON（默认 download/抖音商品/批次_<时间戳>/）。"""
-    if path is None:
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        path = batch_dir(ts) / f"抖音商品列表_{ts}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = [p.to_dict() for p in products]
-    path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8")
-    from toolbox.shopping_archive_db import archive_json
-    archive_json('douyin', path, payload)
-    return path
 
 
 def export_products_xlsx(products: list[DouyinProduct], path: Path | None = None, *,

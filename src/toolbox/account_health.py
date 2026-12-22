@@ -319,23 +319,6 @@ def states(platforms) -> dict[str, dict]:
             for p in platforms if p}
 
 
-def needs_check(account) -> bool:
-    """平台没有记录 / 结果超过 STALE_SECONDS。仅作过期判定，不驱动自动重测。"""
-    platform = ""
-    if isinstance(account, dict):
-        platform = str(account.get("platform") or "")
-    elif isinstance(account, str):
-        platform = account
-    if not platform:
-        return True
-    entry = (_read().get("platforms") or {}).get(platform)
-    if not entry:
-        return True
-    try:
-        age = time.time() - float(entry.get("checked_at") or 0)
-    except (TypeError, ValueError):
-        return True
-    return age >= STALE_SECONDS
 
 
 # ==================== 登录态检测 ====================

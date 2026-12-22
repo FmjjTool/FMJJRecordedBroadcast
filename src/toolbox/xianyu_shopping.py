@@ -15,7 +15,6 @@ import os
 import tempfile
 import time
 from datetime import datetime
-from pathlib import Path
 from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 

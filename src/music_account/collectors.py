@@ -47,7 +47,6 @@ NE_PROVINCES = {
     "65": "新疆", "71": "台湾", "81": "香港", "82": "澳门",
 }
 
-from toolbox.platform_names import MUSIC_PLATFORM_NAMES as PLATFORM_NAMES
 
 
 def _client(referer, cookie="", ua=UA, timeout=15):
@@ -408,60 +407,6 @@ def _netease_http(pid, kind, cookie=None, *, is_cancelled=None):
         c.cookie = ""
 
 
-def _netease_playwright(pid, kind):
-    """游客 Playwright 兜底：渲染用户/歌手主页提取文本指标。"""
-    try:
-        from toolbox.browser_process import sync_playwright
-    except ImportError:
-        return {"platform": "netease", "error": "未安装 Playwright 组件"}
-
-    if kind == "artist":
-        url = f"https://music.163.com/artist?id={pid}"
-    else:
-        url = f"https://music.163.com/user/home?id={pid}"
-    with sync_playwright() as pw:
-        browser = pw_launch(pw, headless=True, args=["--no-sandbox"])
-        try:
-            ctx = browser.new_context(user_agent=UA, viewport={"width": 1280, "height": 900},
-                                      locale="zh-CN")
-            page = ctx.new_page()
-            page.set_default_timeout(20000)
-            page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(6000)
-            text = ""
-            for f in page.frames:
-                try:
-                    t = f.evaluate("document.body.innerText")
-                except Exception:
-                    continue
-                if t and len(t) > len(text):
-                    text = t
-            if not text or len(text) < 50:
-                return {"platform": "netease", "error": "页面未渲染出内容"}
-            rec = {"platform": "netease", "kind": kind or "user", "pid": pid, "url": url}
-            m = re.search(r"粉丝[^\d\n]{0,10}([\d,]+)", text)
-            if m:
-                rec["fans"] = _int(m.group(1))
-            m = re.search(r"关注[^\d\n]{0,10}([\d,]+)", text)
-            if m:
-                rec["following"] = _int(m.group(1))
-            m = re.search(r"(?:歌曲|单曲)[^\d\n]{0,8}([\d,]+)", text)
-            if m:
-                rec["songs"] = _int(m.group(1))
-            m = re.search(r"专辑[^\d\n]{0,8}([\d,]+)", text)
-            if m:
-                rec["albums"] = _int(m.group(1))
-            m = re.search(r"MV[^\d\n]{0,8}([\d,]+)", text)
-            if m:
-                rec["mvs"] = _int(m.group(1))
-            m = re.search(r"地区[：:\s]*([^\s\n]{2,12})", text)
-            if m:
-                rec["region"] = m.group(1)
-            if not (rec.get("fans") or rec.get("songs") or rec.get("following")):
-                return {"platform": "netease", "error": "页面未解析到有效数据"}
-            return rec
-        finally:
-            browser.close()
 
 
 def _collect_netease(pid, kind, *, is_cancelled=None):

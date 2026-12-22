@@ -7,11 +7,11 @@ from PySide6.QtCore import Qt, QTimer, Signal, QEvent, QSize
 from PySide6.QtGui import QPixmap, QDesktopServices
 from shiboken6 import isValid
 from PySide6.QtCore import QUrl
-from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (
+    QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+    QLabel, QLineEdit, QListWidget, QMessageBox, QPlainTextEdit, QProgressBar, QScrollArea,
+    QSizePolicy, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+)
 
 from gui_qt import safe_image
 from gui_qt.common import icon_button, run_bg

@@ -140,9 +140,6 @@ def _checked_project(project_dir) -> Path:
     return project
 
 
-def service_port() -> int | None:
-    """当前可用的开发者工具本地服务端口；None 表示未运行或未开启服务端口。"""
-    return _service_port()
 
 
 def open_project(project_dir: str | Path, *, port: int | None = None,

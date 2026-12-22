@@ -8,7 +8,6 @@ from __future__ import annotations
 from contextlib import contextmanager, ExitStack, nullcontext
 import hashlib
 import json
-from pathlib import Path
 import re
 import secrets
 
@@ -133,7 +132,7 @@ def session(*, write=False, expected=None, base=None):
             if type(root) is not str: raise ValueError('票务导出根目录无效')
             config_hash = hashlib.sha256(json.dumps(document, ensure_ascii=False, sort_keys=True,
                                                       allow_nan=False).encode()).hexdigest()
-            export = stack.enter_context(locked_directory(root, create=write))
+            stack.enter_context(locked_directory(root, create=write))
             base = config_manager.export_category_path("tickets", root)
         else:
             config_hash = ''
@@ -242,7 +241,7 @@ def download_assets(groups, *, base=None, expected=None, check=None, store=None,
                         name = f'{group}_{index:03d}.jpg'
                         try:
                             destination.publish(name, data)
-                        except Exception as exc:
+                        except Exception:
                             result['uncertain'] = {'name': name, 'requires_check': True}
                             raise TicketAssetFailure(result) from None
                         result['groups'][group].append(relative_folder + '/' + name)

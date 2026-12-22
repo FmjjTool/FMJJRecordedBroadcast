@@ -13,7 +13,7 @@ import threading
 import time
 from collections import deque
 from contextlib import nullcontext
-from datetime import datetime, timedelta
+from datetime import datetime
 
 _STDOUT_LOCK = threading.RLock()
 _STDOUT_USERS = 0
@@ -382,13 +382,6 @@ def collect_accounts(
                 return True
         return False
 
-    def _save_and_reveal(items):
-        if not items:
-            return
-        if insert_items is not None:
-            insert_items(items)
-        if reveal_items is not None:
-            reveal_items(items, round_id)
 
     def _fetch_one(job):
         with _scope():

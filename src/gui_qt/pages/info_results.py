@@ -8,7 +8,6 @@
 - 下载：B站按画质直下（视频走 playurl、DRAW 动态走图片），非 B站走 media_downloader
 """
 
-import re
 import webbrowser
 
 from PySide6.QtCore import QRect, QSize, Qt

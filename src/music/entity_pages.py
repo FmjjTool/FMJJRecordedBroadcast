@@ -15,7 +15,7 @@ import json
 import re
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from .complete_transport import Client, MetadataHTTPError, decode_json
+from .complete_transport import Client, decode_json
 from .complete_metadata import (PLATFORMS, MetadataSong, MetadataError, _dict,
                                 _id, _list, _netease, _qq, _text)
 

@@ -326,15 +326,15 @@ def _ticket_notices(notices, policy, omit):
     for label, content in notices:
         if not content or omit(content) or omit(label):
             continue
-        for field, words in _NOTICE_FIELDS:
+        for field_name, words in _NOTICE_FIELDS:
             if any(word in label for word in words):
-                previous = facts.get(field, "")
-                if field == "退换规则" and content in policy:
+                previous = facts.get(field_name, "")
+                if field_name == "退换规则" and content in policy:
                     break
                 if not previous or previous in content:
-                    facts[field] = content
+                    facts[field_name] = content
                 elif content not in previous and len(previous) < 100:
-                    facts[field] = previous.rstrip("。；") + "；" + content
+                    facts[field_name] = previous.rstrip("。；") + "；" + content
                 break
 
     # 大麦 serviceTerm 是混合标签，不能整体归为退款政策，也不能取代详细条款。

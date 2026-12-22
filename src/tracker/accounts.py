@@ -12,7 +12,6 @@ import re
 import sys
 import asyncio
 from pathlib import Path
-from datetime import datetime
 
 from toolbox.platform_names import MEDIA_PLATFORM_NAMES
 
@@ -127,25 +126,6 @@ def move_account(index: int, delta: int) -> bool:
     return True
 
 
-def update_account_at(index: int, name: str = "", url: str = "") -> bool:
-    """按下标更新账号的名称/链接（platform 按新链接重推）。
-    url 为空或与其他账号重复时失败；历史数据按旧 URL 关联，不随链接变更迁移。"""
-    accounts = load_accounts()
-    if not (0 <= index < len(accounts)):
-        return False
-    url = (url or "").strip()
-    if not url:
-        return False
-    if any(a.get("url") == url for i, a in enumerate(accounts) if i != index):
-        return False
-    if url != accounts[index].get("url"):
-        plat, _pid = parse_url(url)
-        accounts[index]["url"] = url
-        if plat:
-            accounts[index]["platform"] = plat
-    accounts[index]["name"] = (name or "").strip()
-    save_accounts(accounts)
-    return True
 
 
 # ==================== 分组 ====================
@@ -314,101 +294,14 @@ def load_history(name):
 
 # ==================== 从「账号获取」同步 ====================
 
-def plan_sync_from_fm() -> tuple:
-    """计算「账号获取」→ 追踪的同步计划（不写盘）。
-
-    按平台+ID 去重（识别失败时按整条 URL 去重），返回 (新增条目列表, 跳过数)。
-    """
-    from accounts_manager import load_accounts as load_fm_accounts
-    src_accounts = [a for a in load_fm_accounts() if getattr(a, "url", "")]
-
-    def _key(url):
-        plat, pid = parse_url(url)
-        return (plat, pid) if plat and pid else ("__url__", (url or "").strip())
-
-    dst_accounts = load_accounts()
-    existing = {_key(a.get("url", "")) for a in dst_accounts}
-    new_items, skipped = [], 0
-    for acc in src_accounts:
-        key = _key(acc.url)
-        if key in existing:
-            skipped += 1
-            continue
-        existing.add(key)
-        gids = [str(g) for g in (acc.group_ids or []) if str(g).strip()]
-        new_items.append({"name": acc.name or "", "url": acc.url,
-                          "platform": _key(acc.url)[0] or "", "group_ids": gids})
-    return new_items, skipped
 
 
-def apply_sync_from_fm(new_items: list) -> int:
-    """写入同步计划（plan_sync_from_fm 的结果）：追加账号 + 缺失分组补建。"""
-    if not new_items:
-        return 0
-    dst_accounts = load_accounts()
-    dst_accounts.extend(new_items)
-    save_accounts(dst_accounts)
-    # 分组带过去：追踪侧缺的组按同组号+组名补建
-    from accounts_manager import get_groups as fm_groups
-    new_gids = {g for item in new_items for g in item.get("group_ids", [])}
-    src_groups = fm_groups()
-    dst_groups = get_groups()
-    for gid in new_gids:
-        if gid not in dst_groups and src_groups.get(gid):
-            save_group(gid, src_groups[gid])
-    return len(new_items)
 
 
 # ==================== 反向：同步到「账号获取」 ====================
 
-def plan_sync_to_fm() -> tuple:
-    """计算追踪 → 「账号获取」的同步计划（不写盘）。
-
-    复用信息账号身份规则去重，返回 (新增条目列表, 跳过数)。
-    条目结构：{name, url, group_ids}。
-    """
-    from accounts_manager import account_key, load_accounts as load_fm_accounts
-    src_accounts = [a for a in load_accounts() if (a.get("url") or "").strip()]
-
-    dst_accounts = [a for a in load_fm_accounts() if getattr(a, "url", "")]
-    existing = {account_key(a.url) for a in dst_accounts}
-    new_items, skipped = [], 0
-    for acc in src_accounts:
-        key = account_key(acc.get("url", ""))
-        if key in existing:
-            skipped += 1
-            continue
-        existing.add(key)
-        gids = [str(g) for g in (acc.get("group_ids") or []) if str(g).strip()]
-        new_items.append({"name": acc.get("name") or "", "url": acc["url"],
-                          "group_ids": gids})
-    return new_items, skipped
 
 
-def apply_sync_to_fm(new_items: list) -> int:
-    """写入反向同步计划（plan_sync_to_fm 的结果）：
-    经信息账号 owner 新增或恢复用途（B站采集类型按链接推断）+ 缺失分组补建。"""
-    if not new_items:
-        return 0
-    from accounts_manager import (add_account as add_fm_account,
-                                  get_groups as fm_groups,
-                                  save_group as fm_save_group)
-    src_groups = get_groups()  # 追踪侧分组 {组号: 组名}
-    dst_groups = fm_groups()
-    new_gids = set()
-    added = 0
-    for item in new_items:
-        gids = [g for g in item.get("group_ids", []) if GROUP_ID_PATTERN.match(g)]
-        gname = src_groups.get(gids[0], "") if gids else ""
-        if add_fm_account(item["url"], name=item.get("name", ""),
-                          group_id=",".join(gids), group_name=gname):
-            added += 1
-        new_gids.update(gids)
-    # 分组带过去：账号获取侧缺的组按同组号+组名补建
-    for gid in new_gids:
-        if gid not in dst_groups and src_groups.get(gid):
-            fm_save_group(gid, src_groups[gid])
-    return added
 
 
 def open_history_session(name, *, write=False):

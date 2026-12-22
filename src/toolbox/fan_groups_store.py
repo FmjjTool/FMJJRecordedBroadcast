@@ -11,7 +11,6 @@ from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 
 from . import config_manager
@@ -258,17 +257,6 @@ def save_snapshot(platform, owner_id, payload, *, new_snapshot=True):
     return _db().save_snapshot(platform, owner_id, payload, new_snapshot=new_snapshot)
 
 
-def save_avatar(platform, owner_id, name, data, *, force=False):
-    if type(data) is not bytes or len(data)>2*1024**2 or not valid_name(name):
-        raise ValueError('头像格式或大小无效')
-    with session(platform,owner_id,write=True) as (parent,_):
-        with locked_directory(parent.path/'头像',create=True) as guard:
-            with recording_directory(guard.path,write=True) as owner:
-                owner.names(4096)
-                previous=owner.snapshot(name,missing_ok=True)
-                if previous is None or force:
-                    owner.backup_replace(name,data,previous)
-                return owner.path/name
 
 
 def save_avatar_change(platform, owner_id, group_id, name, data):

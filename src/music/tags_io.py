@@ -158,12 +158,6 @@ def parse_number_count(value) -> tuple[int, int]:
     return number, count
 
 
-def _value_str(v) -> str:
-    if v is None:
-        return ""
-    if isinstance(v, (list, tuple)):
-        return _join(v, DEFAULT_CONNECTOR)
-    return str(v).strip()
 
 
 def _year_of(text: str) -> str:
@@ -1052,13 +1046,6 @@ def save_cover(path: str, data: bytes, mime: str):
     save_pictures(path, pics)
 
 
-def clear_cover(path: str) -> bool:
-    """清除全部内嵌图片。"""
-    try:
-        save_pictures(path, [])
-        return True
-    except Exception:
-        return False
 
 
 # ==================== 统一读写入口 ====================
@@ -1169,11 +1156,6 @@ def save_tags(path: str, tags: dict, *, id3_version: int = DEFAULT_ID3_VERSION,
         _save_vorbis(audio, tags, pictures, False)
 
 
-def _file_exists(path: str) -> bool:
-    try:
-        return os.path.isfile(path)
-    except OSError:
-        return False
 
 
 def probe(path: str) -> dict:

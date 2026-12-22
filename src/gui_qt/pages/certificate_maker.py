@@ -1679,7 +1679,6 @@ class CertificateMakerPage(BasePage):
                 finally:
                     self._suspend_signals = False
             if group["key"] == "art_type":
-                is_other = item == "其他"
                 if checked:
                     self._apply_type_usage(item)
             if group["key"] == "cert_status":

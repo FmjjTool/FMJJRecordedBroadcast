@@ -12,7 +12,6 @@ import re
 import sys
 import threading
 import time
-from pathlib import Path
 
 from toolbox.output_privacy import (
     PrivacyStream, clean_text, final_log_text, install_logging_filter,

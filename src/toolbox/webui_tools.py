@@ -26,8 +26,7 @@ from pathlib import Path, PureWindowsPath
 
 from toolbox import audio_engine
 from toolbox.config_manager import (
-    get_export_subdir, get_export_subdir_path, load_convert_config,
-    load_convert_config_readonly,
+    get_export_subdir_path, load_convert_config, load_convert_config_readonly,
     convert_cache_transaction,
 )
 from toolbox.media_file_guard import locked_directory, validate_relative_paths, valid_name
@@ -87,30 +86,6 @@ def audio_overview() -> dict:
     }
 
 
-def list_audio_sources(limit: int = 200) -> dict:
-    root = _work_root()
-    if root is None:
-        raise ValueError("尚未设置工作目录，请先在桌面端全局设置中配置")
-    limit = max(1, min(500, int(limit)))
-    files = _scan_videos(root)
-    items = []
-    for path in files[:limit]:
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        items.append({
-            "path": _rel(root, path),
-            "name": path.name,
-            "dir": path.parent.name,
-            "size": int(stat.st_size),
-            "mtime": time.strftime("%Y-%m-%d %H:%M",
-                                   time.localtime(stat.st_mtime)),
-        })
-    return {"items": items, "total": len(files),
-            "limited": len(files) >= _MAX_FILES,
-            "truncated": len(files) > limit,
-            "note": "只列出工作目录下的视频文件。"}
 
 
 def extract_audio(rel_paths, all_tracks: bool = False, on_progress=None,
@@ -3685,19 +3660,6 @@ def migrate_run(mode: str, folders, on_progress=None,
             "moved": total_moved, "duplicates": duplicates[:500]}
 
 
-def _folder_stats_deep(folder: Path) -> tuple[int, int]:
-    """递归统计文件夹的文件数与总大小（对齐桌面迁移页口径）。"""
-    count = 0
-    total = 0
-    for file_root, _dirs, files in os.walk(folder):
-        for name in files:
-            try:
-                stat = (Path(file_root) / name).stat()
-            except OSError:
-                continue
-            count += 1
-            total += stat.st_size
-    return count, total
 
 
 def _folder_date_text(name: str) -> str:
@@ -3774,17 +3736,6 @@ def _resolve(root: Path, rel: str) -> Path:
     return path
 
 
-def _resolve_subtitle(root: Path, rel: str) -> Path:
-    path = (root / rel).resolve()
-    try:
-        path.relative_to(root.resolve())
-    except ValueError as exc:
-        raise ValueError("文件不在工作目录内") from exc
-    if not path.is_file():
-        raise ValueError("文件不存在或已被移动")
-    if path.suffix.lower() not in _SUBTITLE_EXTS:
-        raise ValueError("不是支持的字幕文件")
-    return path
 
 
 def _rel(root: Path, path: Path) -> str:

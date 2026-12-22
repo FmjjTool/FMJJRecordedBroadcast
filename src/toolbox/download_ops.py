@@ -102,11 +102,6 @@ def parse_url_info(url: str):
     return info
 
 
-def resolve_items(items):
-    """按平台分组：返回 (bili_items, non_bili_items)。"""
-    bili = [i for i in items if i.platform == "bilibili"]
-    non_bili = [i for i in items if i.platform != "bilibili"]
-    return bili, non_bili
 
 
 def classify_bili(bili_items):
@@ -498,7 +493,7 @@ def download_trusted_items(items, quality_label='最高画质', threads=4, *, lo
     Never pass browser-created records to this entry.
     """
     from toolbox import media_download_engine as engine
-    from toolbox.media_download_http import Budget, MediaDownloadError
+    from toolbox.media_download_http import MediaDownloadError
     from toolbox.config_manager import get_export_subdir_path
     from platforms.base import VideoInfo
 

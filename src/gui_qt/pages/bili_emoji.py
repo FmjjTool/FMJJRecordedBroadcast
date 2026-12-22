@@ -6,7 +6,6 @@
 import json
 import os
 
-import httpx
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
@@ -575,7 +574,7 @@ class BiliEmojiPage(BasePage):
         self.room_info.setText("加载中……")
 
         def job():
-            files, notes = [], []
+            notes = []
             # 直播间表情（需登录；GetEmoticons → data.data → [{pkg_name, emoticons:[{emoji,url}]}]）
             try:
                 pkgs = api.room_emoticons(rid)

@@ -22,13 +22,6 @@ class CorruptedFileException(AppException):
         super().__init__(self.message)
 
 
-class UnsupportedFormatException(AppException):
-    """不支持的文件格式异常"""
-    def __init__(self, file_path, format_):
-        self.file_path = file_path
-        self.format = format_
-        self.message = f"不支持的格式 {format_}: {file_path}"
-        super().__init__(self.message)
 
 
 class WorkDirException(AppException):

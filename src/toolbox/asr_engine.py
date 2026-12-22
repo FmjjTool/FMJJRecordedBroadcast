@@ -13,7 +13,6 @@ import hashlib
 import hmac
 import json
 import os
-import queue
 import re
 import shutil
 import subprocess
@@ -582,10 +581,6 @@ class WhisperApiClient:
 
 PROGRAM_FILE = "whisper-faster.exe"
 PROGRAM_URL = ASR_PROGRAM.url
-MODEL_REPO_TPL = "pengzhendong/faster-whisper-{key}"
-MODELSCOPE_FILE_API = "https://www.modelscope.cn/api/v1/models/{repo}/repo/files"
-MODELSCOPE_RESOLVE = "https://www.modelscope.cn/models/{repo}/resolve/master/{path}"
-LOCAL_READY_MARK = ".ready.json"
 
 
 def get_models_dir() -> Path:

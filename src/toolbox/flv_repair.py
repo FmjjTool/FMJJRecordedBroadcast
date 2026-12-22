@@ -41,37 +41,6 @@ def _mk_ts(ts, ext):
     return bytes(((ts >> 16) & 0xFF, (ts >> 8) & 0xFF, ts & 0xFF, ext & 0xFF))
 
 
-def probe_flv(path):
-    """快速读取 FLV 概况（时长 / tag 数 / 是否以完整 tag 收尾）。"""
-    out = {"ok": False, "size": 0, "tags": 0, "duration": 0.0, "error": ""}
-    try:
-        out["size"] = os.path.getsize(path)
-        with open(path, "rb") as f:
-            head = f.read(_FLV_HEADER)
-            if len(head) < _FLV_HEADER or head[:3] != b"FLV":
-                out["error"] = "不是 FLV 文件"
-                return out
-            first_ts = None
-            last_ts = 0
-            while True:
-                hdr = f.read(_TAG_HDR)
-                if len(hdr) < _TAG_HDR:
-                    break
-                size = int.from_bytes(hdr[1:4], "big")
-                if size > _MAX_TAG:
-                    out["error"] = "tag 长度异常（文件可能损坏）"
-                    break
-                ts = _ts24(hdr[4:7]) | (hdr[7] << 24)
-                f.seek(size + _PREV_SIZE, os.SEEK_CUR)
-                out["tags"] += 1
-                if first_ts is None:
-                    first_ts = ts
-                last_ts = ts
-            out["duration"] = max(0.0, (last_ts - (first_ts or 0)) / 1000.0)
-            out["ok"] = out["tags"] > 0
-    except Exception as e:  # noqa: BLE001
-        out["error"] = str(e)
-    return out
 
 
 def _read_checked(stream, size, checkpoint):

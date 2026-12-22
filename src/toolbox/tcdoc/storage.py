@@ -14,7 +14,6 @@ from __future__ import annotations
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
-from pathlib import Path
 
 from . import storage_guard as guard
 
@@ -349,27 +348,16 @@ def refresh_deltas(db_path, doc_key):
             raise guard.StorageSchemaError("指标数据库检查点未完成")
 
 
-def add_snapshot(db_path, doc_key, *args, **kwargs):
-    _owner().writer_connection(db_path, doc_key)
-    raise _owner()._error()
 
 
-def append_daily(db_path, doc_key, *args, **kwargs):
-    _owner().writer_connection(db_path, doc_key)
-    raise _owner()._error()
 
 
-def save_browsers(db_path, doc_key, *args, **kwargs):
-    _owner().writer_connection(db_path, doc_key)
-    raise _owner()._error()
 
 
 def clear_doc(db_path, doc_key):
     raise _owner()._error()
 
 
-def import_legacy(legacy_db_path, target_db):
-    raise _owner()._error()
 
 
 def _budget():
@@ -456,29 +444,12 @@ def read_snapshot(doc_key,*,view,daily_limit=30,snapshot_limit=0,offset=0,legacy
                 "browser_stats":{"total":int(browser[0]),"last":str(browser[1] or "")}}
 
 
-def _all(doc_key,kind,*,view=None,path=None,legacy_unbound=False,limit=None):
-    orders={"daily":"ts,id","snapshots":"id DESC","browsers":"COALESCE(last_ts,0) DESC,uid"}
-    columns={"daily":10,"snapshots":9,"browsers":8}
-    with _owner().reader(doc_key,view=view,path=path,legacy_unbound=legacy_unbound) as conn:
-        total=conn.execute("SELECT COUNT(*) FROM "+kind+" WHERE doc_key=?",(doc_key,)).fetchone()[0]
-        count=total if limit is None else min(total,_limit(limit,5000))
-        _preflight(count,columns[kind])
-        statement="SELECT * FROM "+kind+" WHERE doc_key=? ORDER BY "+orders[kind]
-        args=(doc_key,) if limit is None else (doc_key,limit)
-        rows=_rows(conn.execute(statement+(" LIMIT ?" if limit is not None else ""),args),count,columns[kind])
-        return rows[::-1] if kind=="snapshots" else rows
 
 
-def all_daily(doc_key,*,view=None,path=None,legacy_unbound=False):
-    return _all(doc_key,"daily",view=view,path=path,legacy_unbound=legacy_unbound)
 
 
-def all_snapshots(doc_key,limit=5000,*,view=None,path=None,legacy_unbound=False):
-    return _all(doc_key,"snapshots",view=view,path=path,legacy_unbound=legacy_unbound,limit=limit)
 
 
-def all_browsers(doc_key,*,view=None,path=None,legacy_unbound=False):
-    return _all(doc_key,"browsers",view=view,path=path,legacy_unbound=legacy_unbound)
 
 
 def latest(doc_key,*,view=None,path=None,legacy_unbound=False):
@@ -488,8 +459,6 @@ def latest(doc_key,*,view=None,path=None,legacy_unbound=False):
         return rows[0] if rows else None
 
 
-def previous_entry(doc_key,*,view=None,path=None,legacy_unbound=False):
-    return latest(doc_key,view=view,path=path,legacy_unbound=legacy_unbound)
 
 
 def browser_stats(doc_key,*,view=None,path=None,legacy_unbound=False):

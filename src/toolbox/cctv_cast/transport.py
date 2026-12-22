@@ -3,7 +3,6 @@ from __future__ import annotations
 import collections
 import contextlib
 import hashlib
-import http.cookiejar
 import json
 from pathlib import Path
 import re

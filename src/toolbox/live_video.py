@@ -4,24 +4,19 @@
 - VideoStreamPlayer: ffmpeg 子进程解码为 rawvideo rgb24 帧流（stdout 管道），
   固定画布（scale+pad 16:9）保证帧大小确定；后台读帧线程 + 主线程定时渲染，
   支持直播 / 本地文件、seek、倍速、播放位置推算。
-- StreamRecorder: ffmpeg -c copy 直接转存 FLV 直播流（无损、低 CPU）。
 """
 
-import os
 import math
 import subprocess
 import threading
 import time
 from contextlib import ExitStack
-from pathlib import Path
 from urllib.parse import urlsplit
 
 from .utils import find_ffmpeg_exe
 from .media_runtime import media_process_environment
 from .media_stream_process import pinned_media_executable, spawn_media_stream
 from .media_stream_input import MediaInputError, media_input
-from .recording_file_guard import _valid_component
-from .recording_sidecar_output import locked_recording_directory as locked_directory
 from .subprocess_guard import ProcessError, run as run_process
 
 _ffmpeg_path = [""]
@@ -52,9 +47,6 @@ _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
 
 
-def _live_headers(url):
-    """Legacy string view; network execution uses the private in-memory map."""
-    return ''.join(f'{key}: {value}\r\n' for key, value in _input_headers(url).items())
 
 
 def _input_headers(source):
@@ -179,7 +171,7 @@ class VideoStreamPlayer:
         self._session = self._proc = self._reader = None
         self._source = None
         self._is_live = True
-        self._start_sec, self._speed = 0.0, 1.0
+        self._speed = 1.0
         self._blocked = False
 
     @staticmethod
@@ -232,7 +224,7 @@ class VideoStreamPlayer:
                     self._session, self._proc = session, session.proc
                     self._reader = session.worker
                     self._source, self._is_live = source, is_live
-                    self._start_sec, self._speed = position, rate
+                    self._speed = rate
                 session.worker.start()
             except Exception:
                 session.abort()
@@ -273,13 +265,6 @@ class VideoStreamPlayer:
             return self.start(self._source, is_live=False, start_sec=sec, speed=self._speed)
         return False
 
-    def video_pos_sec(self):
-        with self._state:
-            if self._is_live:
-                return None
-            session = self._session
-            frames = session.frame_count if session else 0
-            return self._start_sec + frames * self._speed / self.fps
 
     def _read_frames(self, session):
         size = session.width * session.height * 3
@@ -342,148 +327,6 @@ class VideoStreamPlayer:
             except Exception:
                 session.abort()
                 self._emit_status('error', '视频调度失败，已停止播放')
-
-    def _emit_status(self, state, detail):
-        if self.on_status:
-            try:
-                self.on_status(state, detail)
-            except Exception:
-                pass
-
-
-class StreamRecorder:
-    """Owned FLV copy; only a verified successful close publishes its output."""
-    def __init__(self, on_status=None, schedule=None):
-        self.on_status = on_status
-        self._schedule = schedule or VideoStreamPlayer._default_schedule
-        self._control = threading.RLock()
-        self._state = threading.RLock()
-        self._session = self._proc = None
-        self._blocked = False
-        self.start_ts, self.path = 0, None
-
-    def start(self, url, out_path):
-        with self._control:
-            self.stop()
-            if self._blocked:
-                return False
-            session = _Session()
-            try:
-                raw = os.fspath(out_path)
-                if not isinstance(raw, str) or len(raw) > 32760:
-                    raise ProcessError('input')
-                output = Path(raw)
-                if (not output.is_absolute() or output.suffix.lower() != '.flv'
-                        or not _valid_component(output.name)):
-                    raise ProcessError('input')
-                directory = session.resources.enter_context(locked_directory(output.parent))
-                if os.path.lexists(output):
-                    raise FileExistsError
-                temporary = session.resources.enter_context(directory.temporary('.flv'))
-                source_input = session.inputs.enter_context(
-                    media_input(url, headers=_input_headers(url),
-                                timeout=_MAX_SECONDS, cancel=session.cancel.is_set))
-                exe = find_ffmpeg()
-                if not exe:
-                    raise ProcessError('start')
-                args = [exe, '-hide_banner', '-loglevel', 'error']
-                if _input_headers(url):
-                    args += ['-fflags', 'nobuffer']
-                args += source_input.input_args + ['-c', 'copy', '-f', 'flv', '-y', str(temporary.path)]
-                session.proc = spawn_media_stream(args, stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL, timeout=_MAX_SECONDS, max_stderr_bytes=1024 * 1024)
-                source_input.bind(session.proc)
-                session.worker = threading.Thread(target=self._record, args=(session, temporary, output),
-                                                  daemon=True, name='video-record-consumer')
-                with self._state:
-                    self._session, self._proc = session, session.proc
-                    self.path, self.start_ts = raw, int(time.time() * 1000)
-                session.worker.start()
-                self._emit_status('recording', raw)
-                session.ready.set()
-                return True
-            except Exception:
-                session.abort()
-                self._blocked |= not session.close()
-                with self._state:
-                    if self._session is session:
-                        self._session = self._proc = None
-                self._emit_status('error', '录制输入、输出位置或工具不可安全使用，已停止录制')
-                return False
-
-    def _record(self, session, temporary, output):
-        session.ready.wait()
-        try:
-            while session.proc.poll() is None:
-                if temporary.size > _MAX_MEDIA_BYTES:
-                    raise ProcessError('output')
-                if session.stop_requested.wait(0.05):
-                    if session.proc.stdin.write(b'q') != 1:
-                        raise ProcessError('pipe')
-                    session.proc.stdin.flush()
-                    if session.proc.wait(timeout=8) != 0:
-                        raise ProcessError('exit')
-                    break
-            if session.proc.wait(timeout=3) != 0:
-                raise ProcessError('exit')
-            if not session.close_process():
-                raise ProcessError('cleanup')
-            if not session.close_input():
-                raise ProcessError('input' if session.cleanup_ok else 'cleanup')
-            if not 0 < temporary.size <= _MAX_MEDIA_BYTES:
-                raise ProcessError('output')
-            session.output = str(temporary.publish(output.name))
-        except Exception as error:
-            session.error = error.reason if isinstance(error, ProcessError) else 'exit'
-        finally:
-            if session.error:
-                session.abort()
-            session.close()
-            session.done.set()
-            try:
-                self._schedule(0, lambda: self._notify(session))
-            except Exception:
-                pass
-
-    def _notify(self, session):
-        with self._control, self._state:
-            if session is not self._session or session.notified:
-                return
-            session.notified = True
-            self._blocked |= not session.cleanup_ok
-            self._proc = None
-            if session.error:
-                self._emit_status('error', str(ProcessError(session.error)))
-            else:
-                self._emit_status('stopped', session.output)
-
-    def stop(self):
-        with self._control:
-            with self._state:
-                session = self._session
-            if session is None:
-                return not self._blocked
-            session.stop_requested.set()
-            session.ready.set()
-            worker = session.worker
-            if worker is not None and worker.ident is not None and worker is not threading.current_thread():
-                worker.join(15)
-            if not session.done.is_set():
-                session.abort()
-                if worker is not None and worker is not threading.current_thread():
-                    worker.join(10)
-            if not session.done.is_set() or not session.cleanup_ok:
-                self._blocked = True
-                if session not in _RETAINED:
-                    _RETAINED.append(session)
-                self._emit_status('error', str(ProcessError('cleanup')))
-                return False
-            self._notify(session)
-            return not session.error
-
-    def is_running(self):
-        with self._state:
-            return self._session is not None and not self._session.done.is_set()
 
     def _emit_status(self, state, detail):
         if self.on_status:

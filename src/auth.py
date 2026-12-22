@@ -13,7 +13,6 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
 from datetime import datetime, timedelta
 
 from toolbox.config_manager import get_config_dir

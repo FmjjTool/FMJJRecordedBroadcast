@@ -6,11 +6,10 @@
 - 图片文本：Markdown + 本地图片文件夹（正文文字与图片分离存放）
 """
 import base64
-import io
 import re
 import zipfile
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 from xml.sax.saxutils import escape as xml_escape
 
 from bs4 import BeautifulSoup, NavigableString, Tag

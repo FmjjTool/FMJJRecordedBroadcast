@@ -1,5 +1,6 @@
-from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QListWidget, 
-                             QPushButton, QLabel, QListWidgetItem, QCheckBox)
+from PySide6.QtWidgets import (
+    QDialog, QVBoxLayout, QHBoxLayout, QListWidget, QPushButton, QLabel, QListWidgetItem,
+)
 from PySide6.QtCore import Qt
 from .style import apply_style
 

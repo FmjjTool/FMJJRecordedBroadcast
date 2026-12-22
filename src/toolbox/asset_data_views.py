@@ -127,10 +127,6 @@ def _resolve_root(cat: str, root=None) -> Path:
     return path
 
 
-def clear_preview_cache() -> None:
-    """清空账号追踪数据预览的内存缓存（测试与外部需要强制刷新时调用）。"""
-    with _PREVIEW_CACHE_LOCK:
-        _PREVIEW_CACHE.clear()
 
 
 def _tree_signature(root: Path, suffixes=_PREVIEW_SIGNATURE_SUFFIXES) -> tuple:
@@ -737,7 +733,6 @@ def _netease_index(root: Path) -> dict:
             continue
         latest = snaps[-1][1]
         artist = latest.get("artist") or {}
-        meta = latest.get("meta") or {}
         name = str(artist.get("name") or child.name)
         accounts.append({
             "id": child.name, "name": name, "platform": "netease_fans",

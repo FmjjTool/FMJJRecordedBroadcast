@@ -16,7 +16,6 @@ import json
 import io
 import math
 import os
-import shutil
 import time
 from pathlib import Path
 
@@ -85,19 +84,6 @@ def _atomic_write(path: Path, text: str):
     os.replace(temporary, path)
 
 
-def backup_existing(path) -> str:
-    """覆盖前备份目标文件；返回备份路径，没有旧文件返回空串。"""
-    path = Path(path)
-    if not path.is_file():
-        return ""
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    backup = path.with_name(f"{path.name}.bak-{stamp}")
-    number = 2
-    while backup.exists():
-        backup = path.with_name(f"{path.name}.bak-{stamp}-{number}")
-        number += 1
-    shutil.copy2(path, backup)
-    return str(backup)
 
 
 def _timestamp(message):

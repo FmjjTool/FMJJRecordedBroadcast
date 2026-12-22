@@ -19,13 +19,12 @@ from pathlib import Path
 import threading
 import time
 
-from PySide6.QtCore import QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QRectF, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
-    QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStyle, QStyleOptionButton,
-    QStylePainter, QTabWidget, QTextEdit,
+    QLineEdit, QListWidget, QMessageBox, QPushButton, QRadioButton, QScrollArea, QSizePolicy,
+    QSpinBox, QSplitter, QStyle, QStyleOptionButton, QStylePainter, QTabWidget, QTextEdit,
     QVBoxLayout, QWidget,
 )
 

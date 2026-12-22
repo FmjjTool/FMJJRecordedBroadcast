@@ -1,5 +1,4 @@
 """视频转换引擎 - 基于 ffmpeg 的视频批量转换"""
-import subprocess
 from .media_process import run_media
 from .subprocess_guard import ProcessError
 import os

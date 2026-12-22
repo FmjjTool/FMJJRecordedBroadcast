@@ -16,7 +16,6 @@ probe_details / verify_details 为管理状态补充固定失败原因；QQ 音�
 
 from __future__ import annotations
 
-from urllib.parse import urlencode
 
 try:
     from . import nick_cache
@@ -639,23 +638,6 @@ def _kuwo(cookie: str) -> dict:
         return {"ok": None, "username": ""}
 
 
-def _kw_uname3(cookie: str) -> str:
-    """解码酷我 uname3（JS escape 汉字昵称）；无该字段或解不出返回空。"""
-    import re
-    from urllib.parse import unquote
-
-    v = _cookie_field(cookie, "uname3")
-    if not v:
-        return ""
-    for _ in range(2):  # 至多剥两层 URL 编码（%25u… → %u… → 汉字由正则接手）
-        d = unquote(v)
-        if d == v:
-            break
-        v = d
-    m = re.findall(r"%u([0-9a-fA-F]{4})", v)
-    if m:
-        return "".join(chr(int(x, 16)) for x in m)
-    return v if v and "%" not in v else ""
 
 
 def _kugou_nick(v: str) -> str:

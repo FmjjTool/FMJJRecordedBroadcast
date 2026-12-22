@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 SOURCE_NAMES = {"info": "信息获取", "tracker": "网媒追踪", "music": "音乐追踪"}
 

@@ -438,13 +438,6 @@ class WechatCapturePanel(QFrame):
         self._timer.stop()
         self.video_panel.pause_updates()
 
-    def resume_updates(self):
-        if self._shutting_down:
-            return
-        self._poll()
-        self.video_panel._refresh()
-        self._timer.start()
-        self.video_panel._timer.start()
 
     def has_active_tasks(self):
         try:

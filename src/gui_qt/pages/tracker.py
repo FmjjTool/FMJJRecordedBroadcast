@@ -158,7 +158,8 @@ class TrackerPage(BasePage):
         # 骨架屏：先渲染灰色占位卡（点进页面秒开），
         # 后台批量读各账号历史数据库（逐个同步读会阻塞界面），
         # 完成后回主线程一次性替换为真实卡片
-        skeletons = [self._make_skeleton() for _ in accounts]
+        for _ in accounts:
+            self._make_skeleton()
 
         def work():
             from tracker.accounts import load_history

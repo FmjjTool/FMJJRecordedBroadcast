@@ -1372,14 +1372,6 @@ class TcDocProofreadPanel(QWidget):
             self.target_browser.select_node(self._node_id("target-field",
                 target.get("doc_key") or "", target.get("tab_id") or "", self._target_field_id))
 
-    def _binding_value(self, key, name, value):
-        if self._loading or self._busy:
-            return
-        binding = self._bindings.setdefault(
-            key, {"source": key, "target": "", "rule": "original", "argument": ""})
-        binding[name] = value or ""
-        self._invalidate()
-        self._render_bindings()
 
     def _plan(self):
         current = self.plan_combo.currentData() or {}

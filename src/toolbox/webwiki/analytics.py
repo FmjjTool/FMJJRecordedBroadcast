@@ -21,16 +21,13 @@ import base64
 import hashlib
 import json
 import os
-import sqlite3
-import urllib.error
-import urllib.request
 from datetime import date as day_type, datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
-from toolbox.config_manager import get_config_dir, get_export_subdir, load_convert_config
+from toolbox.config_manager import get_config_dir, get_export_subdir
 from toolbox.durable_io import atomic_write_json
-from toolbox.output_privacy import PrivacyError, json_bytes, register_secret
+from toolbox.output_privacy import json_bytes, register_secret
 from toolbox.task_file_log import append_line, clean_message
 
 from . import analytics_store as store, analytics_http as http
@@ -411,9 +408,6 @@ def save_snapshot(data: dict, scope: str, *, context=None, audit_message=None) -
         raise StorageError(_log_text(str(error)),unknown=error.unknown) from None
 
 
-def _db_path_ro() -> Path:
-    with store.configuration() as context:
-        return context['export'] / '站点监控数据' / DB_NAME
 
 
 def load_latest_ro(scope: str | None = None) -> dict:
@@ -480,28 +474,12 @@ def log_run(ok: bool, message: str, stat_date: str = '', scope: str = '', *, con
 
 # ==================== 接口调用 ====================
 
-def _http_message(error: urllib.error.HTTPError) -> str:
-    code = int(getattr(error, "code", 0) or 0)
-    hint = _HTTP_HINTS.get(code, "接口返回异常")
-    if code == 429:
-        retry = ""
-        try:
-            retry = str(error.headers.get("Retry-After") or "").strip()
-        except Exception:  # noqa: BLE001
-            retry = ""
-        hint = f"查询过快或密码尝试过多，请 {retry or '稍后'} 秒后重试" if retry \
-            else "查询过快或密码尝试过多，请稍后重试"
-    return f"HTTP {code}：{hint}"
 
 
 def _post(body: dict, timeout: float, direct: bool = True, *, cancelled=None, context=None) -> dict:
     return http.post(api_url(context),body,timeout,cancelled=cancelled)
 
 
-def _network_hint(error: BaseException) -> str:
-    reason = getattr(error, "reason", None) or error
-    text = str(reason).strip() or error.__class__.__name__
-    return text[:160]
 
 
 def fetch(password: str, date: str | None = None, scope: str = 'human',

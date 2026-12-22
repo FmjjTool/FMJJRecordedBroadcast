@@ -52,7 +52,7 @@ def _close_fd(fd):
 def _close_pending(fd, pending):
     try:
         _close_fd(fd)
-    except BaseException as exc:
+    except BaseException:
         if pending is not None and not isinstance(pending, Exception):
             pending.cleanup_incomplete = True
             raise pending from None
@@ -285,7 +285,7 @@ def write(path, data: bytes, limit: int) -> Path:
         from ctypes import wintypes as w
         import msvcrt
         from .configuration_gate import _Native, _Security
-        temporary = owned = native = handle = fd = None
+        temporary = native = handle = fd = None
         published = False
         publish_attempted = False
         try:
@@ -310,7 +310,6 @@ def write(path, data: bytes, limit: int) -> Path:
             fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
             handle = None
             info = os.fstat(fd)
-            owned = Member(temporary, (info.st_dev, info.st_ino), len(data), hashlib.sha256(data).hexdigest())
             native.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
             native.verify_acl(msvcrt.get_osfhandle(fd), object_type=1)
             offset = 0

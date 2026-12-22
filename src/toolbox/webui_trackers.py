@@ -125,12 +125,6 @@ def _group_text(group_ids, groups):
     return "、".join(parts)
 
 
-def _output_count(value):
-    value = _output_scalar(value)
-    raw = _output_text(value)
-    if _clean_output_text(raw) != raw:
-        raise TrackerOutputError() from None
-    return max(0, int(value or 0))
 
 
 def _output_scalar(value):
@@ -230,11 +224,6 @@ def _check_cache_names(targets, accounts=None) -> None:
         raise ValueError("账号名称重复或对应同一缓存文件，请先调整账号名称")
 
 
-def _live_targets(payload: dict, *, single: bool = False) -> list[dict]:
-    plans = prepare_media_live_collect(payload)
-    if single and len(plans) != 1:
-        raise ValueError('请选择一个抖音账号')
-    return [deepcopy(plan.target) for plan in plans]
 
 
 

@@ -36,23 +36,6 @@ def _mark_post_http_blocked() -> None:
         _post_http_blocked_until = time.time() + _POST_HTTP_COOLDOWN
 
 
-def _classify_post_response(status_code: int, text: str) -> str:
-    """aweme/post 响应分类：ok / blocked / non_json / transient。
-
-    抖音对非浏览器客户端常回 403「Blocked by ArgusSecurityPlugin」，
-    或回验证页 HTML；两者都应停止直调而不是反复 JSON 解析。
-    5xx 只算临时故障，不进入风控冷却。
-    """
-    body = (text or "").strip()
-    if status_code >= 500:
-        return "transient"
-    if status_code == 403 or "ArgusSecurityPlugin" in body:
-        return "blocked"
-    if not body:
-        return "blocked"
-    if not body.startswith(("{", "[")):
-        return "non_json"
-    return "ok"
 
 
 def _numeric_user_id(user):

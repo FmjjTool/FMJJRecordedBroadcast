@@ -234,7 +234,6 @@ def _connect(host: str, addresses: tuple[tuple[int, str], ...], cancelled, deadl
         context.keylog_filename = None
     except (AttributeError, ValueError):
         pass
-    last_error = None
     connect_deadline = min(deadline, time.monotonic() + CONNECT_TIMEOUT)
     for family, address in addresses:
         _check(cancelled, deadline)
@@ -259,8 +258,7 @@ def _connect(host: str, addresses: tuple[tuple[int, str], ...], cancelled, deadl
             if raw is not None:
                 raw.close()
             raise
-        except (OSError, ssl.SSLError, ValueError) as exc:
-            last_error = exc
+        except (OSError, ssl.SSLError, ValueError):
             if raw is not None:
                 try:
                     raw.close()
@@ -335,12 +333,12 @@ def _fetch_once(host: str, path: str, cancelled, deadline: float):
     except CoverHTTPError:
         _close(sock, stop, thread)
         raise
-    except socket.timeout as exc:
+    except socket.timeout:
         _close(sock, stop, thread)
         if _cancelled(cancelled):
             raise CoverHTTPError("cancelled", "封面下载已取消") from None
         raise CoverHTTPError("timeout", "封面响应超时") from None
-    except (OSError, http.client.HTTPException, ValueError) as exc:
+    except (OSError, http.client.HTTPException, ValueError):
         _close(sock, stop, thread)
         if time.monotonic() >= deadline:
             raise CoverHTTPError("timeout", "封面响应超时") from None
@@ -370,11 +368,11 @@ def _read_body(response, declared: int | None, sock: socket.socket,
         return bytes(buffer)
     except CoverHTTPError:
         raise
-    except socket.timeout as exc:
+    except socket.timeout:
         if _cancelled(cancelled):
             raise CoverHTTPError("cancelled", "封面下载已取消") from None
         raise CoverHTTPError("timeout", "封面读取超时") from None
-    except (OSError, http.client.HTTPException) as exc:
+    except (OSError, http.client.HTTPException):
         if time.monotonic() >= deadline:
             raise CoverHTTPError("timeout", "封面读取超时") from None
         raise CoverHTTPError("transport", "封面读取失败") from None
@@ -429,7 +427,7 @@ def fetch_cover(url: str, *, platform: str, cancelled=None,
             except Exception:
                 pass
             raise
-        except Exception as exc:
+        except Exception:
             if sock is not None:
                 _close(sock, stop, thread)
             raise CoverHTTPError("transport", "封面传输失败") from None

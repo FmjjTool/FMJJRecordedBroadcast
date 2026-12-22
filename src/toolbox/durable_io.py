@@ -178,14 +178,6 @@ class JsonlJournal:
                     self._stream.close()
 
 
-def read_jsonl_tail(path, limit=4000):
-    """只读末尾最多 8 MB，忽略末尾损坏记录，避免大场次恢复占满内存。"""
-    from toolbox.native_media_directory import locked_directory
-    path = Path(path)
-    if path.suffix.lower() != ".jsonl":
-        raise ValueError("实时记录文件类型错误")
-    with locked_directory(path.parent) as directory, directory.file(path.name) as stream:
-        return _read_tail(stream, limit)
 
 
 def _read_tail(stream, limit):

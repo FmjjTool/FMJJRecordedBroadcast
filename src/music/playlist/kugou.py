@@ -19,14 +19,8 @@ import httpx
 
 from ..models import SongInfo
 from .base import (
-    AddSongsResult,
-    AuthRequiredError,
-    BasePlaylistWriter,
-    ParseChangedError,
-    PlatformRejectedError,
-    RateLimitedError,
-    response_json,
-    safe_error_code,
+    AddSongsResult, AuthRequiredError, BasePlaylistWriter, ParseChangedError,
+    PlatformRejectedError, response_json, safe_error_code,
 )
 
 BASE = "https://gateway.kugou.com"

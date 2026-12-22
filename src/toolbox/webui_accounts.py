@@ -8,10 +8,9 @@
 from __future__ import annotations
 
 import json
-import threading
 from urllib.parse import urlparse
 
-from toolbox.config_manager import load_convert_config, save_convert_config
+from toolbox.config_manager import load_convert_config
 from toolbox.output_privacy import json_bytes, public_payload
 from toolbox.platform_names import MEDIA_PLATFORM_NAMES
 from toolbox.task_file_log import clean_message
@@ -215,10 +214,6 @@ def parse_batch(payload: dict, log=None, on_progress=None,
     })
 
 
-def ensure_collectable(payload: dict) -> list:
-    """Validate a trusted collection request before submitting a job."""
-    from toolbox.account_collection_runtime import prepare_collection
-    return list(prepare_collection(payload).accounts)
 
 
 def collect(payload: dict, log=None, on_progress=None,

@@ -27,23 +27,10 @@ import auth
 from . import chat_export_store as _store
 from . import config_manager
 from .chat_export_common import (
-    ChatExportError,
-    MAX_MESSAGES_PER_CONV,
-    PLATFORM_ORDER,
-    PLATFORMS,
-    account_display_name,
-    enrich_conversation_avatars,
-    ensure_store,
-    hydrate_payload_avatars,
-    list_local_avatars,
-    normalize_conversation_options,
-    normalize_conversations,
-    normalize_only_ids,
-    normalize_remark,
-    platform_meta,
-    reread_viewer,
-    safe_summary,
-    write_baseline,
+    ChatExportError, MAX_MESSAGES_PER_CONV, PLATFORM_ORDER, PLATFORMS, account_display_name,
+    enrich_conversation_avatars, ensure_store, list_local_avatars, normalize_conversation_options,
+    normalize_conversations, normalize_only_ids, normalize_remark, platform_meta, reread_viewer,
+    safe_summary, write_baseline,
 )
 
 CATEGORY = "chat_export"
@@ -122,17 +109,6 @@ def get_remark(platform: str) -> str:
         return normalize_remark(_load_config()["remarks"].get(platform, ""))
 
 
-def set_remark(platform: str, value: str) -> str:
-    _platform(platform)
-    clean = normalize_remark(value)
-    with _CONFIG_LOCK:
-        data = _load_config()
-        if clean:
-            data["remarks"][platform] = clean
-        else:
-            data["remarks"].pop(platform, None)
-        _save_config(data)
-    return clean
 
 
 def account_status(platform: str) -> dict:
@@ -243,18 +219,6 @@ def summary(platform: str) -> dict:
     return summary_value or _empty_summary(platform, remark)
 
 
-def load_viewer_data(platform: str) -> dict:
-    _platform(platform)
-    out_dir = export_dir(platform, create=False)
-    try:
-        if not ensure_store(out_dir, platform):
-            return {}
-        payload = _store.read_payload(out_dir, platform)
-    except _store.StoreError as exc:
-        raise ChatExportError("storage", detail=str(exc)) from None
-    if not payload or payload.get("fixed") is not True:
-        return {}
-    return payload
 
 
 def panel_data(platform: str) -> dict:

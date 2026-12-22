@@ -15,7 +15,7 @@ import secrets
 import threading
 import time
 
-from .bili_comment_api import CommentAdapter, CommentError, credentials, number, text, picture
+from .bili_comment_api import CommentAdapter, CommentError, credentials, text, picture
 from .bili_comment_store import CommentStore, CommentStoreError
 from .image_safety import image_png, image_raster, ImageSafetyError
 from .table_sort_keys import sort_key, sort_records

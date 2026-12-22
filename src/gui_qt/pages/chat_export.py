@@ -1034,7 +1034,6 @@ class ChatPlatformPanel(QWidget):
             show_messages = True
         self._msg_item_indices = {}
         if show_messages:
-            me_uid = str((self._payload.get("me") or {}).get("uid") or "")
             prev_day = ""
             for index, message in enumerate(messages):
                 day = _fmt_day(message.get("ts"))

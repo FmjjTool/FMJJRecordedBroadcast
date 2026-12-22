@@ -672,14 +672,6 @@ def load_settings():
     return {**DEFAULT_SETTINGS, **data}
 
 
-def _login_state_path():
-    """抖音登录态（playwright storage_state）文件路径。"""
-    try:
-        from toolbox.config_manager import get_config_dir
-        return get_config_dir() / "douyin_login_state.json"
-    except Exception:
-        from pathlib import Path
-        return Path(__file__).resolve().parent.parent.parent / "config" / "douyin_login_state.json"
 
 
 def _get_douyin_cookie():
@@ -1270,7 +1262,7 @@ def _scan_image_urls(b, depth=0):
             tag = r.varint()
         except Exception:
             break
-        f, w = tag >> 3, tag & 7
+        w = tag & 7
         if w == 2:
             try:
                 l = r.varint()
@@ -1379,16 +1371,13 @@ def _parse_pieces(b):
             d = r.take(l)
             if f == 4:
                 pr = _Reader(d)
-                ptype = None
                 sval = None
                 img = None
                 while pr.pos < len(d):
                     t2 = pr.varint()
                     f2, w2 = t2 >> 3, t2 & 7
                     if w2 == 0:
-                        v = pr.varint()
-                        if f2 == 1:
-                            ptype = v
+                        pr.varint()
                     elif w2 == 2:
                         l2 = pr.varint()
                         if f2 == 11:

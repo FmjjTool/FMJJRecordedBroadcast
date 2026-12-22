@@ -1293,57 +1293,12 @@ class PlatformPane(QWidget):
 
         self._run_bg(work)
 
-    def on_preview_stream(self):
-        items = self._selected()
-        if not items:
-            self.win.toast("请先选择主播", "warning")
-            return
-        a = items[0]
-        if a.platform == "custom":
-            self.win.toast("自定义直播源暂不支持预览，可直接录制", "warning")
-            return
-        if not self.preview.start(a.platform, a.room, a.quality):
-            self.win.toast("直播预览无法安全启动或上次尚未收尾，请稍后重试", "warning")
 
     def _on_preview_event(self, token, level, text):
         if self.preview.is_current(token):
             self._log(text, level)
 
-    def on_start_record(self):
-        items = self._selected()
-        if not items:
-            self.win.toast("请先选择主播", "warning")
-            return
 
-        requests = [(a, self.manager.request_start(a)) for a in items]
-
-        def work():
-            for a, intent in requests:
-                if intent is None:
-                    continue
-                ok, error = self.manager.start_record(a, intent=intent)
-                if (not ok and a.platform == "custom" and error
-                        and any(hint in error for hint in ("网页", "登录", "403", "拒绝访问"))):
-                    # 用户主动点开始录制后才允许自动拉起辅助窗口补抓签名/登录；
-                    # 抓流成功后继续完成这次“开始录制”，不用再点一次。
-                    a._helper_resume_record = True
-                    self.bridge.helper_requested.emit(a, error)
-
-        self._run_bg(work)
-
-    def on_stop_record(self):
-        items = self._selected()
-        if not items:
-            return
-
-        def work():
-            for a in items:
-                a._want_record = False
-                self.manager.stop_record(a, reason="手动停止")
-
-        # 停止等待不能在 UI 线程做，否则 ffmpeg 收尾时窗口会假死。
-        self._run_bg(work)
-        self.model.refresh_volatile()
 
     def on_reset_elapsed(self, restart=True):
         items = self._selected() or self._checked()
@@ -1365,22 +1320,6 @@ class PlatformPane(QWidget):
         self.save()
         self._log("已录时间归零（%d 个）" % len(items), "ok")
 
-    def on_move_to_index(self):
-        items = self._selected()
-        if not items:
-            return
-        a = items[0]
-        cur = self.manager.anchors.index(a) + 1
-        n, ok = QInputDialog.getInt(
-            self, "移动至序号", "把「%s」移动到第几行？" % (a.name or a.room),
-            cur, 1, len(self.manager.anchors))
-        if not ok:
-            return
-        self.manager.anchors.remove(a)
-        self.manager.anchors.insert(n - 1, a)
-        self.model.refresh_all()
-        self.save()
-        self._log("「%s」已移动到第 %d 行" % (a.name or a.room, n), "ok")
 
     def on_edit_remark(self):
         items = self._selected() or self._checked()
@@ -1568,23 +1507,7 @@ class PlatformPane(QWidget):
         except OSError as exc:
             self._log(str(exc), "warn")
 
-    def on_open_record_dir(self):
-        try:
-            _open_dir(self.manager.event_dir())
-        except (OSError, ValueError):
-            self._log("录制事件目录不可用，请检查保存目录和权限", "warn")
 
-    def on_show_log(self):
-        dlg = QDialog(self)
-        dlg.setWindowTitle("运行日志")
-        dlg.resize(820, 520)
-        lay = QVBoxLayout(dlg)
-        box = QPlainTextEdit()
-        box.setReadOnly(True)
-        box.setFont(QFont("Consolas", 9))
-        box.setPlainText(self.log.toPlainText())
-        lay.addWidget(box)
-        dlg.exec()
 
     def on_settings(self):
         dlg = RecordSettingsDialog(self, self.manager)

@@ -239,20 +239,6 @@ def load_catalog(root, config, export, convert):
             sum(bool(a.get("want_record", a.get("recording"))) for a in anchors))
         return cache["live_counts"]
 
-    def fan_count():
-        known = set()
-        for path in files("fan_groups", 2):
-            if path.name != "最新.json" or "QQ群" in path.parts:
-                continue
-            payload = read_json(path, dict, {})
-            groups = payload.get("groups", [])
-            if not isinstance(groups, list):
-                raise CatalogError("群快照格式不支持")
-            for group in groups:
-                if isinstance(group, dict):
-                    known.add((str(payload.get("platform") or path.parent.parent.name),
-                               str(group.get("group_id") or group.get("group_no") or "")))
-        return len([key for key in known if key[1]])
 
     tcdoc = sub("tcdoc")
     db_metric = lambda key, label, path, sql, unit="条", note="": _metric(

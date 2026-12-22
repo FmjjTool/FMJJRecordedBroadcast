@@ -12,14 +12,12 @@
 
 import json
 from threading import Event
-from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
-    QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
-    QPushButton, QSizePolicy, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit,
-    QVBoxLayout,
+    QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton, QSizePolicy,
+    QSplitter, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
 )
 
 from gui_qt import table_sort, theme

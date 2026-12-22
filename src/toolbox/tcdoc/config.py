@@ -65,13 +65,6 @@ DEFAULT_DOCS = [
      "url": "https://docs.qq.com/smartsheet/DRkZIbkZtQ0taTHd4", "kind": "smartsheet"},
 ]
 
-# 旧版独立工具（腾讯文档数据保存）的候选位置：首次使用时把历史数据导进来
-LEGACY_CANDIDATES = (
-    Path("D:/PythonApps/腾讯文档数据保存"),
-    Path.home() / "腾讯文档数据保存",
-    Path("D:/腾讯文档数据保存"),
-)
-
 _URL_RE = re.compile(
     r"^(?:https?://)?(?:docs|doc)\.qq\.com/([A-Za-z]+)/([A-Za-z0-9_-]+)", re.IGNORECASE)
 
@@ -237,26 +230,18 @@ def pages_db_path() -> Path:
     return data_dir() / "pages.db"
 
 
-def revisions_db_path() -> Path:
-    """修订记录独立建库（版本 + 逐次编辑，跟表格数据不混表）。"""
-    return data_dir() / "revisions.db"
 
 
 def revisions_dir() -> Path:
     return _ensure(data_dir() / "修订记录")
 
 
-def members_db_path() -> Path:
-    """文档成员名单独立建库。"""
-    return data_dir() / "members.db"
 
 
 def members_dir() -> Path:
     return _ensure(data_dir() / "成员名单")
 
 
-def tables_dir() -> Path:
-    return _ensure(data_dir() / "表格数据")
 
 
 def docs_dir() -> Path:
@@ -267,10 +252,6 @@ def docs_dir() -> Path:
 def images_dir() -> Path:
     """智能表格图片字段的落盘目录（按文档/工作表/字段归档）。"""
     return _ensure(data_dir() / "图片")
-
-
-def reports_dir() -> Path:
-    return _ensure(data_dir() / "报表")
 
 
 def logs_dir() -> Path:
@@ -289,32 +270,3 @@ def log_path() -> Path:
 def state_path() -> Path:
     """Playwright 登录态（含账号凭证，放 config 目录，不进导出目录）。"""
     return get_config_dir() / "tcdoc_state.json"
-
-
-def report_file(doc: dict) -> Path:
-    """每个文档一份独立报表，文件名为文档名 + key 短哈希。"""
-    return reports_dir() / f"{doc_stem(doc)}.xlsx"
-
-
-def table_file(doc: dict) -> Path:
-    """表格数据导出文件（每张工作表一个 sheet）。"""
-    return tables_dir() / f"{doc_stem(doc)}.xlsx"
-
-
-def find_legacy_dir() -> Path | None:
-    """旧版独立工具目录（存在 monitor/config.json 才算有效）。"""
-    for base in LEGACY_CANDIDATES:
-        try:
-            if (base / "config.json").is_file() or (base / "monitor" / "config.py").is_file():
-                return base
-        except OSError:
-            continue
-    return None
-
-
-def legacy_db(legacy: Path) -> Path:
-    return legacy / "数据" / "数据库" / "monitor.db"
-
-
-def legacy_state(legacy: Path) -> Path:
-    return legacy / "数据" / "登录态" / "browser_state.json"

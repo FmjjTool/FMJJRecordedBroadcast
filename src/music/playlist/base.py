@@ -84,12 +84,6 @@ def cookie_from_auth(platform: str) -> dict[str, str]:
     return jar
 
 
-def _body_snippet(text: str, limit: int = 120) -> str:
-    """响应正文摘要：只用于错误提示，便于判断是登录页、风控页还是结构变化。"""
-    value = " ".join((text or "").split())
-    if not value:
-        return "空响应"
-    return value[:limit] + ("…" if len(value) > limit else "")
 
 
 def response_json(resp: httpx.Response, *, platform: str, phase: str) -> dict:
@@ -97,7 +91,7 @@ def response_json(resp: httpx.Response, *, platform: str, phase: str) -> dict:
     detail = f"HTTP {resp.status_code}"
     try:
         data = resp.json()
-    except Exception as exc:  # noqa: BLE001 - 统一转类型化错误
+    except Exception:  # noqa: BLE001 - 统一转类型化错误
         raise ParseChangedError(
             f"平台返回内容无法解析（{detail}）",
             platform=platform, phase=phase,

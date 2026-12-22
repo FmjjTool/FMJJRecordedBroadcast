@@ -154,12 +154,6 @@ def bin_dir() -> Path:
     return Path(__file__).resolve().parent / "bin"
 
 
-def _is_usable(exe: Path) -> bool:
-    """Compatibility predicate: only the revalidated selected source is usable."""
-    try:
-        return Path(find_7z()) == exe
-    except SevenZipError:
-        return False
 
 
 def _ensure_execution_available():
@@ -188,8 +182,6 @@ def find_7z() -> str:
     return selected
 
 
-def invalidate_cache() -> None:
-    _found.clear()
 
 
 def available() -> bool:
@@ -227,18 +219,6 @@ def is_archive(path) -> bool:
     return Path(path).suffix.lower() in ARCHIVE_SUFFIXES
 
 
-def volume_group(path) -> list[Path]:
-    """分卷包给一组同根卷（如 a.7z.001 → a.7z.001/.002…），非分卷返回自身。"""
-    p = Path(path)
-    if not _VOLUME_TAIL.search(p.name):
-        return [p]
-    stem = _VOLUME_TAIL.sub("", str(p))
-    first = Path(stem)
-    if first.is_file():
-        return [first]
-    # .r00 形态的首卷通常是 .rar
-    rar = Path(str(stem) + ".rar")
-    return [rar] if rar.is_file() else [p]
 
 
 # ==================== 有界执行与安全预检 ====================
@@ -1107,23 +1087,8 @@ def extract(archive, out_dir, password=None, on_progress=None,
     check()
 
 
-def test_archive(archive, password=None):
-    deadline = time.monotonic() + OPERATION_TIMEOUT
-    try:
-        _archive_return_gate(lambda: _remaining(deadline))
-        path = _safe_path(archive)
-        with _execution_archive_input(path, MAX_ARCHIVE_BYTES):
-            list_archive_limited(path, password=password, timeout=min(120, _remaining(deadline)))
-            _execute(['t', '-bso0', '-bse0', '--', str(path)],
-                     password=password, timeout=_remaining(deadline))
-        _archive_return_gate(lambda: _remaining(deadline))
-        return True, '完整'
-    except Exception:
-        return False, '压缩包校验失败，请检查完整性与口令'
 
 
-def _level_args(fmt, level):
-    return ['-mx0'] if level <= 0 else [f'-mx{max(1, min(9, level))}']
 
 
 def _snapshot_compress_inputs(items, root, work, guards, check):

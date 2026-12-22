@@ -10,7 +10,6 @@ from __future__ import annotations
 import re
 import threading
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Callable
 
 from toolbox import livestream_summary_rule as rule
@@ -445,8 +444,3 @@ def run_rule(text: str, filename: str, max_per_dim: int = 30,
 def output_filename(text: str) -> str:
     title = text.strip().splitlines()[0] if text.strip() else "直播总结"
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", title).strip() + ".txt"
-
-
-def default_output_path(text: str, source: Path, output_dir: str = "") -> Path:
-    target_dir = Path(output_dir).expanduser() if output_dir else source.parent
-    return target_dir / output_filename(text)

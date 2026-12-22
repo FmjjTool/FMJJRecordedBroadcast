@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-import json
-import os
 import time
 import urllib.parse
 
@@ -190,10 +188,6 @@ def lottery_home_detail(act_id: str, lottery_id: str) -> dict:
 
 # ==================== 搜索 ====================
 
-def search_all(keyword: str, page: int = 1) -> dict:
-    """综合搜索（用户+视频，WBI 签名）。"""
-    return api_get("https://api.bilibili.com/x/web-interface/wbi/search/all/v2",
-                   {"keyword": keyword, "page": page}, wbi_sign=True)
 
 
 # ==================== 直播间 ====================

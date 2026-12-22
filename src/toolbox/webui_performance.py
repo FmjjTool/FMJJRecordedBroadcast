@@ -179,9 +179,6 @@ def overview() -> dict:
     from toolbox.performance import auto_start_enabled, process_memory
 
     memory = _memory()
-    percent = None
-    if memory:
-        percent = memory.get("percent")
     process = process_memory()
     note = ("本机读数只读；自动监控选项将在下次启动桌面软件时生效，不控制当前桌面进程。"
             "已自动保存的报告可在下方查看和下载；实时采样、标记与 Python 快照仍在桌面端。")

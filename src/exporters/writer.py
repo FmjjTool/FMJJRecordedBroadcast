@@ -1112,7 +1112,7 @@ def _write_comments_error(info, stem: str, plat_dir: str, error: str, output=Non
         "# 微博评论聊天记录",
         f"帖子：{info.title or info.video_id}",
         f"链接：{info.public_url()}",
-        f"状态：抓取失败",
+        "状态：抓取失败",
         f"原因：{error}",
         "",
         ("请稍后重新导出重试。" if output is not None else

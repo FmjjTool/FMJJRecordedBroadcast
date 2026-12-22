@@ -75,8 +75,6 @@ def transfer(*args, **kwargs):
     raise ValueError('请先预览分类计划，再按计划标识确认执行')
 
 
-def delete_to_trash(*args, **kwargs):
-    raise ValueError('请先预览移入删除目录的计划，再确认执行')
 
 
 def rename(*args, **kwargs):

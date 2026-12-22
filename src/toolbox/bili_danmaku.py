@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import json
-import os
 from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 

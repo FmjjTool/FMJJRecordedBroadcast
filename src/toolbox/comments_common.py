@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import re
@@ -50,12 +49,6 @@ def _platform(be) -> str:
         str(getattr(be, "__name__", "")).rsplit(".", 1)[-1], "")
 
 
-def _safe_component(value: object) -> str:
-    text = str(value or "")
-    if (not _SAFE_COMPONENT.fullmatch(text) or text in {".", ".."}
-            or text.endswith((".", " "))):
-        _reject()
-    return text
 
 
 class _ImageBudget:

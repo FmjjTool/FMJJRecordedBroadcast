@@ -29,7 +29,6 @@ import sqlite3
 import stat
 import sys
 import tempfile
-import threading
 import time
 import zlib
 import zipfile
@@ -1110,10 +1109,6 @@ def import_assets(src: str, on_progress=None, cancel=None) -> dict:
     raise BackupError("请选择资产备份 zip 包或备份文件夹（内含 backup_manifest.json）")
 
 
-def _check_assets_manifest(manifest) -> None:
-    if (not isinstance(manifest, dict) or manifest.get("type") != "assets"
-            or type(manifest.get("version")) is not int or manifest["version"] != 1):
-        raise BackupError("备份类型或版本不受支持")
 
 
 def _asset_target(name, export_root, cfg):

@@ -45,7 +45,6 @@ LINK_COLUMNS = ("作品链接", "动态链接(b站)")
 # 「备注信息」列留一句来源说明，便于和人工录入的行区分。表里没有该列时跳过，
 # 不新增字段、不改表结构。
 BEIJING_TZ = timezone(timedelta(hours=8))
-REMARK_COLUMN = "备注信息"
 # 腾讯表里的备注列存在两种命名：四张子表叫「备注信息」，官方动态新增的列可能叫「备注」
 REMARK_ALIASES = ("备注信息", "备注")
 AUTO_REMARK_PREFIX = "自动推送程序上传"
@@ -90,7 +89,6 @@ SONG_LINK_COLUMNS = ("QQ音乐", "网易云音乐", "酷狗音乐", "酷我音�
 # B站不是音乐平台、没有「歌曲实体」：这一列只能靠搜索匹配得到（见 song_bili.py），
 # 所以单独一列、不计入「平台链接 x/5」统计，只在单曲检索时按高置信填入。
 SONG_BILI_COLUMN = "B站链接"
-SONG_BILI_FIELD_ID = "fhDmMB"   # 本地快照表头核对：type 8（链接）列，与其它平台链接同类型
 SONG_PLATFORM_ORDER = (("qq", "QQ音乐"), ("netease", "网易云音乐"),
                        ("kugou", "酷狗音乐"), ("kuwo", "酷我音乐"),
                        ("5sing", "5sing音乐"))
@@ -1546,31 +1544,10 @@ def song_row_from_matches(matches: dict, title: str, singer: str,
 
 # ==================== 腾讯表格 ====================
 
-def _resolved_required(doc_key: str, tab_id: str, names) -> list[str]:
-    """必需列按字段映射解析成目标表里的真实列名；配置为「不写」的列跳过。"""
-    out = []
-    for name in names:
-        target = field_maps.target(doc_key, tab_id, name)
-        if target:
-            out.append(target)
-    return out
 
 
-def _is_sync_sheet(sheet: dict, doc_key: str = "", tab_id: str = "") -> bool:
-    names = {str(col.get("name") or "") for col in sheet.get("columns") or []}
-    tab_id = tab_id or str(sheet.get("tab_id") or "")
-    required = _resolved_required(doc_key, tab_id, REQUIRED_COLUMNS)
-    links = _resolved_required(doc_key, tab_id, LINK_COLUMNS)
-    return bool(required) and all(name in names for name in required) and any(
-        name in names for name in links)
 
 
-def _is_song_sheet(sheet: dict, doc_key: str = SONG_DOC_KEY,
-                   tab_id: str = SONG_TAB_ID) -> bool:
-    names = {str(col.get("name") or "") for col in sheet.get("columns") or []}
-    tab_id = tab_id or str(sheet.get("tab_id") or "")
-    required = _resolved_required(doc_key, tab_id, SONG_REQUIRED_COLUMNS)
-    return bool(required) and all(name in names for name in required)
 
 
 def read_target_snapshot(*, check=None, timeout=60.0) -> dict:

@@ -524,12 +524,6 @@ def check_for_update(current: str, timeout: float = 6.0,
 
 # ==================== 下载与校验 ====================
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b''):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def parse_sha_sums(text: str, filename: str) -> str:

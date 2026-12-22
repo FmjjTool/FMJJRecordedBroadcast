@@ -1881,10 +1881,10 @@ def download_event_images(ev: ShowEvent, base_dir, log=None, *, on_result=None) 
     }
     result = download_assets(groups, base=base_dir, metadata=ev.to_dict())
     ev.image_dir = str(Path(base_dir) / result['folder'])
-    for field, group in (('local_cover', 'cover'), ('local_poster', 'poster'),
+    for field_name, group in (('local_cover', 'cover'), ('local_poster', 'poster'),
                          ('local_images', 'images'), ('local_seat', 'seat'),
                          ('local_guests', 'guests'), ('local_venue', 'venue')):
-        setattr(ev, field, [str(Path(base_dir) / name) for name in result['groups'][group]])
+        setattr(ev, field_name, [str(Path(base_dir) / name) for name in result['groups'][group]])
     if on_result:
         on_result(result)
     if log:

@@ -6,9 +6,7 @@ No browser fallback, redirect, retry, credential jar or response persistence.
 from __future__ import annotations
 
 import re
-import ssl
 import threading
-import time
 from urllib.parse import urlencode, urlsplit
 
 from music import complete_transport as transport

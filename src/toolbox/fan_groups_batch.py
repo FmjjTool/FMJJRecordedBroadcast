@@ -215,7 +215,7 @@ def execute(payload,on_log=None,is_cancelled=None,on_progress=None):
         if on_progress:on_progress(len(result['receipts'])/max(result['total'],1),result['summary'])
         from .output_privacy import public_payload
         return public_payload(result)
-    except Exception as exc:
+    except Exception:
         if result is not None and result['receipts']:
             result['partial']=True
             result['unprocessed']=result['total']-len(result['receipts'])

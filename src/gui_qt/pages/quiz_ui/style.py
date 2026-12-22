@@ -20,8 +20,6 @@ def is_dark() -> bool:
     return _host_theme.is_dark()
 
 
-def current_theme() -> str:
-    return "dark" if is_dark() else "light"
 
 
 def repolish(widget):

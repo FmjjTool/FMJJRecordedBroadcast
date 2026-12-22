@@ -357,15 +357,6 @@ def remove_account(url: str) -> bool:
     return True
 
 
-def delete_account(url: str) -> bool:
-    """显式整账号删除时移除信息身份；采集页不调用此接口。"""
-    key = account_key(_validated_url(url))
-    with _ACCOUNT_WRITE_LOCK, open_registry_session(write=True) as session:
-        keep = [row for row in session.items if account_key(row["url"]) != key]
-        if len(keep) == len(session.items):
-            return False
-        _commit_accounts(session, keep)
-    return True
 
 
 # ========== 分组查询 ==========

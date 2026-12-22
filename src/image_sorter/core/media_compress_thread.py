@@ -10,9 +10,7 @@ Media compression worker thread based on ffmpeg.
 from __future__ import annotations
 
 import os
-import subprocess
 from toolbox.media_process import run_media
-import threading
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 

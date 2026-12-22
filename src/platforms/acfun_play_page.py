@@ -92,9 +92,6 @@ def _close_owned_transport(connection, raw):
         raise RuntimeError(_FAILURE) from None
 
 
-def fetch_play_page(ac_id, cookie='') -> bytes:
-    """Return at most 4 MiB from GET /v/ac<ID> on the fixed AcFun host."""
-    return _fetch_page(ac_id, cookie)
 
 
 def fetch_posts_page(uid, cursor='', cookie='') -> bytes:

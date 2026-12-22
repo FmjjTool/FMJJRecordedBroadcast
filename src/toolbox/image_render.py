@@ -17,7 +17,7 @@ from io import BytesIO
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
-from typing import Iterable, Mapping, Sequence
+from typing import Mapping, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -26,8 +26,6 @@ MARGIN = 32
 CARD_PADDING = 24
 SECTION_GAP = 24
 CARD_RADIUS = 16
-TABLE_HEADER_H = 48
-TABLE_ROW_H = 56
 HEADER_H = 168
 FOOTER_H = 56
 BOTTOM_GAP = 16
@@ -199,12 +197,6 @@ def draw_rich_text(draw: ImageDraw.ImageDraw, x: float, baseline: float, text: s
     return cx
 
 
-def _line_height(font_obj: ImageFont.ImageFont) -> int:
-    try:
-        ascent, descent = font_obj.getmetrics()
-        return int(ascent + descent)
-    except Exception:
-        return 16
 
 
 def _ascent(font_obj: ImageFont.ImageFont) -> int:
@@ -878,180 +870,16 @@ def _cell(value, palette: Mapping[str, str]):
     return text, color, bold
 
 
-def draw_metric_table(draw: ImageDraw.ImageDraw, x: int, y: int, width: int,
-                      headers: Sequence[str], rows: Sequence[Sequence],
-                      theme: str = "light",
-                      weights: Sequence[float] = (0.4, 0.2, 0.2, 0.2)) -> int:
-    """表头 48 px、行高 56 px；首列左对齐，其余右对齐。"""
-    palette = tokens(theme)
-    weights = list(weights or ())
-    if len(weights) != len(headers):
-        weights = [1 / len(headers)] * len(headers)
-    total_weight = sum(weights) or 1
-    edges = [x]
-    for weight in weights:
-        edges.append(edges[-1] + int(width * weight / total_weight))
-    edges[-1] = x + width
-
-    header_font = font(15, bold=True)
-    header_emoji = font(15, emoji=True)
-    draw.rectangle([x, y, x + width, y + TABLE_HEADER_H], fill=palette["surface_alt"])
-    for index, header in enumerate(headers):
-        text = str(header)
-        text_w = rich_text_width(text, header_font, header_emoji)
-        tx = (edges[index] + 16 if index == 0
-              else edges[index + 1] - 16 - text_w)
-        draw_rich_text(draw, tx, y + (TABLE_HEADER_H - _line_height(header_font)) // 2
-                       + _ascent(header_font), text, header_font,
-                       palette["muted"], header_emoji)
-
-    cell_font = font(16)
-    cell_bold = font(16, bold=True)
-    cell_emoji = font(16, emoji=True)
-    row_y = y + TABLE_HEADER_H
-    for row_index, row in enumerate(rows):
-        if row_index % 2 == 0:
-            draw.rectangle([x, row_y, x + width, row_y + TABLE_ROW_H],
-                           fill=palette["surface_alt"])
-        line_y = row_y + (TABLE_ROW_H - _line_height(cell_font)) // 2
-        for column, value in enumerate(row[:len(headers)]):
-            text, color, bold = _cell(value, palette)
-            text_font = cell_bold if bold else cell_font
-            text_w = rich_text_width(text, text_font, cell_emoji)
-            tx = (edges[column] + 16 if column == 0
-                  else edges[column + 1] - 16 - text_w)
-            draw_rich_text(draw, tx, line_y + _ascent(text_font), text,
-                           text_font, color, cell_emoji)
-        row_y += TABLE_ROW_H
-    return row_y
 
 
-def _section_height(section: Mapping) -> int:
-    title = str(section.get("title") or "")
-    subtitle = str(section.get("subtitle") or "")
-    rows = list(section.get("rows") or [])
-    notes = list(section.get("notes") or [])
-    height = CARD_PADDING * 2
-    if title:
-        height += 32 + 4
-    if subtitle:
-        height += 20 + 4
-    height += TABLE_HEADER_H + TABLE_ROW_H * max(1, len(rows))
-    if not rows:
-        height += 0
-    height += len(notes) * 22
-    return height
 
 
-def _split_section(section: Mapping, max_rows: int) -> list[dict]:
-    rows = list(section.get("rows") or [])
-    if len(rows) <= max_rows:
-        return [dict(section)]
-    chunks = []
-    title = str(section.get("title") or "")
-    for start in range(0, len(rows), max_rows):
-        part = dict(section)
-        part["rows"] = rows[start:start + max_rows]
-        part["title"] = f"{title}（续）" if start else title
-        chunks.append(part)
-    return chunks
 
 
-def _paginate(sections: Sequence[Mapping]) -> list[list[dict]]:
-    usable = MAX_HEIGHT - HEADER_H - FOOTER_H - BOTTOM_GAP - MARGIN
-    overhead = _section_height({"rows": []})
-    max_rows = max(1, (usable - overhead - TABLE_HEADER_H) // TABLE_ROW_H)
-    chunks = []
-    for section in sections:
-        chunks.extend(_split_section(section, max_rows))
-    pages: list[list[dict]] = []
-    current: list[dict] = []
-    current_h = 0
-    for chunk in chunks:
-        chunk_h = _section_height(chunk)
-        extra = chunk_h + (SECTION_GAP if current else 0)
-        if current and current_h + extra > usable:
-            pages.append(current)
-            current, current_h = [chunk], chunk_h
-        else:
-            current.append(chunk)
-            current_h += extra
-    if current:
-        pages.append(current)
-    return pages or [[]]
 
 
-def _draw_section(draw: ImageDraw.ImageDraw, section: Mapping, top: int,
-                  theme: str) -> int:
-    palette = tokens(theme)
-    card_w = WIDTH - 2 * MARGIN
-    card_h = _section_height(section)
-    draw_card(draw, (MARGIN, top, MARGIN + card_w, top + card_h), theme)
-    x = MARGIN + CARD_PADDING
-    inner_w = card_w - 2 * CARD_PADDING
-    y = top + CARD_PADDING
-    title_font = font(22, bold=True)
-    title_emoji = font(22, emoji=True)
-    if section.get("title"):
-        title = ellipsize_rich(str(section["title"]), title_font, title_emoji, inner_w)
-        draw_rich_text(draw, x, y + _ascent(title_font), title,
-                       title_font, palette["text"], title_emoji)
-        y += 36
-    if section.get("subtitle"):
-        sub_font = font(13)
-        sub_emoji = font(13, emoji=True)
-        subtitle = ellipsize_rich(str(section["subtitle"]), sub_font, sub_emoji, inner_w)
-        draw_rich_text(draw, x, y + _ascent(sub_font), subtitle,
-                       sub_font, palette["muted"], sub_emoji)
-        y += 24
-    rows = list(section.get("rows") or [])
-    if rows:
-        y = draw_metric_table(draw, x, y, inner_w,
-                              section.get("headers") or ("指标", "上次", "当前", "变化"),
-                              rows, theme, section.get("weights") or (0.4, 0.2, 0.2, 0.2))
-    else:
-        draw_rich_text(draw, x, y + 24, "暂无数据", font(16), palette["muted"],
-                       font(16, emoji=True))
-        y += TABLE_HEADER_H
-    notes = list(section.get("notes") or [])
-    if notes:
-        note_font = font(13)
-        note_emoji = font(13, emoji=True)
-        y += 4
-        for note in notes:
-            text = ellipsize_rich(str(note), note_font, note_emoji, inner_w)
-            draw_rich_text(draw, x, y + _ascent(note_font), text,
-                           note_font, palette["muted"], note_emoji)
-            y += 22
-    return top + card_h
 
 
-def render_report(title: str, subtitle: str, sections: Sequence[Mapping],
-                  output_path, theme: str = "light", source: str = "本地采集记录") -> str:
-    """通用报表图：页头 → 若干卡片（标题/表格/备注）→ 页脚；超长自动分页。"""
-    pages = _paginate(list(sections))
-    total = len(pages)
-    first_path = Path(output_path)
-    for page_index, page_sections in enumerate(pages, 1):
-        content_h = sum(_section_height(s) for s in page_sections)
-        content_h += SECTION_GAP * max(0, len(page_sections) - 1)
-        height = HEADER_H + content_h + FOOTER_H + BOTTOM_GAP
-        image = Image.new("RGB", (WIDTH, height), tokens(theme)["bg"])
-        draw = ImageDraw.Draw(image)
-        draw_header(draw, title, subtitle, theme)
-        y = HEADER_H
-        for section in page_sections:
-            y = _draw_section(draw, section, y, theme)
-            y += SECTION_GAP
-        draw_footer(draw, height - FOOTER_H - BOTTOM_GAP, source, theme,
-                    page=page_index if total > 1 else None,
-                    total=total if total > 1 else None)
-        path = first_path
-        if page_index > 1:
-            path = first_path.with_name(
-                f"{first_path.stem}_{page_index}{first_path.suffix}")
-        save_png(image, path)
-    return str(first_path)
 
 
 # ==================== 评论区长图 ====================
@@ -1822,13 +1650,3 @@ def render_account_dashboard(title: str, subtitle: str, cards: Sequence[Mapping]
             page=index if len(chunks) > 1 else None,
             pages=len(chunks) if len(chunks) > 1 else None, write_budget=budget)
     return str(first_path)
-
-
-def shift_color(delta: int, theme: str = "light") -> str:
-    """涨跌颜色 token，供业务模块组装单元格时使用。"""
-    palette = tokens(theme)
-    if delta > 0:
-        return palette["success"]
-    if delta < 0:
-        return palette["danger"]
-    return palette["flat"]

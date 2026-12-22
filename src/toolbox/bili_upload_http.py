@@ -157,7 +157,7 @@ class Session:
                 raise ValueError
             if kwargs.pop('allow_redirects', False) is not False:
                 raise ValueError
-            timeout = kwargs.pop('timeout', (15, 120))
+            kwargs.pop('timeout', (15, 120))
             seconds = 6 if self.kind == 'probe' else 180
             supplied = kwargs.pop('headers', {})
             if type(supplied) is not dict:

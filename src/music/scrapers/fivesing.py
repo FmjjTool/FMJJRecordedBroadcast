@@ -11,7 +11,7 @@ import re
 from typing import Optional
 
 from ..base_scraper import BaseScraper
-from ..models import SongInfo, PlaylistInfo
+from ..models import AlbumInfo, SongInfo, PlaylistInfo
 from ..utils import get_client, make_headers, safe_json, parse_duration
 
 
@@ -648,10 +648,6 @@ class FiveSingScraper(BaseScraper):
                     pass
                 return content
         return ""
-
-    # ------------------------------------------------------------------
-    def get_play_url(self, song_id: str) -> str:
-        return f"https://m.kugou.com/api/v1/wechat/index?cmd=101&hash={song_id}"
 
 
 # ------------------------------------------------------------------

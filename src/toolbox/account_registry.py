@@ -352,61 +352,10 @@ def _update_info(account, raw, new_name, new_url, kind):
     save_accounts(accounts)
 
 
-def _update_tracker(account, raw, new_name, new_url):
-    from tracker import accounts as tracker_accounts
-    accounts = tracker_accounts.load_accounts()
-    matches = [a for a in accounts if _same_url(a.get("url", ""), raw)]
-    if not matches:
-        return
-    target = matches[0]
-    target["name"] = new_name
-    if new_url and new_url != target.get("url"):
-        target["url"] = new_url
-        platform, _pid = tracker_accounts.parse_url(new_url)
-        if platform:
-            target["platform"] = platform
-        accounts = [a for a in accounts if a is target or not _same_url(a.get("url", ""), raw)]
-    tracker_accounts.save_accounts(accounts)
 
 
-def _update_music(account, raw, new_name, new_url):
-    from music_account import accounts as music_accounts
-    accounts = music_accounts.load_accounts()
-    matches = [a for a in accounts if _same_url(a.get("url", ""), raw)]
-    if not matches:
-        return
-    target = matches[0]
-    target["name"] = new_name
-    if new_url and new_url != target.get("url"):
-        target["url"] = new_url
-        platform, _pid, music_kind = music_accounts.parse_url(new_url)
-        if platform:
-            target["platform"] = platform
-            target["kind"] = music_kind or ""
-        accounts = [a for a in accounts if a is target or not _same_url(a.get("url", ""), raw)]
-    music_accounts.save_accounts(accounts)
 
 
-def _update_fan(account, raw, new_name, new_url):
-    """粉丝群订阅条目的改名/换链接（保持名单顺序）。"""
-    from platforms import fan_groups as fan_platform
-    from toolbox import fan_groups_task
-
-    platform = account["platform"]
-    target_input = ""
-    item = account["modules"].get("fan_groups") or {}
-    if item.get("url"):
-        target_input = item["url"]
-    if not target_input:
-        return
-    new_input = ""
-    if new_url and new_url != target_input:
-        try:
-            new_input = fan_platform.profile_url(
-                platform, fan_platform.extract_owner_id(platform, new_url)) or new_url
-        except ValueError:
-            new_input = new_url
-    fan_groups_task.update_target(platform, target_input, new_input, new_name)
 
 
 def set_module(account_id: str, module: str, enabled: bool,
@@ -458,10 +407,6 @@ def clear_live_room(account_id: str) -> bool:
     return live_record.remove_account_anchor(account_id)
 
 
-def live_binding(account_id: str) -> dict:
-    """该账号当前绑定的录制主播 {platform, room, name}；未绑定返回空 dict。"""
-    from toolbox import live_record
-    return live_record.list_account_anchors().get(account_id) or {}
 
 
 def _remove_from_module(account, module, raw) -> bool:

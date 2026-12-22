@@ -21,12 +21,10 @@ import subprocess
 from .media_process import run_media
 from .subprocess_guard import ProcessError
 import tempfile
-import threading
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional
 
 from .utils import find_ffmpeg_exe, find_ffprobe_exe
 

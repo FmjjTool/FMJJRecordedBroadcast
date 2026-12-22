@@ -15,7 +15,6 @@ import importlib.metadata
 import io
 import json
 import math
-import os
 from pathlib import Path, PurePosixPath
 import queue
 import subprocess
@@ -598,7 +597,7 @@ class _Context:
         if self._loop_cleanup_failed:
             raise _error('cleanup')
         try:
-            from playwright._impl._connection import Connection  # noqa: F401
+            importlib.import_module("playwright._impl._connection")
         except ImportError:
             return self._enter_upstream()
         from greenlet import greenlet

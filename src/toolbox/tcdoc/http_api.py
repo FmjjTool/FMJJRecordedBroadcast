@@ -184,13 +184,6 @@ class JobIdentityScope:
             self.stop(IdentityChanged)
         self.check()
 
-    @property
-    def principal_status(self) -> str:
-        self.check()
-        if not self._identity:
-            return "anonymous"
-        with self._lock:
-            return "verified" if self._principal is not None else "unverified"
 
     def require_principal(self) -> str:
         """账户分区唯一准入；匿名公开数据由调用方选独立匿名分区。"""

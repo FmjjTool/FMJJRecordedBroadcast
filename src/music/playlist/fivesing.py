@@ -37,14 +37,12 @@ from .base import (
     safe_error_code,
     PlatformRejectedError,
     RateLimitedError,
-    UnsupportedPlatformError,
 )
 
 SERVICE = "http://service.5sing.kugou.com"
 MAIN = "https://5sing.kugou.com"
 SEARCH_PAGE = "https://5ssearch.kugou.com/home/index"
 MANAGE_PAGE = f"{MAIN}/my/writing/songlist"
-RECOVERY_SERVICE = "https://5sservice.kugou.com"
 FIVESING_RECOVERY_SUPPORTED = False
 FIVESING_RECOVERY_BLOCK_REASON = "5sing 恢复写入的 HTTPS 协议尚未核实，当前仅支持只读核对"
 _NATIVE_KEY_RE = re.compile(r"(?:yc|fc|bz)\$[1-9][0-9]{0,19}\Z")
@@ -532,49 +530,7 @@ class FiveSingPlaylistWriter(BasePlaylistWriter):
             raise ParseChangedError("5sing 歌单身份、归属或完整曲目无法确认，操作已停止",
                                     platform=self.platform, phase="read") from None
 
-    def preview_native_candidates(self, songs: list[SongInfo], cookie=None, *,
-                                  transport: Optional[httpx.BaseTransport] = None) -> list[SongInfo]:
-        """Resolve only during preview; public search receives no credentials."""
-        if not isinstance(songs, list) or len(songs) > 1000:
-            raise ParseChangedError("5sing 预览曲目数量无效", platform=self.platform, phase="resolve")
-        resolved = []
-        deadline = time.monotonic() + 60.0
-        with self._recovery_client(transport) as client:
-            for song in songs:
-                try:
-                    normalized = normalize_native_song(song)
-                except ParseChangedError:
-                    if not _shared_search_hint(song) or time.monotonic() >= deadline:
-                        raise
-                    normalized = self._resolve_native_candidate(client, song, deadline=deadline)
-                    if normalized is None or time.monotonic() >= deadline:
-                        raise ParseChangedError("5sing 未找到可确认的原生歌曲，请调整预览选择",
-                                                platform=self.platform, phase="resolve") from None
-                resolved.append(normalized)
-        return resolved
 
-    def add_native_songs(self, playlist_id: str, native_ids: list[str], cookie: dict[str, str], *,
-                         account_id: str, transport: Optional[httpx.BaseTransport] = None) -> AddSongsResult:
-        """Fail closed until the legacy write route has a verified HTTPS contract.
-
-        Official globals.js maps HTTPS services, but the public old songlist
-        plugin hardcodes HTTP for addsongtolist. It does not prove this write
-        route's HTTPS alias, atomicity or receipt semantics. Never probe by writing.
-        """
-        try:
-            if (not isinstance(playlist_id, str) or not _PLAYLIST_ID_RE.fullmatch(playlist_id)
-                    or not isinstance(native_ids, list) or not 0 < len(native_ids) <= self.batch_size
-                    or any(not isinstance(key, str) or not _NATIVE_KEY_RE.fullmatch(key) for key in native_ids)
-                    or len(set(native_ids)) != len(native_ids)):
-                raise ValueError("invalid native batch")
-            _account_id(account_id)
-        except (ValueError, TypeError):
-            raise ParseChangedError("5sing 恢复批次引用无效", platform=self.platform, phase="add") from None
-        try:
-            _raw_cookie(cookie)
-        except ValueError:
-            raise AuthRequiredError("需要登录", platform=self.platform, phase="add") from None
-        raise UnsupportedPlatformError(self.recovery_block_reason, platform=self.platform, phase="add")
 
     # ------------------------------------------------------------------
     # 底层请求

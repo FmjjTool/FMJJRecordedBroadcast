@@ -168,5 +168,5 @@ def fetch_thumbnail(url: str, size=(44, 44), **kwargs) -> bytes:
                     converted.close()
     except ValueError:
         raise
-    except (OSError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+    except (OSError, Image.DecompressionBombError, Image.DecompressionBombWarning):
         raise ValueError("预览图片损坏或像素过大") from None

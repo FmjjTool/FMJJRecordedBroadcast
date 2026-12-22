@@ -21,8 +21,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from toolbox.component_trust import (
-    AssetSpec, ComponentCancelled, ComponentTrustError, copy_verified_asset,
-    download_asset, verify_asset,
+    AssetSpec, ComponentCancelled, copy_verified_asset, download_asset, verify_asset,
 )
 from toolbox.config_manager import get_config_dir_readonly
 
@@ -30,7 +29,6 @@ CORE_VERSION = "v1.19.34"
 CORE_ASSET = f"mihomo-windows-amd64-compatible-{CORE_VERSION}.zip"
 CORE_URL = ("https://github.com/MetaCubeX/mihomo/releases/download/"
             f"{CORE_VERSION}/{CORE_ASSET}")
-DOWNLOAD_PAGE = "https://github.com/MetaCubeX/mihomo/releases"
 _CORE_SPEC = AssetSpec(
     "mihomo-windows-amd64-compatible", CORE_VERSION, CORE_URL, 22417383,
     "cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79",

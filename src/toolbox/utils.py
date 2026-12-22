@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import sys
 import threading
 import ctypes
@@ -11,7 +10,6 @@ from pathlib import Path
 from typing import Tuple, Optional
 from datetime import date, datetime, timedelta
 
-from .config_manager import load_convert_config
 from .platform_names import DIRECTORY_PLATFORM_NAMES as PLATFORM_CN
 
 if sys.platform == "win32":

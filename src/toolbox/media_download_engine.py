@@ -13,8 +13,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
-import threading
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 from platforms.media_cover import cover_in_images, select_media_cover
 from .media_download_http import Budget, MediaDownloadError, get_json, open_response, target

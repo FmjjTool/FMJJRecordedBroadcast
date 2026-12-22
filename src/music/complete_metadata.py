@@ -12,7 +12,7 @@ import html
 import re
 from urllib.parse import parse_qsl, urlsplit
 
-from .complete_transport import Client, MetadataHTTPError, decode_json
+from .complete_transport import Client, decode_json
 
 PLATFORMS = ('qq','netease','kugou','kuwo','5sing')
 

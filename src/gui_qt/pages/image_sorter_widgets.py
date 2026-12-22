@@ -17,7 +17,7 @@ import subprocess
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 
 from PIL import Image as PILImage
 from PySide6.QtCore import Qt, QEvent, QPoint, QSize, QTimer, QUrl, Signal
@@ -25,11 +25,10 @@ from PySide6.QtGui import QPixmap, QImage
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFrame,
-    QFormLayout, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QGridLayout,
-    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
-    QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-    QSlider, QSpinBox, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFrame, QFormLayout,
+    QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+    QSizePolicy, QSlider, QTabWidget, QVBoxLayout, QWidget,
 )
 from PySide6.QtCore import QStandardPaths
 
@@ -514,41 +513,6 @@ class FileListPanel(QWidget):
                 files.append(file_path)
         return files
 
-    def remove_file(self, file_path: Path):
-        """移除单个文件"""
-        if file_path not in self._file_items:
-            return
-
-        item = self._file_items.pop(file_path)
-        folder_key = item.data(Qt.ItemDataRole.UserRole + 2)
-        row = self.file_list.row(item)
-        if row >= 0:
-            self.file_list.takeItem(row)
-
-        if folder_key in self._folder_file_items:
-            self._folder_file_items[folder_key] = [
-                it for it in self._folder_file_items[folder_key] if it is not item
-            ]
-
-        self._file_status.pop(file_path, None)
-        self._file_name_labels.pop(file_path, None)
-        self._file_preview_labels.pop(file_path, None)
-        self._file_preview_cards.pop(file_path, None)
-        self._file_thumbnail_loaded.pop(file_path, None)
-
-        # 级联减少文件计数
-        current = folder_key
-        while current is not None:
-            if current in self._folder_total_file_count:
-                self._folder_total_file_count[current] = max(
-                    0, self._folder_total_file_count[current] - 1
-                )
-            current = self._folder_parent.get(current)
-
-        self._update_folder_titles_upward(folder_key)
-        self._cleanup_empty_folders(folder_key)
-        self._refresh_visibility()
-        self._refresh_body_visibility()
 
     def rename_file(self, old_path: Path, new_path: Path):
         """更新列表中单个文件的路径和显示名称"""

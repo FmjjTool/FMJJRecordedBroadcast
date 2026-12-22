@@ -202,7 +202,6 @@ def validate_result(operation, options, result):
     _snapshot_bytes(result)
     if type(result) is not dict or result.get("storage_mode") not in _STORAGE_MODES:
         raise _invalid()
-    mode = result["storage_mode"]
     if operation == "read_metrics_rows":
         _options(options["table"], options["limit"], options["offset"], options["expected_generation"])
         key = options["doc"]["key"]

@@ -611,7 +611,7 @@ def _save_dir(text: str, create: bool = True) -> Path:
     if create:
         try:
             resolved.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
+        except OSError:
             raise ValueError("保存目录不可用，请检查目录权限") from None
     return resolved
 

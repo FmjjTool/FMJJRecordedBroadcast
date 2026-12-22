@@ -73,9 +73,3 @@ def export_skill(skill_id: str, dest_dir: str) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(src, target, dirs_exist_ok=True)
     return target
-
-
-def skill_total_size_text() -> str:
-    """所有内置 skill 的总大小（KB 文本，用于设置页概览）。"""
-    total = sum(m.get("size_bytes", 0) for m in list_skills())
-    return f"{total / 1024:.0f} KB"
