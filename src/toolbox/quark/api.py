@@ -654,6 +654,18 @@ class QuarkClient:
         matches = [item for item in self.list_dir(parent_fid)
                    if item['file_name'] == name]
         self.session.check_active()
+        # 创建成功后的列表可能短暂滞后；只重读，绝不重复创建请求。
+        for delay in (0.2, 0.5, 1.0):
+            if matches:
+                break
+            self.session.check_active()
+            time.sleep(delay)
+            self.session.check_active()
+            matches = [item for item in self.list_dir(parent_fid)
+                       if item['file_name'] == name]
+            self.session.check_active()
+        if not matches:
+            raise QuarkError(-1, '已收到创建目录回执，但目录尚未可见；已停止且未重复创建', '/file')
         if selected(matches) != fid:
             raise QuarkError(-1, '创建目录回执尚未确认，已停止', '/file')
         return fid
@@ -771,6 +783,15 @@ class QuarkClient:
             raise QuarkError(-1, 'PDS 分片校验值异常，已保留断点并停止')
         return value
 
+    @staticmethod
+    def _pds_directory_only(saved: dict) -> bool:
+        """空父目录屏障证明上传初始化尚未发送，但目录写入结果仍可能未知。"""
+        return (saved.get('phase') == 'initializing'
+                and saved.get('parent_fid') == ''
+                and saved.get('pre') == {} and saved.get('etags') == {}
+                and saved.get('states') == {} and saved.get('receipt') == ''
+                and saved.get('instant') is False)
+
     def _checked_pds_state(self, saved: dict, path: Path, size: int,
                            md5: str, sha1: str, remote_dir: str) -> None:
         """PDS schema 1；未知/旧记录只保留，不推断为新上传或迁移。"""
@@ -783,9 +804,13 @@ class QuarkClient:
                 or saved.get('sha1') != sha1 or type(saved.get('size')) is not int
                 or saved['size'] != size or saved.get('remote_dir') != remote_dir
                 or saved.get('name') != path.name
-                or saved.get('phase') not in ('upload', 'confirm')
+                or saved.get('phase') not in ('upload', 'confirm', 'initializing')
                 or type(saved.get('instant')) is not bool):
             raise QuarkError(-1, 'PDS 断点与文件、目标或阶段不符，已保留并停止')
+        if saved['phase'] == 'initializing':
+            if self._pds_directory_only(saved):
+                return
+            raise QuarkError(-1, 'PDS 上传初始化结果待核对，已保留断点且未重发')
         self._pds_id(saved.get('parent_fid'))
         pre = saved.get('pre')
         if (not isinstance(pre, dict)
@@ -845,7 +870,8 @@ class QuarkClient:
         md5, sha1 = self.digest(path)
         self._checked_pds_state(saved, path, path.stat().st_size, md5, sha1,
                                 checked_remote_dir(remote_dir))
-        return True
+        # 目录初始化尚无上传任务，仍应让引擎先按云端索引去重。
+        return not self._pds_directory_only(saved)
 
     @staticmethod
     def _resume_protocol(saved: dict) -> str:
@@ -859,17 +885,22 @@ class QuarkClient:
             return 'web'
         raise QuarkError(-1, '上传断点协议不明确，已保留并停止')
 
-    def _pds_resume_parent(self, remote_dir: str, expected: str) -> str:
+    def _pds_resume_parent(self, remote_dir: str, expected: str | None) -> str:
         """续传只读定位原目录，目录缺失/歧义不重新创建。"""
         self.session.check_active()
-        remote_dir, expected = checked_remote_dir(remote_dir), self._list_id(expected)
+        remote_dir = checked_remote_dir(remote_dir)
+        if expected is not None:
+            expected = self._list_id(expected)
         fid = '0'
         ancestors = {'0'}
         for name in remote_dir.split('/') if remote_dir else ():
-            fid = self._directory_child(fid, name, ancestors=ancestors)
+            fid = self._directory_child(fid, name, ancestors=ancestors,
+                                        allow_missing=expected is None)
+            if fid is None:
+                raise QuarkError(-1, '原目录初始化尚未确认，上传请求未发送；已保留断点且未重新建目录')
             ancestors.add(fid)
         self.session.check_active()
-        if fid != expected:
+        if expected is not None and fid != expected:
             raise QuarkError(-1, 'PDS 原目标目录已变化，已保留断点并停止')
         return fid
 
@@ -1095,9 +1126,14 @@ class QuarkClient:
 
         if not pre:
             phase = 'initializing'
-            _persist()
-            # 建目录也可能结果不明；先保存意图，禁止下次自动重建。
-            parent_fid = self.ensure_dir(remote_dir)
+            if saved:
+                # 仅空父目录的严格初始化形态能到这里；只读确认原路径，
+                # 不重发可能已经执行的 mkdir。非空父目录屏障仍禁止恢复。
+                parent_fid = self._pds_resume_parent(remote_dir, None)
+            else:
+                _persist()
+                # 建目录也可能结果不明；先保存意图，禁止下次自动重建。
+                parent_fid = self.ensure_dir(remote_dir)
             _persist()
             pre = self._pre_pds(path, parent_fid, size, md5, sha1)
             phase = 'upload'
@@ -1876,7 +1912,8 @@ class QuarkClient:
         use_pds = protocol == 'pds' or self._pds_enabled and not saved
         if protocol == 'pds':
             self._checked_pds_state(saved, path, size, md5, sha1, remote_dir)
-            parent_fid = self._pds_resume_parent(remote_dir, saved['parent_fid'])
+            parent_fid = ('' if self._pds_directory_only(saved) else
+                          self._pds_resume_parent(remote_dir, saved['parent_fid']))
         else:
             parent_fid = '' if use_pds else self.ensure_dir(remote_dir)
 

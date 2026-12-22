@@ -482,6 +482,7 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
             break
         _emit(progress, phase="run", current=index - 1, total=total,
               percent=_percent(), name=rel)
+        preflight_stage = "本地文件"
         try:
             try:
                 _checked_path, stat = validate_upload_source(path)
@@ -492,12 +493,17 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
                 _say(log, f"跳过 0 字节空文件：{rel}")
                 file_done(rel, 0, "skipped")
                 continue
+            preflight_stage = "云端路径"
             remote_dir = validate_remote_dir(_remote_path(mapping, rel))
+            preflight_stage = "上传断点存储"
             resume = state.ResumeHandle(mapping.provider or "quark", str(path),
                                         stat.st_size, stat.st_mtime, remote_dir)
+            resume.load()
+            preflight_stage = "上传断点身份"
             if isinstance(getattr(client, 'session', None), NetdiskSession):
                 resume = bind_resume(resume, client.session)
             has_resume = bool(resume.load())
+            preflight_stage = "上传断点协议、文件或阶段"
             preflight = getattr(client, 'validate_upload_resume', None)
             validated_resume = bool(has_resume and callable(preflight)
                                     and preflight(path, remote_dir, resume=resume))
@@ -505,7 +511,7 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
             if queue_stopped():
                 break
             result.failed += 1
-            message = f"{rel}：本地文件或上传断点校验失败，未访问云端"
+            message = f"{rel}：{preflight_stage}校验失败，未访问云端"
             result.errors.append(message)
             _say(log, message)
             file_done(rel, 0, "failed")
