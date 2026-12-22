@@ -2,7 +2,7 @@
 
 统一字段键：
     title, artist, album, albumartist, year, track, track_count,
-    disc, disc_count, genre, composer, lyricist, comment, lyrics
+    disc, disc_count, genre, bpm, composer, lyricist, comment, lyrics
 
 补充能力：
     · 全格式：FLAC / OGG / OPUS / MP3 / M4A / MP4 / WMA / WAV / APE / WV /
@@ -30,7 +30,7 @@ from mutagen.apev2 import APEBinaryValue, APEv2
 from mutagen.flac import Picture
 from mutagen.id3 import (
     APIC, COMM, ID3, TALB, TCOM, TCON, TDRC, TEXT, TIT2, TPE1, TPE2, TPOS,
-    TRCK, USLT,
+    TBPM, TRCK, USLT,
 )
 from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
 
@@ -42,7 +42,7 @@ SUPPORTED_EXT = {
 # 字段顺序与 musictag 的表单/列一致
 FIELDS = (
     "title", "artist", "album", "albumartist", "year", "track", "track_count",
-    "disc", "disc_count", "genre", "composer", "lyricist", "comment", "lyrics",
+    "disc", "disc_count", "genre", "bpm", "composer", "lyricist", "comment", "lyrics",
 )
 
 TEXT_FIELDS = FIELDS
@@ -102,20 +102,22 @@ GENRES = [
 
 _ID3_FRAME = {
     "title": "TIT2", "artist": "TPE1", "album": "TALB", "albumartist": "TPE2",
-    "year": "TDRC", "genre": "TCON", "composer": "TCOM", "lyricist": "TEXT",
+    "year": "TDRC", "genre": "TCON", "bpm": "TBPM",
+    "composer": "TCOM", "lyricist": "TEXT",
 }
 
 _VORBIS_KEY = {
     "title": ("TITLE",), "artist": ("ARTIST",), "album": ("ALBUM",),
     "albumartist": ("ALBUMARTIST", "ALBUM ARTIST", "ALBUM_ARTIST"),
-    "year": ("DATE", "YEAR"), "genre": ("GENRE",), "composer": ("COMPOSER",),
+    "year": ("DATE", "YEAR"), "genre": ("GENRE",), "bpm": ("BPM",),
+    "composer": ("COMPOSER",),
     "lyricist": ("LYRICIST", "AUTHOR"), "comment": ("COMMENT",),
     "lyrics": ("LYRICS", "UNSYNCEDLYRICS"),
 }
 
 _APE_KEY = {
     "title": "Title", "artist": "Artist", "album": "Album",
-    "albumartist": "Album Artist", "year": "Year", "genre": "Genre",
+    "albumartist": "Album Artist", "year": "Year", "genre": "Genre", "bpm": "BPM",
     "composer": "Composer", "lyricist": "Lyricist", "comment": "Comment",
     "lyrics": "Lyrics",
 }
@@ -129,7 +131,8 @@ _MP4_KEY = {
 _ASF_KEY = {
     "title": "Title", "artist": "Author", "album": "WM/AlbumTitle",
     "albumartist": "WM/AlbumArtist", "year": "WM/Year",
-    "genre": "WM/Genre", "composer": "WM/Composer", "lyricist": "WM/Writer",
+    "genre": "WM/Genre", "bpm": "WM/BeatsPerMinute",
+    "composer": "WM/Composer", "lyricist": "WM/Writer",
     "comment": "Description", "lyrics": "WM/Lyrics",
 }
 
@@ -143,6 +146,25 @@ def _empty() -> dict:
 def _join(values, connector: str) -> str:
     out = [str(v).strip() for v in (values or []) if str(v).strip()]
     return (connector or DEFAULT_CONNECTOR).join(out)
+
+
+def normalize_bpm(value) -> str:
+    """Canonical manual BPM: empty, or an integer in every container's range.
+
+    Validate before opening or changing a media file. The shared upper bound
+    also fits MP4's unsigned 16-bit ``tmpo`` atom; floating point, booleans,
+    exponent notation and oversized numeric strings are never coerced.
+    """
+    if type(value) is int:
+        if 1 <= value <= 65535:
+            return str(value)
+    elif type(value) is str and len(value) <= 32:
+        text = value.strip()
+        if not text:
+            return ""
+        if re.fullmatch(r"[0-9]{1,5}", text) and 1 <= int(text) <= 65535:
+            return str(int(text))
+    raise ValueError("BPM 必须为空或 1–65535 的整数")
 
 
 def parse_number_count(value) -> tuple[int, int]:
@@ -295,6 +317,7 @@ def _read_id3(tags: ID3) -> dict:
     out["albumartist"] = _id3_text(tags, "TPE2")
     out["composer"] = _id3_text(tags, "TCOM")
     out["lyricist"] = _id3_text(tags, "TEXT")
+    out["bpm"] = _id3_text(tags, "TBPM")
 
     year = _id3_text(tags, "TDRC")
     if not year:
@@ -326,7 +349,8 @@ def _id3_set_text(tags: ID3, frame_id: str, value: str, enc: int):
     tags.delall(frame_id)
     if value:
         cls = {"TIT2": TIT2, "TPE1": TPE1, "TALB": TALB, "TPE2": TPE2,
-               "TDRC": TDRC, "TCON": TCON, "TCOM": TCOM, "TEXT": TEXT}[frame_id]
+               "TDRC": TDRC, "TCON": TCON, "TBPM": TBPM,
+               "TCOM": TCOM, "TEXT": TEXT}[frame_id]
         if frame_id == "TDRC":
             tags.add(TDRC(encoding=enc, text=value))
         else:
@@ -340,7 +364,7 @@ def _save_id3(audio, tags: dict, pictures, id3_version: int):
     enc = _id3_encoding(id3_version)
 
     for field in ("title", "artist", "album", "albumartist", "composer",
-                  "lyricist", "genre"):
+                  "lyricist", "genre", "bpm"):
         if field in tags:
             val = str(tags.get(field) or "").strip()
             _id3_set_text(tag, _ID3_FRAME[field], val, enc)
@@ -506,6 +530,8 @@ def _read_mp4(audio: MP4) -> dict:
     for field, key in _MP4_KEY.items():
         vals = t.get(key)
         out[field] = _join(vals, DEFAULT_CONNECTOR) if vals else ""
+    tempo = t.get("tmpo")
+    out["bpm"] = _join(tempo, DEFAULT_CONNECTOR) if tempo else ""
     # MP4 无标准作词家原子，用 iTunes freeform 保存（TagLib 同样会丢，这里补齐）
     freeform = t.get("----:com.apple.iTunes:LYRICIST")
     if freeform:
@@ -548,6 +574,12 @@ def _save_mp4(audio: MP4, tags: dict, pictures, _id3_version: int):
                 del t[key]
             if val:
                 t[key] = [val]
+    if "bpm" in tags:
+        if "tmpo" in t:
+            del t["tmpo"]
+        if tags["bpm"]:
+            # tmpo is an integer atom, never one of the textual MP4 keys.
+            t["tmpo"] = [int(tags["bpm"])]
     if "lyricist" in tags:
         key = "----:com.apple.iTunes:LYRICIST"
         if key in t:
@@ -1073,8 +1105,24 @@ def _detect_id3_version(path: str) -> int:
     return DEFAULT_ID3_VERSION
 
 
-def load_tags(path: str, connector: str = DEFAULT_CONNECTOR) -> dict:
-    """读标签 → 统一字段 dict（缺失字段为空串）。"""
+def load_tags(path: str, connector: str = DEFAULT_CONNECTOR, *,
+              include_bpm: bool = False) -> dict:
+    """Read the legacy 14 fields; the desktop BPM editor explicitly opts in.
+
+    Existing callers round-trip this whole dictionary when changing other
+    fields. Keep BPM absent by default so legacy decimal/multi-value tags are
+    preserved without submitting them as new manual BPM edits.
+    """
+    if type(include_bpm) is not bool:
+        raise ValueError("include_bpm 必须为布尔值")
+    out = _load_tags_all(path, connector)
+    if not include_bpm:
+        out.pop("bpm", None)
+    return out
+
+
+def _load_tags_all(path: str, connector: str) -> dict:
+    """Read every supported field, preserving original BPM text for display."""
     ext = os.path.splitext(path)[1].lower()
     out = _empty()
     try:
@@ -1118,6 +1166,9 @@ def load_tags(path: str, connector: str = DEFAULT_CONNECTOR) -> dict:
 def save_tags(path: str, tags: dict, *, id3_version: int = DEFAULT_ID3_VERSION,
               pictures: list[Pic] | None = None):
     """写入标签（只处理 tags 中出现的字段；空串 = 删除该字段）。"""
+    if "bpm" in tags:
+        tags = dict(tags)
+        tags["bpm"] = normalize_bpm(tags["bpm"])
     if not tags and pictures is None:
         return
     ext = os.path.splitext(path)[1].lower()
@@ -1234,6 +1285,7 @@ _RAW_VOCAB = {
     "album": ("TALB", "ALBUM", "Album"),
     "year": ("TDRC", "DATE", "Year"),
     "genre": ("TCON", "GENRE", "Genre"),
+    "bpm": ("TBPM", "BPM", "BPM"),
     "albumartist": ("TPE2", "ALBUMARTIST", "Album Artist"),
     "composer": ("TCOM", "COMPOSER", "Composer"),
     "lyricist": ("TEXT", "LYRICIST", "Lyricist"),
@@ -1346,7 +1398,7 @@ def decode_field_value(path: str, field: str, encoding: str,
             return current_text
         blocks, _tag_type, string_type = _raw_field_data(audio, field)
 
-    current_tag = load_tags(path).get(field, "")
+    current_tag = load_tags(path, include_bpm=field == "bpm").get(field, "")
     if blocks and current_tag == current_text:
         if "=>" in encoding:
             source = _pseudo_source(encoding, current_text, string_type)

@@ -254,7 +254,9 @@ def _decode(path, records):
         tags = _tags_module(records)
     except ImportError:
         raise AudioProbeError("missing_dependency") from None
-    if tuple(tags.FIELDS) != _TAGS:
+    fields = tuple(tags.FIELDS)
+    if (tuple(field for field in fields if field != "bpm") != _TAGS
+            or fields.count("bpm") > 1):
         raise AudioProbeError("protocol")
     audio = mutagen.File(str(path))
     if audio is None:

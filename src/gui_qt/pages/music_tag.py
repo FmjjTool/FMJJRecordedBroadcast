@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMenuBar,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-    QSplitter, QStyle,
+    QSpinBox, QSplitter, QStyle,
     QTableWidget, QTableWidgetItem, QToolBar, QVBoxLayout, QWidget,
 )
 
@@ -53,11 +53,12 @@ COLUMNS = [
     ("bitpersample", "位深", 50), ("channels", "声道", 50),
     ("samplerate", "采样率", 70), ("bitrate", "比特率", 70),
     ("durationinms", "时长", 80), ("updatetime", "修改时间", 130),
+    ("bpm", "BPM", 60),
 ]
 
 # 需要按数值（而不是文本）排序的列：音轨 3/12、采样率 44.1 kHz、时长 3:21 等
 _NUMERIC_SORT_KEYS = {"year", "trackstr", "discstr", "bitpersample", "channels",
-                      "samplerate", "bitrate", "durationinms"}
+                      "samplerate", "bitrate", "durationinms", "bpm"}
 
 
 def _numeric_sort_key(key: str, text: str):
@@ -413,6 +414,8 @@ class MusicTagPage(BasePage):
         xlsx_action = self._act("XLSX 表格匹配...", self._xlsx_import)
         xlsx_action.setIcon(self.style().standardIcon(QStyle.SP_FileDialogDetailedView))
         batch_menu.addAction(xlsx_action)
+        batch_menu.addAction(self._act("歌词／封面目录匹配...", self._sidecar_match))
+        batch_menu.addAction(self._act("本地音频处理...", self._audio_tools))
         batch_menu.addAction(self._act("按标签改名...", self._batch_rename, icon="filename_rel"))
         batch_menu.addAction(self._act("提取封面", self._extract_covers, icon="extract_cover"))
         batch_menu.addSeparator()
@@ -734,6 +737,12 @@ class MusicTagPage(BasePage):
             self.edits[key] = e
             form.addRow(label, e)
 
+        self.bpm_edit = QSpinBox()
+        self.bpm_edit.setRange(0, 65535)
+        self.bpm_edit.setSpecialValueText("未设置")
+        self.bpm_edit.valueChanged.connect(lambda _value: self._on_edited("bpm"))
+        form.addRow("BPM", self.bpm_edit)
+
         lyr_row = QHBoxLayout()
         lyr_row.setContentsMargins(0, 0, 0, 0)
         self.lyr_edit = QPlainTextEdit()
@@ -819,7 +828,7 @@ class MusicTagPage(BasePage):
         header.setSectionResizeMode(QHeaderView.Interactive)
         for i, (_key, _label, width) in enumerate(COLUMNS):
             self.table.setColumnWidth(i, width)
-        # 22 列宽表按 MusicTag 保留固定默认可读列宽，窗口放不下时横向滚动，
+        # 宽表按 MusicTag 保留固定默认可读列宽，窗口放不下时横向滚动，
         # 不随目录/文件名内容自动撑宽，也不被全局自适应压成几像素；
         # 需要按内容铺满时可点表头右键或下方操作行的「自适应」。
         table_columns.configure_table_columns(
@@ -941,11 +950,12 @@ class MusicTagPage(BasePage):
             out = []
             for p in files:
                 info = tags_io.probe(p)
-                tags = tags_io.load_tags(p, connector)
+                tags = tags_io.load_tags(p, connector, include_bpm=True)
                 out.append({
                     "path": p, "info": info, "tags": tags,
                     "pictures": tags_io.load_pictures_bounded(p),
                     "pictures_dirty": False, "dirty": False,
+                    "bpm_original": tags.get("bpm", ""),
                     "history_snapshot": tag_history.snapshot(tags),
                 })
             return out
@@ -1082,7 +1092,7 @@ class MusicTagPage(BasePage):
     def _form_controls(self) -> list:
         return [
             *self.edits.values(), self.track_edit, self.track_count_edit,
-            self.disc_edit, self.disc_count_edit, self.lyr_edit,
+            self.disc_edit, self.disc_count_edit, self.bpm_edit, self.lyr_edit,
             self.lyr_fetch, self.lyr_btn, *self.cover_buttons,
         ]
 
@@ -1100,6 +1110,10 @@ class MusicTagPage(BasePage):
             self.track_count_edit.clear()
             self.disc_edit.clear()
             self.disc_count_edit.clear()
+            self.bpm_edit.blockSignals(True)
+            self.bpm_edit.setValue(0)
+            self.bpm_edit.blockSignals(False)
+            self.bpm_edit.setToolTip("")
             self.lyr_edit.blockSignals(True)
             self.lyr_edit.clear()
             self.lyr_edit.blockSignals(False)
@@ -1113,6 +1127,14 @@ class MusicTagPage(BasePage):
         self.track_count_edit.setText(str(tags.get("track_count") or ""))
         self.disc_edit.setText(str(tags.get("disc") or ""))
         self.disc_count_edit.setText(str(tags.get("disc_count") or ""))
+        bpm = str(tags.get("bpm") or "").strip()
+        self.bpm_edit.blockSignals(True)
+        self.bpm_edit.setValue(int(bpm) if re.fullmatch(r"[0-9]{1,5}", bpm)
+                               and 0 < int(bpm) <= 65535 else 0)
+        self.bpm_edit.blockSignals(False)
+        self.bpm_edit.setToolTip(
+            "原文件 BPM 格式无法在此编辑；未修改时保存会保留原值。"
+            if bpm and self.bpm_edit.value() == 0 else "0 表示清除 BPM")
         self.lyr_edit.blockSignals(True)
         self.lyr_edit.setPlainText(str(tags.get("lyrics") or ""))
         self.lyr_edit.blockSignals(False)
@@ -1161,6 +1183,8 @@ class MusicTagPage(BasePage):
             value = self.disc_count_edit.text().strip()
         elif key == "lyrics":
             value = self.lyr_edit.toPlainText()
+        elif key == "bpm":
+            value = str(self.bpm_edit.value()) if self.bpm_edit.value() else ""
         else:
             return
         for i in self._edit_targets:
@@ -1170,6 +1194,9 @@ class MusicTagPage(BasePage):
         self._update_status()
 
     def _save_rows(self, idxs: list[int], note: str = ""):
+        if self._local_batch_active():
+            self.app.toast("请先完成或关闭本地批量窗口，再保存标签", "warning")
+            return
         rows = [(i, self._rows[i]) for i in idxs if self._rows[i].get("dirty")]
         if not rows:
             self.app.toast("没有已修改的文件", "info")
@@ -1181,8 +1208,15 @@ class MusicTagPage(BasePage):
             for i, r in rows:
                 try:
                     pictures = r["pictures"] if r.get("pictures_dirty") else None
-                    tags_io.save_tags(r["path"], r["tags"], id3_version=id3_version,
+                    payload = dict(r["tags"])
+                    # Preserve legacy decimal/multi-value BPM exactly when the
+                    # user only changes another field. Omission preserves the
+                    # original container value in every tags_io adapter.
+                    if payload.get("bpm", "") == r.get("bpm_original", ""):
+                        payload.pop("bpm", None)
+                    tags_io.save_tags(r["path"], payload, id3_version=id3_version,
                                       pictures=pictures)
+                    r["bpm_original"] = r["tags"].get("bpm", "")
                     tag_history.record(r["path"], r.get("history_snapshot") or {}, r["tags"])
                     r["history_snapshot"] = tag_history.snapshot(r["tags"])
                     r["pictures_dirty"] = False
@@ -1221,6 +1255,8 @@ class MusicTagPage(BasePage):
         self._save_rows(list(range(len(self._rows))))
 
     def _reload_selected(self):
+        if self._sidecar_mutation_blocked():
+            return
         rows = sorted({i.row() for i in self.table.selectionModel().selectedRows()})
         if not rows:
             self.app.toast("请先选中要重新读取的文件行", "warning")
@@ -1237,7 +1273,7 @@ class MusicTagPage(BasePage):
             out = []
             for i in rows:
                 p = self._rows[i]["path"]
-                tags = tags_io.load_tags(p, connector)
+                tags = tags_io.load_tags(p, connector, include_bpm=True)
                 out.append((i, tags_io.probe(p), tags, tags_io.load_pictures_bounded(p), tags))
             return out
 
@@ -1249,6 +1285,7 @@ class MusicTagPage(BasePage):
                 r = self._rows[i]
                 r.update({"info": info, "tags": tags, "pictures": pics,
                           "pictures_dirty": False, "dirty": False,
+                          "bpm_original": tags.get("bpm", ""),
                           "history_snapshot": tag_history.snapshot(snap)})
                 self._refresh_row_cells(i)
             if self._edit_targets:
@@ -1331,6 +1368,8 @@ class MusicTagPage(BasePage):
         self._update_status()
 
     def _cover_set(self):
+        if self._sidecar_mutation_blocked():
+            return
         if self._cover_import_cancel is not None:
             return
         i = self._current_row()
@@ -1485,6 +1524,8 @@ class MusicTagPage(BasePage):
         self._update_status()
 
     def _manage_pictures(self):
+        if self._sidecar_mutation_blocked():
+            return
         i = self._current_row()
         if i is None:
             self.app.toast("请先选中一个文件", "warning")
@@ -1496,6 +1537,8 @@ class MusicTagPage(BasePage):
 
     # ==================== 网络匹配 ====================
     def _net_match(self):
+        if self._sidecar_mutation_blocked():
+            return
         i = self._current_row()
         if i is None:
             self.app.toast("请先选中一个文件", "warning")
@@ -1519,6 +1562,8 @@ class MusicTagPage(BasePage):
         self.app.toast(f"已填充「{data.get('title', '')}」的标签（记得保存）", "success")
 
     def _auto_match(self):
+        if self._sidecar_mutation_blocked():
+            return
         rows = sorted({i.row() for i in self.table.selectionModel().selectedRows()})
         if not rows:
             self.app.toast("请先选中要批量匹配的文件行", "warning")
@@ -1546,6 +1591,8 @@ class MusicTagPage(BasePage):
             self.app.toast(f"自动匹配完成 {len(dlg.updated_rows)} 个文件（记得保存）", "success")
 
     def _cover_search(self):
+        if self._sidecar_mutation_blocked():
+            return
         i = self._current_row()
         if i is None:
             self.app.toast("请先选中一个文件", "warning")
@@ -1598,6 +1645,9 @@ class MusicTagPage(BasePage):
         self.status.setText(f"{text}……")
 
     def _fetch_lyric(self):
+        if self._local_batch_active():
+            self.app.toast("请先完成或关闭本地批量窗口，再获取歌词", "warning")
+            return
         i = self._current_row()
         if i is None:
             self.app.toast("请先选中一个文件", "warning")
@@ -1672,6 +1722,8 @@ class MusicTagPage(BasePage):
         self._save_rows(targets, note=note)
 
     def _lyric_search(self):
+        if self._sidecar_mutation_blocked():
+            return
         i = self._current_row()
         if i is None:
             self.app.toast("请先选中一个文件", "warning")
@@ -1690,6 +1742,8 @@ class MusicTagPage(BasePage):
 
     # ==================== 歌词编辑 ====================
     def _edit_lyrics_dialog(self):
+        if self._sidecar_mutation_blocked():
+            return
         i = self._current_row()
         if i is None:
             self.app.toast("请先选中一个文件", "warning")
@@ -1767,7 +1821,130 @@ class MusicTagPage(BasePage):
         edit.setPlainText(text)
 
     # ==================== 表格 / 搜索 / 修复 ====================
+    def _sidecar_active(self):
+        dialog = getattr(self, "_sidecar_dialog", None)
+        return dialog is not None and (dialog.isVisible() or dialog._running)
+
+    def _audio_tools_active(self):
+        dialog = getattr(self, "_audio_tools_dialog", None)
+        return dialog is not None and (dialog.isVisible() or dialog._running)
+
+    def _local_batch_active(self):
+        return self._sidecar_active() or self._audio_tools_active()
+
+    def _sidecar_mutation_blocked(self):
+        if self._local_batch_active():
+            self.app.toast("请先完成或关闭本地批量窗口，再执行其它标签任务", "warning")
+            return True
+        return False
+
+    def _close_batch_dialogs(self):
+        for name in ("_sidecar_dialog", "_audio_tools_dialog"):
+            dialog = getattr(self, name, None)
+            if dialog is not None:
+                dialog.reject()
+
+    def on_unload(self):
+        self._close_batch_dialogs()
+        super().on_unload()
+
+    def shutdown(self):
+        self._close_batch_dialogs()
+        super().shutdown()
+
+    def _audio_tools(self):
+        previous = getattr(self, "_audio_tools_dialog", None)
+        if self._audio_tools_active():
+            if previous.isVisible():
+                previous.raise_()
+                previous.activateWindow()
+            else:
+                self.app.toast("本地音频任务正在取消，请稍后重试", "info")
+            return
+        if self._sidecar_active():
+            self.app.toast("请先完成或关闭目录匹配，再打开本地音频处理", "warning")
+            return
+        from gui_qt.common import TASKS
+        if TASKS.has_owner(self):
+            self.app.toast("请等待当前音乐标签任务完成，再打开本地音频处理", "warning")
+            return
+        if any(getattr(self, name, None) is not None and getattr(self, name).isVisible()
+               for name in ("_xlsx_dialog", "_replace_dialog")):
+            self.app.toast("请先关闭其它标签预览窗口，再打开本地音频处理", "warning")
+            return
+        selected = sorted({index.row() for index in self.table.selectionModel().selectedRows()})
+        rows = [self._rows[index] for index in selected] if selected else list(self._rows)
+        if not rows:
+            self.app.toast("请先添加音频文件，再打开本地音频处理", "warning")
+            return
+        if len(rows) > 100:
+            self.app.toast("每次最多处理 100 个文件，请先选择部分文件", "warning")
+            return
+        from gui_qt.pages.music_audio_dialog import MusicAudioDialog
+        dialog = MusicAudioDialog(self, rows)
+        self._audio_tools_dialog = dialog
+
+        def filled(count):
+            for index in range(len(self._rows)):
+                self._mark_row(index)
+            if self._edit_targets and self._edit_targets[0] < len(self._rows):
+                self._fill_form(self._rows[self._edit_targets[0]])
+            self._update_status()
+            self.app.toast(f"已填入 {count} 个文件的 BPM 草稿（记得保存）", "success")
+
+        dialog.applied.connect(filled)
+        dialog.setWindowFlag(Qt.Window, True)
+        dialog.setModal(False)
+        dialog.show()
+
+    def _sidecar_match(self):
+        previous = getattr(self, "_sidecar_dialog", None)
+        if self._sidecar_active():
+            if previous.isVisible():
+                previous.raise_()
+                previous.activateWindow()
+            else:
+                self.app.toast("目录匹配正在取消，请稍后重试", "info")
+            return
+        if self._audio_tools_active():
+            self.app.toast("请先完成或关闭本地音频处理，再打开目录匹配", "warning")
+            return
+        from gui_qt.common import TASKS
+        if TASKS.has_owner(self):
+            self.app.toast("请等待当前音乐标签任务完成，再打开目录匹配", "warning")
+            return
+        if any(getattr(self, name, None) is not None and getattr(self, name).isVisible()
+               for name in ("_xlsx_dialog", "_replace_dialog")):
+            self.app.toast("请先关闭其它标签预览窗口，再打开目录匹配", "warning")
+            return
+        selected = sorted({index.row() for index in self.table.selectionModel().selectedRows()})
+        rows = [self._rows[index] for index in selected] if selected else list(self._rows)
+        if not rows:
+            self.app.toast("请先添加音频文件，再匹配歌词或封面目录", "warning")
+            return
+        if len(rows) > 100:
+            self.app.toast("每次最多匹配 100 个文件，请先选择部分文件", "warning")
+            return
+        from gui_qt.pages.music_sidecar_dialog import MusicSidecarDialog
+        dialog = MusicSidecarDialog(self, rows)
+        self._sidecar_dialog = dialog
+        def finished(code):
+            if code != QDialog.DialogCode.Accepted or not dialog.applied:
+                return
+            for index in range(len(self._rows)):
+                self._mark_row(index)
+            if self._edit_targets and self._edit_targets[0] < len(self._rows):
+                self._fill_form(self._rows[self._edit_targets[0]])
+            self._update_status()
+            self.app.toast(f"已填入 {dialog.applied} 个文件的标签草稿（记得保存）", "success")
+        dialog.finished.connect(finished)
+        dialog.setWindowFlag(Qt.Window, True)
+        dialog.setModal(False)
+        dialog.show()
+
     def _xlsx_import(self):
+        if self._sidecar_mutation_blocked():
+            return
         previous = getattr(self, "_xlsx_dialog", None)
         if previous is not None and previous.isVisible():
             previous.raise_()
@@ -1809,6 +1986,9 @@ class MusicTagPage(BasePage):
         run_bg(job, done)
 
     def _batch_rename(self):
+        if self._local_batch_active():
+            self.app.toast("请先完成或关闭本地批量窗口，再按标签改名", "warning")
+            return
         rows = sorted({i.row() for i in self.table.selectionModel().selectedRows()})
         if not rows:
             self.app.toast("请先选中要改名的文件行", "warning")
@@ -1828,6 +2008,8 @@ class MusicTagPage(BasePage):
         self.app.toast(f"已改名 {len(dlg.renamed)} 个文件", "success")
 
     def _find_replace(self):
+        if self._sidecar_mutation_blocked():
+            return
         previous = getattr(self, "_replace_dialog", None)
         if previous is not None and previous.isVisible():
             previous.raise_()
@@ -1862,6 +2044,8 @@ class MusicTagPage(BasePage):
         dlg.show()
 
     def _encoding_fix(self):
+        if self._sidecar_mutation_blocked():
+            return
         rows = sorted({i.row() for i in self.table.selectionModel().selectedRows()})
         if not rows:
             self.app.toast("请先选中要修复编码的文件行", "warning")
@@ -1879,6 +2063,8 @@ class MusicTagPage(BasePage):
         self.app.toast(f"已修复 {len(dlg.updates)} 个文件（记得保存）", "success")
 
     def _history(self):
+        if self._sidecar_mutation_blocked():
+            return
         i = self._current_row()
         if i is None:
             self.app.toast("请先选中一个文件", "warning")
