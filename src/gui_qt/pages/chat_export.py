@@ -278,6 +278,8 @@ class _ConversationCardDelegate(QStyledItemDelegate):
         sub_rect = QRectF(text_x, rect.top() + 33, text_width, sub_fm.height())
         count = int(data.get("count") or 0)
         subtitle = ("群聊" if data.get("is_group") else "私聊") + f" · {count} 条"
+        if data.get("pinned"):
+            subtitle = "置顶 · " + subtitle
         painter.drawText(
             sub_rect, Qt.AlignLeft | Qt.AlignVCenter,
             sub_fm.elidedText(subtitle, Qt.ElideRight, text_width),
@@ -448,8 +450,8 @@ class ChatPlatformPanel(QWidget):
         actions_row.addStretch(1)
         self.summary_label = QLabel("本机暂无导出记录")
         self.summary_label.setProperty("role", "muted")
-        actions_row.addWidget(self.summary_label)
         export_layout.addLayout(actions_row)
+        export_layout.addWidget(self.summary_label)
 
         progress_row = QHBoxLayout()
         progress_row.setSpacing(8)
@@ -505,7 +507,14 @@ class ChatPlatformPanel(QWidget):
         self.conv_list.currentItemChanged.connect(self._on_conv_selected)
         self.conv_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.conv_list.customContextMenuRequested.connect(self._show_conv_menu)
-        left_layout.addWidget(self.conv_search)
+        conv_tools = QHBoxLayout()
+        conv_tools.setSpacing(8)
+        self.pin_conv_btn = self._button("置顶会话", "pin", "secondary")
+        self.pin_conv_btn.setEnabled(False)
+        self.pin_conv_btn.clicked.connect(self._start_pin_selected)
+        conv_tools.addWidget(self.conv_search, 1)
+        conv_tools.addWidget(self.pin_conv_btn)
+        left_layout.addLayout(conv_tools)
         left_layout.addWidget(self.conv_list, 1)
         splitter.addWidget(left)
 
@@ -528,12 +537,13 @@ class ChatPlatformPanel(QWidget):
         self.msg_search = QLineEdit()
         self.msg_search.setPlaceholderText("搜索当前会话消息")
         self.msg_search.setClearButtonEnabled(True)
-        self.msg_search.setFixedWidth(190)
+        self.msg_search.setMinimumWidth(100)
+        self.msg_search.setMaximumWidth(190)
         self.msg_search.textChanged.connect(self._schedule_message_filter)
-        header.addWidget(self.conv_title, 1)
+        right_layout.addWidget(self.conv_title)
         header.addWidget(self.update_conv_btn)
         header.addWidget(self.delete_btn)
-        header.addWidget(self.msg_search)
+        header.addWidget(self.msg_search, 1)
         right_layout.addLayout(header)
 
         self.message_scroll = QScrollArea()
@@ -564,6 +574,7 @@ class ChatPlatformPanel(QWidget):
         root.addWidget(export_card)
 
         self._show_empty("暂无本机记录，点击「开始导出」生成")
+        self._update_selection_actions()
 
     def _button(self, text: str, icon_name: str, variant: str) -> QPushButton:
         button = QPushButton(text)
@@ -592,6 +603,7 @@ class ChatPlatformPanel(QWidget):
             return
         self._loading = True
         self.refresh_btn.setEnabled(False)
+        self._update_selection_actions()
         run_bg(
             lambda: chat_export.panel_data(self.platform),
             lambda result, err: self._page._panel_data_done(self.platform, result, err),
@@ -651,12 +663,15 @@ class ChatPlatformPanel(QWidget):
                 is_group = bool(conv.get("isGroup"))
                 group = "（群）" if is_group else ""
                 label = f"{name}{group} · {count}"
+                if conv.get("pinned"):
+                    label = "置顶 · " + label
                 item = QListWidgetItem(label)
                 item.setData(Qt.UserRole, str(conv.get("uid") or ""))
                 item.setData(Qt.UserRole + 1, {
                     "name": name,
                     "is_group": is_group,
                     "count": count,
+                    "pinned": bool(conv.get("pinned")),
                     "avatar": resolve_conversation_avatar(self._avatar_files, self.platform, conv),
                 })
                 item.setSizeHint(QSize(0, _ConversationCardDelegate.CARD_HEIGHT))
@@ -672,6 +687,15 @@ class ChatPlatformPanel(QWidget):
         enabled = bool(self._selected_uid) and not self._busy
         self.update_conv_btn.setEnabled(enabled)
         self.delete_btn.setEnabled(enabled)
+        pinned = bool((self._current_conv() or {}).get("pinned"))
+        action = "取消置顶" if pinned else "置顶会话"
+        self.pin_conv_btn.setText(action)
+        self.pin_conv_btn.setAccessibleName(action)
+        self.pin_conv_btn.setToolTip(
+            "取消当前会话在本机列表中的置顶" if pinned else
+            "将当前会话固定在本机列表顶部，重启后保留"
+        )
+        self.pin_conv_btn.setEnabled(enabled and not self._loading)
 
     def _show_conv_menu(self, pos) -> None:
         item = self.conv_list.itemAt(pos)
@@ -683,12 +707,18 @@ class ChatPlatformPanel(QWidget):
         if uid != self._selected_uid:
             self.conv_list.setCurrentItem(item)
         menu = QMenu(self)
+        pin_action = menu.addAction(self.pin_conv_btn.icon(), self.pin_conv_btn.text())
+        pin_action.setEnabled(self.pin_conv_btn.isEnabled())
+        menu.addSeparator()
         update_action = menu.addAction("更新此会话")
+        menu.addSeparator()
         delete_action = menu.addAction("删除此会话")
         update_action.setEnabled(not self._busy)
         delete_action.setEnabled(not self._busy and bool(self._selected_uid))
         chosen = menu.exec(self.conv_list.viewport().mapToGlobal(pos))
-        if chosen is update_action:
+        if chosen is pin_action:
+            self._start_pin_selected()
+        elif chosen is update_action:
             self._start_update_selected()
         elif chosen is delete_action:
             self._delete_selected()
@@ -1651,6 +1681,53 @@ class ChatPlatformPanel(QWidget):
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory))):
             self._append_log("无法打开导出目录")
 
+    def _start_pin_selected(self) -> None:
+        if self._busy or self._loading:
+            return
+        conv = self._current_conv()
+        if not conv:
+            return
+        uid = self._selected_uid
+        pinned = not bool(conv.get("pinned"))
+        name = str(conv.get("name") or uid)
+        self._set_busy(True, cancellable=False)
+        self.progress_label.setText("进行中：保存会话置顶")
+        run_bg(
+            lambda: chat_export.set_conversation_pinned(self.platform, uid, pinned),
+            lambda result, err: self._page._pin_done(
+                self.platform, name, pinned, result, err),
+            owner=self._page,
+        )
+
+    def _finish_pin(self, name: str, pinned: bool, result, err) -> None:
+        self._set_busy(False)
+        if err:
+            if isinstance(err, ChatExportError):
+                message = err.public_message()
+            else:
+                message = err if type(err) is str and err else "保存置顶失败，请重试"
+            self.progress_label.setText(f"失败：{message}")
+            self._page.app.toast(message, "error")
+            return
+        payload = result.get("payload") if isinstance(result, dict) else None
+        if not isinstance(payload, dict) or not isinstance(payload.get("convs"), list):
+            self.progress_label.setText("失败：置顶结果读取失败，请刷新记录后重试")
+            self._page.app.toast("置顶结果读取失败，请刷新记录后重试", "error")
+            return
+        avatars = {str(conv.get("uid") or ""): conv.get("avatar")
+                   for conv in self._conversations if conv.get("avatar")}
+        self._conversations = [
+            {**conv, "avatar": conv.get("avatar") or avatars.get(str(conv.get("uid") or ""), "")}
+            for conv in payload["convs"] if isinstance(conv, dict)
+        ]
+        self._payload = {**payload, "convs": self._conversations}
+        self._apply_conv_filter()
+        self.progress_bar.setRange(0, 1)
+        self.progress_bar.setValue(1)
+        self.progress_label.setText("已完成")
+        action = "已置顶" if pinned else "已取消置顶"
+        self._page.app.toast(f"{action}「{name}」", "success")
+
     def _delete_selected(self) -> None:
         if self._busy or not self._selected_uid:
             return
@@ -1910,6 +1987,7 @@ class ChatExportPage(BasePage):
         if err:
             panel._loading = False
             panel.refresh_btn.setEnabled(not panel._busy)
+            panel._update_selection_actions()
             message = err.public_message() if isinstance(err, ChatExportError) else "本地记录读取失败"
             panel._append_log(message)
             return
@@ -1946,3 +2024,8 @@ class ChatExportPage(BasePage):
         panel = self._panels.get(platform)
         if panel is not None:
             panel._finish_delete(result, err)
+
+    def _pin_done(self, platform: str, name: str, pinned: bool, result, err) -> None:
+        panel = self._panels.get(platform)
+        if panel is not None:
+            panel._finish_pin(name, pinned, result, err)

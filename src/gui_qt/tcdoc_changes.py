@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QDialogButtonBox, QHBoxLayout, QLabel,
+    QAbstractItemView, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
     QPushButton, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 from shiboken6 import isValid
@@ -36,14 +36,26 @@ class TcDocChangesDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
+        summary = QFrame()
+        summary.setObjectName("tcdocChangesSummary")
+        summary.setProperty("variant", "card")
+        summary_layout = QVBoxLayout(summary)
+        summary_layout.setContentsMargins(12, 12, 12, 12)
+        summary_layout.setSpacing(8)
         identity = QLabel(str(doc.get("name") or "腾讯文档"))
         identity.setTextFormat(Qt.PlainText)
-        layout.addWidget(identity)
+        summary_layout.addWidget(identity)
         description = QLabel(table_preview.CHANGES_DESCRIPTION)
         description.setWordWrap(True)
         description.setProperty("role", "caption")
-        layout.addWidget(description)
-        bar = QHBoxLayout()
+        summary_layout.addWidget(description)
+        layout.addWidget(summary)
+        toolbar = QFrame()
+        toolbar.setObjectName("tcdocChangesToolbar")
+        toolbar.setProperty("variant", "card")
+        bar = QHBoxLayout(toolbar)
+        bar.setContentsMargins(12, 10, 12, 10)
+        bar.setSpacing(8)
         self.status = QLabel("")
         self.status.setTextFormat(Qt.PlainText)
         self.status.setWordWrap(True)
@@ -52,10 +64,14 @@ class TcDocChangesDialog(QDialog):
         self.refresh_btn.setToolTip("重新读取当前文档的本地检测记录，不请求云端")
         self.refresh_btn.clicked.connect(self.refresh)
         bar.addWidget(self.refresh_btn)
-        layout.addLayout(bar)
+        layout.addWidget(toolbar)
 
         self.stack = QStackedWidget()
         self.empty = QLabel("还没有同步检测记录，请先同步表格数据，再点「刷新」")
+        self.empty.setObjectName("tcdocChangesEmpty")
+        self.empty.setStyleSheet(
+            "QLabel#tcdocChangesEmpty { background: palette(base); "
+            "border: 1px solid palette(mid); border-radius: 8px; padding: 12px; }")
         self.empty.setWordWrap(True)
         self.empty.setAlignment(Qt.AlignCenter)
         self.empty.setProperty("role", "muted")
@@ -74,10 +90,16 @@ class TcDocChangesDialog(QDialog):
             stretch=(4,), auto_fit=True)
         self.stack.addWidget(self.table)
         layout.addWidget(self.stack, 1)
+        footer_panel = QFrame()
+        footer_panel.setObjectName("tcdocChangesFooter")
+        footer_panel.setProperty("variant", "card")
+        footer_layout = QHBoxLayout(footer_panel)
+        footer_layout.setContentsMargins(12, 10, 12, 10)
         footer = QDialogButtonBox(QDialogButtonBox.Close)
         footer.button(QDialogButtonBox.Close).setText("关闭")
         footer.rejected.connect(self.close)
-        layout.addWidget(footer)
+        footer_layout.addWidget(footer)
+        layout.addWidget(footer_panel)
 
     def refresh(self):
         if self._loading:

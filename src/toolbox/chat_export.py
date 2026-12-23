@@ -3,8 +3,11 @@
 Data storage contract:
 - ``config/chat_export.json`` (owner: this module; readers: desktop page;
   single writer guarded by ``_CONFIG_LOCK`` with atomic replace):
-  ``{"schema_version": 1, "remarks": {"<platform>": "<remark>"}}``.
-  Contains only local display remarks (max 40 chars), never credentials.
+  Schema 1 accepts ``remarks`` (platform -> display remark, max 40 chars) and
+  optional ``pinned`` (platform -> unique conversation UID list). These local
+  display preferences are primary metadata, never credentials; pinning does
+  not modify the message database or derived HTML. Pins survive exports and
+  are removed when their local conversation is deleted.
 - Export output: registered category ``chat_export`` ("本地工具/聊天记录"),
   one sub-directory per platform. ``chat_export.db`` (SQLite) is the primary
   baseline; legacy ``raw.json`` is migrated on first read and left untouched.
@@ -37,6 +40,8 @@ CATEGORY = "chat_export"
 TEMPLATE_PATH = Path(__file__).resolve().parent / "chat_export_assets" / "viewer.html"
 _CONFIG_LOCK = threading.RLock()
 _OUTPUT_LOCKS: dict[str, threading.Lock] = {platform: threading.Lock() for platform in PLATFORM_ORDER}
+_MAX_CONFIG_BYTES = 256 * 1024
+_MAX_PINNED_PER_PLATFORM = 1000
 
 
 def platforms() -> list[dict]:
@@ -46,7 +51,7 @@ def platforms() -> list[dict]:
         "name": PLATFORMS[key]["name"],
         "viewer_name": PLATFORMS[key]["viewer_name"],
         "transport": PLATFORMS[key]["transport"],
-        "is_browser": key in ("taobao", "douyin"),
+        "is_browser": key == "taobao",
     } for key in PLATFORM_ORDER]
 
 
@@ -60,45 +65,77 @@ def _config_path() -> Path:
     return Path(config_manager.get_config_dir()) / "chat_export.json"
 
 
-def _load_config() -> dict:
+def _valid_conversation_uid(value) -> bool:
+    return (type(value) is str and bool(value) and len(value) <= 200
+            and value == value.strip()
+            and not any(ord(ch) < 32 or ord(ch) == 127
+                        or 0xD800 <= ord(ch) <= 0xDFFF for ch in value))
+
+
+def _load_config(*, strict: bool = False) -> dict:
     path = _config_path()
     if not path.exists():
-        return {"schema_version": 1, "remarks": {}}
+        return {"schema_version": 1, "remarks": {}, "pinned": {}}
     try:
-        if path.stat().st_size > 256 * 1024:
+        if path.stat().st_size > _MAX_CONFIG_BYTES:
             raise ValueError("too large")
         value = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(value, dict)
+                or type(value.get("schema_version", 1)) is not int
+                or value.get("schema_version", 1) != 1
+                or not isinstance(value.get("remarks", {}), dict)
+                or not isinstance(value.get("pinned", {}), dict)):
+            raise ValueError("invalid config")
     except (OSError, ValueError, UnicodeError):
-        return {"schema_version": 1, "remarks": {}}
-    remarks = value.get("remarks") if isinstance(value, dict) else None
+        if strict:
+            raise ChatExportError("storage", detail="聊天显示设置无法读取，已保留原文件") from None
+        return {"schema_version": 1, "remarks": {}, "pinned": {}}
+    remarks = value.get("remarks", {})
     clean = {}
-    if isinstance(remarks, dict):
-        for key, item in remarks.items():
-            if key in PLATFORMS:
-                try:
-                    clean[key] = normalize_remark(item)
-                except ChatExportError:
-                    continue
-    return {"schema_version": 1, "remarks": clean}
+    for key, item in remarks.items():
+        if key in PLATFORMS:
+            try:
+                clean[key] = normalize_remark(item)
+            except ChatExportError:
+                if strict:
+                    raise ChatExportError("storage", detail="聊天显示设置格式不正确，已保留原文件") from None
+    pinned = {}
+    for key, items in value.get("pinned", {}).items():
+        if key not in PLATFORMS:
+            continue
+        if (not isinstance(items, list) or len(items) > _MAX_PINNED_PER_PLATFORM
+                or any(not _valid_conversation_uid(item) for item in items)):
+            if strict:
+                raise ChatExportError("storage", detail="聊天置顶设置格式不正确，已保留原文件")
+            continue
+        pinned[key] = list(dict.fromkeys(items))
+    return {"schema_version": 1, "remarks": clean, "pinned": pinned}
 
 
 def _save_config(data: dict) -> None:
     path = _config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps({"schema_version": 1, "remarks": data.get("remarks") or {}},
+    payload = json.dumps({"schema_version": 1, "remarks": data.get("remarks") or {},
+                          "pinned": data.get("pinned") or {}},
                          ensure_ascii=False, indent=1)
-    fd, temp_name = tempfile.mkstemp(prefix=".chat_export-", suffix=".tmp", dir=path.parent)
-    temp = Path(temp_name)
+    if len(payload.encode("utf-8")) > _MAX_CONFIG_BYTES:
+        raise ChatExportError("limit", detail="聊天显示设置已达到大小上限")
+    temp = None
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(prefix=".chat_export-", suffix=".tmp", dir=path.parent)
+        temp = Path(temp_name)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp, path)
+    except OSError:
+        raise ChatExportError("storage", detail="聊天显示设置保存失败，已保留原设置") from None
     finally:
-        if temp.exists():
+        if temp is not None:
             try:
-                temp.unlink()
+                if temp.exists():
+                    temp.unlink()
             except OSError:
                 pass
 
@@ -173,18 +210,29 @@ def _empty_summary(platform: str, remark: str = "") -> dict:
     }
 
 
-def _lightweight_panel(platform: str, out_dir: Path) -> tuple[dict, dict]:
-    if not ensure_store(out_dir, platform):
-        return {}, {}
-    info = _store.read_panel(out_dir, platform)
+def _lightweight_panel(platform: str, out_dir: Path, *,
+                       info: dict | None = None, config: dict | None = None,
+                       enrich_avatars: bool = True) -> tuple[dict, dict]:
+    if info is None:
+        if not ensure_store(out_dir, platform):
+            return {}, {}
+        info = _store.read_panel(out_dir, platform)
     if not info or info.get("fixed") is not True:
         return {}, {}
+    if config is None:
+        with _CONFIG_LOCK:
+            config = _load_config()
     me = info.get("me") if isinstance(info.get("me"), dict) else {}
     convs = info.get("convs") if isinstance(info.get("convs"), list) else []
-    enrich_conversation_avatars(
-        out_dir, platform, convs,
-        lambda uids: _store.conversation_avatar_fallbacks(out_dir, platform, uids),
-    )
+    pinned = set(config.get("pinned", {}).get(platform, []))
+    convs = [{**conv, "pinned": str(conv.get("uid") or "") in pinned}
+             for conv in convs if isinstance(conv, dict)]
+    convs.sort(key=lambda conv: not conv["pinned"])
+    if enrich_avatars:
+        enrich_conversation_avatars(
+            out_dir, platform, convs,
+            lambda uids: _store.conversation_avatar_fallbacks(out_dir, platform, uids),
+        )
     payload = {
         "schema_version": info.get("schema_version"),
         "platform": platform,
@@ -203,7 +251,7 @@ def _lightweight_panel(platform: str, out_dir: Path) -> tuple[dict, dict]:
         "exported_at": str(info.get("exportedAt") or ""),
         "me_name": str(me.get("name") or ""),
         "viewer_exists": viewer_path(platform).is_file(),
-        "remark": get_remark(platform),
+        "remark": config.get("remarks", {}).get(platform, ""),
     }
     return summary, payload
 
@@ -234,6 +282,57 @@ def panel_data(platform: str) -> dict:
         summary_value = _empty_summary(platform, remark)
         payload = {}
     return {"summary": summary_value, "payload": payload}
+
+
+def set_conversation_pinned(platform: str, conv_uid: str, pinned: bool) -> dict:
+    """Persist a local pin using conversation summaries only; no account access.
+
+    Returns the same lightweight shape as ``panel_data``. Both pin groups keep
+    the database conversation order; cancelling a pin restores that order.
+    Avatar enrichment is left to ordinary panel refreshes so a pin never
+    scans messages for fallback avatars; the page retains its existing avatars.
+    """
+    _platform(platform)
+    if not _valid_conversation_uid(conv_uid) or type(pinned) is not bool:
+        raise ChatExportError("input", detail="会话置顶参数格式不正确")
+    lock = _OUTPUT_LOCKS[platform]
+    if not lock.acquire(blocking=False):
+        raise ChatExportError("blocked", detail="该平台已有聊天任务在进行")
+    try:
+        out_dir = export_dir(platform, create=False)
+        info = _store.read_panel(out_dir, platform)
+        if info.get("fixed") is not True or not any(
+                isinstance(item, dict) and item.get("uid") == conv_uid
+                for item in info.get("convs", [])):
+            raise ChatExportError("input", detail="未找到要置顶的本机会话")
+        with _CONFIG_LOCK:
+            config = _load_config(strict=True)
+            pins = config["pinned"].get(platform, [])
+            changed = (conv_uid in pins) != pinned
+            if changed:
+                pins = [uid for uid in pins if uid != conv_uid]
+                if pinned:
+                    if len(pins) >= _MAX_PINNED_PER_PLATFORM:
+                        raise ChatExportError("limit", detail="当前平台的置顶会话数量已达到上限")
+                    pins.append(conv_uid)
+                if pins:
+                    config["pinned"][platform] = pins
+                else:
+                    config["pinned"].pop(platform, None)
+            summary_value, payload = _lightweight_panel(
+                platform, out_dir, info=info, config=config, enrich_avatars=False,
+            )
+            if changed:
+                _save_config(config)
+            return {"summary": summary_value, "payload": payload}
+    except _store.StoreNotFound:
+        raise ChatExportError("empty", detail="本机暂无可置顶的会话") from None
+    except _store.StoreError as exc:
+        raise ChatExportError("storage", detail=str(exc)) from None
+    except OSError:
+        raise ChatExportError("storage", detail="聊天显示设置无法保存") from None
+    finally:
+        lock.release()
 
 
 def load_conversation_messages(platform: str, conv_uid: str, *, limit: int = 120,
@@ -284,8 +383,19 @@ def delete_conversation(platform: str, conv_uid: str) -> dict:
         payload["convs"] = normalize_conversations(convs)
         payload["total"] = sum(len(item.get("messages") or []) for item in payload["convs"])
         out_dir = export_dir(platform, create=True)
+        with _CONFIG_LOCK:
+            _load_config(strict=True)
         write_baseline(out_dir, platform, payload)
         reread_viewer(out_dir, TEMPLATE_PATH, platform, payload)
+        try:
+            with _CONFIG_LOCK:
+                config = _load_config(strict=True)
+                pins = config["pinned"].get(platform, [])
+                if conv_uid in pins:
+                    config["pinned"][platform] = [uid for uid in pins if uid != conv_uid]
+                    _save_config(config)
+        except (ChatExportError, OSError):
+            raise ChatExportError("storage", detail="本机会话已删除，但置顶设置未能清理，请刷新本机记录") from None
         return safe_summary(payload, platform)
 
 

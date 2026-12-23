@@ -25,12 +25,15 @@ class Toast(QFrame):
             # 无宿主窗口（极少）：退化为独立提示窗，贴屏幕右下角
             self.setWindowFlags(Qt.ToolTip | Qt.FramelessWindowHint)
         self._host = parent
+        self.setObjectName("toastSurface")
         self.setStyleSheet(
-            f"QFrame {{ background: {self.COLORS.get(kind, '#2a5a8c')}; border-radius: 8px; }}"
-            f"QLabel {{ color: white; background: transparent; }}")
+            f"QFrame#toastSurface {{ background: {self.COLORS.get(kind, '#2a5a8c')}; "
+            "border: 1px solid palette(mid); border-radius: 8px; }"
+            "QLabel#toastText { color: palette(highlighted-text); background: transparent; border: none; }")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(14, 8, 14, 8)
         text_lbl = QLabel(text)
+        text_lbl.setObjectName("toastText")
         text_font = QFont()
         text_font.setPointSize(12)
         text_lbl.setFont(text_font)

@@ -23,7 +23,7 @@ from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton, QTableWidget,
-    QTableWidgetItem, QVBoxLayout,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from gui_qt import table_sort
@@ -124,6 +124,15 @@ class RoomPickerDialog(QDialog):
     def __init__(self, parent, platform=""):
         super().__init__(parent)
         self.setWindowTitle("选择已存账号 / 录播用户")
+        self.setObjectName("roomPickerDialog")
+        self.setStyleSheet(
+            "QWidget#roomPickerFilters, QWidget#roomPickerActions { "
+            "background: palette(base); border: 1px solid palette(shadow); "
+            "border-radius: 8px; }"
+            "QTableWidget#roomPickerTable { background: palette(base); "
+            "border: 1px solid palette(mid); border-radius: 6px; }"
+            "QLabel#roomPickerStatus { background: transparent; border: none; "
+            "color: palette(placeholder-text); }")
         self.resize(860, 540)
         self.platform = platform
         self.entries = load_local_entries()
@@ -132,7 +141,14 @@ class RoomPickerDialog(QDialog):
                                      Qt.ConnectionType.QueuedConnection)
 
         lay = QVBoxLayout(self)
-        top = QHBoxLayout()
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(12)
+        filters = QWidget()
+        filters.setObjectName("roomPickerFilters")
+        filters.setAttribute(Qt.WA_StyledBackground, True)
+        top = QHBoxLayout(filters)
+        top.setContentsMargins(12, 12, 12, 12)
+        top.setSpacing(8)
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索名称 / 房间号 / 备注")
         self.search.setClearButtonEnabled(True)
@@ -152,9 +168,10 @@ class RoomPickerDialog(QDialog):
         self.ck_ready.setChecked(True)
         self.ck_ready.toggled.connect(self._refill)
         top.addWidget(self.ck_ready)
-        lay.addLayout(top)
+        lay.addWidget(filters)
 
         self.table = QTableWidget(0, 5)
+        self.table.setObjectName("roomPickerTable")
         self.table.setHorizontalHeaderLabels(["来源", "平台", "名称", "房间号", "备注"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -173,7 +190,14 @@ class RoomPickerDialog(QDialog):
         self.table.doubleClicked.connect(lambda _i: self._accept())
         lay.addWidget(self.table, 1)
 
+        actions = QWidget()
+        actions.setObjectName("roomPickerActions")
+        actions.setAttribute(Qt.WA_StyledBackground, True)
+        action_layout = QVBoxLayout(actions)
+        action_layout.setContentsMargins(12, 12, 12, 12)
+        action_layout.setSpacing(8)
         bar = QHBoxLayout()
+        bar.setSpacing(8)
         self.btn_bili = QPushButton("解析B站空间→房间号")
         self.btn_bili.setToolTip("对选中的「信息获取 → B站空间」条目查询直播间号")
         self.btn_bili.clicked.connect(self._resolve_bili)
@@ -184,9 +208,9 @@ class RoomPickerDialog(QDialog):
         self.btn_dy.clicked.connect(self._resolve_douyin)
         bar.addWidget(self.btn_dy)
         self.status = QLabel("")
-        self.status.setStyleSheet("color:#666;")
+        self.status.setObjectName("roomPickerStatus")
         bar.addWidget(self.status, 1)
-        lay.addLayout(bar)
+        action_layout.addLayout(bar)
 
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                 | QDialogButtonBox.StandardButton.Cancel)
@@ -194,7 +218,8 @@ class RoomPickerDialog(QDialog):
         btns.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         btns.accepted.connect(self._accept)
         btns.rejected.connect(self.reject)
-        lay.addWidget(btns)
+        action_layout.addWidget(btns)
+        lay.addWidget(actions)
 
         self._refill()
         # B站空间条目自动解析（最多 12 条，后台并发）

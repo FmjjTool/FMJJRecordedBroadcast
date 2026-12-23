@@ -29,12 +29,14 @@ _PLATFORM_ORDER = {
 }
 _ACCOUNT_TABS_QSS = """
 QTabWidget#accountTabs::pane { border: none; background: transparent; }
-QTabWidget#accountTabs QTabBar { background: transparent; }
+QTabWidget#accountTabs QTabBar { background: transparent;
+    border-bottom: 1px solid palette(shadow); }
 QTabWidget#accountTabs QTabBar::tab { background: transparent; border: none;
-    padding: 6px 12px; margin-right: 4px; color: palette(placeholder-text); }
+    border-bottom: 2px solid transparent; padding: 6px 12px;
+    margin-right: 4px; color: palette(placeholder-text); }
 QTabWidget#accountTabs QTabBar::tab:hover { background: transparent; color: palette(link); }
 QTabWidget#accountTabs QTabBar::tab:selected { background: transparent; color: palette(link);
-    font-weight: bold; }
+    border-bottom: 2px solid palette(highlight); font-weight: bold; }
 """
 
 
@@ -214,10 +216,12 @@ class AccountCenterWidget(QWidget):
         v.addWidget(title)
 
         self.group_scroll = QScrollArea()
+        self.group_scroll.setObjectName("accountGroupList")
         self.group_scroll.setWidgetResizable(True)
         self.group_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.group_scroll.setStyleSheet(
-            "QScrollArea { background: transparent; border: 1px solid palette(shadow); border-radius: 6px; }")
+            "QScrollArea#accountGroupList { background: palette(base); "
+            "border: 1px solid palette(mid); border-radius: 6px; }")
         self.group_scroll.setFixedHeight(96)
         container = QWidget()
         container.setStyleSheet("background: transparent;")
@@ -236,8 +240,7 @@ class AccountCenterWidget(QWidget):
         self.gname_edit = QLineEdit()
         self.gname_edit.setPlaceholderText("组名")
         add_row.addWidget(self.gname_edit, 1)
-        add_group_btn = self._small_button("", "新建分组", self._add_group)
-        add_group_btn.setIcon(line_icon("plus", theme.color("text"), 14))
+        add_group_btn = self._small_button("", "新建分组", self._add_group, icon="plus")
         add_group_btn.setFixedSize(34, 26)
         add_row.addWidget(add_group_btn)
         v.addLayout(add_row)
@@ -497,8 +500,7 @@ class AccountCenterWidget(QWidget):
         head.addWidget(url, 1)
 
         edit_btn = self._small_button("", "修改账号名/链接",
-                                      lambda aid=account["id"]: self._edit_account(aid))
-        edit_btn.setIcon(line_icon("edit", theme.color("text"), 13))
+                                      lambda aid=account["id"]: self._edit_account(aid), icon="edit")
         edit_btn.setFixedSize(30, 24)
         head.addWidget(edit_btn)
         up_btn = self._small_button("↑", "上移一位",

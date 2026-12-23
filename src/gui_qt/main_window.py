@@ -100,7 +100,8 @@ _EXTRA_TOOLS = {
 _SHELL_QSS = """
 QWidget#workbenchShell { border: 1px solid palette(shadow); }
 QWidget#workbenchShell[windowMaximized="true"] { border: none; }
-QWidget#workbenchSidebar { background: transparent; border-right: 1px solid palette(shadow); }
+QWidget#workbenchSidebar { background: palette(base); border-right: 1px solid palette(shadow); }
+QWidget#workbenchBrandPanel { background: palette(base); border-bottom: 1px solid palette(shadow); }
 QWidget#workbenchNavItems, QWidget#workbenchNavViewport, QScrollArea#workbenchNavScroll,
 QWidget#workbenchNavGroups, QWidget#workbenchSearchResults { background: transparent; border: none; }
 QPushButton#workbenchBrand { background: transparent; color: palette(text); border: none; text-align: left; font-size: 16px; font-weight: bold; padding: 0; }
@@ -113,7 +114,7 @@ QPushButton#workbenchNavButton { background: transparent; color: palette(text); 
 QPushButton#workbenchNavButton:hover { background: palette(alternate-base); color: palette(link); }
 QPushButton#workbenchNavButton:checked { background: palette(midlight); color: palette(link); border-color: palette(midlight); font-weight: bold; }
 QPushButton#workbenchNavButton:focus { border-color: palette(highlight); }
-QFrame#workbenchTopbar { background: transparent; border: none; border-bottom: 1px solid palette(shadow); }
+QFrame#workbenchTopbar { background: palette(base); border: none; border-bottom: 1px solid palette(shadow); }
 QLabel#workbenchBreadcrumb { background: transparent; }
 QPushButton#workbenchTopAction { background: transparent; color: palette(placeholder-text); border: 1px solid transparent; border-radius: 8px; padding: 0 10px; font-size: 12px; }
 QPushButton#workbenchTopAction:hover, QPushButton#workbenchTopAction:checked { background: palette(midlight); color: palette(link); }
@@ -137,7 +138,9 @@ QPushButton#workbenchCookieManage:pressed { background: palette(midlight); borde
 QPushButton#workbenchCookieRefresh { background: palette(button); border: 1px solid palette(shadow); border-radius: 8px; padding: 0; }
 QPushButton#workbenchCookieRefresh:hover { background: palette(midlight); border-color: palette(highlight); }
 QPushButton#workbenchCookieRefresh:pressed { background: palette(midlight); }
-QLabel#workbenchEmptySearch { background: transparent; color: palette(placeholder-text); padding: 18px 10px; font-size: 12px; }
+QLabel#workbenchEmptySearch { background: palette(base); color: palette(placeholder-text); border: 1px solid palette(mid); border-radius: 8px; padding: 16px 10px; font-size: 12px; }
+QStatusBar#workbenchStatus { background: palette(base); border-top: 1px solid palette(shadow); }
+QStatusBar#workbenchStatus::item { border: none; }
 """
 
 
@@ -215,6 +218,8 @@ class MainWindow(QMainWindow):
         nav_v.setSpacing(0)
 
         brand = QWidget()
+        brand.setObjectName("workbenchBrandPanel")
+        brand.setAttribute(Qt.WA_StyledBackground, True)
         brand_row = QHBoxLayout(brand)
         brand_row.setContentsMargins(18, 23, 14, 18)
         brand_row.setSpacing(10)
@@ -316,6 +321,11 @@ class MainWindow(QMainWindow):
         # 侧栏底部固定区（Cookie 总开关）复选框 toast 绑定（页面内的在各页懒加载时绑）
         common.bind_checkbox_toasts(nav_panel)
 
+        self.statusBar().setObjectName("workbenchStatus")
+        self.statusBar().setStyleSheet(
+            "QStatusBar#workbenchStatus { background: palette(base); "
+            "border-top: 1px solid palette(shadow); }"
+            "QStatusBar#workbenchStatus::item { border: none; }")
         self.statusBar().showMessage("就绪")
         self.preload_status = QLabel("页面预载：准备中")
         self.statusBar().addPermanentWidget(self.preload_status)

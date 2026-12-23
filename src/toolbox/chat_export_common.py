@@ -55,7 +55,7 @@ PLATFORMS = {
     "douyin": {
         "name": "抖音",
         "viewer_name": "抖音聊天记录.html",
-        "transport": "无头浏览器（不弹出窗口）",
+        "transport": "HTTP 优先，浏览器按需回退",
     },
 }
 

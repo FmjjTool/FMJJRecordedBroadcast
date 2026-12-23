@@ -25,7 +25,7 @@ from PySide6.QtCore import (QAbstractTableModel, QDateTime, QEvent, QModelIndex,
 from PySide6.QtGui import QAction, QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateTimeEdit, QDialog,
-    QDialogButtonBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+    QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
     QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton, QSpinBox, QSplitter,
     QSizePolicy, QStackedWidget, QStatusBar, QStyledItemDelegate, QStyle,
@@ -493,12 +493,25 @@ class PlatformPane(QWidget):
             lay.setContentsMargins(8, 6, 8, 6)
             lay.setSpacing(4)
 
-        self._build_toolbars(lay)
+        toolbars = QWidget()
+        toolbars.setObjectName("recordingToolbars")
+        toolbars.setAttribute(Qt.WA_StyledBackground, True)
+        toolbars.setStyleSheet(
+            "QWidget#recordingToolbars { background: palette(base); "
+            "border: 1px solid palette(shadow); border-radius: 8px; }")
+        toolbar_layout = QVBoxLayout(toolbars)
+        toolbar_layout.setContentsMargins(8, 8, 8, 8)
+        toolbar_layout.setSpacing(8)
+        self._build_toolbars(toolbar_layout)
+        lay.addWidget(toolbars)
 
         # ---- 顶部详情条 ----
         self.info = QLabel("共 0 个主播")
+        self.info.setObjectName("recordingSummary")
         self.info.setStyleSheet(
-            "background:#FFFFFF;border:1px solid #E0E0E0;padding:3px 8px;color:#333;")
+            "QLabel#recordingSummary { background: palette(base); "
+            "border: 1px solid palette(shadow); border-radius: 6px; "
+            "padding: 4px 8px; color: palette(text); }")
         self.info.setMinimumHeight(24)
         self.info.setTextFormat(Qt.TextFormat.PlainText)
         self.info.setWordWrap(True)
@@ -509,6 +522,10 @@ class PlatformPane(QWidget):
         split = QSplitter(Qt.Orientation.Vertical)
         self.model = AnchorModel(self.manager, self)
         self.table = QTableView()
+        self.table.setObjectName("recordingAnchors")
+        self.table.setStyleSheet(
+            "QTableView#recordingAnchors { background: palette(base); "
+            "border: 1px solid palette(mid); border-radius: 6px; }")
         self.table.setModel(self.model)
         self.table.setItemDelegate(_AnchorItemDelegate(self.table))
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -540,17 +557,28 @@ class PlatformPane(QWidget):
         # 勾选由原生 delegate 经 CheckStateRole 处理，clicked 中再次反转会抵消点击。
 
         logbox = QWidget()
+        logbox.setObjectName("recordingLogPanel")
+        logbox.setAttribute(Qt.WA_StyledBackground, True)
+        logbox.setStyleSheet(
+            "QWidget#recordingLogPanel { background: palette(base); "
+            "border: 1px solid palette(shadow); border-radius: 8px; }")
         lv = QVBoxLayout(logbox)
-        lv.setContentsMargins(0, 2, 0, 0)
-        lv.setSpacing(2)
+        lv.setContentsMargins(8, 8, 8, 8)
+        lv.setSpacing(6)
         cap = QLabel("运行日志")
-        cap.setStyleSheet("color:#555;font-weight:bold;")
+        cap.setObjectName("recordingLogCaption")
+        cap.setStyleSheet(
+            "QLabel#recordingLogCaption { background: transparent; "
+            "color: palette(text); border: none; font-weight: bold; }")
         lv.addWidget(cap)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(3000)
         self.log.setFont(QFont("Consolas", 9))
-        self.log.setStyleSheet("background:#FAFAFA;border:1px solid #E0E0E0;")
+        self.log.setObjectName("recordingLog")
+        self.log.setStyleSheet(
+            "QPlainTextEdit#recordingLog { background: palette(base); "
+            "border: 1px solid palette(mid); border-radius: 4px; }")
         lv.addWidget(self.log)
 
         split.addWidget(self.table)
@@ -669,7 +697,10 @@ class PlatformPane(QWidget):
     # ---------- 小工具 ----------
     def _add_rec_status_block(self, layout):
         self.rec_status = QLabel("录制：无")
-        self.rec_status.setStyleSheet("color:#777;font-size:11px;")
+        self.rec_status.setObjectName("recordingStatus")
+        self.rec_status.setStyleSheet(
+            "QLabel#recordingStatus { background: transparent; border: none; "
+            "color: palette(placeholder-text); font-size: 11px; }")
         self.rec_status.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.rec_status)
@@ -1664,8 +1695,13 @@ class AddAnchorDialog(QDialog):
         self.setMinimumWidth(640)
 
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("直播源链接或网页地址：" if platform == "custom"
-                             else "房间号或直播间链接："))
+        source_panel = QFrame()
+        source_panel.setProperty("variant", "card")
+        source_layout = QVBoxLayout(source_panel)
+        source_layout.setContentsMargins(12, 12, 12, 12)
+        source_layout.setSpacing(8)
+        source_layout.addWidget(QLabel("直播源链接或网页地址：" if platform == "custom"
+                                      else "房间号或直播间链接："))
         row = QHBoxLayout()
         self.edit = QLineEdit()
         if platform == "bili":
@@ -1692,20 +1728,26 @@ class AddAnchorDialog(QDialog):
             self.btn_helper.setToolTip("打开辅助浏览器窗口，登录/播放后关闭窗口自动抓取直播流")
             self.btn_helper.clicked.connect(self._open_helper)
             row.addWidget(self.btn_helper)
-        lay.addLayout(row)
+        source_layout.addLayout(row)
         self.ed_name = None
         if platform == "custom":
-            lay.addWidget(QLabel("名称（可选，用于文件名和列表显示）："))
+            source_layout.addWidget(QLabel("名称（可选，用于文件名和列表显示）："))
             self.ed_name = QLineEdit()
             self.ed_name.setPlaceholderText("如 四川卫视（留空取域名）")
-            lay.addWidget(self.ed_name)
+            source_layout.addWidget(self.ed_name)
+        lay.addWidget(source_panel)
 
+        info_panel = QFrame()
+        info_panel.setProperty("variant", "subtle")
+        info_layout = QVBoxLayout(info_panel)
+        info_layout.setContentsMargins(10, 10, 10, 10)
         self.info = QPlainTextEdit()
         self.info.setReadOnly(True)
         self.info.setMinimumHeight(140)
         self.info.setPlainText("点「识别」补全主播名称/直播状态（不识别也能直接添加，"
                                "清晰度可在下方手动选）")
-        lay.addWidget(self.info)
+        info_layout.addWidget(self.info)
+        lay.addWidget(info_panel)
 
         box = QGroupBox("添加后默认")
         bl = QVBoxLayout(box)
@@ -1738,7 +1780,12 @@ class AddAnchorDialog(QDialog):
         btns.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         btns.accepted.connect(self._ok)
         btns.rejected.connect(self.reject)
-        lay.addWidget(btns)
+        footer = QFrame()
+        footer.setProperty("variant", "toolbar")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(10, 8, 10, 8)
+        footer_layout.addWidget(btns)
+        lay.addWidget(footer)
 
     def _pick_saved(self):
         """从本机已存账号里选一个直播间（同平台的直接填，跨平台的提示切换）。"""
@@ -2005,7 +2052,12 @@ class RecordSettingsDialog(QDialog):
         btns.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         btns.accepted.connect(self._ok)
         btns.rejected.connect(self.reject)
-        lay.addWidget(btns)
+        footer = QFrame()
+        footer.setProperty("variant", "toolbar")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(10, 8, 10, 8)
+        footer_layout.addWidget(btns)
+        lay.addWidget(footer)
 
     def _sync_seg(self, mode):
         self.sp_seg_min.setEnabled(mode == "按时间")
@@ -2139,7 +2191,12 @@ class AnchorSettingsDialog(QDialog):
         btns.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         btns.accepted.connect(self._ok)
         btns.rejected.connect(self.reject)
-        lay.addWidget(btns)
+        footer = QFrame()
+        footer.setProperty("variant", "toolbar")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(10, 8, 10, 8)
+        footer_layout.addWidget(btns)
+        lay.addWidget(footer)
 
     def _ok(self):
         a = self.anchor
@@ -2210,10 +2267,15 @@ class PushSettingsDialog(QDialog):
         test.clicked.connect(self._test)
         row2.addWidget(test)
         row2.addStretch(1)
-        lay.addLayout(row2)
+        test_panel = QFrame()
+        test_panel.setProperty("variant", "subtle")
+        test_layout = QVBoxLayout(test_panel)
+        test_layout.setContentsMargins(10, 8, 10, 8)
+        test_layout.addLayout(row2)
         self.test_label = AutoHideLabel("")
         self.test_label.setStyleSheet("color:#666;")
-        lay.addWidget(self.test_label)
+        test_layout.addWidget(self.test_label)
+        lay.addWidget(test_panel)
 
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                 | QDialogButtonBox.StandardButton.Cancel)
@@ -2221,7 +2283,12 @@ class PushSettingsDialog(QDialog):
         btns.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         btns.accepted.connect(self._ok)
         btns.rejected.connect(self.reject)
-        lay.addWidget(btns)
+        footer = QFrame()
+        footer.setProperty("variant", "toolbar")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(10, 8, 10, 8)
+        footer_layout.addWidget(btns)
+        lay.addWidget(footer)
 
     def _current(self):
         return {"enabled": self.ck_enabled.isChecked(),
@@ -2265,6 +2332,11 @@ class RecordingRepairDialog(QDialog):
         self.setMinimumSize(420, 300)
         lay = QVBoxLayout(self)
 
+        source_panel = QFrame()
+        source_panel.setProperty("variant", "card")
+        source_layout = QVBoxLayout(source_panel)
+        source_layout.setContentsMargins(10, 10, 10, 10)
+        source_layout.setSpacing(8)
         row = QHBoxLayout()
         row.addWidget(QLabel("录制文件"))
         self.ed_file = QLineEdit()
@@ -2274,7 +2346,7 @@ class RecordingRepairDialog(QDialog):
         self.btn_file = QPushButton("选择文件…")
         self.btn_file.clicked.connect(self._pick_file)
         row.addWidget(self.btn_file)
-        lay.addLayout(row)
+        source_layout.addLayout(row)
 
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("输出目录"))
@@ -2285,23 +2357,35 @@ class RecordingRepairDialog(QDialog):
         self.btn_out = QPushButton("选择…")
         self.btn_out.clicked.connect(self._pick_dir)
         row2.addWidget(self.btn_out)
-        lay.addLayout(row2)
+        source_layout.addLayout(row2)
+        lay.addWidget(source_panel)
 
+        progress_panel = QFrame()
+        progress_panel.setProperty("variant", "subtle")
+        progress_layout = QVBoxLayout(progress_panel)
+        progress_layout.setContentsMargins(10, 10, 10, 10)
+        progress_layout.setSpacing(8)
         tip = QLabel("FLV：修复截断标签与时间戳；TS：跳过损坏数据包并无损重封装。"
                      "只处理已停止录制的文件，保留原文件且不覆盖已有结果；"
                      "已丢失的画面或声音无法恢复。")
         tip.setWordWrap(True)
         tip.setProperty("role", "muted")
-        lay.addWidget(tip)
+        progress_layout.addWidget(tip)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        lay.addWidget(self.progress)
+        progress_layout.addWidget(self.progress)
+        lay.addWidget(progress_panel)
 
+        log_panel = QFrame()
+        log_panel.setProperty("variant", "card")
+        log_layout = QVBoxLayout(log_panel)
+        log_layout.setContentsMargins(10, 10, 10, 10)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setFont(QFont("Consolas", 9))
-        lay.addWidget(self.log, 1)
+        log_layout.addWidget(self.log)
+        lay.addWidget(log_panel, 1)
 
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         btns.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
@@ -2313,7 +2397,12 @@ class RecordingRepairDialog(QDialog):
         self.btn_run.setProperty("variant", "primary")
         self.btn_run.clicked.connect(self._run)
         btns.rejected.connect(self.reject)
-        lay.addWidget(btns, 0, Qt.AlignmentFlag.AlignRight)
+        footer = QFrame()
+        footer.setProperty("variant", "toolbar")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(10, 8, 10, 8)
+        footer_layout.addWidget(btns, 0, Qt.AlignmentFlag.AlignRight)
+        lay.addWidget(footer)
 
     def _pick_file(self):
         p, _ = QFileDialog.getOpenFileName(
@@ -2429,10 +2518,15 @@ class TimecodeDialog(QDialog):
         self.resize(780, 560)
         lay = QVBoxLayout(self)
 
+        content_panel = QFrame()
+        content_panel.setProperty("variant", "card")
+        content_layout = QVBoxLayout(content_panel)
+        content_layout.setContentsMargins(12, 12, 12, 12)
+        content_layout.setSpacing(8)
         tip = QLabel("只重封装、不重编码，画质不变；时间码写入 mp4 的 tmcd 轨。")
         tip.setWordWrap(True)
         tip.setStyleSheet("color:#555;")
-        lay.addWidget(tip)
+        content_layout.addWidget(tip)
 
         row = QHBoxLayout()
         self.ed_file = QLineEdit()
@@ -2441,7 +2535,7 @@ class TimecodeDialog(QDialog):
         b = QPushButton("选择文件…")
         b.clicked.connect(self._pick_file)
         row.addWidget(b)
-        lay.addLayout(row)
+        content_layout.addLayout(row)
 
         form = QFormLayout()
         self.ed_start = QDateTimeEdit(QDateTime.currentDateTime())
@@ -2463,7 +2557,7 @@ class TimecodeDialog(QDialog):
         form.addRow("输出文件", row2)
         self.ck_overwrite = QCheckBox("输出文件已存在时覆盖")
         form.addRow("", self.ck_overwrite)
-        lay.addLayout(form)
+        content_layout.addLayout(form)
 
         row3 = QHBoxLayout()
         self.btn_run = QPushButton("开始写入")
@@ -2473,17 +2567,23 @@ class TimecodeDialog(QDialog):
         self.status = QLabel("等待选择文件")
         self.status.setStyleSheet("color:#666;")
         row3.addWidget(self.status, 1)
-        lay.addLayout(row3)
+        content_layout.addLayout(row3)
 
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setFont(QFont("Consolas", 9))
-        lay.addWidget(self.log, 1)
+        content_layout.addWidget(self.log, 1)
+        lay.addWidget(content_panel, 1)
 
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         btns.rejected.connect(self.reject)
         btns.clicked.connect(lambda _b: self.reject())
-        lay.addWidget(btns)
+        footer = QFrame()
+        footer.setProperty("variant", "toolbar")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(10, 8, 10, 8)
+        footer_layout.addWidget(btns)
+        lay.addWidget(footer)
 
         self.log_line.connect(self._log)
         self.job_ok.connect(self._done)
@@ -2644,10 +2744,19 @@ class LiveRecordWindow(QMainWindow):
 
         # ---- 底部平台切换 ----
         bottom = QWidget()
-        bottom.setStyleSheet("background:#F5F6F8;border-top:1px solid #E0E0E0;")
+        bottom.setObjectName("liveRecordPlatforms")
+        bottom.setAttribute(Qt.WA_StyledBackground, True)
+        bottom.setStyleSheet(
+            "QWidget#liveRecordPlatforms { background: palette(base); "
+            "border: 1px solid palette(shadow); border-radius: 8px; }"
+            "QPushButton#liveRecordPlatform { padding: 6px 14px; "
+            "border: 1px solid palette(mid); border-radius: 4px; }"
+            "QPushButton#liveRecordPlatform:checked { background: palette(highlight); "
+            "color: palette(highlighted-text); border-color: palette(highlight); "
+            "font-weight: bold; }")
         if self.embedded:
             bottom_layout = QVBoxLayout(bottom)
-            bottom_layout.setContentsMargins(0, 0, 0, 0)
+            bottom_layout.setContentsMargins(8, 8, 8, 8)
             bottom_layout.setSpacing(12)
             bh = QHBoxLayout()
             bh.setSpacing(8)
@@ -2658,16 +2767,17 @@ class LiveRecordWindow(QMainWindow):
         self.plat_btns = {}
         for key in LR.PLATFORMS:
             b = QPushButton(LR.PLATFORMS[key]["name"])
+            b.setObjectName("liveRecordPlatform")
             b.setCheckable(True)
-            b.setStyleSheet(
-                "QPushButton{padding:6px 14px;border-radius:4px;}"
-                "QPushButton:checked{background:#1976d2;color:white;font-weight:bold;}")
             b.clicked.connect(lambda _c=False, k=key: self.switch_platform(k))
             self.plat_btns[key] = b
             bh.addWidget(b)
         bh.addStretch(1)
         self.plat_hint = QLabel("各平台录制任务独立，切换不中断录制")
-        self.plat_hint.setStyleSheet("color:#777;font-size:11px;")
+        self.plat_hint.setObjectName("liveRecordPlatformHint")
+        self.plat_hint.setStyleSheet(
+            "QLabel#liveRecordPlatformHint { background: transparent; border: none; "
+            "color: palette(placeholder-text); font-size: 11px; }")
         if self.embedded:
             self.plat_hint.setWordWrap(True)
             self.plat_hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -2681,9 +2791,14 @@ class LiveRecordWindow(QMainWindow):
         if self.embedded:
             # 底部状态栏固定单行显示，不做自动换行；平台计数用紧凑标识。
             self.status_label.setWordWrap(False)
-            self.status_label.setStyleSheet("color:#777;font-size:11px;")
+            self.status_label.setProperty("role", "caption")
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         sb = QStatusBar()
+        sb.setObjectName("liveRecordStatus")
+        sb.setStyleSheet(
+            "QStatusBar#liveRecordStatus { background: palette(base); "
+            "border: 1px solid palette(shadow); }"
+            "QStatusBar#liveRecordStatus::item { border: none; }")
         sb.addWidget(self.status_label, 1)
         self.setStatusBar(sb)
 

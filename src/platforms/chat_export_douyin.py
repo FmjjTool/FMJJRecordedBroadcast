@@ -1,9 +1,7 @@
-"""Douyin chat exporter via the unified headless browser layer and unified cookie.
+"""Douyin chat export over bounded HTTP, with an isolated browser fallback.
 
-Uses a temporary in-memory browser context (no persistent profile, no visible
-browser window). Messages are fetched through the page's IM protobuf API; the
-protocol scripts are bundled under toolbox/chat_export_assets and derived from
-the migrated project implementation.
+Both transports use the existing IM protobuf contract. The browser is created
+only when HTTP initialization lacks the fields required for safe export.
 """
 
 from __future__ import annotations
@@ -13,11 +11,10 @@ import json
 import mimetypes
 import re
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
-from toolbox.browser import launch as pw_launch
-from toolbox.browser_process import sync_playwright
 from toolbox.chat_export_common import (
     ChatExportError,
     MAX_MESSAGES_PER_CONV,
@@ -32,6 +29,7 @@ from toolbox.chat_export_common import (
     platform_meta,
 )
 from .chat_export_http import cookie_pairs
+from .chat_export_douyin_http import DouyinChatHTTP
 
 CHAT_URL = "https://www.douyin.com/chat?isPopup=1"
 CHAT_FALLBACK_URL = "https://www.douyin.com/chat"
@@ -177,6 +175,15 @@ def _downscale_avatar(context, out_dir: Path, url: str, cache: dict, should_stop
             result = existing.relative_to(out_dir).as_posix()
             cache[value] = result
             return result
+        if isinstance(context, DouyinChatHTTP):
+            suffix = Path(urlparse(value).path).suffix.lower()
+            if not re.fullmatch(r"\.[a-z0-9]{1,5}", suffix):
+                suffix = ".jpg"
+            target = ensure_within(out_dir, directory / (digest + suffix))
+            context.download(value, target, base_dir=out_dir, max_bytes=MAX_SINGLE_MEDIA)
+            result = target.relative_to(out_dir).as_posix()
+            cache[value] = result
+            return result
         response = context.request.get(value, timeout=20000, max_redirects=0)
         if not response.ok:
             raise RuntimeError("bad status")
@@ -198,7 +205,7 @@ def _downscale_avatar(context, out_dir: Path, url: str, cache: dict, should_stop
         cache[value] = result
         return result
     except ChatExportError as exc:
-        if exc.code in ("cancelled", "identity"):
+        if exc.code in ("cancelled", "identity", "auth", "rate", "blocked", "limit"):
             raise
     except Exception:
         pass
@@ -681,7 +688,10 @@ def _fetch_user_profiles_by_secs(page, secs: list[str]) -> dict:
     if not secs:
         return {}
     try:
-        rows = page.evaluate(_USER_INFO_BY_SECS_JS, [USER_INFO_API, list(secs)]) or []
+        rows = (page.profiles(list(secs)) if isinstance(page, DouyinChatHTTP) else
+                page.evaluate(_USER_INFO_BY_SECS_JS, [USER_INFO_API, list(secs)])) or []
+    except ChatExportError:
+        raise
     except Exception:
         return {}
     profiles: dict = {}
@@ -1374,27 +1384,70 @@ def _discover_conversations(page, context, api_js: str, log, progress, should_st
     return {"me": me, "users": users, "convs": convs, "direct_convs": direct_convs}
 
 
-def fetch_conversations(cookie: str, *, should_stop=None, identity_check=None,
-                        log=None, progress=None) -> list[dict]:
-    log = log or (lambda _message: None)
-    progress = progress or (lambda _done, _total, _label: None)
-    api_js = _asset("douyin_im_api.js")
+@contextmanager
+def _chat_session(cookie: str, api_js: str, log, progress, should_stop, identity_check,
+                  selected_ids=None):
+    """Prefer HTTP; only incomplete initialization falls back before any export."""
     cookies = _cookie_list(cookie)
+    with DouyinChatHTTP(cookie, user_agent=UA, should_stop=should_stop,
+                        identity_check=identity_check) as http:
+        try:
+            begin_stage(log, progress, "通过 HTTP 读取账号信息")
+            me = http.self_info()
+            begin_stage(log, progress, "通过 HTTP 获取会话列表")
+            payload = http.conversations()
+            users = {}
+            names_payload = payload
+            selected = set(selected_ids or ())
+            if selected_ids:
+                names_payload = {"list": [item for item in payload["list"] if item["id"] in selected]}
+            _resolve_direct_peer_names(http, names_payload, me, users, should_stop, log)
+            convs = _normalize_direct_conversations(payload, me, users)
+            if not convs:
+                raise ChatExportError("empty")
+            required = [item for item in convs if not selected or item["id"] in selected]
+            if any(not str(item.get("shortId") or "").isdigit()
+                   or str(item["shortId"]) == "0" for item in required):
+                raise ChatExportError("parse", detail="HTTP 初始化缺少会话分页标识")
+            prepared = {"me": me, "users": users, "convs": convs, "direct_convs": convs}
+            http.check()
+        except ChatExportError as exc:
+            if exc.code != "parse":
+                raise
+            log("  · HTTP 初始化资料不完整，切换无头浏览器补全")
+        else:
+            log(f"  · HTTP 会话接口解析完成：{len(convs)} 个会话，无需启动浏览器")
+            log(f"账号：{me['name']} ({me['uid']})")
+            yield http, http, prepared, []
+            return
+    begin_stage(log, progress, "启动无头浏览器")
+    from toolbox.browser import launch as pw_launch
+    from toolbox.browser_process import sync_playwright
     with sync_playwright() as pw:
         browser = context = None
         try:
             try:
                 browser = pw_launch(pw, headless=True, args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--disable-dev-shm-usage",
-                ])
+                    "--disable-blink-features=AutomationControlled", "--disable-dev-shm-usage"])
             except Exception:
                 raise ChatExportError("unsupported", detail="当前环境缺少可用的无头浏览器组件") from None
-            context = browser.new_context(viewport={"width": 1360, "height": 900}, locale="zh-CN",
-                                          user_agent=UA)
+            context = browser.new_context(viewport={"width": 1360, "height": 900},
+                                          locale="zh-CN", user_agent=UA)
             context.add_init_script("Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
             context.add_cookies(cookies)
             page = context.new_page()
+            captured = []
+
+            def on_request(request):
+                try:
+                    if "get_by_conversation" in request.url and request.method == "POST":
+                        body = request.post_data_buffer
+                        if body and len(captured) < 400:
+                            parsed = parse_conv_request(body)
+                            if parsed:
+                                captured.append(parsed)
+                except Exception:
+                    pass
 
             def route_handler(route, request):
                 if request.is_navigation_request() and request.resource_type == "document":
@@ -1404,26 +1457,12 @@ def fetch_conversations(cookie: str, *, should_stop=None, identity_check=None,
                         return
                 route.continue_()
 
+            page.on("request", on_request)
             page.route("**/*", route_handler)
             prepared = _discover_conversations(page, context, api_js, log, progress, should_stop)
             if identity_check and not identity_check():
                 raise ChatExportError("identity")
-            items = []
-            for conv in prepared["convs"]:
-                conv_id = str(conv.get("id") or "").strip()
-                if not conv_id:
-                    continue
-                name = conv.get("nickname") or conv.get("name") or conv_id
-                items.append({
-                    "id": conv_id,
-                    "name": name,
-                    "is_group": bool(conv.get("isGroup")),
-                })
-            if not items:
-                raise ChatExportError("parse", detail="未能读取抖音会话 ID")
-            log(f"会话数：{len(items)}")
-            progress(len(items), len(items), "获取会话列表")
-            return items
+            yield page, context, prepared, captured
         finally:
             try:
                 if context is not None:
@@ -1435,6 +1474,42 @@ def fetch_conversations(cookie: str, *, should_stop=None, identity_check=None,
                     browser.close()
             except Exception:
                 pass
+
+
+def _fetch_message_batch(page, conv_id, short_id, timestamp, max_pages, conv_type, inbox_type):
+    if isinstance(page, DouyinChatHTTP):
+        return page.fetch_batch(conv_id, short_id, timestamp, max_pages, conv_type, inbox_type)
+    try:
+        return page.evaluate("""async (args) => {
+            return await window.__imApi.fetchBatch(...args);
+        }""", [conv_id, short_id, timestamp, max_pages, conv_type, inbox_type]) or {}
+    except Exception:
+        raise ChatExportError("parse", detail="抖音消息接口调用失败") from None
+
+
+def fetch_conversations(cookie: str, *, should_stop=None, identity_check=None,
+                        log=None, progress=None) -> list[dict]:
+    log = log or (lambda _message: None)
+    progress = progress or (lambda _done, _total, _label: None)
+    api_js = _asset("douyin_im_api.js")
+    with _chat_session(cookie, api_js, log, progress, should_stop, identity_check) as session:
+        page, _context, prepared, _captured = session
+        items = []
+        for conv in prepared["convs"]:
+            conv_id = str(conv.get("id") or "").strip()
+            if conv_id:
+                items.append({"id": conv_id,
+                    "name": conv.get("nickname") or conv.get("name") or conv_id,
+                    "is_group": bool(conv.get("isGroup"))})
+        if not items:
+            raise ChatExportError("parse", detail="未能读取抖音会话 ID")
+        if isinstance(page, DouyinChatHTTP) and page.self_info()["uid"] != prepared["me"]["uid"]:
+            raise ChatExportError("identity")
+        if identity_check and not identity_check():
+            raise ChatExportError("identity")
+        log(f"会话数：{len(items)}")
+        progress(len(items), len(items), "获取会话列表")
+        return items
 
 
 def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str = "",
@@ -1454,7 +1529,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
     platform_meta("douyin")
     api_js = _asset("douyin_im_api.js")
     short_js = _asset("douyin_short_id.js")
-    cookies = _cookie_list(cookie)
+    _cookie_list(cookie)
     begin_stage(log, progress, "读取本地历史记录")
     baseline = load_baseline(out_dir, "douyin") if mode != "full" else {}
     previous = {str(item["uid"]): item for item in baseline.get("convs", [])
@@ -1469,317 +1544,263 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
             raise ChatExportError("identity")
 
     check_identity()
-    begin_stage(log, progress, "启动无头浏览器")
-    with sync_playwright() as pw:
-        browser = context = None
-        try:
-            try:
-                browser = pw_launch(pw, headless=True, args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--disable-dev-shm-usage",
-                ])
-            except Exception:
-                raise ChatExportError("unsupported", detail="当前环境缺少可用的无头浏览器组件") from None
-            context = browser.new_context(viewport={"width": 1360, "height": 900}, locale="zh-CN",
-                                          user_agent=UA)
-            context.add_init_script("Object.defineProperty(window,'webdriver',{get:()=>undefined});")
-            context.add_init_script("Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
-            context.add_cookies(cookies)
-            page = context.new_page()
-            captured: list[dict] = []
-
-            def on_request(request):
-                try:
-                    if "get_by_conversation" in request.url and request.method == "POST":
-                        body = request.post_data_buffer
-                        if body and len(captured) < 400:
-                            parsed = parse_conv_request(body)
-                            if parsed:
-                                captured.append(parsed)
-                except Exception:
-                    pass
-
-            page.on("request", on_request)
-
-            def route_handler(route, request):
-                if request.is_navigation_request() and request.resource_type == "document":
-                    host = (urlparse(request.url).hostname or "").lower()
-                    if not (host == "douyin.com" or host.endswith(".douyin.com")):
-                        route.abort()
-                        return
-                route.continue_()
-
-            page.route("**/*", route_handler)
-            prepared = _discover_conversations(page, context, api_js, log, progress, should_stop)
-            me = prepared["me"]
-            users = prepared["users"]
-            direct_convs = prepared["direct_convs"]
-            convs = prepared["convs"]
-            only_names = [p.strip() for p in re.split(r"[,，]", only or "") if p.strip()]
-            if selected_ids:
-                wanted_ids = set(selected_ids)
-                convs = [c for c in convs if str(c.get("id") or "") in wanted_ids]
-                found = {str(c.get("id") or "") for c in convs}
-                for uid in selected_ids:
-                    if uid in found:
-                        continue
-                    old = previous.get(uid)
-                    if not isinstance(old, dict):
-                        continue
-                    is_group = bool(old.get("isGroup")) or ":" not in uid
-                    old_name = str(old.get("name") or uid)
-                    convs.append({
-                        "id": uid,
-                        "name": old_name,
-                        "nickname": old_name,
-                        "isGroup": is_group,
-                        "shortId": uid if is_group else "",
-                        "avatar": str(old.get("avatar") or ""),
-                        "direct": is_group,
-                        "inboxType": 1,
-                        "localFallback": True,
-                    })
-                    found.add(uid)
-                if not convs:
-                    raise ChatExportError("empty", detail="未找到填写的会话 ID")
-            elif only_names:
-                if direct_convs:
-                    wanted = set(only_names)
-                    convs = [c for c in direct_convs
-                             if (c.get("nickname") or c.get("name")) in wanted
-                             or c.get("name") in wanted]
-                    if not convs:
-                        raise ChatExportError("empty", detail="未找到填写的会话名称")
-                else:
-                    convs = [{"name": name, "nickname": name, "avatar": ""} for name in only_names]
+    with _chat_session(cookie, api_js, log, progress, should_stop, identity_check, selected_ids) as session:
+        page, context, prepared, captured = session
+        me = prepared["me"]
+        users = prepared["users"]
+        direct_convs = prepared["direct_convs"]
+        convs = prepared["convs"]
+        only_names = [p.strip() for p in re.split(r"[,，]", only or "") if p.strip()]
+        if selected_ids:
+            wanted_ids = set(selected_ids)
+            convs = [c for c in convs if str(c.get("id") or "") in wanted_ids]
+            found = {str(c.get("id") or "") for c in convs}
+            for uid in selected_ids:
+                if uid in found:
+                    continue
+                old = previous.get(uid)
+                if not isinstance(old, dict):
+                    continue
+                is_group = bool(old.get("isGroup")) or ":" not in uid
+                old_name = str(old.get("name") or uid)
+                convs.append({
+                    "id": uid,
+                    "name": old_name,
+                    "nickname": old_name,
+                    "isGroup": is_group,
+                    "shortId": uid if is_group else "",
+                    "avatar": str(old.get("avatar") or ""),
+                    "direct": is_group,
+                    "inboxType": 1,
+                    "localFallback": True,
+                })
+                found.add(uid)
             if not convs:
-                raise ChatExportError("empty")
-            log(f"会话数：{len(convs)}；{'增量' if use_previous else '全量'}模式")
-            begin_stage(log, progress, "导出会话消息")
-            avatar_cache: dict[str, str] = {}
-            sender_sec_by_uid: dict[str, str] = {}
-            for index, conv in enumerate(convs, 1):
-                if should_stop and should_stop():
-                    raise ChatExportError("cancelled")
-                check_identity()
-                display = conv.get("nickname") or conv.get("name") or "会话"
-                try:
-                    state = {}
-                    direct = bool(conv.get("direct"))
-                    if direct:
-                        conv_id = str(conv.get("id") or "")
-                        is_group = bool(conv.get("isGroup"))
-                        short_id = str(conv.get("shortId") or "")
-                        if not conv_id:
-                            raise ChatExportError("parse", detail="未能读取当前会话标识")
+                raise ChatExportError("empty", detail="未找到填写的会话 ID")
+        elif only_names:
+            if direct_convs:
+                wanted = set(only_names)
+                convs = [c for c in direct_convs
+                         if (c.get("nickname") or c.get("name")) in wanted
+                         or c.get("name") in wanted]
+                if not convs:
+                    raise ChatExportError("empty", detail="未找到填写的会话名称")
+            else:
+                convs = [{"name": name, "nickname": name, "avatar": ""} for name in only_names]
+        if not convs:
+            raise ChatExportError("empty")
+        log(f"会话数：{len(convs)}；{'增量' if use_previous else '全量'}模式")
+        begin_stage(log, progress, "导出会话消息")
+        avatar_cache: dict[str, str] = {}
+        sender_sec_by_uid: dict[str, str] = {}
+        for index, conv in enumerate(convs, 1):
+            if should_stop and should_stop():
+                raise ChatExportError("cancelled")
+            check_identity()
+            display = conv.get("nickname") or conv.get("name") or "会话"
+            try:
+                state = {}
+                direct = bool(conv.get("direct"))
+                if direct:
+                    conv_id = str(conv.get("id") or "")
+                    is_group = bool(conv.get("isGroup"))
+                    short_id = str(conv.get("shortId") or "")
+                    if not conv_id:
+                        raise ChatExportError("parse", detail="未能读取当前会话标识")
+                    if not short_id:
+                        if is_group:
+                            tail = conv_id.rsplit(":", 1)[-1]
+                            if tail.isdigit():
+                                short_id = tail
                         if not short_id:
-                            if is_group:
-                                tail = conv_id.rsplit(":", 1)[-1]
-                                if tail.isdigit():
-                                    short_id = tail
-                            if not short_id:
-                                short_id = _read_short_id(page, short_js, conv_id, display) or ""
-                        if not short_id:
-                            raise ChatExportError("parse", detail="未能获取会话分页标识")
-                    else:
-                        if not _find_and_click(page, display, should_stop, str(conv.get("id") or "")):
-                            raise ChatExportError("parse", detail="会话列表中未找到这一项")
-                        _pause(1.2, should_stop)
+                            short_id = _read_short_id(page, short_js, conv_id, display) or ""
+                    if not short_id:
+                        raise ChatExportError("parse", detail="未能获取会话分页标识")
+                else:
+                    if isinstance(page, DouyinChatHTTP):
+                        raise ChatExportError("empty", detail="该会话不在当前平台会话列表中，无法获取更新")
+                    if not _find_and_click(page, display, should_stop, str(conv.get("id") or "")):
+                        raise ChatExportError("parse", detail="会话列表中未找到这一项")
+                    _pause(1.2, should_stop)
+                    state = _active_state(page)
+                    conv_id = str(state.get("convId") or "")
+                    deadline = time.monotonic() + 3.0
+                    while not conv_id and time.monotonic() < deadline:
+                        _pause(0.3, should_stop)
                         state = _active_state(page)
                         conv_id = str(state.get("convId") or "")
-                        deadline = time.monotonic() + 3.0
-                        while not conv_id and time.monotonic() < deadline:
-                            _pause(0.3, should_stop)
-                            state = _active_state(page)
-                            conv_id = str(state.get("convId") or "")
-                        if not conv_id:
-                            raise ChatExportError("parse", detail="未能读取当前会话标识")
-                        is_group = (bool(conv.get("isGroup"))
-                                    if isinstance(conv.get("isGroup"), bool)
-                                    else ":" not in conv_id)
-                        if is_group:
-                            short_id = conv_id
-                        else:
-                            short_id = conv.get("shortId") or _read_short_id(page, short_js, conv_id, display)
-                            if not short_id:
-                                deadline = time.monotonic() + 4.0
-                                while time.monotonic() < deadline and not short_id:
-                                    for item in reversed(captured):
-                                        if item.get("convId") == conv_id and item.get("cursor"):
-                                            short_id = item["cursor"]
-                                            break
-                                    if not short_id:
-                                        _pause(0.3, should_stop)
+                    if not conv_id:
+                        raise ChatExportError("parse", detail="未能读取当前会话标识")
+                    is_group = (bool(conv.get("isGroup"))
+                                if isinstance(conv.get("isGroup"), bool)
+                                else ":" not in conv_id)
+                    if is_group:
+                        short_id = conv_id
+                    else:
+                        short_id = conv.get("shortId") or _read_short_id(page, short_js, conv_id, display)
                         if not short_id:
-                            raise ChatExportError("parse", detail="未能获取会话分页标识")
-                    old_conv = previous.get(conv_id) if use_previous else {}
-                    old = old_conv.get("messages", []) if isinstance(old_conv, dict) else []
-                    old_name = str(old_conv.get("name") or "") if isinstance(old_conv, dict) else ""
-                    if old_name and (not display or display == conv_id
-                                     or display == str(conv.get("id") or "")
-                                     or display.isdigit()):
-                        display = old_name
-                    known = {str(m.get("id")) for m in old if isinstance(m, dict)}
-                    fetched: list[dict] = []
-                    cursor_ts, has_more, hit_known = "9999999999999999", True, False
-                    raw_msgs_seen = False
-                    for _batch in range(200):
-                        if should_stop and should_stop():
-                            raise ChatExportError("cancelled")
-                        check_identity()
+                            deadline = time.monotonic() + 4.0
+                            while time.monotonic() < deadline and not short_id:
+                                for item in reversed(captured):
+                                    if item.get("convId") == conv_id and item.get("cursor"):
+                                        short_id = item["cursor"]
+                                        break
+                                if not short_id:
+                                    _pause(0.3, should_stop)
+                    if not short_id:
+                        raise ChatExportError("parse", detail="未能获取会话分页标识")
+                old_conv = previous.get(conv_id) if use_previous else {}
+                old = old_conv.get("messages", []) if isinstance(old_conv, dict) else []
+                old_name = str(old_conv.get("name") or "") if isinstance(old_conv, dict) else ""
+                if old_name and (not display or display == conv_id
+                                 or display == str(conv.get("id") or "")
+                                 or display.isdigit()):
+                    display = old_name
+                known = {str(m.get("id")) for m in old if isinstance(m, dict)}
+                fetched: list[dict] = []
+                cursor_ts, has_more, hit_known = "9999999999999999", True, False
+                raw_msgs_seen = False
+                for _batch in range(200):
+                    if should_stop and should_stop():
+                        raise ChatExportError("cancelled")
+                    check_identity()
+                    if len(fetched) >= max_messages:
+                        break
+                    pages = 1 if use_previous and isinstance(page, DouyinChatHTTP) else 5
+                    result = _fetch_message_batch(page, conv_id, short_id, cursor_ts, pages,
+                        2 if is_group else 1, conv.get("inboxType", 1) if direct else 1)
+                    msgs = result.get("msgs") if isinstance(result, dict) else None
+                    if not msgs:
+                        break
+                    raw_msgs_seen = True
+                    new_count = 0
+                    for message in msgs:
+                        if not isinstance(message, dict):
+                            continue
+                        msg_conv = str(message.get("conv_id") or "")
+                        if msg_conv and msg_conv != conv_id:
+                            continue
+                        msg_id = str(message.get("server_id") or "")
+                        if not msg_id:
+                            continue
+                        if msg_id in known:
+                            hit_known = True
+                            continue
+                        sec_uid = str(message.get("sender_sec_uid") or "")
+                        sender_uid = str(message.get("sender_uid") or "")
+                        if sec_uid and sender_uid:
+                            sender_sec_by_uid.setdefault(sender_uid, sec_uid)
+                        fetched.append(message)
+                        known.add(msg_id)
+                        new_count += 1
                         if len(fetched) >= max_messages:
                             break
-                        try:
-                            result = page.evaluate("""async (args) => {
-                                return await window.__imApi.fetchBatch(args[0], args[1], args[2], args[3], args[4], args[5]);
-                            }""", [conv_id, short_id, cursor_ts, 5, 2 if is_group else 1,
-                                  conv.get("inboxType", 1) if direct else 1]) or {}
-                        except Exception:
-                            raise ChatExportError("parse", detail="抖音消息接口调用失败") from None
-                        msgs = result.get("msgs") if isinstance(result, dict) else None
-                        if not msgs:
-                            break
-                        raw_msgs_seen = True
-                        new_count = 0
-                        for message in msgs:
-                            if not isinstance(message, dict):
-                                continue
-                            msg_conv = str(message.get("conv_id") or "")
-                            if msg_conv and msg_conv != conv_id:
-                                continue
-                            msg_id = str(message.get("server_id") or "")
-                            if not msg_id:
-                                continue
-                            if msg_id in known:
-                                hit_known = True
-                                continue
-                            sec_uid = str(message.get("sender_sec_uid") or "")
-                            sender_uid = str(message.get("sender_uid") or "")
-                            if sec_uid and sender_uid:
-                                sender_sec_by_uid.setdefault(sender_uid, sec_uid)
-                            fetched.append(message)
-                            known.add(msg_id)
-                            new_count += 1
-                            if len(fetched) >= max_messages:
-                                break
-                        next_ts = str(result.get("nextTs") or cursor_ts)
-                        has_more = result.get("hasMore", 0) == 1
-                        if hit_known or not has_more or next_ts == cursor_ts or new_count == 0:
-                            break
-                        cursor_ts = next_ts
-                    if conv.get("localFallback") and not raw_msgs_seen:
-                        raise ChatExportError("empty", detail="该会话不在当前平台会话列表中，无法获取更新")
-                    conv_item = {
-                        "uid": conv_id,
-                        "name": display,
-                        "isGroup": is_group,
-                        "avatar": _https(conv.get("avatar") or state.get("avatar") or ""),
-                        "messages": [],
-                    }
-                    normalized = [_to_viewer(m, conv_item, me, users) for m in fetched]
-                    conv_item["messages"] = merge_messages_by_id(normalized, old)
-                    conversations[conv_id] = conv_item
-                    exported += 1
-                    log(f"[{index}/{len(convs)}] {display} -> +{len(fetched)} 条（共 {len(conv_item['messages'])}）")
-                except ChatExportError as exc:
-                    if exc.code in ("cancelled", "identity"):
-                        raise
-                    last_error = exc
-                    log(f"  ! 会话导出失败：{exc.public_message()}")
-                except Exception:
-                    last_error = ChatExportError("parse", detail="抖音聊天页面操作失败")
-                    log("  ! 会话导出失败：抖音聊天页面操作失败")
-                progress(index, len(convs), "导出会话消息")
-            if exported == 0:
-                if last_error and last_error.code in ("auth", "input", "empty"):
-                    raise last_error
-                raise ChatExportError("parse", detail="本次没有成功导出任何会话，原有导出文件未更改")
-            # Resolve missing sender identities for group chats via the cookie-only IM user info API.
-            begin_stage(log, progress, "补全群成员资料")
-            missing_secs = [sec for uid, sec in sender_sec_by_uid.items()
-                            if sec and uid != me.get("uid") and not (users.get(uid) or {}).get("nickname")]
-            for start in range(0, len(missing_secs), 20):
-                if should_stop and should_stop():
-                    raise ChatExportError("cancelled")
-                batch = missing_secs[start:start + 20]
-                try:
-                    rows = page.evaluate("""async (args) => {
-                        const [api, secs] = args;
-                        const r = await fetch(api, {
-                            method: 'POST', credentials: 'include',
-                            headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                            body: 'sec_user_ids=' + encodeURIComponent(JSON.stringify(secs)),
-                        });
-                        if (!r.ok) return [];
-                        const j = await r.json();
-                        return (j.data || []).map(u => ({
-                            uid: String(u.uid || ''),
-                            nickname: u.nickname || '',
-                            avatar_url: (u.avatar_thumb && u.avatar_thumb.url_list && u.avatar_thumb.url_list[0]) || '',
-                        })).filter(u => u.uid && u.nickname);
-                    }""", [USER_INFO_API, batch]) or []
-                    for row in rows:
-                        if isinstance(row, dict) and row.get("uid"):
-                            users[row["uid"]] = row
-                except Exception:
-                    log("  ! 部分群成员资料获取失败，使用成员 UID 占位")
-                progress(min(start + 20, len(missing_secs)), len(missing_secs), "补全群成员资料")
-                _pause(0.3, should_stop)
-            # Localize avatars and fill group sender names/avatars.
-            begin_stage(log, progress, "下载账号、会话与成员头像")
-            avatar_total = 1 + len(conversations) + sum(
-                len(item.get("messages", [])) for item in conversations.values())
-            avatar_done = 0
+                    next_ts = str(result.get("nextTs") or cursor_ts)
+                    has_more = result.get("hasMore", 0) == 1
+                    if hit_known or not has_more or next_ts == cursor_ts or new_count == 0:
+                        break
+                    cursor_ts = next_ts
+                if conv.get("localFallback") and not raw_msgs_seen:
+                    raise ChatExportError("empty", detail="该会话不在当前平台会话列表中，无法获取更新")
+                conv_item = {
+                    "uid": conv_id,
+                    "name": display,
+                    "isGroup": is_group,
+                    "avatar": _https(conv.get("avatar") or state.get("avatar") or ""),
+                    "messages": [],
+                }
+                normalized = [_to_viewer(m, conv_item, me, users) for m in fetched]
+                conv_item["messages"] = merge_messages_by_id(normalized, old)
+                conversations[conv_id] = conv_item
+                exported += 1
+                log(f"[{index}/{len(convs)}] {display} -> +{len(fetched)} 条（共 {len(conv_item['messages'])}）")
+            except ChatExportError as exc:
+                # HTTP exports must finish every selected conversation before
+                # replacing the baseline; even a later parse/network failure
+                # must not commit an incomplete full export or partial update.
+                if isinstance(page, DouyinChatHTTP) or exc.code in (
+                        "cancelled", "identity", "auth", "rate", "blocked", "limit"):
+                    raise
+                last_error = exc
+                log(f"  ! 会话导出失败：{exc.public_message()}")
+            except Exception:
+                if isinstance(page, DouyinChatHTTP):
+                    raise ChatExportError("parse", detail="抖音消息处理失败，原有导出文件未更改") from None
+                last_error = ChatExportError("parse", detail="抖音聊天页面操作失败")
+                log("  ! 会话导出失败：抖音聊天页面操作失败")
+            progress(index, len(convs), "导出会话消息")
+        if exported == 0:
+            if last_error and last_error.code in ("auth", "input", "empty"):
+                raise last_error
+            raise ChatExportError("parse", detail="本次没有成功导出任何会话，原有导出文件未更改")
+        # Resolve missing sender identities for group chats via the cookie-only IM user info API.
+        begin_stage(log, progress, "补全群成员资料")
+        missing_secs = [sec for uid, sec in sender_sec_by_uid.items()
+                        if sec and uid != me.get("uid") and not (users.get(uid) or {}).get("nickname")]
+        for start in range(0, len(missing_secs), 20):
+            if should_stop and should_stop():
+                raise ChatExportError("cancelled")
+            batch = missing_secs[start:start + 20]
+            try:
+                profiles = _fetch_user_profiles_by_secs(page, batch)
+                for key, row in profiles.items():
+                    if key[0] == "uid":
+                        users[key[1]] = row
+            except ChatExportError as exc:
+                if exc.code in ("cancelled", "identity", "auth", "rate", "blocked", "limit"):
+                    raise
+                log("  ! 部分群成员资料获取失败，使用成员 UID 占位")
+            except Exception:
+                log("  ! 部分群成员资料获取失败，使用成员 UID 占位")
+            progress(min(start + 20, len(missing_secs)), len(missing_secs), "补全群成员资料")
+            _pause(0.3, should_stop)
+        # Localize avatars and fill group sender names/avatars.
+        begin_stage(log, progress, "下载账号、会话与成员头像")
+        avatar_total = 1 + len(conversations) + sum(
+            len(item.get("messages", [])) for item in conversations.values())
+        avatar_done = 0
 
-            def report_avatar():
-                nonlocal avatar_done
-                avatar_done += 1
-                if avatar_total and (avatar_done == avatar_total or avatar_done % 10 == 0):
-                    progress(avatar_done, avatar_total, "下载账号、会话与成员头像")
+        def report_avatar():
+            nonlocal avatar_done
+            avatar_done += 1
+            if avatar_total and (avatar_done == avatar_total or avatar_done % 10 == 0):
+                progress(avatar_done, avatar_total, "下载账号、会话与成员头像")
 
-            me["avatar"] = _downscale_avatar(context, out_dir, me.get("avatar") or "",
-                                             avatar_cache, should_stop, log) if me.get("avatar") else ""
+        me["avatar"] = _downscale_avatar(context, out_dir, me.get("avatar") or "",
+                                         avatar_cache, should_stop, log) if me.get("avatar") else ""
+        report_avatar()
+        for conv_item in conversations.values():
+            conv_item["avatar"] = _downscale_avatar(context, out_dir, conv_item.get("avatar") or "",
+                                                    avatar_cache, should_stop, log)
             report_avatar()
-            for conv_item in conversations.values():
-                conv_item["avatar"] = _downscale_avatar(context, out_dir, conv_item.get("avatar") or "",
-                                                        avatar_cache, should_stop, log)
-                report_avatar()
-                for message in conv_item.get("messages", []):
-                    sender = str(message.get("from") or "")
-                    info_user = users.get(sender) or {}
-                    if conv_item.get("isGroup"):
-                        if sender == me.get("uid"):
-                            message["fromName"] = me.get("name") or "我"
-                            message["avatar"] = me.get("avatar") or ""
-                        else:
-                            message["fromName"] = info_user.get("nickname") or f"成员 {sender}" if sender else "系统"
-                            avatar_url = info_user.get("avatar_url") or ""
-                            message["avatar"] = (_downscale_avatar(context, out_dir, avatar_url, avatar_cache,
-                                                                   should_stop, log) if avatar_url else "")
+            for message in conv_item.get("messages", []):
+                sender = str(message.get("from") or "")
+                info_user = users.get(sender) or {}
+                if conv_item.get("isGroup"):
+                    if sender == me.get("uid"):
+                        message["fromName"] = me.get("name") or "我"
+                        message["avatar"] = me.get("avatar") or ""
                     else:
-                        if sender == me.get("uid"):
-                            message["fromName"] = me.get("name") or "我"
-                            message["avatar"] = me.get("avatar") or ""
-                        else:
-                            message["fromName"] = conv_item.get("name") or ""
-                            message["avatar"] = conv_item.get("avatar") or ""
-                    report_avatar()
-            # For completeness, include previous conversations not touched in this run.
-            if use_previous or only_names or selected_ids:
-                for uid, item in previous.items():
-                    if uid not in conversations:
-                        conversations[uid] = item
-        finally:
-            try:
-                if context is not None:
-                    context.close()
-            except Exception:
-                pass
-            try:
-                if browser is not None:
-                    browser.close()
-            except Exception:
-                pass
+                        message["fromName"] = info_user.get("nickname") or f"成员 {sender}" if sender else "系统"
+                        avatar_url = info_user.get("avatar_url") or ""
+                        message["avatar"] = (_downscale_avatar(context, out_dir, avatar_url, avatar_cache,
+                                                               should_stop, log) if avatar_url else "")
+                else:
+                    if sender == me.get("uid"):
+                        message["fromName"] = me.get("name") or "我"
+                        message["avatar"] = me.get("avatar") or ""
+                    else:
+                        message["fromName"] = conv_item.get("name") or ""
+                        message["avatar"] = conv_item.get("avatar") or ""
+                report_avatar()
+        # For completeness, include previous conversations not touched in this run.
+        if use_previous or only_names or selected_ids:
+            for uid, item in previous.items():
+                if uid not in conversations:
+                    conversations[uid] = item
+        if isinstance(page, DouyinChatHTTP) and page.self_info()["uid"] != me["uid"]:
+            raise ChatExportError("identity")
+        check_identity()
     if not conversations:
         raise ChatExportError("parse", detail="本次没有成功导出任何会话，原有导出文件未更改")
     begin_stage(log, progress, "写入导出文件")

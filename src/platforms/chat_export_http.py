@@ -88,7 +88,11 @@ class SafeHTTP:
             result["Cookie"] = self.cookie
         return result
 
-    def _request(self, url: str, *, params=None, headers=None, stream: bool = False):
+    def _request(self, url: str, *, params=None, headers=None, stream: bool = False,
+                 method: str = "GET", content: bytes | None = None):
+        if method not in ("GET", "POST") or (content is not None and
+                (type(content) is not bytes or len(content) > 1024 * 1024)):
+            raise ChatExportError("input")
         self.check()
         host = self.validate_url(url)
         if self.requests >= self.max_requests:
@@ -97,7 +101,8 @@ class SafeHTTP:
         self.client.cookies.clear()
         request_headers = self._headers(host, headers, json_request=not stream)
         try:
-            request = self.client.build_request("GET", url, params=params, headers=request_headers)
+            request = self.client.build_request(method, url, params=params,
+                                                headers=request_headers, content=content)
             response = self.client.send(request, stream=stream)
         except httpx.TimeoutException:
             raise ChatExportError("network", detail="请求超时") from None
@@ -122,6 +127,33 @@ class SafeHTTP:
             response.close()
             raise ChatExportError("parse", detail=f"服务返回 {response.status_code}")
         return response
+
+    def post_bytes(self, url: str, content: bytes, *, headers=None,
+                   content_types=("application/x-protobuf", "application/octet-stream"),
+                   max_bytes: int = MAX_JSON_BYTES) -> bytes:
+        """Bounded binary/form POST with the same host, identity and TLS boundary."""
+        response = self._request(url, method="POST", content=content, headers=headers, stream=True)
+        try:
+            content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if content_type not in content_types:
+                raise ChatExportError("parse")
+            declared = response.headers.get("content-length")
+            if declared and declared.isdigit() and int(declared) > max_bytes:
+                raise ChatExportError("limit")
+            chunks, size = [], 0
+            for chunk in response.iter_bytes(64 * 1024):
+                self.check()
+                size += len(chunk)
+                self.received += len(chunk)
+                if size > max_bytes or self.received > self.max_bytes:
+                    raise ChatExportError("limit")
+                chunks.append(chunk)
+            self.check()
+            return b"".join(chunks)
+        except httpx.HTTPError as exc:
+            raise ChatExportError("network", detail=f"读取响应失败（{type(exc).__name__}）") from None
+        finally:
+            response.close()
 
     def get_json(self, url: str, *, params=None, headers=None, stage: str = "", max_bytes: int = MAX_JSON_BYTES):
         response = self._request(url, params=params, headers=headers, stream=True)

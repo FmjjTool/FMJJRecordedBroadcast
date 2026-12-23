@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QDialog, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
     QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton, QSizePolicy, QSpinBox,
-    QSplitter, QTextEdit, QToolTip, QVBoxLayout, QWidget,
+    QSplitter, QStackedWidget, QTabBar, QTextEdit, QToolTip, QVBoxLayout, QWidget,
 )
 
 from gui_qt.common import icon_button, post_to_main, run_bg
@@ -5413,9 +5413,12 @@ class CropInputDialog(QDialog):
 
 # ==================== 页面 ====================
 class ImageCropPage(BasePage):
-    SESSION_FIELDS = ("_session_slots", "_active", "_slot_seq", "_crop_mode")
+    SESSION_FIELDS = ("_session_slots", "_active", "_slot_seq", "_crop_mode",
+                      "_active_module", "_scan_session")
 
     def prepare_session_state(self):
+        if self._scan_panel is not None:
+            self._scan_session = self._scan_panel.export_session()
         self._session_slots = [dict(sid=s.sid, path=s.path, crop=s.crop.copy(),
                                     display_crop=s.display_crop.copy(), history=s.history,
                                     history_index=s.history_index, stamp=s.stamp,
@@ -5438,15 +5441,20 @@ class ImageCropPage(BasePage):
         if mode not in CROP_MODE_LABELS:
             mode = CROP_MODE_NETWORK
         self._crop_mode = mode
-        self._sync_mode_button()
-        self._apply_mode_ui()
+        if self._scan_panel is not None and self._scan_session:
+            self._scan_panel.import_session(self._scan_session)
+        module = getattr(self, "_active_module", mode)
+        self._set_module(module if module in (CROP_MODE_NETWORK, CROP_MODE_PRODUCT, "scan")
+                         else mode, restoring=True)
 
         def work():
             return [(r, read_image_slot(r["path"], r["sid"], product=bool(r.get("product"))))
                     for r in records]
 
         def done(result, err):
+            self._import_running = False
             if err:
+                self._sync_ui()
                 return
             self._slots = []
             for r, slot in result:
@@ -5474,6 +5482,8 @@ class ImageCropPage(BasePage):
             self._sync_ui()
 
         if records:
+            self._import_running = True
+            self._sync_ui()
             run_bg(work, done)
 
     def __init__(self, app):
@@ -5482,6 +5492,10 @@ class ImageCropPage(BasePage):
         self._active = -1
         self._slot_seq = 0
         self._crop_mode = CROP_MODE_NETWORK
+        self._active_module = None
+        self._scan_panel = None
+        self._scan_session = {}
+        self._import_running = False
         self.fine_mode = True
         self.snap_mode = True
         self.magnifier_zoom = MAGNIFIER_ZOOM_DEFAULT
@@ -5495,6 +5509,7 @@ class ImageCropPage(BasePage):
         self._active_original = self._active_preview = None
         self._source_loading = False
         self._view_visible = True
+        self._page_visible = True
         self._load_error = None
 
         self._build_ui()
@@ -5539,13 +5554,39 @@ class ImageCropPage(BasePage):
         for widget, name, role in self._icons:
             self._apply_icon(widget, name, role)
         self.canvas.update()
+        if self._scan_panel is not None:
+            self._scan_panel.on_theme_changed()
 
     def _build_ui(self):
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
 
-        root.addWidget(self._build_toolbar())
+        self.module_tabs = QTabBar(self)
+        self.module_tabs.setObjectName("imageCropModules")
+        self.module_tabs.setExpanding(False)
+        self.module_tabs.setDrawBase(False)
+        self.module_tabs.setAccessibleName("图片处理模块")
+        for name in ("网图", "周边", "扫描优化"):
+            self.module_tabs.addTab(name)
+        self.module_tabs.currentChanged.connect(self._on_module_changed)
+        root.addWidget(self.module_tabs)
+        self.setStyleSheet("""
+            QTabBar#imageCropModules { border-bottom: 1px solid palette(shadow); }
+            QTabBar#imageCropModules::tab { background: transparent; border: none;
+                border-bottom: 2px solid transparent; padding: 6px 12px;
+                color: palette(text); }
+            QTabBar#imageCropModules::tab:selected { color: palette(link);
+                border-bottom-color: palette(highlight); }
+        """)
+        self.module_stack = QStackedWidget(self)
+        root.addWidget(self.module_stack, 1)
+        self._crop_workspace = QWidget(self.module_stack)
+        crop_layout = QVBoxLayout(self._crop_workspace)
+        crop_layout.setContentsMargins(0, 0, 0, 0)
+        crop_layout.setSpacing(12)
+        self.module_stack.addWidget(self._crop_workspace)
+        crop_layout.addWidget(self._build_toolbar())
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.splitter.setChildrenCollapsible(False)
@@ -5554,7 +5595,7 @@ class ImageCropPage(BasePage):
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setSizes([270, 840])
-        root.addWidget(self.splitter, 1)
+        crop_layout.addWidget(self.splitter, 1)
 
     def _build_toolbar(self) -> QFrame:
         bar = QFrame(self)
@@ -5571,15 +5612,6 @@ class ImageCropPage(BasePage):
         self._register_icon(self.btn_redo, "redo")
         h.addWidget(self.btn_undo)
         h.addWidget(self.btn_redo)
-
-        h.addWidget(self._separator(vertical=True))
-        h.addWidget(self._caption("模式"))
-        self.btn_mode = QPushButton(CROP_MODE_LABELS[CROP_MODE_NETWORK], bar)
-        self.btn_mode.setProperty("variant", "secondary")
-        self.btn_mode.setFixedWidth(92)
-        self.btn_mode.setCursor(Qt.PointingHandCursor)
-        self.btn_mode.clicked.connect(self._toggle_mode)
-        h.addWidget(self.btn_mode)
 
         h.addWidget(self._separator(vertical=True))
         h.addWidget(self._caption("放大镜"))
@@ -5771,6 +5803,9 @@ class ImageCropPage(BasePage):
         menu.popup(self.list_widget.viewport().mapToGlobal(position))
 
     def add_dropped_files(self, files: list):
+        if self._active_module == "scan":
+            self._ensure_scan_panel().add_paths(files)
+            return
         imgs = [f for f in files if os.path.splitext(f)[1].lower() in self._valid_exts()]
         if not imgs:
             self.app.toast("拖入的文件中没有受支持的图片格式（PNG/JPG/JPEG/WebP/BMP）"
@@ -5780,6 +5815,9 @@ class ImageCropPage(BasePage):
         self._load_paths(imgs)
 
     def add_dropped_folder(self, path: str):
+        if self._active_module == "scan":
+            self._ensure_scan_panel().add_paths([path])
+            return
         if not os.path.isdir(path):
             return
         exts = self._valid_exts()
@@ -5791,12 +5829,17 @@ class ImageCropPage(BasePage):
         self._load_paths(files)
 
     def _load_paths(self, paths: list):
+        if self._import_running or self._auto_running or self._batch_running:
+            self.app.toast("请等待当前图片任务完成", "info")
+            return
         existing = {s.path for s in self._slots}
         todo = [p for p in paths if p not in existing]
         if not todo:
             self.app.toast("这些图片已在列表中", "info")
             return
         product = self._crop_mode == CROP_MODE_PRODUCT
+        self._import_running = True
+        self._sync_ui()
 
         def job():
             loaded = []
@@ -5811,13 +5854,16 @@ class ImageCropPage(BasePage):
             return loaded, failed
 
         def done(res, err):
+            self._import_running = False
             if err:
                 self.app.toast(f"导入失败：{err}", "error")
+                self._sync_ui()
                 return
             loaded, failed = res
             if failed:
                 self.app.toast(f"{len(failed)} 个文件解码失败：{failed[0]} 等", "warning")
             if not loaded:
+                self._sync_ui()
                 return
             slots = []
             existing = {s.path for s in self._slots}
@@ -6061,9 +6107,11 @@ class ImageCropPage(BasePage):
             self._source_loading = False
             current = self.active_slot()
             if not self._view_visible:
+                self._sync_ui()
                 return
             if current is not slot:
                 self._start_source_load()
+                self._sync_ui()
                 return
             if err:
                 self._load_error = str(err)
@@ -6082,7 +6130,9 @@ class ImageCropPage(BasePage):
         run_bg(job, done)
 
     def has_active_tasks(self):
-        return self._batch_running or self._auto_running or self._source_loading
+        return (self._batch_running or self._auto_running or self._source_loading
+                or self._import_running
+                or (self._scan_panel is not None and self._scan_panel.is_busy()))
 
     def release_idle_memory(self):
         # 原图、预览和吸附 profiles 均可从 slot.path 重建；裁切/撤销历史不动。
@@ -6097,6 +6147,12 @@ class ImageCropPage(BasePage):
         return changed
 
     def on_hide(self):
+        self._page_visible = False
+        if self._scan_panel is not None:
+            self._scan_panel.on_panel_hidden()
+        self._release_crop_view()
+
+    def _release_crop_view(self):
         self._view_visible = False
         self.canvas.reset_interaction()
         self._active_original = self._active_preview = None
@@ -6106,6 +6162,11 @@ class ImageCropPage(BasePage):
         self._sync_ui()
 
     def on_show(self):
+        self._page_visible = True
+        if self._active_module == "scan":
+            self._view_visible = False
+            self._ensure_scan_panel().on_panel_shown()
+            return
         self._view_visible = True
         self._load_error = None
         if self._active_original is None:
@@ -6140,6 +6201,8 @@ class ImageCropPage(BasePage):
         return isinstance(fw, (QLineEdit, QAbstractSpinBox, QTextEdit, QPlainTextEdit))
 
     def undo(self):
+        if self._active_module == "scan":
+            return
         slot = self.active_slot()
         if slot is None or slot.history_index <= 0 or self._focus_in_text_input():
             return
@@ -6151,6 +6214,8 @@ class ImageCropPage(BasePage):
         self.canvas.update()
 
     def redo(self):
+        if self._active_module == "scan":
+            return
         slot = self.active_slot()
         if slot is None or slot.history_index >= len(slot.history) - 1 \
                 or self._focus_in_text_input():
@@ -6164,21 +6229,57 @@ class ImageCropPage(BasePage):
 
     # ---------- 周边 / 网图模式 ----------
     def _sync_mode_button(self):
-        product = self._crop_mode == CROP_MODE_PRODUCT
-        self.btn_mode.setText(CROP_MODE_LABELS[self._crop_mode])
-        self.btn_mode.setToolTip(
-            "当前：周边（点击切换到网图）\n识别扫描件商品边界并自动拉直，导出 PNG" if product
-            else "当前：网图（点击切换到周边）\n识别黑边/暗底内容边界")
+        module = getattr(self, "_active_module", self._crop_mode)
+        if module not in (CROP_MODE_NETWORK, CROP_MODE_PRODUCT, "scan"):
+            module = self._crop_mode
+        index = (CROP_MODE_NETWORK, CROP_MODE_PRODUCT, "scan").index(module)
+        blocked = self.module_tabs.blockSignals(True)
+        self.module_tabs.setCurrentIndex(index)
+        self.module_tabs.blockSignals(blocked)
+
+    def _ensure_scan_panel(self):
+        if self._scan_panel is None:
+            from gui_qt.pages.image_scan_optimize import ScanOptimizePanel
+            self._scan_panel = ScanOptimizePanel(self.app, self.module_stack)
+            self.module_stack.addWidget(self._scan_panel)
+            self._scan_panel.busyChanged.connect(lambda _busy: self._sync_ui())
+            if self._scan_session:
+                self._scan_panel.import_session(self._scan_session)
+        return self._scan_panel
+
+    def _on_module_changed(self, index):
+        if 0 <= index < 3:
+            self._set_module((CROP_MODE_NETWORK, CROP_MODE_PRODUCT, "scan")[index])
+
+    def _set_module(self, module, *, restoring=False):
+        if module not in (CROP_MODE_NETWORK, CROP_MODE_PRODUCT, "scan"):
+            return
+        if not restoring and self.has_active_tasks():
+            self._sync_mode_button()
+            return
+        if module == "scan":
+            panel = self._ensure_scan_panel()
+            self._release_crop_view()
+            self._active_module = module
+            self.module_stack.setCurrentWidget(panel)
+            if self._page_visible:
+                panel.on_panel_shown()
+        else:
+            if self._scan_panel is not None:
+                self._scan_panel.on_panel_hidden()
+            self._active_module = self._crop_mode = module
+            self.module_stack.setCurrentWidget(self._crop_workspace)
+            self._view_visible = self._page_visible
+            self._apply_mode_ui()
+            if self._view_visible and self._active_original is None:
+                self._start_source_load()
+        self._sync_mode_button()
+        self._sync_ui()
+        self.canvas.update()
 
     def _toggle_mode(self):
         mode = CROP_MODE_NETWORK if self._crop_mode == CROP_MODE_PRODUCT else CROP_MODE_PRODUCT
-        if mode not in CROP_MODE_LABELS or mode == self._crop_mode:
-            return
-        self._crop_mode = mode
-        self._sync_mode_button()
-        self._apply_mode_ui()
-        self._sync_ui()
-        self.canvas.update()
+        self._set_module(mode)
 
     def _valid_exts(self):
         return VALID_EXTS if self._crop_mode == CROP_MODE_PRODUCT else NETWORK_VALID_EXTS
@@ -6696,7 +6797,8 @@ class ImageCropPage(BasePage):
         slot = self.active_slot()
         has = slot is not None
         ready = has and self._active_original is not None
-        busy = self._auto_running or self._batch_running
+        busy = self._auto_running or self._batch_running or self._import_running
+        self.module_tabs.setEnabled(not self.has_active_tasks())
         total = len(self._slots)
         selected_count = len(self._selected_rows())
         if selected_count <= 1 and 0 <= self._active < total:

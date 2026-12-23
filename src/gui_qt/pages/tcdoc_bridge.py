@@ -914,6 +914,14 @@ class TcDocBridgePanel(QWidget):
         layout.addWidget(toolbar)
         self._refresh_partner_action()
 
+        # 候选、摘要、状态与底部复制操作同属当前表格内容区，使用统一表面明确分区。
+        content_panel = QFrame()
+        content_panel.setObjectName("tcdocBridgeContent")
+        content_panel.setProperty("variant", "card")
+        content_layout = QVBoxLayout(content_panel)
+        content_layout.setContentsMargins(12, 12, 12, 12)
+        content_layout.setSpacing(8)
+
         self.song_search_row = QWidget(self)
         search_layout = QHBoxLayout(self.song_search_row)
         search_layout.setContentsMargins(0, 0, 0, 0)
@@ -939,7 +947,7 @@ class TcDocBridgePanel(QWidget):
         self.song_bili_combo.currentIndexChanged.connect(self._on_bili_pick)
         search_layout.addWidget(self.song_bili_combo)
         self.song_search_row.setVisible(False)
-        layout.addWidget(self.song_search_row)
+        content_layout.addWidget(self.song_search_row)
 
         # 结果摘要分两层：第一行给结论（待同步数量 + 比对范围），
         # 第二行灰色小字放图片/耗时等细节，长文本不再挤成一行。
@@ -957,8 +965,8 @@ class TcDocBridgePanel(QWidget):
         info_row.setSpacing(10)
         info_row.addWidget(self.pending_label)
         info_row.addWidget(self.summary, 1)
-        layout.addLayout(info_row)
-        layout.addWidget(self.summary_note)
+        content_layout.addLayout(info_row)
+        content_layout.addWidget(self.summary_note)
 
         # 「场馆地址」是 type 22 地理位置字段，OpenAPI 实测写不进去（含真实腾讯地图
         # POI 也 ret=22037），地址只写文本列「场馆地址（文本）」。这里给一句固定说明。
@@ -968,7 +976,7 @@ class TcDocBridgePanel(QWidget):
         self.address_hint.setStyleSheet("color: #888;")
         self.address_hint.setWordWrap(True)
         self.address_hint.setVisible(False)
-        layout.addWidget(self.address_hint)
+        content_layout.addWidget(self.address_hint)
 
         self.table = QTableView()
         self._model = _PendingModel(self.table)
@@ -1004,7 +1012,7 @@ class TcDocBridgePanel(QWidget):
         self._table_stack.addWidget(self._skeleton)
         self._empty = self._build_empty_state()
         self._table_stack.addWidget(self._empty)
-        layout.addWidget(self._table_stack, 1)
+        content_layout.addWidget(self._table_stack, 1)
 
         self.progress_row = QWidget(self)
         progress_layout = QHBoxLayout(self.progress_row)
@@ -1019,7 +1027,7 @@ class TcDocBridgePanel(QWidget):
         self.progress_label.setStyleSheet("color: #888;")
         progress_layout.addWidget(self.progress_label)
         self.progress_row.setVisible(False)
-        layout.addWidget(self.progress_row)
+        content_layout.addWidget(self.progress_row)
 
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
@@ -1041,7 +1049,8 @@ class TcDocBridgePanel(QWidget):
             close_btn = QPushButton("关闭")
             close_btn.clicked.connect(self._close)
             bottom.addWidget(close_btn)
-        layout.addLayout(bottom)
+        content_layout.addLayout(bottom)
+        layout.addWidget(content_panel, 1)
 
     def _build_empty_state(self) -> QWidget:
         """待处理为 0 时只显示结论，扫描统一使用工具栏入口。"""

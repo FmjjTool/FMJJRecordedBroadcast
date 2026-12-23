@@ -345,7 +345,11 @@ class CookieManagerDialog(QDialog):
         cookie_layout.setContentsMargins(0, 0, 0, 0)
         cookie_layout.setSpacing(6)
         scroll = QScrollArea()
+        scroll.setObjectName("loginStatusList")
         scroll.setWidgetResizable(True)
+        scroll.setStyleSheet(
+            "QScrollArea#loginStatusList { background: palette(base); "
+            "border: 1px solid palette(shadow); border-radius: 8px; }")
         self.container = QWidget()
         self.container_layout = QVBoxLayout(self.container)
         self.container_layout.setAlignment(Qt.AlignTop)
@@ -357,7 +361,11 @@ class CookieManagerDialog(QDialog):
         self._whoami_probing: set = set()
 
         # 底部：浏览器环境状态（安装统一在「全局设置 → 检测依赖」，此处只显示与刷新）
-        bottom = QHBoxLayout()
+        environment_bar = QFrame()
+        environment_bar.setObjectName("loginEnvironmentBar")
+        environment_bar.setProperty("variant", "toolbar")
+        bottom = QHBoxLayout(environment_bar)
+        bottom.setContentsMargins(8, 6, 8, 6)
         self.pw_status = QLabel()
         # 状态文字较长，允许压缩（完整内容看 tooltip），避免撑宽弹窗
         self.pw_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -368,7 +376,7 @@ class CookieManagerDialog(QDialog):
         bottom.addWidget(self.github_btn)
         self.pw_btn = self._btn("刷新环境", self._refresh_pw_status, True)
         bottom.addWidget(self.pw_btn)
-        cookie_layout.addLayout(bottom)
+        cookie_layout.addWidget(environment_bar)
 
         self.tabs.addTab(cookie_tab, "登录状态")
 
@@ -555,10 +563,13 @@ class CookieManagerDialog(QDialog):
             if plat != "kugou_lite":
                 row.addWidget(self._btn("输入", lambda p=plat: self._input(p)))
             row.addWidget(self._btn("清除", lambda p=plat: self._clear(p), danger=True))
-            w = QWidget()
+            w = QFrame()
+            w.setObjectName("loginPlatformRow")
             w.setLayout(row)
             w.setProperty("platform", plat)
-            w.setStyleSheet("QWidget { background: #ffffff; border-radius: 6px; }")
+            w.setStyleSheet(
+                "QFrame#loginPlatformRow { background: palette(base); "
+                "border: 1px solid palette(shadow); border-radius: 6px; }")
             self.container_layout.addWidget(w)
 
         # 自动检测只在两处发生：进入软件时（main_window 启动后台跑一遍全量）与
@@ -2388,9 +2399,17 @@ class _TcdocOpenApiDialog(QDialog):
         self._openapi = openapi
 
         v = QVBoxLayout(self)
+        v.setContentsMargins(16, 16, 16, 16)
+        v.setSpacing(12)
+        form_panel = QFrame()
+        form_panel.setObjectName("tcdocOpenApiForm")
+        form_panel.setProperty("variant", "card")
+        form = QVBoxLayout(form_panel)
+        form.setContentsMargins(12, 12, 12, 12)
+        form.setSpacing(8)
         hint = QLabel("Client-Id / Access-Token / Open-Id 加密保存在本机。")
         hint.setWordWrap(True)
-        v.addWidget(hint)
+        form.addWidget(hint)
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
@@ -2414,14 +2433,20 @@ class _TcdocOpenApiDialog(QDialog):
         grid.addWidget(QLabel("Open-Id"), 2, 0)
         grid.addWidget(self.open_id, 2, 1)
         grid.setColumnStretch(1, 1)
-        v.addLayout(grid)
+        form.addLayout(grid)
 
         self.status = AutoHideLabel("")
         self.status.setProperty("role", "caption")
         self.status.setWordWrap(True)
-        v.addWidget(self.status)
+        form.addWidget(self.status)
+        v.addWidget(form_panel, 1)
 
-        row = QHBoxLayout()
+        footer_panel = QFrame()
+        footer_panel.setObjectName("tcdocOpenApiActions")
+        footer_panel.setProperty("variant", "toolbar")
+        row = QHBoxLayout(footer_panel)
+        row.setContentsMargins(12, 10, 12, 10)
+        row.setSpacing(8)
         save = QPushButton("保存")
         save.setProperty("variant", "primary")
         save.clicked.connect(self._save)
@@ -2434,7 +2459,7 @@ class _TcdocOpenApiDialog(QDialog):
         row.addWidget(clear)
         row.addStretch(1)
         row.addWidget(close)
-        v.addLayout(row)
+        v.addWidget(footer_panel)
 
         self._fill()
 
@@ -2488,26 +2513,40 @@ class _GitHubTokenDialog(QDialog):
         self._creds = github_creds
 
         v = QVBoxLayout(self)
+        v.setContentsMargins(16, 16, 16, 16)
+        v.setSpacing(12)
+        form_panel = QFrame()
+        form_panel.setObjectName("githubTokenForm")
+        form_panel.setProperty("variant", "card")
+        form = QVBoxLayout(form_panel)
+        form.setContentsMargins(12, 12, 12, 12)
+        form.setSpacing(8)
         hint = QLabel("Token 仅保存在本机加密存储。")
         hint.setWordWrap(True)
-        v.addWidget(hint)
+        form.addWidget(hint)
 
         self.status = AutoHideLabel("")
         self.status.setProperty("role", "caption")
         self.status.setWordWrap(True)
-        v.addWidget(self.status)
+        form.addWidget(self.status)
 
         self.token_edit = QLineEdit()
         self.token_edit.setPlaceholderText("Personal Access Token（ghp_… / github_pat_…）")
         self.token_edit.setEchoMode(QLineEdit.Password)
-        v.addWidget(self.token_edit)
+        form.addWidget(self.token_edit)
         show = QCheckBox("显示 Token")
         show.toggled.connect(
             lambda on: self.token_edit.setEchoMode(
                 QLineEdit.Normal if on else QLineEdit.Password))
-        v.addWidget(show)
+        form.addWidget(show)
+        v.addWidget(form_panel, 1)
 
-        row = QHBoxLayout()
+        footer_panel = QFrame()
+        footer_panel.setObjectName("githubTokenActions")
+        footer_panel.setProperty("variant", "toolbar")
+        row = QHBoxLayout(footer_panel)
+        row.setContentsMargins(12, 10, 12, 10)
+        row.setSpacing(8)
         detect = QPushButton("识别本机账户")
         detect.clicked.connect(self._detect)
         save = QPushButton("保存")
@@ -2523,7 +2562,7 @@ class _GitHubTokenDialog(QDialog):
         row.addWidget(clear)
         row.addStretch(1)
         row.addWidget(close)
-        v.addLayout(row)
+        v.addWidget(footer_panel)
         self._fill()
 
     def _fill(self):

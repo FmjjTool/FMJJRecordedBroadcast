@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox,
+    QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
     QLabel, QMessageBox, QPlainTextEdit, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
@@ -26,11 +26,21 @@ class TcDocDataProtectionDialog(QDialog):
         self._description = data_protection.describe()
         self._baseline = self._description["rules"]
         self._revision = self._description["revision"]
+        self.setStyleSheet(
+            "QGroupBox#tcdocProtectionRules, QGroupBox#tcdocProtectionLocked { "
+            "background: palette(base); border: 1px solid palette(shadow); border-radius: 6px; }"
+            "QLabel#tcdocProtectionNote, QLabel#tcdocProtectionStatus { "
+            "background: palette(base); border: 1px solid palette(shadow); "
+            "border-radius: 8px; padding: 10px 12px; }")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
         scroll = QScrollArea()
+        scroll.setObjectName("tcdocProtectionScroll")
+        scroll.setStyleSheet(
+            "QScrollArea#tcdocProtectionScroll { background: palette(base); "
+            "border: 1px solid palette(mid); border-radius: 8px; }")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.NoFrame)
         body = QWidget()
@@ -38,6 +48,7 @@ class TcDocDataProtectionDialog(QDialog):
         content.setContentsMargins(0, 0, 0, 0)
         content.setSpacing(12)
         group = QGroupBox("可调整规则")
+        group.setObjectName("tcdocProtectionRules")
         form = QFormLayout(group)
         form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
@@ -66,9 +77,11 @@ class TcDocDataProtectionDialog(QDialog):
             form.addRow(field["label"], control)
         content.addWidget(group)
         note = QLabel("新增记录校验全部必填字段；局部修改仅校验被改动的必填项。")
+        note.setObjectName("tcdocProtectionNote")
         note.setWordWrap(True)
         content.addWidget(note)
         locked = QGroupBox("固定保护（不可调整）")
+        locked.setObjectName("tcdocProtectionLocked")
         locked_layout = QVBoxLayout(locked)
         locked_layout.setSpacing(8)
         for text in self._description["locked_rules"]:
@@ -81,9 +94,15 @@ class TcDocDataProtectionDialog(QDialog):
         scroll.setWidget(body)
         layout.addWidget(scroll, 1)
         self.status = QLabel("保存后，后续写入按新规则校验。")
+        self.status.setObjectName("tcdocProtectionStatus")
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.PlainText)
         layout.addWidget(self.status)
+        footer_panel = QFrame()
+        footer_panel.setObjectName("tcdocProtectionFooter")
+        footer_panel.setProperty("variant", "card")
+        footer_layout = QHBoxLayout(footer_panel)
+        footer_layout.setContentsMargins(12, 10, 12, 10)
         self.buttons = QDialogButtonBox()
         self.buttons.setLayoutDirection(Qt.RightToLeft)
         self.buttons.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
@@ -95,7 +114,8 @@ class TcDocDataProtectionDialog(QDialog):
         self.save_button.setDefault(True)
         self.buttons.rejected.connect(self.reject)
         self.buttons.accepted.connect(self._save)
-        layout.addWidget(self.buttons, 0, Qt.AlignRight | Qt.AlignAbsolute)
+        footer_layout.addWidget(self.buttons, 0, Qt.AlignRight | Qt.AlignAbsolute)
+        layout.addWidget(footer_panel)
 
     def _values(self):
         values = {}
