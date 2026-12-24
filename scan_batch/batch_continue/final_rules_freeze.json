@@ -1,0 +1,14 @@
+{
+  "stale_records": [],
+  "rules": {
+    "stitch_boundaries.json": "0152fd438e4e0de6a77f65fda4b362445637d775704cbda2e19cc65784ba1237",
+    "textile_boundaries.json": "b1a2245c8d5aef66371df6319dc237039df96af09f7207c8dbc5190e2c868fd9",
+    "physical_pages.json": "f6cfd73e32620d3a874089239f86fc8f45817c83a1d9dce80cc0e90ab2a39726",
+    "manual_boundaries.json": "66497faa88d39769cc181c5a3d76f921086f4300ddd769d23e0ebd92e7976c38",
+    "qc_boundaries.json": "65d1f050b02c2ef619aa846dacb789c1a638120b17027756430ea65620862dbd",
+    "root_boundaries.json": "97193f8556891e78bfda52fcbd9ac572a7c7257528a515ca35d2df7ba69d1929",
+    "final_edges.json": "7b23fe65635190a1cd7fabc5e6916be0ed59811affd7c5b8e3bd5c7a558e2395",
+    "root_orientation.json": "bc1bbcd68a49858707d92de3f82aba1226a21150ae09ca8643f9eccfc8477f4a",
+    "qc_orientation.json": "1f954ba52b259e4d2d15e3a5ebd48aab7a4baa10fd6214bbad9d3c87f3299cb2"
+  }
+}

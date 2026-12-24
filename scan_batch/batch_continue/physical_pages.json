@@ -1,0 +1,1549 @@
+[
+  {
+    "name": "IMG_20260729_0007.png",
+    "polygons_source": [
+      [
+        [
+          0,
+          0
+        ],
+        [
+          5103,
+          0
+        ],
+        [
+          5103,
+          7015
+        ],
+        [
+          0,
+          7015
+        ]
+      ]
+    ],
+    "angle_ccw": 180.0,
+    "notes": "Transparent clear-file / packaging scan, visually reviewed. Physical transparent margins, notch and backing overlap cannot yet be separated reliably. Full scan preserved deliberately; no ink contour used. This is an unresolved crop, not a finished no-border extraction.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "uncertain_transparent_edges"
+  },
+  {
+    "name": "IMG_20260729_0008.png",
+    "polygons_source": [
+      [
+        [
+          0,
+          0
+        ],
+        [
+          5103,
+          0
+        ],
+        [
+          5103,
+          7015
+        ],
+        [
+          0,
+          7015
+        ]
+      ]
+    ],
+    "angle_ccw": 180.0,
+    "notes": "Transparent clear-file / packaging scan, visually reviewed. Physical transparent margins, notch and backing overlap cannot yet be separated reliably. Full scan preserved deliberately; no ink contour used. This is an unresolved crop, not a finished no-border extraction.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "uncertain_transparent_edges"
+  },
+  {
+    "name": "IMG_20260729_0009.png",
+    "polygons_source": [
+      [
+        [
+          0,
+          0
+        ],
+        [
+          5103,
+          0
+        ],
+        [
+          5103,
+          7015
+        ],
+        [
+          0,
+          7015
+        ]
+      ]
+    ],
+    "angle_ccw": 180.0,
+    "notes": "Transparent clear-file / packaging scan, visually reviewed. Physical transparent margins, notch and backing overlap cannot yet be separated reliably. Full scan preserved deliberately; no ink contour used. This is an unresolved crop, not a finished no-border extraction.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "uncertain_transparent_edges"
+  },
+  {
+    "name": "IMG_20260729_0010.png",
+    "polygons_source": [
+      [
+        [
+          0,
+          0
+        ],
+        [
+          5103,
+          0
+        ],
+        [
+          5103,
+          7015
+        ],
+        [
+          0,
+          7015
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0,
+    "notes": "Transparent clear-file / packaging scan, visually reviewed. Physical transparent margins, notch and backing overlap cannot yet be separated reliably. Full scan preserved deliberately; no ink contour used. This is an unresolved crop, not a finished no-border extraction.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "uncertain_transparent_edges"
+  },
+  {
+    "name": "IMG_20260729_0011.png",
+    "polygons_source": [
+      [
+        [
+          0,
+          0
+        ],
+        [
+          5103,
+          0
+        ],
+        [
+          5103,
+          7015
+        ],
+        [
+          0,
+          7015
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0,
+    "notes": "Transparent clear-file / packaging scan, visually reviewed. Physical transparent margins, notch and backing overlap cannot yet be separated reliably. Full scan preserved deliberately; no ink contour used. This is an unresolved crop, not a finished no-border extraction.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "uncertain_transparent_edges"
+  },
+  {
+    "name": "IMG_20260729_0019.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          225.51428571428573
+        ],
+        [
+          4748.023575638507,
+          265.60571428571427
+        ],
+        [
+          4743.009823182711,
+          6875.68
+        ],
+        [
+          0.0,
+          6850.622857142857
+        ]
+      ]
+    ],
+    "angle_ccw": 180.0,
+    "notes": "Reviewed physical print quadrilateral from complementary-scan reference. An edge on the scan perimeter means the print is clipped there, not a proven paper boundary. Preserve the full image and existing signatures; no invented content. Unit-scale rotation only.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true
+  },
+  {
+    "name": "IMG_20260729_0021.png",
+    "polygons_source": [
+      [
+        [
+          421.1552062868369,
+          265.60571428571427
+        ],
+        [
+          5103.0,
+          360.8228571428572
+        ],
+        [
+          5103.0,
+          7015.0
+        ],
+        [
+          315.8664047151277,
+          6895.725714285714
+        ]
+      ]
+    ],
+    "angle_ccw": 180.0,
+    "notes": "Reviewed physical print quadrilateral from complementary-scan reference. An edge on the scan perimeter means the print is clipped there, not a proven paper boundary. Preserve the full image and existing signatures; no invented content. Unit-scale rotation only.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true
+  },
+  {
+    "name": "IMG_20260729_0022.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          290.66285714285715
+        ],
+        [
+          5103.0,
+          270.6171428571429
+        ],
+        [
+          5103.0,
+          6915.771428571429
+        ],
+        [
+          0.0,
+          6930.805714285714
+        ]
+      ]
+    ],
+    "angle_ccw": 180.0,
+    "notes": "Reviewed physical print quadrilateral from complementary-scan reference. An edge on the scan perimeter means the print is clipped there, not a proven paper boundary. Preserve the full image and existing signatures; no invented content. Unit-scale rotation only.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true
+  },
+  {
+    "name": "IMG_20260729_0161.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4948.200222395309,
+          0.0
+        ],
+        [
+          4938.653015464028,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 180.078,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork. White physical paper is intentional and remains opaque.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0162.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          88.0
+        ],
+        [
+          4961.55431615698,
+          88.0
+        ],
+        [
+          4953.817843241195,
+          6865.0
+        ],
+        [
+          0.0,
+          6865.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0654,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0163.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4909.891754540962,
+          0.0
+        ],
+        [
+          4897.5770331480435,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.1006,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork. White physical paper is intentional and remains opaque.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0165.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          311.0
+        ],
+        [
+          4669.716512166167,
+          311.0
+        ],
+        [
+          4668.0893392456655,
+          6905.0
+        ],
+        [
+          0.0,
+          6905.0
+        ]
+      ]
+    ],
+    "angle_ccw": 180.0141,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0166.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          247.0
+        ],
+        [
+          4665.0,
+          247.0
+        ],
+        [
+          4665.0,
+          6835.0
+        ],
+        [
+          0.0,
+          6835.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0167.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4946.0,
+          0.0
+        ],
+        [
+          4946.0,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 180.0,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0168.png",
+    "polygons_source": [
+      [
+        [
+          160.0,
+          0.0
+        ],
+        [
+          5103.0,
+          0.0
+        ],
+        [
+          5103.0,
+          7015.0
+        ],
+        [
+          160.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork. White physical paper is intentional and remains opaque. Left physical paper edge is visible; right/top/bottom remain clipped or too pale to prove, so those sides retain scan coverage.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0169.png",
+    "polygons_source": [
+      [
+        [
+          160.0,
+          0.0
+        ],
+        [
+          5103.0,
+          0.0
+        ],
+        [
+          5103.0,
+          7015.0
+        ],
+        [
+          160.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork. White physical paper is intentional and remains opaque. Left physical paper edge is visible; right/top/bottom remain clipped or too pale to prove, so those sides retain scan coverage.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0170.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4945.623829610749,
+          0.0
+        ],
+        [
+          4936.193640174896,
+          7001.215148266755
+        ],
+        [
+          0.0,
+          7001.215148266755
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0772,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0171.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4946.01316164714,
+          0.0
+        ],
+        [
+          4933.64756176407,
+          7008.198555044187
+        ],
+        [
+          0.0,
+          7008.198555044187
+        ]
+      ]
+    ],
+    "angle_ccw": 0.1011,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0172.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4937.0,
+          0.0
+        ],
+        [
+          4937.0,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0173.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4940.2764096351975,
+          0.0
+        ],
+        [
+          4941.9600941775225,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": -0.0138,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork. White physical paper is intentional and remains opaque.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0174.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4954.323976827024,
+          0.0
+        ],
+        [
+          4933.903540874241,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.1668,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0175.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4934.022780288783,
+          0.0
+        ],
+        [
+          4922.037195998585,
+          7007.011240871385
+        ],
+        [
+          0.0,
+          7007.011240871385
+        ]
+      ]
+    ],
+    "angle_ccw": 0.098,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0176.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4940.164836884082,
+          0.0
+        ],
+        [
+          4935.7177398492795,
+          7010.317237974423
+        ],
+        [
+          0.0,
+          7010.317237974423
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0363,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0177.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4932.888756958988,
+          0.0
+        ],
+        [
+          4924.993461104478,
+          7012.143913341682
+        ],
+        [
+          0.0,
+          7012.143913341682
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0645,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0178.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4930.673020142434,
+          0.0
+        ],
+        [
+          4920.948290956643,
+          7003.54793951415
+        ],
+        [
+          0.0,
+          7003.54793951415
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0796,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0179.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4953.8498470636905,
+          0.0
+        ],
+        [
+          4940.564253046221,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.1085,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork. White physical paper is intentional and remains opaque.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0180.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4955.076607262588,
+          0.0
+        ],
+        [
+          4928.811343733392,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.2145,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0181.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4921.147200203218,
+          0.0
+        ],
+        [
+          4917.593616807515,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.029,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0182.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4937.0,
+          0.0
+        ],
+        [
+          4937.0,
+          6997.72255615918
+        ],
+        [
+          0.0,
+          6997.72255615918
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0183.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4929.8284951059895,
+          0.0
+        ],
+        [
+          4923.681093433707,
+          7009.106035683299
+        ],
+        [
+          0.0,
+          7009.106035683299
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0503,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0184.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4927.192669180429,
+          0.0
+        ],
+        [
+          4924.181546131711,
+          7005.276557440325
+        ],
+        [
+          0.0,
+          7005.276557440325
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0246,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0185.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4936.84916566891,
+          0.0
+        ],
+        [
+          4927.420637875731,
+          7010.496464032454
+        ],
+        [
+          0.0,
+          7010.496464032454
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0771,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0186.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4925.269322497272,
+          0.0
+        ],
+        [
+          4919.825490220523,
+          6998.890830974455
+        ],
+        [
+          0.0,
+          6998.890830974455
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0446,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0187.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4929.0,
+          0.0
+        ],
+        [
+          4929.0,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0188.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4937.0,
+          0.0
+        ],
+        [
+          4937.0,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0189.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4931.45654302251,
+          0.0
+        ],
+        [
+          4923.436062883304,
+          7005.783353085144
+        ],
+        [
+          0.0,
+          7005.783353085144
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0656,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0190.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4938.066445911473,
+          0.0
+        ],
+        [
+          4922.3597694199825,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.1283,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork. White physical paper is intentional and remains opaque.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0192.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4953.069918666213,
+          0.0
+        ],
+        [
+          4941.2363601473435,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0967,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork. White physical paper is intentional and remains opaque.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0193.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4951.807469885029,
+          0.0
+        ],
+        [
+          4935.256260046167,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.1352,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0194.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4929.128432133433,
+          0.0
+        ],
+        [
+          4916.744881439795,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.1011,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork. White physical paper is intentional and remains opaque.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0195.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4948.290425187379,
+          0.0
+        ],
+        [
+          4923.472427077026,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 90.2027,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0196.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4931.652321842991,
+          0.0
+        ],
+        [
+          4936.750179300884,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": -0.0416,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork. White physical paper is intentional and remains opaque.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0197.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4945.154456946614,
+          0.0
+        ],
+        [
+          4925.153329775166,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.1634,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork. White physical paper is intentional and remains opaque.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0198.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4936.0,
+          0.0
+        ],
+        [
+          4936.0,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0199.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4938.0,
+          0.0
+        ],
+        [
+          4938.0,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0200.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4943.0,
+          0.0
+        ],
+        [
+          4943.0,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0201.png",
+    "polygons_source": [
+      [
+        [
+          0,
+          0
+        ],
+        [
+          5103,
+          0
+        ],
+        [
+          5103,
+          7015
+        ],
+        [
+          0,
+          7015
+        ]
+      ]
+    ],
+    "angle_ccw": 90.0,
+    "notes": "Printed textile with rolled white rod and small gold bell at upper right. Entire scan retained to protect the hardware and white fabric; source touches the left/top frame. Rotate CCW 90 degrees at unit scale. Physical right/lower fabric boundary requires separate textile review; this is not a finished no-border extraction.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "uncertain_textile_and_hardware"
+  },
+  {
+    "name": "IMG_20260729_0202.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4942.02050717976,
+          0.0
+        ],
+        [
+          4952.761571835096,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": -0.0877,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork. White physical paper is intentional and remains opaque.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0203.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4940.949217093403,
+          0.0
+        ],
+        [
+          4928.319847594134,
+          7005.883916380305
+        ],
+        [
+          0.0,
+          7005.883916380305
+        ]
+      ]
+    ],
+    "angle_ccw": 0.1033,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  },
+  {
+    "name": "IMG_20260729_0204.png",
+    "polygons_source": [
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          4938.0,
+          0.0
+        ],
+        [
+          4938.0,
+          7015.0
+        ],
+        [
+          0.0,
+          7015.0
+        ]
+      ]
+    ],
+    "angle_ccw": 0.0,
+    "notes": "Visually reviewed complete physical paper/print boundary. Remove only the verified scanner-side strip, preserving the white paper field, separate printed decorations and original signatures. Source-perimeter sides are clipped coverage, not claimed paper edges. Rotation/translation only at native pixel scale; no ink silhouette or convex hull. A faint physical rim is retained instead of shaving artwork.",
+    "source_size": [
+      5104,
+      7016
+    ],
+    "physical_boundary_reviewed": true,
+    "boundary_status": "reviewed_partial_physical_page"
+  }
+]

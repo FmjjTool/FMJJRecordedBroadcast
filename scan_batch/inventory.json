@@ -1,0 +1,5954 @@
+[
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0001.png",
+    "name": "IMG_20260729_0001.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 61419910,
+    "sha256": "e0d3c444c6aa3d4b2629d7ec843c8dc344f2f460cdb5dcf93fa4e7db2fcf5ba1",
+    "mean_rgb": [
+      176.9,
+      165.7,
+      157.7
+    ],
+    "edge_mean": 242.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0002.png",
+    "name": "IMG_20260729_0002.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 62935259,
+    "sha256": "64881d0b061e0eac29e032d90dc1a5fafa5751aa490ca9901324e83bead1636a",
+    "mean_rgb": [
+      187.4,
+      182.0,
+      183.8
+    ],
+    "edge_mean": 250.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0003.png",
+    "name": "IMG_20260729_0003.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 65760026,
+    "sha256": "faafcdea2eba8d057aa892ecac8cfe281a634b89b2cb414d23a76d14ae2a854d",
+    "mean_rgb": [
+      109.9,
+      185.1,
+      204.6
+    ],
+    "edge_mean": 211.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0004.png",
+    "name": "IMG_20260729_0004.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 57689731,
+    "sha256": "65ffe5ddcba6175445c5af40bf5ee72a85d877ac061d51d04301838d25ead94d",
+    "mean_rgb": [
+      96.9,
+      177.7,
+      199.3
+    ],
+    "edge_mean": 209.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0006.png",
+    "name": "IMG_20260729_0006.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 74797532,
+    "sha256": "4821396bd030caff6e07b63d5c6032e1a8d24113e708003f6a86d03652ebea13",
+    "mean_rgb": [
+      196.3,
+      199.8,
+      204.5
+    ],
+    "edge_mean": 214.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0007.png",
+    "name": "IMG_20260729_0007.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 55476597,
+    "sha256": "069f00d81d837df3d393cff9252a73a2da7d70306c49b2bebc52a322546ea34e",
+    "mean_rgb": [
+      228.2,
+      207.3,
+      198.9
+    ],
+    "edge_mean": 239.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0008.png",
+    "name": "IMG_20260729_0008.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 51123519,
+    "sha256": "8935ed4bda8c0de9e711420dd3f0843ebe4eb689abbbc45833f3eb3ae9224157",
+    "mean_rgb": [
+      241.0,
+      222.9,
+      218.3
+    ],
+    "edge_mean": 231.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0009.png",
+    "name": "IMG_20260729_0009.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 56852360,
+    "sha256": "628717f36116373d2a521cb09a5eb41362d76dd737e414fc902fd26b5479a90c",
+    "mean_rgb": [
+      225.6,
+      210.7,
+      206.3
+    ],
+    "edge_mean": 208.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0010.png",
+    "name": "IMG_20260729_0010.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60442059,
+    "sha256": "0e1ec6a98808d1ca3ce3371bf04bda24f2773806ead9025a320c97bc9d0b4528",
+    "mean_rgb": [
+      242.8,
+      219.6,
+      208.7
+    ],
+    "edge_mean": 240.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0011.png",
+    "name": "IMG_20260729_0011.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 55857193,
+    "sha256": "35c124f6123ec540b86f32245d71a03d182f1a1831460947240ccbd63eeeac82",
+    "mean_rgb": [
+      245.0,
+      224.9,
+      217.7
+    ],
+    "edge_mean": 234.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0012.png",
+    "name": "IMG_20260729_0012.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 45738866,
+    "sha256": "5edf3c43f403a7d07bbc69a9e12aedec5f9f9b4e7529a5e06f2a19f900385454",
+    "mean_rgb": [
+      237.4,
+      232.9,
+      219.7
+    ],
+    "edge_mean": 251.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0013.png",
+    "name": "IMG_20260729_0013.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 38523697,
+    "sha256": "38f265dd1c9683f0ea88031fa98ba42a9e8e4ec6d42d68871b64c06371a31ff1",
+    "mean_rgb": [
+      244.0,
+      245.3,
+      247.9
+    ],
+    "edge_mean": 249.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0014.png",
+    "name": "IMG_20260729_0014.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 59871336,
+    "sha256": "1b17e841c87114a962d409747e19240b9057a07e80b2103873423369570d7346",
+    "mean_rgb": [
+      180.7,
+      195.8,
+      206.3
+    ],
+    "edge_mean": 241.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0015.png",
+    "name": "IMG_20260729_0015.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 44354019,
+    "sha256": "5439a00fa8782fce0f0f37d65f7d3ebafd16076ae243ab04152bf1f3533f0e2f",
+    "mean_rgb": [
+      233.7,
+      217.9,
+      215.0
+    ],
+    "edge_mean": 250.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0016.png",
+    "name": "IMG_20260729_0016.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 41595411,
+    "sha256": "fc76d2e076e146e141e7426bb24c9f90b310e13752bb3336fed21465e79d29e7",
+    "mean_rgb": [
+      237.0,
+      232.3,
+      227.1
+    ],
+    "edge_mean": 245.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0017.png",
+    "name": "IMG_20260729_0017.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 27570400,
+    "sha256": "c55ecf9e6291f6a1ed8b4ce12a504dea18cab28f7045768833ffe9880130a653",
+    "mean_rgb": [
+      252.4,
+      252.6,
+      253.2
+    ],
+    "edge_mean": 250.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0018.png",
+    "name": "IMG_20260729_0018.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 67981356,
+    "sha256": "579736298f459359ac4ecda5bec561b83bd5c3179a57be9b913396e8157cd618",
+    "mean_rgb": [
+      227.3,
+      225.4,
+      233.1
+    ],
+    "edge_mean": 229.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0019.png",
+    "name": "IMG_20260729_0019.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 80748731,
+    "sha256": "386ffba5f305b8cc8ab0a1c26100239f31786eb04164e96b587145dce09b716e",
+    "mean_rgb": [
+      190.1,
+      187.9,
+      189.1
+    ],
+    "edge_mean": 223.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0021.png",
+    "name": "IMG_20260729_0021.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 81985403,
+    "sha256": "7da8489110edeed3f38cc1092639a37f819c47e79b4bbfb33852101e06a4466e",
+    "mean_rgb": [
+      181.3,
+      179.1,
+      181.8
+    ],
+    "edge_mean": 217.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0022.png",
+    "name": "IMG_20260729_0022.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 88899436,
+    "sha256": "0fa0f914555cc2f9f483dce75b6bd4970f8160b65916241fb29a8156930cb9d1",
+    "mean_rgb": [
+      175.9,
+      172.0,
+      172.1
+    ],
+    "edge_mean": 218.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0023.png",
+    "name": "IMG_20260729_0023.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 57016486,
+    "sha256": "5809cafd71303b24602f395a37086bb3a6262f54b3470e27d39d8ad5004515dc",
+    "mean_rgb": [
+      204.5,
+      213.8,
+      219.4
+    ],
+    "edge_mean": 242.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0024.png",
+    "name": "IMG_20260729_0024.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 56021792,
+    "sha256": "c661f26ff61106cd6bfdf76fd863947369e6f5ac49cd2d91b201793b870f6bb6",
+    "mean_rgb": [
+      207.2,
+      215.3,
+      219.2
+    ],
+    "edge_mean": 246.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0025.png",
+    "name": "IMG_20260729_0025.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 56555278,
+    "sha256": "f09a5638e2fb74f6bea41a6bb5e91203172ec47b1e33c96d7bb1ed0bf1ee8043",
+    "mean_rgb": [
+      193.7,
+      205.1,
+      208.0
+    ],
+    "edge_mean": 247.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0026.png",
+    "name": "IMG_20260729_0026.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 56120460,
+    "sha256": "f73bdbf7d9ddfb0c561d17caba18e90679c721c14ae342be47a918090875bc5e",
+    "mean_rgb": [
+      197.8,
+      207.5,
+      211.4
+    ],
+    "edge_mean": 245.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0027.png",
+    "name": "IMG_20260729_0027.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 43940414,
+    "sha256": "e9e735a8dbc942b45326995fd19ef5285611345da37f6fd4530d270d1590697b",
+    "mean_rgb": [
+      228.2,
+      228.1,
+      231.5
+    ],
+    "edge_mean": 231.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0028.png",
+    "name": "IMG_20260729_0028.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 52185902,
+    "sha256": "54d6d31f32ce60277dda8c2373d2a71dfb92b09de3143a3f2556368d00665b31",
+    "mean_rgb": [
+      80.4,
+      78.8,
+      85.9
+    ],
+    "edge_mean": 100.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0029.png",
+    "name": "IMG_20260729_0029.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 50101210,
+    "sha256": "7d29e5be681a965c2bbb074599ae7e6ff6089ca7d6d014db5a0184b9dc5c319f",
+    "mean_rgb": [
+      196.8,
+      187.8,
+      173.8
+    ],
+    "edge_mean": 207.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0030.png",
+    "name": "IMG_20260729_0030.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 50001982,
+    "sha256": "9358ac82da32e9f8ddf92057cc0d470653b3a1320e13eeed837176dd3fe7ee70",
+    "mean_rgb": [
+      224.5,
+      207.6,
+      204.1
+    ],
+    "edge_mean": 206.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0031.png",
+    "name": "IMG_20260729_0031.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 50904972,
+    "sha256": "63f9dd6c3591e0c6df7ed459affad6ce58a1927e8d3f886fe215a60f7e23e6fa",
+    "mean_rgb": [
+      220.3,
+      204.2,
+      206.1
+    ],
+    "edge_mean": 200.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0032.png",
+    "name": "IMG_20260729_0032.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 51513314,
+    "sha256": "071dd748a107c7f9b076e9e6893b1d5a83251f6a2c8fed2c5882dc2d8196e8d0",
+    "mean_rgb": [
+      219.3,
+      208.7,
+      196.7
+    ],
+    "edge_mean": 214.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0033.png",
+    "name": "IMG_20260729_0033.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 62298378,
+    "sha256": "1a785a134234721e0afd26fa14bcaf1c6657874f13c27dd268b7a3c9561cd414",
+    "mean_rgb": [
+      202.8,
+      209.3,
+      191.2
+    ],
+    "edge_mean": 232.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0034.png",
+    "name": "IMG_20260729_0034.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60064373,
+    "sha256": "a2ecdb3727fd74dfa60055d45243fc8f99ebac07815c0867b9ca7d5e38c09f27",
+    "mean_rgb": [
+      207.1,
+      211.0,
+      189.4
+    ],
+    "edge_mean": 234.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0035.png",
+    "name": "IMG_20260729_0035.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 58965397,
+    "sha256": "f66f3236c57783d3a49814bfd97c8e58eae80cd730dc2872d2e2592641cc326f",
+    "mean_rgb": [
+      203.8,
+      212.9,
+      193.8
+    ],
+    "edge_mean": 234.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0036.png",
+    "name": "IMG_20260729_0036.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 61110976,
+    "sha256": "79654982df4afbe8ad1b718f7d48f15129de233babc0beac0ffdb0a3c5606ab9",
+    "mean_rgb": [
+      198.8,
+      214.7,
+      192.1
+    ],
+    "edge_mean": 234.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0037.png",
+    "name": "IMG_20260729_0037.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60891864,
+    "sha256": "3beb944aefd0bad0a19bdec74a6af2ba3c878e779d91651e68d141813e3db461",
+    "mean_rgb": [
+      229.7,
+      149.5,
+      155.8
+    ],
+    "edge_mean": 227.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0038.png",
+    "name": "IMG_20260729_0038.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 56906812,
+    "sha256": "d194e9de2ebb1b7106fe2f470dad4a8bc0fe2da40f7927ba377d8824703316c6",
+    "mean_rgb": [
+      231.1,
+      145.2,
+      157.2
+    ],
+    "edge_mean": 229.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0039.png",
+    "name": "IMG_20260729_0039.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 61510581,
+    "sha256": "5a52f4b07150894bb0fd0aa4423356f8e1aecf979ddde9f8a4b10b4269462087",
+    "mean_rgb": [
+      232.0,
+      150.6,
+      159.1
+    ],
+    "edge_mean": 222.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0040.png",
+    "name": "IMG_20260729_0040.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 61089831,
+    "sha256": "09f94fb488451043820673e5465a2062d48df883ed923ceeeeb130717744c172",
+    "mean_rgb": [
+      230.6,
+      158.6,
+      160.8
+    ],
+    "edge_mean": 226.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0041.png",
+    "name": "IMG_20260729_0041.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60233014,
+    "sha256": "2955dd23ad13c4127ea276efbb1600b35a9c523bd0ca031f82a1a2a5448d2326",
+    "mean_rgb": [
+      239.9,
+      232.0,
+      210.7
+    ],
+    "edge_mean": 239.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0042.png",
+    "name": "IMG_20260729_0042.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 58309945,
+    "sha256": "4f3996b79d2f3c4709b780c15835fb7ba1bc437459bc3c7e85e38a8240e49631",
+    "mean_rgb": [
+      241.3,
+      233.8,
+      210.7
+    ],
+    "edge_mean": 238.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0043.png",
+    "name": "IMG_20260729_0043.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 58273665,
+    "sha256": "d1ba2baa403818db5563465a940dd744ed81cb57bd8804a1fde1ebf7d2a0e7e1",
+    "mean_rgb": [
+      242.7,
+      236.1,
+      214.2
+    ],
+    "edge_mean": 242.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0044.png",
+    "name": "IMG_20260729_0044.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 52951601,
+    "sha256": "e388c0e92395c9bb1c09e1a2a574def2e5920c339b87edf134907358d521ab03",
+    "mean_rgb": [
+      242.7,
+      237.2,
+      213.3
+    ],
+    "edge_mean": 236.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0045.png",
+    "name": "IMG_20260729_0045.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 55316792,
+    "sha256": "f5e63612b8ea5906bc9b97ae4411102144627088637294c54314b44b9933bb24",
+    "mean_rgb": [
+      232.5,
+      210.6,
+      200.4
+    ],
+    "edge_mean": 232.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0046.png",
+    "name": "IMG_20260729_0046.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 61336295,
+    "sha256": "d912207ce9c90acd164ae5f298ac3b2470d260dd604cfea21d890dd7879aafdd",
+    "mean_rgb": [
+      235.5,
+      209.6,
+      196.2
+    ],
+    "edge_mean": 235.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0047.png",
+    "name": "IMG_20260729_0047.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 64237202,
+    "sha256": "727f2ab98219752b7f9278455d0c3126d6ecc4b69cf71d2e88b6f4511268fe32",
+    "mean_rgb": [
+      238.3,
+      204.8,
+      213.6
+    ],
+    "edge_mean": 237.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0048.png",
+    "name": "IMG_20260729_0048.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 62147508,
+    "sha256": "246de88e28ad1172ca8cff6154f8d1fac726be6dcf95b2b216fe67b43be87ee0",
+    "mean_rgb": [
+      234.6,
+      208.3,
+      208.3
+    ],
+    "edge_mean": 233.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0049.png",
+    "name": "IMG_20260729_0049.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 52744382,
+    "sha256": "0b4990a6cffbf673f53a0554cbe22c951db1e57e2dc6f49fef85fbfb840b89d6",
+    "mean_rgb": [
+      191.5,
+      194.8,
+      199.0
+    ],
+    "edge_mean": 167.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0050.png",
+    "name": "IMG_20260729_0050.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 56319287,
+    "sha256": "4a0bcd76daeb481549d2772cd080ce83ea67abcff887150254dbe895e0131390",
+    "mean_rgb": [
+      185.2,
+      199.3,
+      208.1
+    ],
+    "edge_mean": 169.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0051.png",
+    "name": "IMG_20260729_0051.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 49039044,
+    "sha256": "f36bfa0cc9b96b34ffb9f7cd8f7bae9636b31407db76697d433df8ae8aa2d54c",
+    "mean_rgb": [
+      232.0,
+      232.8,
+      241.0
+    ],
+    "edge_mean": 209.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0052.png",
+    "name": "IMG_20260729_0052.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 54604422,
+    "sha256": "9a76129ac1f2b024697a80bc7ac02c15218f665bb277662d7f65ace825f9f1b1",
+    "mean_rgb": [
+      223.4,
+      215.5,
+      218.5
+    ],
+    "edge_mean": 241.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0053.png",
+    "name": "IMG_20260729_0053.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 48263348,
+    "sha256": "2fb7d9c6b8508373fbdffb7ae0b7e1b56c218b8600e3af522939f4fb61e08da6",
+    "mean_rgb": [
+      222.2,
+      215.3,
+      223.1
+    ],
+    "edge_mean": 241.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0054.png",
+    "name": "IMG_20260729_0054.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 48721854,
+    "sha256": "9a395a313cd7b11e0c10568af654d3865ae7751d987eb1a63f300ca1253b2b22",
+    "mean_rgb": [
+      219.7,
+      215.4,
+      221.3
+    ],
+    "edge_mean": 240.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0055.png",
+    "name": "IMG_20260729_0055.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 42300517,
+    "sha256": "e22e2dba86c25352dd6a35d44a2013ea3c3c891f2bdad145828859be4501e79d",
+    "mean_rgb": [
+      208.9,
+      205.6,
+      206.5
+    ],
+    "edge_mean": 195.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0056.png",
+    "name": "IMG_20260729_0056.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 48577955,
+    "sha256": "708a3de197ae90efc0923f626d0bb68bcf0efc04e32b5ce59d3ae55a1891d4a0",
+    "mean_rgb": [
+      212.8,
+      225.4,
+      234.8
+    ],
+    "edge_mean": 245.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0057.png",
+    "name": "IMG_20260729_0057.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 37485866,
+    "sha256": "f7f6781ace9fc3bbf285d50d256b2dc32643e5445d0e2db5795c74c8c41032a2",
+    "mean_rgb": [
+      239.9,
+      239.9,
+      241.3
+    ],
+    "edge_mean": 246.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0058.png",
+    "name": "IMG_20260729_0058.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 37815703,
+    "sha256": "b5558b1f26d0ecfece3e3f0db11f270039c304a7b1cc46a6c66fae1a54fbc181",
+    "mean_rgb": [
+      240.5,
+      240.6,
+      241.8
+    ],
+    "edge_mean": 246.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0059.png",
+    "name": "IMG_20260729_0059.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 44926598,
+    "sha256": "2b275f3e1db74a21d174297eec73e901b186bb233857068c3207b84874b5c1dd",
+    "mean_rgb": [
+      213.4,
+      207.0,
+      211.3
+    ],
+    "edge_mean": 207.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0060.png",
+    "name": "IMG_20260729_0060.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 39398234,
+    "sha256": "24a69094f9fc092a8759b8bd21cc337a7358c26e2099a2da2b237ab6e41c5293",
+    "mean_rgb": [
+      209.9,
+      208.8,
+      213.0
+    ],
+    "edge_mean": 204.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0064.png",
+    "name": "IMG_20260729_0064.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 36680928,
+    "sha256": "4815c14e974a2312e50b313df50206aa958ac04d5bf942c275eedcaa0d7f4381",
+    "mean_rgb": [
+      240.7,
+      240.9,
+      243.1
+    ],
+    "edge_mean": 242.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0065.png",
+    "name": "IMG_20260729_0065.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 36751204,
+    "sha256": "893cae2c1a64dd61983fff436c906958ac5b450a618aa828cd7634906793d12f",
+    "mean_rgb": [
+      241.2,
+      241.5,
+      243.6
+    ],
+    "edge_mean": 242.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0066.png",
+    "name": "IMG_20260729_0066.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 40670383,
+    "sha256": "a4d4d134816fd4f54e60f084b0d3589c6e036664c5097d7cadb3ac108e24ba75",
+    "mean_rgb": [
+      210.4,
+      209.5,
+      214.1
+    ],
+    "edge_mean": 209.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0067.png",
+    "name": "IMG_20260729_0067.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 35377223,
+    "sha256": "432f729256cfe5c9b3e26b8d89425a965f834c128579d591102f5eb737c0b789",
+    "mean_rgb": [
+      244.3,
+      243.8,
+      244.8
+    ],
+    "edge_mean": 246.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0068.png",
+    "name": "IMG_20260729_0068.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 39969695,
+    "sha256": "cd2aa41e6bb1de9318809f6bcd7e51b72e1eaa72dfa74e614389e0dc0fd622c2",
+    "mean_rgb": [
+      211.3,
+      207.6,
+      212.3
+    ],
+    "edge_mean": 204.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0069.png",
+    "name": "IMG_20260729_0069.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 35492951,
+    "sha256": "26a3897e7b15bea7b7a4ba44e17c6550978fca294c97549bfc40b35986d90922",
+    "mean_rgb": [
+      242.9,
+      243.2,
+      245.0
+    ],
+    "edge_mean": 245.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0070.png",
+    "name": "IMG_20260729_0070.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 38649199,
+    "sha256": "bc1a72a0384d9e92781e011211dc0bfac51fd5ec50e9f73b9802c4b0d07da5cf",
+    "mean_rgb": [
+      243.0,
+      243.1,
+      243.3
+    ],
+    "edge_mean": 251.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0071.png",
+    "name": "IMG_20260729_0071.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 51679458,
+    "sha256": "8914deb5e64a24d60d19faec7356717a72763bcd46471593a6baf7b3f365a80c",
+    "mean_rgb": [
+      226.7,
+      169.9,
+      173.5
+    ],
+    "edge_mean": 249.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0072.png",
+    "name": "IMG_20260729_0072.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 45068309,
+    "sha256": "b5d06dc745f97fd4520eb8f7bfed0fd7b156648b101b9483ceff90fbd0abd220",
+    "mean_rgb": [
+      224.0,
+      196.4,
+      198.1
+    ],
+    "edge_mean": 247.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0073.png",
+    "name": "IMG_20260729_0073.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 41516431,
+    "sha256": "4a7426800f1a7eac56df31fd42f9832e2f54f6da87b5b0a1aa383e4b7901639e",
+    "mean_rgb": [
+      223.7,
+      196.3,
+      197.4
+    ],
+    "edge_mean": 247.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0074.png",
+    "name": "IMG_20260729_0074.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 38102095,
+    "sha256": "f8359b1edf4477063b2dfe913f43c2253580217f215a74681ee232e3279433a7",
+    "mean_rgb": [
+      233.8,
+      228.5,
+      230.2
+    ],
+    "edge_mean": 241.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0075.png",
+    "name": "IMG_20260729_0075.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 37690182,
+    "sha256": "ebb2167e4582cc3bb99bd729441961d44e77346eab0ab9414c9741e7ecb9977e",
+    "mean_rgb": [
+      228.1,
+      228.8,
+      233.6
+    ],
+    "edge_mean": 234.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0076.png",
+    "name": "IMG_20260729_0076.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 38973495,
+    "sha256": "df1c3e3a9b64fa823b2302dbd1f6c440dcfd5a8305b2608a3f173b1465f56684",
+    "mean_rgb": [
+      227.2,
+      221.4,
+      221.4
+    ],
+    "edge_mean": 239.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0077.png",
+    "name": "IMG_20260729_0077.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 28494444,
+    "sha256": "bfad33c0dfefd256f64ed13145aaaf0f8afc02929a734ffcd41cb1410d2155b7",
+    "mean_rgb": [
+      251.9,
+      252.1,
+      253.1
+    ],
+    "edge_mean": 243.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0078.png",
+    "name": "IMG_20260729_0078.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 38484431,
+    "sha256": "cd4dfa9323e386658b71763a06e1a064aff0f63a0c7e9eaa93f2ad4cf3692031",
+    "mean_rgb": [
+      228.8,
+      227.1,
+      230.7
+    ],
+    "edge_mean": 242.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0079.png",
+    "name": "IMG_20260729_0079.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 36586749,
+    "sha256": "1c1f4ae02027dc9d86229f154bcc5afbfd0dad8102d72a403d85fd568276251c",
+    "mean_rgb": [
+      235.9,
+      236.4,
+      240.1
+    ],
+    "edge_mean": 238.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0080.png",
+    "name": "IMG_20260729_0080.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 40265625,
+    "sha256": "782be65d06b6de9ef1a911a49b966891cdaa671221c75d0aba71df03a50be9c4",
+    "mean_rgb": [
+      228.3,
+      231.9,
+      234.4
+    ],
+    "edge_mean": 248.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0081.png",
+    "name": "IMG_20260729_0081.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 37894500,
+    "sha256": "cc45af7dc7df903b331b2c62cd06ad57708ec89207adabfa61e07b4defc66120",
+    "mean_rgb": [
+      230.0,
+      228.5,
+      227.5
+    ],
+    "edge_mean": 222.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0082.png",
+    "name": "IMG_20260729_0082.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 38246056,
+    "sha256": "deb915341c0dc394d917546cacd454d207321e44fb2fe2c2aecc9d2163ddebaf",
+    "mean_rgb": [
+      230.7,
+      229.4,
+      228.5
+    ],
+    "edge_mean": 224.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0083.png",
+    "name": "IMG_20260729_0083.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 86691901,
+    "sha256": "f363b7496513c03a89fdb453306f8eb6b3b5d3a193a912499372d39453102d86",
+    "mean_rgb": [
+      162.3,
+      160.4,
+      171.9
+    ],
+    "edge_mean": 191.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0084.png",
+    "name": "IMG_20260729_0084.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 52963707,
+    "sha256": "ac8f7c78a2490399a9ac58565edd5d96b801148862d5bb0089ee5be42553dab4",
+    "mean_rgb": [
+      199.8,
+      200.0,
+      207.5
+    ],
+    "edge_mean": 227.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0085.png",
+    "name": "IMG_20260729_0085.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 57713230,
+    "sha256": "4bbae018f870f24b2155a57c8ba72c9ecf457c2cb713d36a028dff4cda351b19",
+    "mean_rgb": [
+      185.1,
+      182.0,
+      190.3
+    ],
+    "edge_mean": 226.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0086.png",
+    "name": "IMG_20260729_0086.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 63235788,
+    "sha256": "b37213fc778094119b29535f49d7ad4706b74faa5d310001f7e9691a0fcdd2eb",
+    "mean_rgb": [
+      131.8,
+      128.6,
+      139.3
+    ],
+    "edge_mean": 88.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0087.png",
+    "name": "IMG_20260729_0087.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 28897035,
+    "sha256": "b3cb0a14688ac05ef6a438b2660eb7e16dda3b1a50774026fdf3eea276ccecbb",
+    "mean_rgb": [
+      219.6,
+      220.5,
+      224.6
+    ],
+    "edge_mean": 252.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0088.png",
+    "name": "IMG_20260729_0088.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 59710019,
+    "sha256": "29295f12303d3e2d532ac934f1bdf816f5251e5eac9aefbb7e8cfe1122bc7e26",
+    "mean_rgb": [
+      178.8,
+      186.0,
+      195.5
+    ],
+    "edge_mean": 226.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0089.png",
+    "name": "IMG_20260729_0089.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 97238618,
+    "sha256": "daf7970ca7a2347715dd2f866717a0be9db8394158e218868502a28e1e76e258",
+    "mean_rgb": [
+      135.6,
+      158.2,
+      183.7
+    ],
+    "edge_mean": 181.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0090.png",
+    "name": "IMG_20260729_0090.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 94553440,
+    "sha256": "4e2cc5e1a37d082c1c1a3998eecc87f1ed803cb0e0e28dd8af76e3c4e8e3e9d2",
+    "mean_rgb": [
+      126.1,
+      158.0,
+      195.1
+    ],
+    "edge_mean": 176.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0091.png",
+    "name": "IMG_20260729_0091.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 98712372,
+    "sha256": "63e352628f5b810f3abc15d0050168a2cdb343dba06264ff2cd880c54d004def",
+    "mean_rgb": [
+      136.1,
+      168.5,
+      202.7
+    ],
+    "edge_mean": 175.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0092.png",
+    "name": "IMG_20260729_0092.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 72724973,
+    "sha256": "ec86ffdaedd309f715ecc8bdd5db471fb21777377c1336959551452d59a8e04e",
+    "mean_rgb": [
+      142.9,
+      50.3,
+      55.1
+    ],
+    "edge_mean": 130.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0093.png",
+    "name": "IMG_20260729_0093.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 68613652,
+    "sha256": "92945b2703c3acdde334f5cf0bc1bbdc968490421ff4a6d60530e8a1f175f930",
+    "mean_rgb": [
+      127.8,
+      70.2,
+      69.0
+    ],
+    "edge_mean": 87.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0094.png",
+    "name": "IMG_20260729_0094.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 76291773,
+    "sha256": "41c0e345fffe7e48aea72ab73ca28179fbbf0ff4a576d5e638e07075a9ee1771",
+    "mean_rgb": [
+      114.7,
+      66.0,
+      65.6
+    ],
+    "edge_mean": 87.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0095.png",
+    "name": "IMG_20260729_0095.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 80359239,
+    "sha256": "4bd13bd2dd8cf1413db31738f6ec8745d25dc97215c974af5665bcf2927b44af",
+    "mean_rgb": [
+      201.7,
+      173.1,
+      196.8
+    ],
+    "edge_mean": 224.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0096.png",
+    "name": "IMG_20260729_0096.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 75350138,
+    "sha256": "c6a78d055aae0af67fc79f80bfaf39090df894d98ae8a0dccd39a4454ba485b7",
+    "mean_rgb": [
+      192.4,
+      164.9,
+      193.6
+    ],
+    "edge_mean": 199.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0097.png",
+    "name": "IMG_20260729_0097.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 91923971,
+    "sha256": "c2d89c2ba96a0055481d25e9e24b09300c9fdf32becd1f41d75e810a034df33f",
+    "mean_rgb": [
+      177.9,
+      154.3,
+      187.9
+    ],
+    "edge_mean": 234.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0098.png",
+    "name": "IMG_20260729_0098.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 75994831,
+    "sha256": "16a224efa242dfb0175fcf8bab08339f7fe3843989e03ccaf80f4a5e558ec0ee",
+    "mean_rgb": [
+      200.8,
+      214.8,
+      214.3
+    ],
+    "edge_mean": 227.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0099.png",
+    "name": "IMG_20260729_0099.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 76496907,
+    "sha256": "adea67f1a9bc7bd05f07ecae34a51e31007b98731700d45bed1f33be77d96342",
+    "mean_rgb": [
+      200.3,
+      196.3,
+      196.1
+    ],
+    "edge_mean": 228.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0100.png",
+    "name": "IMG_20260729_0100.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 76526700,
+    "sha256": "407c91fbb9d284789b8a6efcd40404f005253f2f8e86a7416d289286a3233a85",
+    "mean_rgb": [
+      209.5,
+      206.4,
+      207.2
+    ],
+    "edge_mean": 225.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0101.png",
+    "name": "IMG_20260729_0101.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 71197029,
+    "sha256": "b39f0969ed787c6f5eaf8af323d22fd847c8f32bf07f92f87ea4be442d8a06c1",
+    "mean_rgb": [
+      167.0,
+      180.6,
+      191.5
+    ],
+    "edge_mean": 229.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0102.png",
+    "name": "IMG_20260729_0102.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 75216059,
+    "sha256": "c09727b2b4b8d15ebac7469ec59e9fda8dac8a478ea80cc73cc2260bd2991128",
+    "mean_rgb": [
+      165.5,
+      180.4,
+      193.0
+    ],
+    "edge_mean": 226.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0103.png",
+    "name": "IMG_20260729_0103.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 65611013,
+    "sha256": "545885bc3aeb9884ed4c9d5c599e9a5e63e6cabafd4c55708225a221472974e7",
+    "mean_rgb": [
+      192.0,
+      166.8,
+      166.3
+    ],
+    "edge_mean": 230.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0104.png",
+    "name": "IMG_20260729_0104.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 71661963,
+    "sha256": "1805f292cc9ce253e34a75b9d2b1384b5a1c02ef375c666368bed3f70ae42461",
+    "mean_rgb": [
+      183.0,
+      170.4,
+      176.6
+    ],
+    "edge_mean": 229.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0105.png",
+    "name": "IMG_20260729_0105.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 91974862,
+    "sha256": "9ddad22593101d968d7f807ebb82b988a3cf271b8b7a7f7bd518c58d309effae",
+    "mean_rgb": [
+      134.3,
+      122.1,
+      128.9
+    ],
+    "edge_mean": 157.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0106.png",
+    "name": "IMG_20260729_0106.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 86990363,
+    "sha256": "6e1cc9ba50a46e19d4b1c8049bbc6342d748de8bd4cefa8d944877d6c9285244",
+    "mean_rgb": [
+      135.6,
+      113.9,
+      121.1
+    ],
+    "edge_mean": 131.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0107.png",
+    "name": "IMG_20260729_0107.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 94109398,
+    "sha256": "912346e0ca61a323c375f6f53e030a88393e5a649b45dd09887e59d6caf004bc",
+    "mean_rgb": [
+      100.8,
+      95.6,
+      102.8
+    ],
+    "edge_mean": 131.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0108.png",
+    "name": "IMG_20260729_0108.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 83032611,
+    "sha256": "2b44a7010cae64e66da1d2cc157676e9db99b919efc5a13b67a9a36f345f849d",
+    "mean_rgb": [
+      115.0,
+      95.8,
+      86.3
+    ],
+    "edge_mean": 214.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0109.png",
+    "name": "IMG_20260729_0109.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 76958199,
+    "sha256": "cf63c1f7ef4d057ddb876e9c019a9bb72e82b71e72b3930ec524c308b995a2f0",
+    "mean_rgb": [
+      127.7,
+      107.8,
+      92.4
+    ],
+    "edge_mean": 179.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0110.png",
+    "name": "IMG_20260729_0110.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 93483807,
+    "sha256": "736bbd47da44dd51eb900991ce5897b639f8799953160e064dbb09e050968f04",
+    "mean_rgb": [
+      156.3,
+      137.3,
+      120.0
+    ],
+    "edge_mean": 209.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0111.png",
+    "name": "IMG_20260729_0111.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 57104112,
+    "sha256": "17763dac68a2f77c5f5305b98e5d3b7dc87ba5cbdca2c0f262c99c4e4157d859",
+    "mean_rgb": [
+      240.3,
+      228.5,
+      213.3
+    ],
+    "edge_mean": 237.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0112.png",
+    "name": "IMG_20260729_0112.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60213766,
+    "sha256": "54b2c8a3cb2a9540ff90601d6ec44383b23eeaca417da7b545cdcdf48052370f",
+    "mean_rgb": [
+      228.3,
+      211.0,
+      191.5
+    ],
+    "edge_mean": 199.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0113.png",
+    "name": "IMG_20260729_0113.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 72250388,
+    "sha256": "e171f4294653e6b7f78787a22fa936ab912daecc8db8df650f3ae629569b5772",
+    "mean_rgb": [
+      184.5,
+      167.9,
+      153.8
+    ],
+    "edge_mean": 206.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0114.png",
+    "name": "IMG_20260729_0114.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 52003591,
+    "sha256": "df27271a47f11469028cf308a7c97f0b42466b9b41f590e5975f000ec742ca5f",
+    "mean_rgb": [
+      213.4,
+      211.6,
+      215.8
+    ],
+    "edge_mean": 240.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0115.png",
+    "name": "IMG_20260729_0115.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 55701050,
+    "sha256": "07281a40c594cc0ecc5a9e66e618fa7d211e45476f4f214b988bd7fd0e39b34f",
+    "mean_rgb": [
+      206.5,
+      204.0,
+      208.2
+    ],
+    "edge_mean": 229.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0116.png",
+    "name": "IMG_20260729_0116.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 79876543,
+    "sha256": "bc374d30eadcc7135dd226dc9436b63483a560a2f086575f428268c32d154031",
+    "mean_rgb": [
+      155.7,
+      148.4,
+      151.9
+    ],
+    "edge_mean": 192.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0117.png",
+    "name": "IMG_20260729_0117.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 73481953,
+    "sha256": "3dfc179f4017e7760306b8fdb13cdd1a7d5e2a5d540fbdf15312c1052c914cf4",
+    "mean_rgb": [
+      164.6,
+      155.7,
+      159.8
+    ],
+    "edge_mean": 171.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0118.png",
+    "name": "IMG_20260729_0118.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 85293511,
+    "sha256": "5743ec3fac19c18c206409aea864e4464f4e0e134b4190fc158ec5453978eebb",
+    "mean_rgb": [
+      150.4,
+      145.7,
+      151.3
+    ],
+    "edge_mean": 188.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0119.png",
+    "name": "IMG_20260729_0119.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 82754772,
+    "sha256": "fd726d77da01cbb83b75e5bc647bd842bc939b8d7037fc8f8ed5fae218c9e573",
+    "mean_rgb": [
+      149.6,
+      142.1,
+      146.6
+    ],
+    "edge_mean": 195.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0120.png",
+    "name": "IMG_20260729_0120.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 71796849,
+    "sha256": "ca9dcdee913ab9d8c943f0b8a8e9703c121d91477aaca1b388b1b0bb64d25ead",
+    "mean_rgb": [
+      161.1,
+      153.5,
+      158.5
+    ],
+    "edge_mean": 175.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0121.png",
+    "name": "IMG_20260729_0121.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 72689948,
+    "sha256": "61af95aedf61122dcea4733e1872ab742aea2a7485dc35cc615a5b427cd638c5",
+    "mean_rgb": [
+      168.1,
+      165.5,
+      170.9
+    ],
+    "edge_mean": 200.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0122.png",
+    "name": "IMG_20260729_0122.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 45341785,
+    "sha256": "425468a587f0329ecee140f1e20601bc7c806efd23d2750aa150bfa90286e4fa",
+    "mean_rgb": [
+      237.5,
+      236.8,
+      238.4
+    ],
+    "edge_mean": 232.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0123.png",
+    "name": "IMG_20260729_0123.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 65542687,
+    "sha256": "3270c3add5b2de4c395645f2cf10f1c17e93290b9d347107b81fcbd2a1e455b1",
+    "mean_rgb": [
+      190.8,
+      187.5,
+      192.7
+    ],
+    "edge_mean": 223.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0124.png",
+    "name": "IMG_20260729_0124.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 85844973,
+    "sha256": "afbe1a8c240a4057d5b4e09fcc7c85ec37bf13e300660549cc1b9b31dfb038e0",
+    "mean_rgb": [
+      184.7,
+      180.0,
+      185.2
+    ],
+    "edge_mean": 218.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0125.png",
+    "name": "IMG_20260729_0125.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 79212791,
+    "sha256": "afa68d6e318e887ae6de5538734d646c241e9254475ddce36445b0b10152a4ed",
+    "mean_rgb": [
+      80.4,
+      85.5,
+      85.8
+    ],
+    "edge_mean": 158.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0126.png",
+    "name": "IMG_20260729_0126.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 71301847,
+    "sha256": "407531ceb14382f35dd73f30540d41f4de7e36bbca3428f8415de239a4980a92",
+    "mean_rgb": [
+      67.3,
+      71.3,
+      73.5
+    ],
+    "edge_mean": 108.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0127.png",
+    "name": "IMG_20260729_0127.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 82309307,
+    "sha256": "50e03a409c18f2ccd55664c4a47ccd387a028268d4a4fe6fc5d23516f4bde76a",
+    "mean_rgb": [
+      72.6,
+      80.6,
+      86.3
+    ],
+    "edge_mean": 144.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0128.png",
+    "name": "IMG_20260729_0128.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 81259256,
+    "sha256": "18bee23b43151cf20190d1a2009cfe77a79634f871123d9e9a856f8d2668fccf",
+    "mean_rgb": [
+      74.5,
+      79.5,
+      79.6
+    ],
+    "edge_mean": 157.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0129.png",
+    "name": "IMG_20260729_0129.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 67332482,
+    "sha256": "ed7eb696c79bb6c051bb999bc709a29837ba575e9d6c669082c4a8d9812de870",
+    "mean_rgb": [
+      85.9,
+      89.6,
+      91.5
+    ],
+    "edge_mean": 118.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0130.png",
+    "name": "IMG_20260729_0130.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 66392226,
+    "sha256": "cd1bb49ca2209e7ad41197b661ab6272666ccde3077a61b3fcdd20517ffdd113",
+    "mean_rgb": [
+      122.9,
+      130.4,
+      135.4
+    ],
+    "edge_mean": 170.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0131.png",
+    "name": "IMG_20260729_0131.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 59358617,
+    "sha256": "31f762680839f11c0c62be04645460f588b56a891293ea10d074a991ba861fd3",
+    "mean_rgb": [
+      87.5,
+      84.3,
+      87.6
+    ],
+    "edge_mean": 160.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0132.png",
+    "name": "IMG_20260729_0132.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 65915933,
+    "sha256": "82878dcd16892d0b52c78b4e349930c064506fc117fafb56c0d9069bfacb61ab",
+    "mean_rgb": [
+      93.6,
+      83.6,
+      81.9
+    ],
+    "edge_mean": 120.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0133.png",
+    "name": "IMG_20260729_0133.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 69845548,
+    "sha256": "329d07bac9210c0ee87e95a6211e0cca5364c2ad7a00f94872644d317618e6e2",
+    "mean_rgb": [
+      118.9,
+      112.8,
+      111.3
+    ],
+    "edge_mean": 153.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0134.png",
+    "name": "IMG_20260729_0134.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 62770312,
+    "sha256": "6bcd0f19efd45cdd6c9fa75e816d535e1fb1c51e7a4e5a0623c1871bc24769b8",
+    "mean_rgb": [
+      83.6,
+      79.0,
+      81.5
+    ],
+    "edge_mean": 158.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0135.png",
+    "name": "IMG_20260729_0135.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 64549561,
+    "sha256": "088449e7df62746b6739ac3340129acf07ded933006233be70f808bf9448eb15",
+    "mean_rgb": [
+      105.5,
+      94.9,
+      92.8
+    ],
+    "edge_mean": 127.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0136.png",
+    "name": "IMG_20260729_0136.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60567768,
+    "sha256": "c55359fa521d77b0d8ca7a5d60dbfe019024adf0cc92bbef2f13807bfe023649",
+    "mean_rgb": [
+      136.1,
+      131.2,
+      130.3
+    ],
+    "edge_mean": 190.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0137.png",
+    "name": "IMG_20260729_0137.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 89778640,
+    "sha256": "4a946daa506d0007333c1f3b068e123251ecfbd3c1f7c036e68827dd67226823",
+    "mean_rgb": [
+      166.2,
+      123.6,
+      113.0
+    ],
+    "edge_mean": 211.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0138.png",
+    "name": "IMG_20260729_0138.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 81991511,
+    "sha256": "01e436290c842a93fae69bd88dcf7341d9e85b20d4ccf349bb4aa3637155e57b",
+    "mean_rgb": [
+      132.8,
+      96.1,
+      85.9
+    ],
+    "edge_mean": 171.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0139.png",
+    "name": "IMG_20260729_0139.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 78165897,
+    "sha256": "996ee422668a2d2860a4fd1ce277aa45a8ab226f52c46386d1d35acebcb5b668",
+    "mean_rgb": [
+      102.3,
+      81.3,
+      77.3
+    ],
+    "edge_mean": 208.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0140.png",
+    "name": "IMG_20260729_0140.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 88648848,
+    "sha256": "02f2a78cabae8571f47641dda3545a469e3b87916efd187482406b85cfa77977",
+    "mean_rgb": [
+      145.6,
+      131.8,
+      127.2
+    ],
+    "edge_mean": 218.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0141.png",
+    "name": "IMG_20260729_0141.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 85426649,
+    "sha256": "80e6fcf2de1944fb169d1e792e287d1a4b7b788d1f9864670009ecafb19cd865",
+    "mean_rgb": [
+      148.3,
+      133.3,
+      127.5
+    ],
+    "edge_mean": 190.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0142.png",
+    "name": "IMG_20260729_0142.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 92089158,
+    "sha256": "fe7955bc9690ae9e81b1072718f664f66a7accb1e7ec95cf75de4be116d6c1f2",
+    "mean_rgb": [
+      142.9,
+      132.7,
+      128.0
+    ],
+    "edge_mean": 212.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0143.png",
+    "name": "IMG_20260729_0143.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 69042978,
+    "sha256": "403ea14c56bd187f2bdedac7c8be251f9cddb9fb91230e2ac0dba04333d2a380",
+    "mean_rgb": [
+      194.2,
+      107.7,
+      116.7
+    ],
+    "edge_mean": 182.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0144.png",
+    "name": "IMG_20260729_0144.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 57266664,
+    "sha256": "762760d4e9d9fa184484b250f6759524a143ccea5cd5c4ad2ad6edabe0d20dbe",
+    "mean_rgb": [
+      188.7,
+      66.1,
+      90.0
+    ],
+    "edge_mean": 150.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0145.png",
+    "name": "IMG_20260729_0145.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 40997425,
+    "sha256": "f5e7f9ef8577df4c7c9d98182c079044e8830f8b5013a32851e38a41fa99b5ae",
+    "mean_rgb": [
+      233.7,
+      221.0,
+      218.7
+    ],
+    "edge_mean": 204.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0146.png",
+    "name": "IMG_20260729_0146.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 43773023,
+    "sha256": "47bab04d8b54ea738f6673f9e40b105774e35888038104411d4906999c7e6c34",
+    "mean_rgb": [
+      230.7,
+      213.6,
+      201.4
+    ],
+    "edge_mean": 209.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0147.png",
+    "name": "IMG_20260729_0147.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 43071615,
+    "sha256": "4ccb3b8b6c9c47d0a2ab95dee19dc8a0395b17a31f4562de1da3c101253f5886",
+    "mean_rgb": [
+      222.1,
+      210.2,
+      201.2
+    ],
+    "edge_mean": 178.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0148.png",
+    "name": "IMG_20260729_0148.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 42246772,
+    "sha256": "9a91944f67fdeb7656eb5efb048e8e39b354f6cfa5b0efb569be3872d13c3cdf",
+    "mean_rgb": [
+      227.0,
+      212.5,
+      208.5
+    ],
+    "edge_mean": 195.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0149.png",
+    "name": "IMG_20260729_0149.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 45965826,
+    "sha256": "10cd41d2c5fcd0568c63e4d3e22c172efce6e34d2e46c974b21308b6f4b86ae1",
+    "mean_rgb": [
+      222.4,
+      204.3,
+      192.3
+    ],
+    "edge_mean": 216.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0150.png",
+    "name": "IMG_20260729_0150.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 43852950,
+    "sha256": "226cf998e12cf6f5c065af4876c604aa35ddb2924287d659bc4ba1deb9e3adc8",
+    "mean_rgb": [
+      223.4,
+      213.9,
+      205.8
+    ],
+    "edge_mean": 207.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0151.png",
+    "name": "IMG_20260729_0151.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 44450063,
+    "sha256": "06644fcbffa891d2f220e130ca699e430fc166163f1bf0d87933b12c93f790bd",
+    "mean_rgb": [
+      237.0,
+      231.9,
+      222.0
+    ],
+    "edge_mean": 233.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0152.png",
+    "name": "IMG_20260729_0152.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 47718928,
+    "sha256": "6362c7be388eada79d564bbd74df96e83274fbe5320c8814f55d3f76e2455fab",
+    "mean_rgb": [
+      243.7,
+      238.1,
+      224.4
+    ],
+    "edge_mean": 233.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0153.png",
+    "name": "IMG_20260729_0153.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 52212496,
+    "sha256": "8c304e18eca9455fb65e0138e6a1b9e95230cd848aa98aba918c0ba213cab265",
+    "mean_rgb": [
+      238.0,
+      236.8,
+      218.7
+    ],
+    "edge_mean": 239.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0154.png",
+    "name": "IMG_20260729_0154.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 48281373,
+    "sha256": "04ab0f921704f004761fdf946c20274abd6653032edc4feb5fc1a900240c3cc7",
+    "mean_rgb": [
+      241.7,
+      235.8,
+      217.5
+    ],
+    "edge_mean": 231.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0155.png",
+    "name": "IMG_20260729_0155.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 49805723,
+    "sha256": "a16bc946c0aca5028c74f408137d72c6cd432f19e56679d62ddd51c1e0596e46",
+    "mean_rgb": [
+      222.5,
+      231.5,
+      231.9
+    ],
+    "edge_mean": 235.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0156.png",
+    "name": "IMG_20260729_0156.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 52547313,
+    "sha256": "cd2e5ecc2691073d47c76a6013ed72989dad529268d4b5d9a6da90c4c845836d",
+    "mean_rgb": [
+      218.6,
+      236.1,
+      238.4
+    ],
+    "edge_mean": 235.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0157.png",
+    "name": "IMG_20260729_0157.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 53801408,
+    "sha256": "2c791b19e20693878b1e45757506c24fd9c5f13fea439257b98d9f8ba315a0b2",
+    "mean_rgb": [
+      200.7,
+      198.2,
+      191.0
+    ],
+    "edge_mean": 219.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0158.png",
+    "name": "IMG_20260729_0158.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 52017957,
+    "sha256": "42a93c6218b27d1c92dd3cf46d629dc038969e5fa513e1f4af71df697bb297b9",
+    "mean_rgb": [
+      203.5,
+      204.7,
+      201.2
+    ],
+    "edge_mean": 216.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0159.png",
+    "name": "IMG_20260729_0159.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 38308219,
+    "sha256": "cb58e752670e13fb0b22cd65f5f38fb0c67f5982edb88a62834b2c9939b9638e",
+    "mean_rgb": [
+      218.0,
+      225.5,
+      227.3
+    ],
+    "edge_mean": 218.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0160.png",
+    "name": "IMG_20260729_0160.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 40170594,
+    "sha256": "d2411e46c59638c2b5a3f2f41a4ad0e337e7c73fa90f59b1d6ecc1a4dc6fb69d",
+    "mean_rgb": [
+      215.8,
+      221.8,
+      221.2
+    ],
+    "edge_mean": 221.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0161.png",
+    "name": "IMG_20260729_0161.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 61922357,
+    "sha256": "2e7af8c7be14e4c0d5b1c549ec7fb4eaf022d4f41446bd4022f97a2cda38c23d",
+    "mean_rgb": [
+      218.3,
+      207.2,
+      197.3
+    ],
+    "edge_mean": 211.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0162.png",
+    "name": "IMG_20260729_0162.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 59267491,
+    "sha256": "0d776322bd39679bd8bd94805b30ef1107c96983336cf9023c3691ca93a04193",
+    "mean_rgb": [
+      84.2,
+      52.5,
+      60.1
+    ],
+    "edge_mean": 188.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0163.png",
+    "name": "IMG_20260729_0163.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 56767260,
+    "sha256": "c395967feda258c6f3accb1ade8455137b04546b9c1776529a943267a3e81175",
+    "mean_rgb": [
+      226.4,
+      224.5,
+      210.9
+    ],
+    "edge_mean": 252.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0164.png",
+    "name": "IMG_20260729_0164.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 31959838,
+    "sha256": "ef15ceda158b66db09f6321520237e450cb444a7b8edd9342bbdd57ee108352c",
+    "mean_rgb": [
+      250.8,
+      243.2,
+      246.4
+    ],
+    "edge_mean": 251.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0165.png",
+    "name": "IMG_20260729_0165.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 65763971,
+    "sha256": "f430e1c1be6adee15f5fac73a443d21fc64676b678ffc97c3a8b541de1cd88d8",
+    "mean_rgb": [
+      230.5,
+      227.3,
+      228.3
+    ],
+    "edge_mean": 249.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0166.png",
+    "name": "IMG_20260729_0166.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 63304840,
+    "sha256": "32756fdbe133e60792fb98157fbd4caf2979c56cfd9197e5e9dabeb6431cb779",
+    "mean_rgb": [
+      238.7,
+      236.9,
+      240.9
+    ],
+    "edge_mean": 249.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0167.png",
+    "name": "IMG_20260729_0167.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 93712311,
+    "sha256": "62762231ece9f7ca4f9f0816d25d102fed5de8e07d6da1e3c711bb445c798429",
+    "mean_rgb": [
+      177.9,
+      173.2,
+      168.3
+    ],
+    "edge_mean": 198.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0168.png",
+    "name": "IMG_20260729_0168.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 56550636,
+    "sha256": "2a202b0e280d1ba2e1535a2c0d4ee5b361f536a18716989d73e27d8a8253dea4",
+    "mean_rgb": [
+      241.8,
+      237.8,
+      234.0
+    ],
+    "edge_mean": 248.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0169.png",
+    "name": "IMG_20260729_0169.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 62626751,
+    "sha256": "7fd1bc927a87a6c9599457a642d160997ee8be920aec263668664f7273e4ba83",
+    "mean_rgb": [
+      211.5,
+      207.0,
+      215.0
+    ],
+    "edge_mean": 252.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0170.png",
+    "name": "IMG_20260729_0170.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 98088841,
+    "sha256": "3626ec69db334759d999b386db90f4d15ab103a2bc564111a142a806a7e2d266",
+    "mean_rgb": [
+      145.1,
+      170.2,
+      188.5
+    ],
+    "edge_mean": 187.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0171.png",
+    "name": "IMG_20260729_0171.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 81680839,
+    "sha256": "bbff666a3b4027aa6492b89322e2ea272519ef7d640e87f99730a4d53a8a001f",
+    "mean_rgb": [
+      94.3,
+      71.1,
+      62.2
+    ],
+    "edge_mean": 127.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0172.png",
+    "name": "IMG_20260729_0172.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 79867446,
+    "sha256": "9ff4703fa4e0235afc783ac580096ef319d35bb2d5ff96ed3fc1e9735faa1070",
+    "mean_rgb": [
+      234.6,
+      215.4,
+      212.0
+    ],
+    "edge_mean": 233.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0173.png",
+    "name": "IMG_20260729_0173.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 72907367,
+    "sha256": "8309725d9125eccd19d20ba9f49a416edba8e12b4f3122229dcc911068d0d225",
+    "mean_rgb": [
+      196.5,
+      198.6,
+      197.3
+    ],
+    "edge_mean": 242.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0174.png",
+    "name": "IMG_20260729_0174.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 91022979,
+    "sha256": "86fc83d03c1c570e3b45680274846cc23c66194989a7e3dc2e73e8a9653315ab",
+    "mean_rgb": [
+      202.6,
+      173.4,
+      147.9
+    ],
+    "edge_mean": 192.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0175.png",
+    "name": "IMG_20260729_0175.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 82947598,
+    "sha256": "f5d04b5a5f2110db46e45de9b65c33230df542c39d1fd7306d967af7902a3db8",
+    "mean_rgb": [
+      202.9,
+      171.1,
+      166.7
+    ],
+    "edge_mean": 95.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0176.png",
+    "name": "IMG_20260729_0176.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 94063236,
+    "sha256": "6e71836ab694ba8df4492f1611e6d613919adb4ff828a12064c3470b5899509d",
+    "mean_rgb": [
+      201.4,
+      177.6,
+      198.7
+    ],
+    "edge_mean": 198.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0177.png",
+    "name": "IMG_20260729_0177.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 96373410,
+    "sha256": "5f39cedbc7653daf4ed24adb757cee44ad4ef74a72e192008011a98fd0d80e68",
+    "mean_rgb": [
+      159.9,
+      176.5,
+      189.2
+    ],
+    "edge_mean": 183.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0178.png",
+    "name": "IMG_20260729_0178.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 78450039,
+    "sha256": "e50cdab36dc942ff3c1e8e0c2ea32c1538260af357b89c34894978068c2fa77f",
+    "mean_rgb": [
+      56.4,
+      63.3,
+      68.7
+    ],
+    "edge_mean": 106.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0179.png",
+    "name": "IMG_20260729_0179.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 56731452,
+    "sha256": "680f4e2979c968f5c63fcbd3f39a9280500798948be87a39065a315becc563dc",
+    "mean_rgb": [
+      237.8,
+      230.4,
+      224.6
+    ],
+    "edge_mean": 252.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0180.png",
+    "name": "IMG_20260729_0180.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 97165632,
+    "sha256": "b081b5aac7c6265db48b9c8f60fab012839a0e512dc1a2876142395a1f38cb66",
+    "mean_rgb": [
+      190.8,
+      199.6,
+      152.6
+    ],
+    "edge_mean": 203.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0181.png",
+    "name": "IMG_20260729_0181.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 81047591,
+    "sha256": "a9e8800e8da8d8da3bd4a717f54fda15094e4fbe3b8eb80075fd19c7a0839d42",
+    "mean_rgb": [
+      196.5,
+      189.0,
+      188.3
+    ],
+    "edge_mean": 236.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0182.png",
+    "name": "IMG_20260729_0182.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 93928014,
+    "sha256": "d8ebcec7be93fcb9d8e412547e9e6692a2b24f2c4ed95919824ead70fa28e961",
+    "mean_rgb": [
+      177.9,
+      173.3,
+      168.5
+    ],
+    "edge_mean": 194.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0183.png",
+    "name": "IMG_20260729_0183.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 100162918,
+    "sha256": "e68f55342a5c1aa5f65806b69351eeac6ad78f3fc25d819990f2846c798e5072",
+    "mean_rgb": [
+      117.4,
+      124.7,
+      128.3
+    ],
+    "edge_mean": 150.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0184.png",
+    "name": "IMG_20260729_0184.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 99452283,
+    "sha256": "806d7816c5ffbc03bc8b5e654a57ead59bdbebf6251917cc278f348590d9cf46",
+    "mean_rgb": [
+      131.3,
+      149.3,
+      164.4
+    ],
+    "edge_mean": 164.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0185.png",
+    "name": "IMG_20260729_0185.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 101445113,
+    "sha256": "859109c3a5ecdefdcd75d5adcb0a135ee37725f29de69e2cdf5b945fbf067efa",
+    "mean_rgb": [
+      133.7,
+      145.4,
+      157.4
+    ],
+    "edge_mean": 163.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0186.png",
+    "name": "IMG_20260729_0186.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 98282552,
+    "sha256": "c6b3b9fd4d540694cb171d9b00e09db99a1b825249b7051cf92b3592198d00a3",
+    "mean_rgb": [
+      141.1,
+      168.2,
+      186.8
+    ],
+    "edge_mean": 185.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0187.png",
+    "name": "IMG_20260729_0187.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 84254374,
+    "sha256": "aa8514ec38080b88748ea73fbe68bfb7a318b4763a0d1abe823d1d158e018854",
+    "mean_rgb": [
+      182.3,
+      205.5,
+      225.3
+    ],
+    "edge_mean": 216.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0188.png",
+    "name": "IMG_20260729_0188.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 87624049,
+    "sha256": "e39bf00ee3502635e74d76e47e2db0c07668c28c8e9ccf6ae764946c9a4ebbbd",
+    "mean_rgb": [
+      179.9,
+      195.0,
+      214.8
+    ],
+    "edge_mean": 212.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0189.png",
+    "name": "IMG_20260729_0189.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 98491362,
+    "sha256": "1ed106ee29f3f310304f13c7a57b0ba46bfce943c3ba483266eba8f715ca34f6",
+    "mean_rgb": [
+      140.6,
+      163.6,
+      184.0
+    ],
+    "edge_mean": 173.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0190.png",
+    "name": "IMG_20260729_0190.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 56102055,
+    "sha256": "54d03c5b066be1713b576760cde2e5ec3050fd5f2a2bcaeea5b535d2e12eec6d",
+    "mean_rgb": [
+      237.0,
+      230.3,
+      228.0
+    ],
+    "edge_mean": 252.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0191.png",
+    "name": "IMG_20260729_0191.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 31849258,
+    "sha256": "9c1cd2c4ff0880f73acbefd1fe7589f3a9f4249f86e1bbef8169c28357086e10",
+    "mean_rgb": [
+      250.5,
+      252.2,
+      253.4
+    ],
+    "edge_mean": 252.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0192.png",
+    "name": "IMG_20260729_0192.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 65843442,
+    "sha256": "7e0ed4b8197178f39ffe12287e78626ef0d1b2cce5590b6fb113bc0fb7347432",
+    "mean_rgb": [
+      219.4,
+      203.6,
+      197.9
+    ],
+    "edge_mean": 247.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0193.png",
+    "name": "IMG_20260729_0193.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 92693441,
+    "sha256": "c8f7dae0e971562e3034309119204ceb6b4987a31a80649d98fd377cafa2124b",
+    "mean_rgb": [
+      103.0,
+      128.8,
+      168.4
+    ],
+    "edge_mean": 166.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0194.png",
+    "name": "IMG_20260729_0194.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60159447,
+    "sha256": "6d053bedd0afc037e0dccdcf3aa5e9b1e39559ffb45695b756a5f671629facda",
+    "mean_rgb": [
+      231.7,
+      226.7,
+      225.8
+    ],
+    "edge_mean": 247.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0195.png",
+    "name": "IMG_20260729_0195.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 94747357,
+    "sha256": "ca6b81832ec33392ff07ba5e9f7f82de26d25d079596af4fffac8ab6bf9509eb",
+    "mean_rgb": [
+      151.4,
+      161.3,
+      181.9
+    ],
+    "edge_mean": 181.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0196.png",
+    "name": "IMG_20260729_0196.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 65563785,
+    "sha256": "bdb91c9584d2425b5674d452b086b6450b2e0841918dea27060a7730359549d7",
+    "mean_rgb": [
+      208.4,
+      203.0,
+      211.9
+    ],
+    "edge_mean": 250.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0197.png",
+    "name": "IMG_20260729_0197.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60140964,
+    "sha256": "5f2693fec27f7448a320d47dd76432f966dd6426d08e681329ed3191cdab88fa",
+    "mean_rgb": [
+      240.7,
+      238.2,
+      242.5
+    ],
+    "edge_mean": 251.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0198.png",
+    "name": "IMG_20260729_0198.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 82673131,
+    "sha256": "558a17c7717cfebc3687114a2b529e31dce54de2c17f03ab1f816e876afbe58d",
+    "mean_rgb": [
+      215.7,
+      199.8,
+      199.7
+    ],
+    "edge_mean": 217.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0199.png",
+    "name": "IMG_20260729_0199.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 73684701,
+    "sha256": "db8fbfb0b6d9b5f862ec3a4890e6feab3d48485b6f6e1ff3f165aed361c1f2c2",
+    "mean_rgb": [
+      234.1,
+      234.9,
+      235.0
+    ],
+    "edge_mean": 243.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0200.png",
+    "name": "IMG_20260729_0200.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 86546161,
+    "sha256": "8b1743ae2865c36974b56c888de694392a9c64701e9307f6ed5d55302c7c9d25",
+    "mean_rgb": [
+      198.3,
+      199.8,
+      206.7
+    ],
+    "edge_mean": 235.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0201.png",
+    "name": "IMG_20260729_0201.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 58665082,
+    "sha256": "da482c942b304181297905a9a85c7871a77a59b95df9320b277c3cab69c0e2fe",
+    "mean_rgb": [
+      221.9,
+      213.7,
+      214.5
+    ],
+    "edge_mean": 235.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0202.png",
+    "name": "IMG_20260729_0202.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60363934,
+    "sha256": "0afba8c3517c7bb75f07d7aa99508e505de52126b52f6054e4f9bc863398ebf2",
+    "mean_rgb": [
+      204.0,
+      194.6,
+      198.4
+    ],
+    "edge_mean": 245.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0203.png",
+    "name": "IMG_20260729_0203.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 80530595,
+    "sha256": "e3aa670ad2c130dcb47b4695dc6e76ee50fa7685bbfd3c11c7063ecd38342c71",
+    "mean_rgb": [
+      207.6,
+      196.7,
+      191.3
+    ],
+    "edge_mean": 226.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0204.png",
+    "name": "IMG_20260729_0204.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 78358991,
+    "sha256": "7dacbbb9c28bb0ba46cf7d806908640c144794002b92159b2cbe2ed20fb7ff6f",
+    "mean_rgb": [
+      224.0,
+      217.0,
+      216.6
+    ],
+    "edge_mean": 229.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0205.png",
+    "name": "IMG_20260729_0205.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 43893805,
+    "sha256": "eb330ada85679dfa80167917f39c03adf64cb2f57cd1ecdf81c5f8de0d431596",
+    "mean_rgb": [
+      216.3,
+      219.2,
+      218.4
+    ],
+    "edge_mean": 240.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0206.png",
+    "name": "IMG_20260729_0206.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 45960485,
+    "sha256": "80fe8fe89259836c3e6043b1790596863f7acd199bd97fd3233b9bef3a8c7e9f",
+    "mean_rgb": [
+      205.0,
+      202.9,
+      210.4
+    ],
+    "edge_mean": 241.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0207.png",
+    "name": "IMG_20260729_0207.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 39778386,
+    "sha256": "cb5bd22eb55373b4374c6142eff264a95c934367d703016c44928b0032dbe28c",
+    "mean_rgb": [
+      237.6,
+      240.3,
+      239.4
+    ],
+    "edge_mean": 250.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0208.png",
+    "name": "IMG_20260729_0208.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 40598393,
+    "sha256": "a62cc13361e9ef6022111cb7dedd9fb14eeb0102a5f398f2887f5fb7f23d13f1",
+    "mean_rgb": [
+      239.5,
+      241.3,
+      239.2
+    ],
+    "edge_mean": 249.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0209.png",
+    "name": "IMG_20260729_0209.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 43428305,
+    "sha256": "b7c107aa31afbac81eb5ee1b5d31e072651b30b8792fb5cb075ca12de4969c50",
+    "mean_rgb": [
+      209.3,
+      214.6,
+      218.2
+    ],
+    "edge_mean": 251.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0210.png",
+    "name": "IMG_20260729_0210.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 42971535,
+    "sha256": "627c449290d043875d6789d69e656471a8dcaaf0e9ba3a17f2d995359a7405ce",
+    "mean_rgb": [
+      234.6,
+      224.6,
+      222.5
+    ],
+    "edge_mean": 249.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0211.png",
+    "name": "IMG_20260729_0211.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 50248403,
+    "sha256": "f5c79d6887f765e579b42c5f99f056bfb751951a92af0cf4b4d34cde264e223f",
+    "mean_rgb": [
+      211.8,
+      211.3,
+      214.1
+    ],
+    "edge_mean": 249.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0212.png",
+    "name": "IMG_20260729_0212.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 49001080,
+    "sha256": "710c5365be933c8b2b778226ff36731525cc2ac457e4cd6b66aee4ff65e12aa8",
+    "mean_rgb": [
+      209.4,
+      205.9,
+      209.5
+    ],
+    "edge_mean": 249.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0213.png",
+    "name": "IMG_20260729_0213.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 29508706,
+    "sha256": "7e3988ee21973505336ef04b8b84f9da02071d4d262d0457a95a317975828bb3",
+    "mean_rgb": [
+      251.3,
+      250.8,
+      251.8
+    ],
+    "edge_mean": 247.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0214.png",
+    "name": "IMG_20260729_0214.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60633629,
+    "sha256": "088d3803f732db2140d2d370eaa2a3b9692cbd86650ef9e0491648fc3e97aa69",
+    "mean_rgb": [
+      152.9,
+      145.5,
+      150.1
+    ],
+    "edge_mean": 242.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0215.png",
+    "name": "IMG_20260729_0215.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60190530,
+    "sha256": "22e6cfa92da16622b4a61838d0db2ca77ae10b4723e52d1528f41018559fbc87",
+    "mean_rgb": [
+      212.6,
+      201.1,
+      199.3
+    ],
+    "edge_mean": 238.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0216.png",
+    "name": "IMG_20260729_0216.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 59986813,
+    "sha256": "bb8234167b05e334edd18d29f672106e82255c9e960f14822cbe23693453dff4",
+    "mean_rgb": [
+      221.1,
+      211.1,
+      208.5
+    ],
+    "edge_mean": 239.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0217.png",
+    "name": "IMG_20260729_0217.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 58816955,
+    "sha256": "e951072121e8999a1235d4464b08d6de733601e6103c92cef089657c4fdc7990",
+    "mean_rgb": [
+      200.8,
+      197.5,
+      199.0
+    ],
+    "edge_mean": 240.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0218.png",
+    "name": "IMG_20260729_0218.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 47956648,
+    "sha256": "a5a754ceed54559bf9efe527f06e50a72b5ab5be33eb26da8a7f69a07aa0599a",
+    "mean_rgb": [
+      233.2,
+      235.3,
+      225.7
+    ],
+    "edge_mean": 232.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0219.png",
+    "name": "IMG_20260729_0219.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 46910816,
+    "sha256": "df6ce56ac3b2e9350479d753cdae742b3faacff754721529a7b14c7894e3161a",
+    "mean_rgb": [
+      231.5,
+      233.9,
+      224.9
+    ],
+    "edge_mean": 239.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0220.png",
+    "name": "IMG_20260729_0220.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 50185386,
+    "sha256": "ba2fd48d611a91ad26e1628b981e9b9110f054340889531a5310d4951d4352b2",
+    "mean_rgb": [
+      205.8,
+      211.5,
+      207.9
+    ],
+    "edge_mean": 233.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0221.png",
+    "name": "IMG_20260729_0221.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 51306820,
+    "sha256": "bb2f505a9a25a42a6a8851443eece252a31b548ceb3bd242d8e86bf2a923332a",
+    "mean_rgb": [
+      204.3,
+      209.7,
+      205.7
+    ],
+    "edge_mean": 231.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0222.png",
+    "name": "IMG_20260729_0222.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 59666183,
+    "sha256": "4e227a3bb90a4422c7e32c0f7eb0859f0808f01b43b4ad6504824d2672950fed",
+    "mean_rgb": [
+      203.0,
+      192.2,
+      187.3
+    ],
+    "edge_mean": 249.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0223.png",
+    "name": "IMG_20260729_0223.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 37429190,
+    "sha256": "452b36d2304d3f239f65dc876448873fc333a12472bc44e4073871756275afe2",
+    "mean_rgb": [
+      248.7,
+      246.5,
+      243.5
+    ],
+    "edge_mean": 250.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0224.png",
+    "name": "IMG_20260729_0224.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 53866753,
+    "sha256": "23266c3aa4232d7341051121ad9e623d82ff2fc10a76a1662863d293a22f24bd",
+    "mean_rgb": [
+      228.1,
+      225.5,
+      228.9
+    ],
+    "edge_mean": 250.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0225.png",
+    "name": "IMG_20260729_0225.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 51827323,
+    "sha256": "182431cf120d3734bb145ab6c7c0db0a1f98ecb27bd8add554dae7bb81f66a7a",
+    "mean_rgb": [
+      236.2,
+      235.1,
+      234.9
+    ],
+    "edge_mean": 250.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0226.png",
+    "name": "IMG_20260729_0226.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 40890480,
+    "sha256": "20093aed3a2cec7ce864a72b79b87d688686d546994a61838c35ff8e8b8568d0",
+    "mean_rgb": [
+      244.5,
+      245.1,
+      246.1
+    ],
+    "edge_mean": 251.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0227.png",
+    "name": "IMG_20260729_0227.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 31392587,
+    "sha256": "7c30860d798faecd9aadfe5f2d09dbc09301cf1c06da60cae7fb1f5311c0e3df",
+    "mean_rgb": [
+      252.1,
+      251.9,
+      251.2
+    ],
+    "edge_mean": 248.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0228.png",
+    "name": "IMG_20260729_0228.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 54044444,
+    "sha256": "69c5031fcae6c48ec52c76815c1f5b29aeee5e71669c3012cc56ae37baf82509",
+    "mean_rgb": [
+      235.5,
+      226.0,
+      225.3
+    ],
+    "edge_mean": 249.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0229.png",
+    "name": "IMG_20260729_0229.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 55513631,
+    "sha256": "60247ce39a871f5fc61ae1b45d606806d3b794faabb6a7c39bbff3a7877a39ef",
+    "mean_rgb": [
+      234.4,
+      220.3,
+      219.4
+    ],
+    "edge_mean": 247.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0230.png",
+    "name": "IMG_20260729_0230.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 55376343,
+    "sha256": "0b3977b570ee541f0c5112d539fa6e41c38a8c60799b1533e7f793c12b94b04c",
+    "mean_rgb": [
+      230.8,
+      221.8,
+      215.0
+    ],
+    "edge_mean": 250.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0231.png",
+    "name": "IMG_20260729_0231.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 56399364,
+    "sha256": "cb04799636c7e103216cb80c6d37e25927e2cb2c4fc00b7dc3c1223e1de135af",
+    "mean_rgb": [
+      232.4,
+      217.7,
+      211.7
+    ],
+    "edge_mean": 247.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0232.png",
+    "name": "IMG_20260729_0232.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 46048022,
+    "sha256": "042222019e5987f945b39d840304ac49359a320fdb04a45de44b1998701abdb0",
+    "mean_rgb": [
+      234.0,
+      230.2,
+      227.5
+    ],
+    "edge_mean": 248.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0233.png",
+    "name": "IMG_20260729_0233.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 46310577,
+    "sha256": "ed543149a26c4bafe7c967e5bb8aea43f381c1329d59c6ed386c2618bb200be1",
+    "mean_rgb": [
+      237.5,
+      230.1,
+      227.3
+    ],
+    "edge_mean": 245.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0234.png",
+    "name": "IMG_20260729_0234.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 54494949,
+    "sha256": "6a487dda9a3e59aba0de5d7a2514f56b12ece5e17024633db000fe80e2ee45c0",
+    "mean_rgb": [
+      223.5,
+      220.5,
+      225.0
+    ],
+    "edge_mean": 245.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0235.png",
+    "name": "IMG_20260729_0235.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 45123058,
+    "sha256": "1708a5eb5932e95636338fa386499eeeb7c9465d60b978aa25808cea6e25027e",
+    "mean_rgb": [
+      233.1,
+      237.8,
+      241.3
+    ],
+    "edge_mean": 249.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0236.png",
+    "name": "IMG_20260729_0236.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 48591481,
+    "sha256": "4bf2b3bc3af4739b5ed7273c1d4d692ee98070b947b8877cd3da7cbcf0e968fe",
+    "mean_rgb": [
+      238.1,
+      234.7,
+      236.4
+    ],
+    "edge_mean": 251.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0237.png",
+    "name": "IMG_20260729_0237.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 48268125,
+    "sha256": "5f9ca737b039eb0e80d57f2cc0defde5e44af73473ec78cc37c9ff9bfbdcf910",
+    "mean_rgb": [
+      239.6,
+      235.2,
+      220.9
+    ],
+    "edge_mean": 251.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0238.png",
+    "name": "IMG_20260729_0238.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 39638149,
+    "sha256": "b192cf236438b78759d346a9efc65f6b616d64793990bd5ee8fe3531fec5c67e",
+    "mean_rgb": [
+      227.4,
+      227.2,
+      230.6
+    ],
+    "edge_mean": 223.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0239.png",
+    "name": "IMG_20260729_0239.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 58512351,
+    "sha256": "6a88028b7d9348e405ab6fb8cdbd970deb075c2b1d0bec6d3cb0870235a4fd63",
+    "mean_rgb": [
+      83.9,
+      200.2,
+      228.0
+    ],
+    "edge_mean": 197.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0240.png",
+    "name": "IMG_20260729_0240.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 58132719,
+    "sha256": "df7446794e025fd483c45732015dbf0c20d40dbab0bc0ee3758f4075b8724d81",
+    "mean_rgb": [
+      82.4,
+      199.9,
+      228.0
+    ],
+    "edge_mean": 181.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0241.png",
+    "name": "IMG_20260729_0241.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 46993575,
+    "sha256": "f15f57800c8c6e651ee4650a3ae4d0f1a0d40b868b62293c983b8fa61f81b83f",
+    "mean_rgb": [
+      231.6,
+      217.1,
+      219.7
+    ],
+    "edge_mean": 210.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0242.png",
+    "name": "IMG_20260729_0242.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 38185333,
+    "sha256": "790f9a6eab17f95faceecfdff046b090f212ca3f85bbd42bca51442651188b50",
+    "mean_rgb": [
+      226.7,
+      227.2,
+      228.5
+    ],
+    "edge_mean": 222.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0243.png",
+    "name": "IMG_20260729_0243.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 37658067,
+    "sha256": "1ce2c3389bf7fb5a919a39fa212ba94f341ec252faa8daf8a93561165e8e7631",
+    "mean_rgb": [
+      227.6,
+      228.2,
+      229.4
+    ],
+    "edge_mean": 222.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0244.png",
+    "name": "IMG_20260729_0244.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 41507608,
+    "sha256": "603e7c1f87ad2eaeca3e752a0b86b9ebc582c693c4adad849978053fc8e3d018",
+    "mean_rgb": [
+      200.4,
+      205.3,
+      214.4
+    ],
+    "edge_mean": 240.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0245.png",
+    "name": "IMG_20260729_0245.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 41350137,
+    "sha256": "c67bba135a65b73672f2147b248b84960266a06fd99f1e03f687bbcca6c1e9cb",
+    "mean_rgb": [
+      204.5,
+      208.3,
+      216.8
+    ],
+    "edge_mean": 241.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0246.png",
+    "name": "IMG_20260729_0246.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 41703011,
+    "sha256": "5a35eb7622a36d76b6a8c7eaf85afff9c3ab81fa8e566b384853ae8b6084ff8b",
+    "mean_rgb": [
+      216.9,
+      212.5,
+      201.6
+    ],
+    "edge_mean": 236.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0247.png",
+    "name": "IMG_20260729_0247.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 40606674,
+    "sha256": "1ab21cb6db02c7b3edaf2e9e5d4deca52c0a5f6ae2280ee3c0d355be2c79bef4",
+    "mean_rgb": [
+      214.4,
+      210.1,
+      202.9
+    ],
+    "edge_mean": 237.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0248.png",
+    "name": "IMG_20260729_0248.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 34969610,
+    "sha256": "439689581f8927fa5b8ccb8ab7418b72b8c46e44243ee980814f99635f0eac5c",
+    "mean_rgb": [
+      231.7,
+      231.8,
+      234.0
+    ],
+    "edge_mean": 205.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0249.png",
+    "name": "IMG_20260729_0249.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 34300729,
+    "sha256": "f155428d9bd6cdac4b9de77e02934883888d4d36d1513d3965abf17446646fc2",
+    "mean_rgb": [
+      245.2,
+      246.3,
+      248.5
+    ],
+    "edge_mean": 245.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0250.png",
+    "name": "IMG_20260729_0250.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 36653262,
+    "sha256": "1710ac8a0ffff03660a678c82518c7c17ee7f71966c48dfca868baab2754f27f",
+    "mean_rgb": [
+      239.8,
+      240.1,
+      242.9
+    ],
+    "edge_mean": 242.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0251.png",
+    "name": "IMG_20260729_0251.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 35713401,
+    "sha256": "b84bf57358e643e8890120fe547a32a93d3e672d7a03e2ff7a5e74a6e79f3eb2",
+    "mean_rgb": [
+      245.3,
+      245.6,
+      247.5
+    ],
+    "edge_mean": 243.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0252.png",
+    "name": "IMG_20260729_0252.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 38164536,
+    "sha256": "a7134f2a475f18b6511a3752e2e42cad5a63711303cc8d7cbc260684930bd2bc",
+    "mean_rgb": [
+      211.8,
+      211.5,
+      216.4
+    ],
+    "edge_mean": 209.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0253.png",
+    "name": "IMG_20260729_0253.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 38013483,
+    "sha256": "2a899bf54c8896451becb14e8bafe49c264967cf867c8d156ff44ff27155c426",
+    "mean_rgb": [
+      213.6,
+      213.5,
+      218.4
+    ],
+    "edge_mean": 213.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0254.png",
+    "name": "IMG_20260729_0254.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 30516858,
+    "sha256": "646ae5d26db4d33f030fc49a125e94fed3383fc213c6ee11f04f0a7edf6d5498",
+    "mean_rgb": [
+      245.9,
+      246.2,
+      247.1
+    ],
+    "edge_mean": 251.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0255.png",
+    "name": "IMG_20260729_0255.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 45356494,
+    "sha256": "1f0ec803ae40c8e8f32f3dfc7715481d537dfcf47622cddab56bdc28ff4171d9",
+    "mean_rgb": [
+      227.5,
+      231.0,
+      233.6
+    ],
+    "edge_mean": 223.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0256.png",
+    "name": "IMG_20260729_0256.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 45405071,
+    "sha256": "601c9828267907a571bc5526880746da06685e24da9a9b7f0f318fd625120982",
+    "mean_rgb": [
+      224.3,
+      227.3,
+      227.9
+    ],
+    "edge_mean": 224.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0257.png",
+    "name": "IMG_20260729_0257.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 45220376,
+    "sha256": "b313c693cc33ebf6f058ced119fd8dff7c696f36cdfaeaa1e451a8507cb299a0",
+    "mean_rgb": [
+      210.4,
+      220.9,
+      224.9
+    ],
+    "edge_mean": 207.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0258.png",
+    "name": "IMG_20260729_0258.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 46264161,
+    "sha256": "bdc77a07ada6a8d18d9af3bf7a9eef002a256e4529eefb96176fd4ee07b6a803",
+    "mean_rgb": [
+      201.5,
+      213.3,
+      221.2
+    ],
+    "edge_mean": 212.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0259.png",
+    "name": "IMG_20260729_0259.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 46310495,
+    "sha256": "150cb89acfef870dc9f8da89599f2ced631dc50acd1d351b53107c918d4eae39",
+    "mean_rgb": [
+      194.6,
+      222.2,
+      232.9
+    ],
+    "edge_mean": 211.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0260.png",
+    "name": "IMG_20260729_0260.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 44574080,
+    "sha256": "51b4fcc31415f4f6959d493d773b5dcd06ab14c4b88fd7825d2d034eb05a115c",
+    "mean_rgb": [
+      216.8,
+      231.4,
+      236.4
+    ],
+    "edge_mean": 229.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0261.png",
+    "name": "IMG_20260729_0261.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 44829778,
+    "sha256": "78059a60b2d7f0c10d262aecff9ba06d9558950956b82148aa3dd379fee4b225",
+    "mean_rgb": [
+      218.2,
+      227.4,
+      232.6
+    ],
+    "edge_mean": 201.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0262.png",
+    "name": "IMG_20260729_0262.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 48060204,
+    "sha256": "48b0ac8dd428fd4304d531b2f6a5b4a214f3a417a95495877b387139ac40f358",
+    "mean_rgb": [
+      179.9,
+      215.3,
+      232.3
+    ],
+    "edge_mean": 217.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0263.png",
+    "name": "IMG_20260729_0263.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 39763941,
+    "sha256": "aa373b95c088d946eb064cd18698579531c200942f811023b30b5aa5dd39e8ea",
+    "mean_rgb": [
+      240.3,
+      238.9,
+      240.0
+    ],
+    "edge_mean": 250.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0264.png",
+    "name": "IMG_20260729_0264.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 32987786,
+    "sha256": "d2ebf3233fea20a72e37cded097a14ba9b141b625721873acf8ae40c9df816a3",
+    "mean_rgb": [
+      248.7,
+      250.7,
+      252.6
+    ],
+    "edge_mean": 250.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0265.png",
+    "name": "IMG_20260729_0265.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 74952225,
+    "sha256": "d9f6c82ef4bad102503dc25112ec9df8a8f05215bf9425d5e77b5a771ddf14cd",
+    "mean_rgb": [
+      195.3,
+      199.2,
+      204.0
+    ],
+    "edge_mean": 211.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0268.png",
+    "name": "IMG_20260729_0268.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 54634429,
+    "sha256": "b5641fee8b53251afcd3f5ded65ed2fdd2f0841a1a8aa00164a976e10b1b205d",
+    "mean_rgb": [
+      221.9,
+      223.9,
+      228.3
+    ],
+    "edge_mean": 235.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0269.png",
+    "name": "IMG_20260729_0269.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 57807078,
+    "sha256": "7aa356e67ab54158a145e147f30077f060879171cf7afee6e32b03264c13d4bf",
+    "mean_rgb": [
+      219.1,
+      220.4,
+      224.2
+    ],
+    "edge_mean": 222.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0270.png",
+    "name": "IMG_20260729_0270.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 51264768,
+    "sha256": "2ccd1fab2ad1dd3da566d14bd2fe19a9263b5a6da494b364986c7cbc2fdbd4d4",
+    "mean_rgb": [
+      224.8,
+      225.4,
+      228.4
+    ],
+    "edge_mean": 210.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0271.png",
+    "name": "IMG_20260729_0271.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 53373386,
+    "sha256": "ce1270735338c90c57af4b449025fa8834ea6c8f1fbb53bb14eb01efd90a61d7",
+    "mean_rgb": [
+      227.9,
+      229.8,
+      230.3
+    ],
+    "edge_mean": 232.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0272.png",
+    "name": "IMG_20260729_0272.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 51409425,
+    "sha256": "c78d6d8becde5fe55163f85d84143f962973c829d0fa55e708b2502e527da9a1",
+    "mean_rgb": [
+      226.4,
+      227.7,
+      228.7
+    ],
+    "edge_mean": 211.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0273.png",
+    "name": "IMG_20260729_0273.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 52992419,
+    "sha256": "c0b338c277ab788f4e8146eca59406a64a89c4551880f86a04d70be76243029e",
+    "mean_rgb": [
+      226.9,
+      228.7,
+      229.3
+    ],
+    "edge_mean": 221.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0274.png",
+    "name": "IMG_20260729_0274.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 43992198,
+    "sha256": "d19a24d7accab7c94d95b6332cd9ad771f79c5b56ccba97bfc04e55ec8bb113d",
+    "mean_rgb": [
+      236.5,
+      235.5,
+      236.2
+    ],
+    "edge_mean": 233.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0275.png",
+    "name": "IMG_20260729_0275.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 44440937,
+    "sha256": "bec89c97331d15ac953da0b9df9ab0a62f38fd61715bc9fbd6bea4cdd9002489",
+    "mean_rgb": [
+      245.5,
+      244.7,
+      242.9
+    ],
+    "edge_mean": 240.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0276.png",
+    "name": "IMG_20260729_0276.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 57874394,
+    "sha256": "8dab6bb9dbfd380da75f294ee876ca3856baa38390365d64842ab1930acf5e39",
+    "mean_rgb": [
+      40.0,
+      39.9,
+      45.1
+    ],
+    "edge_mean": 33.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0277.png",
+    "name": "IMG_20260729_0277.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 65708950,
+    "sha256": "66c1094aaae036b5fe554ba30a7944363fb57c1f00ddf08d50cbcee91115abee",
+    "mean_rgb": [
+      98.7,
+      96.1,
+      99.1
+    ],
+    "edge_mean": 109.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0278.png",
+    "name": "IMG_20260729_0278.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 66068701,
+    "sha256": "a37cb4ed482b9bc49be838bf16dbf0a0332059e83a6a665350f915e0bb5f3e2d",
+    "mean_rgb": [
+      107.5,
+      104.3,
+      106.7
+    ],
+    "edge_mean": 108.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0279.png",
+    "name": "IMG_20260729_0279.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 65624525,
+    "sha256": "ed3ec3d441db47180fbba60a2cc774e67c7b74bb712cb0808d67f48c4f4f814f",
+    "mean_rgb": [
+      78.2,
+      76.4,
+      81.1
+    ],
+    "edge_mean": 53.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0280.png",
+    "name": "IMG_20260729_0280.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 61147772,
+    "sha256": "43345ccb2f1552efff380fa6e535cd838f628c8b785d9e146fc22b0df1490628",
+    "mean_rgb": [
+      244.5,
+      231.8,
+      129.9
+    ],
+    "edge_mean": 202.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0281.png",
+    "name": "IMG_20260729_0281.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 62896627,
+    "sha256": "de81625fc6a797910a157b0d8fe116ade37580a03982596e54169baa7a68b8fa",
+    "mean_rgb": [
+      240.4,
+      225.9,
+      109.8
+    ],
+    "edge_mean": 176.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0282.png",
+    "name": "IMG_20260729_0282.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 37684502,
+    "sha256": "86483f81e74e5c6c805de96976a4635045b1bf5a85b263b9577a57c230fbacc9",
+    "mean_rgb": [
+      239.7,
+      231.8,
+      233.6
+    ],
+    "edge_mean": 230.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0283.png",
+    "name": "IMG_20260729_0283.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 44758193,
+    "sha256": "e2a6b898b3d0fd97b4aa61be9e023bd756615a42d61f98c3cb40abbf8227c9ba",
+    "mean_rgb": [
+      237.0,
+      231.4,
+      230.7
+    ],
+    "edge_mean": 199.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0284.png",
+    "name": "IMG_20260729_0284.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 41854676,
+    "sha256": "a572bec1ce951127feec6c6724551a607463d3feb0080929ed78fb3b256e1bfa",
+    "mean_rgb": [
+      221.3,
+      218.8,
+      218.2
+    ],
+    "edge_mean": 206.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0285.png",
+    "name": "IMG_20260729_0285.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 39744414,
+    "sha256": "afeedae4a57dfb7568f3938d4ae6eff1686fe5933a110501029696d0f10d1927",
+    "mean_rgb": [
+      226.2,
+      224.0,
+      223.3
+    ],
+    "edge_mean": 211.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0286.png",
+    "name": "IMG_20260729_0286.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 41161835,
+    "sha256": "1440ac106dce2b651bebe01148803f378f1930a1491f2e353312317b28b48ea0",
+    "mean_rgb": [
+      227.4,
+      226.6,
+      229.0
+    ],
+    "edge_mean": 228.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0287.png",
+    "name": "IMG_20260729_0287.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 39519627,
+    "sha256": "24fede2aa05d0bd247b9e47365602693390b21589c4b2d6cbe45667b1d19c6b0",
+    "mean_rgb": [
+      235.2,
+      233.6,
+      235.8
+    ],
+    "edge_mean": 230.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0288.png",
+    "name": "IMG_20260729_0288.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 58250081,
+    "sha256": "1e3097cfa7e2b2e9d477de7c234864ec1f4e70889ddcd99b187514c0b659e088",
+    "mean_rgb": [
+      37.3,
+      37.6,
+      43.9
+    ],
+    "edge_mean": 34.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0289.png",
+    "name": "IMG_20260729_0289.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 63731021,
+    "sha256": "da6dd4084d2abe3acd843e078779bc4a362feba171a9498f1241ccdf5c127eb5",
+    "mean_rgb": [
+      90.7,
+      89.1,
+      95.7
+    ],
+    "edge_mean": 48.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0290.png",
+    "name": "IMG_20260729_0290.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 63915192,
+    "sha256": "9db984892f881bd8992e500cdd0bb606b6b4abc9a759fd0f1ef52565fb28871a",
+    "mean_rgb": [
+      91.5,
+      89.9,
+      96.5
+    ],
+    "edge_mean": 44.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0291.png",
+    "name": "IMG_20260729_0291.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 68682610,
+    "sha256": "440fcf82de3bf7144802caa8640086b3bcaf0a440421a094d1983da0075d8778",
+    "mean_rgb": [
+      101.5,
+      99.6,
+      111.6
+    ],
+    "edge_mean": 86.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0292.png",
+    "name": "IMG_20260729_0292.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 67029464,
+    "sha256": "c41b8aea29e6451e59a2987c15a81b05e9ba94d7516949c6a744a1bf1700c44a",
+    "mean_rgb": [
+      100.4,
+      98.4,
+      109.1
+    ],
+    "edge_mean": 84.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0293.png",
+    "name": "IMG_20260729_0293.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 34791259,
+    "sha256": "3d876af1cdc9704e5736aa591c7885f333049c2ec5287d6cd1a991aa1c76d17b",
+    "mean_rgb": [
+      236.0,
+      234.9,
+      233.9
+    ],
+    "edge_mean": 251.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0294.png",
+    "name": "IMG_20260729_0294.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 34592736,
+    "sha256": "99c5b74a80be6047fe1f15cd155b9d0810bad9ea31942626d4a5883f45d4d21c",
+    "mean_rgb": [
+      241.1,
+      239.4,
+      237.4
+    ],
+    "edge_mean": 250.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0295.png",
+    "name": "IMG_20260729_0295.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 56052062,
+    "sha256": "7ebb230d0e7f53846ce93afae44e9511d33388eaf65fd2f9985f2fccf3677eae",
+    "mean_rgb": [
+      217.8,
+      216.8,
+      220.8
+    ],
+    "edge_mean": 251.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0296.png",
+    "name": "IMG_20260729_0296.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 45413944,
+    "sha256": "8fcc027663de47787aa8531e3a1ee8caf7dd68fd52f974e7179f071872e2a827",
+    "mean_rgb": [
+      234.5,
+      235.5,
+      237.9
+    ],
+    "edge_mean": 245.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0297.png",
+    "name": "IMG_20260729_0297.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 58119410,
+    "sha256": "57fbd23be69270acc4eae70346116bd4157b506772d76dfc34d13c05a8735118",
+    "mean_rgb": [
+      86.1,
+      203.1,
+      231.5
+    ],
+    "edge_mean": 183.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0298.png",
+    "name": "IMG_20260729_0298.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 59305117,
+    "sha256": "9838b8427a8cfbeeba4aa7c8ca4d8987ee43a23726aeb83f5015ea0f62298325",
+    "mean_rgb": [
+      133.5,
+      213.4,
+      232.1
+    ],
+    "edge_mean": 186.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0299.png",
+    "name": "IMG_20260729_0299.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 54993524,
+    "sha256": "90433fddf275afcf40c58c9e38748a355142f153f36ba0ef2e77388d749d0bc2",
+    "mean_rgb": [
+      135.0,
+      214.6,
+      234.7
+    ],
+    "edge_mean": 181.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0300.png",
+    "name": "IMG_20260729_0300.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60289537,
+    "sha256": "44686d845eeb8e2390247c1b30f4caebc69bd7df861083eb1d4c0c1c0a4940d9",
+    "mean_rgb": [
+      202.1,
+      210.1,
+      214.8
+    ],
+    "edge_mean": 243.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0301.png",
+    "name": "IMG_20260729_0301.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 51872370,
+    "sha256": "1d096d022a6bcc88a21c222b0e3e406b93b61b5ce8a3fbf37acfeb3fa0d3ad37",
+    "mean_rgb": [
+      226.1,
+      222.6,
+      218.0
+    ],
+    "edge_mean": 251.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0302.png",
+    "name": "IMG_20260729_0302.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 57055528,
+    "sha256": "02914eef7baf89a8e957338af071bac6577d0a01492e8e8fcbacf602d35ee2e9",
+    "mean_rgb": [
+      210.5,
+      207.5,
+      209.3
+    ],
+    "edge_mean": 247.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0303.png",
+    "name": "IMG_20260729_0303.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 52393296,
+    "sha256": "2e51e7447b1b9f22077218fe17066b6632ee0bbde5fd932cb8479ea1abe20927",
+    "mean_rgb": [
+      137.8,
+      217.0,
+      235.6
+    ],
+    "edge_mean": 180.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0304.png",
+    "name": "IMG_20260729_0304.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 54789242,
+    "sha256": "d4b947beb0628c75a09a5bcf3406a50ae712bad93dee8c92d3f14dc9bfcb9c5f",
+    "mean_rgb": [
+      226.7,
+      213.9,
+      215.9
+    ],
+    "edge_mean": 244.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0305.png",
+    "name": "IMG_20260729_0305.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 52811316,
+    "sha256": "f170ee085839e6c87c55ef5fedab305e370ab91fb256d02722ad1bb59265074f",
+    "mean_rgb": [
+      137.8,
+      217.0,
+      236.0
+    ],
+    "edge_mean": 191.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0306.png",
+    "name": "IMG_20260729_0306.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 69229708,
+    "sha256": "2cfc3169920969635fa3c7af71d0a37503d835cce7225933ea7b7c253b71abd0",
+    "mean_rgb": [
+      102.3,
+      174.6,
+      190.5
+    ],
+    "edge_mean": 180.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0307.png",
+    "name": "IMG_20260729_0307.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 69429495,
+    "sha256": "fa6ab23fb3647817837ddcba8bacbba8f2fc30b70f80a8f7a0cdca5219c2fc61",
+    "mean_rgb": [
+      91.2,
+      165.4,
+      181.5
+    ],
+    "edge_mean": 181.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0308.png",
+    "name": "IMG_20260729_0308.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 64380679,
+    "sha256": "aa9dff0469272bb5ca588a7bac9fc8d53f2a0ebae69d16a881c7908891eebeb2",
+    "mean_rgb": [
+      132.1,
+      208.8,
+      225.8
+    ],
+    "edge_mean": 181.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0309.png",
+    "name": "IMG_20260729_0309.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 79141557,
+    "sha256": "ef0babb6244d659a3515382eee6871cea3a2ffdfdbd266c3003ada1abd30a07c",
+    "mean_rgb": [
+      113.7,
+      173.4,
+      183.6
+    ],
+    "edge_mean": 179.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0310.png",
+    "name": "IMG_20260729_0310.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 51867992,
+    "sha256": "c9c17cde67c3c441f83e93c99873a5b146e2a93f54776ac707a8f64e8b35c2b2",
+    "mean_rgb": [
+      142.3,
+      215.5,
+      231.4
+    ],
+    "edge_mean": 214.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0311.png",
+    "name": "IMG_20260729_0311.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 57234654,
+    "sha256": "e21694efe33cc0eef69b3f14bb8be53196152c077216519f416d7bf3fa33eec8",
+    "mean_rgb": [
+      221.4,
+      205.9,
+      202.0
+    ],
+    "edge_mean": 250.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0312.png",
+    "name": "IMG_20260729_0312.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 57645647,
+    "sha256": "0ee6f4e4c860b5ca79288dc8c7cdb4ccdf43c4b9be88395c3b3c1909dc1ed5b9",
+    "mean_rgb": [
+      138.5,
+      209.9,
+      226.8
+    ],
+    "edge_mean": 182.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0313.png",
+    "name": "IMG_20260729_0313.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 46695486,
+    "sha256": "b2e24105fa0d43525df35e0211d056e65edd3954c56d7b7b3fa9e2753bb88614",
+    "mean_rgb": [
+      215.4,
+      212.1,
+      211.8
+    ],
+    "edge_mean": 244.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0314.png",
+    "name": "IMG_20260729_0314.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 52517205,
+    "sha256": "c8f8e37f6870911c0e998ccf7e88ffe28d69a164a1178dccf4b92c801a2bb577",
+    "mean_rgb": [
+      141.0,
+      215.5,
+      230.8
+    ],
+    "edge_mean": 177.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0315.png",
+    "name": "IMG_20260729_0315.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 61578954,
+    "sha256": "be7d3f5cf222da8c886d3ff6a6e381f109bad83a27064e810bf0292063d98183",
+    "mean_rgb": [
+      199.8,
+      209.0,
+      216.8
+    ],
+    "edge_mean": 241.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0316.png",
+    "name": "IMG_20260729_0316.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60336798,
+    "sha256": "5682bd87dbd3539a29f4089af0df4ed21b11be76de53abd6e5c1fdd724fcc0d4",
+    "mean_rgb": [
+      207.3,
+      216.6,
+      225.1
+    ],
+    "edge_mean": 245.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0317.png",
+    "name": "IMG_20260729_0317.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 59187227,
+    "sha256": "a74f0cc30ec358197ddce93389c11f2151c9425faab6cff95ad765112e6e6fb8",
+    "mean_rgb": [
+      212.7,
+      223.5,
+      232.3
+    ],
+    "edge_mean": 246.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0318.png",
+    "name": "IMG_20260729_0318.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 52999430,
+    "sha256": "36e99f0eb5358cc3ace643932c7742363bae840da56dfb0b43b1df3dfb5248f2",
+    "mean_rgb": [
+      209.6,
+      217.8,
+      224.9
+    ],
+    "edge_mean": 244.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0319.png",
+    "name": "IMG_20260729_0319.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 59860856,
+    "sha256": "d5050068791e9d3b59e80dae051183a93999d9a4b3aa7e0971a4b00b0f878182",
+    "mean_rgb": [
+      110.6,
+      208.9,
+      229.9
+    ],
+    "edge_mean": 181.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0320.png",
+    "name": "IMG_20260729_0320.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 55485756,
+    "sha256": "fe0a2f318fbfb8893e38d5ecd526a54fb7e2c168becf961f087ba09ddfca3dc8",
+    "mean_rgb": [
+      204.1,
+      189.7,
+      183.7
+    ],
+    "edge_mean": 249.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0321.png",
+    "name": "IMG_20260729_0321.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 57237791,
+    "sha256": "d20f059241794773f8933301a63bb9f91b829041ae54a5bb0c5f3d4da42f2600",
+    "mean_rgb": [
+      135.0,
+      218.6,
+      239.6
+    ],
+    "edge_mean": 182.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0322.png",
+    "name": "IMG_20260729_0322.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 67271295,
+    "sha256": "8dbdb579834778f43c7c77aad5f2f731155083031213e99e7332e0086881d05c",
+    "mean_rgb": [
+      81.6,
+      154.1,
+      172.3
+    ],
+    "edge_mean": 181.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0323.png",
+    "name": "IMG_20260729_0323.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 61945806,
+    "sha256": "d201071acac448f04271a1be0f95bcf04d66b600b7e0ac08ec61f0e1f462416a",
+    "mean_rgb": [
+      132.8,
+      189.3,
+      204.9
+    ],
+    "edge_mean": 200.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0324.png",
+    "name": "IMG_20260729_0324.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 49119855,
+    "sha256": "d82bb03fd5fe74fb72578ddc7bff6779585625cdef000a138010b12824585c97",
+    "mean_rgb": [
+      145.3,
+      142.9,
+      145.9
+    ],
+    "edge_mean": 242.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0325.png",
+    "name": "IMG_20260729_0325.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 54138515,
+    "sha256": "94a69e79429de5578405141a057db5dc071858d0451903d8ae98a784d0f655b6",
+    "mean_rgb": [
+      93.9,
+      208.4,
+      235.8
+    ],
+    "edge_mean": 180.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0326.png",
+    "name": "IMG_20260729_0326.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60001058,
+    "sha256": "574bacc6413360ce853368a361f75cdbcb880e4e5efed3a8a6b9a7a2cd9b87c5",
+    "mean_rgb": [
+      88.0,
+      201.4,
+      227.0
+    ],
+    "edge_mean": 179.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0327.png",
+    "name": "IMG_20260729_0327.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 54280185,
+    "sha256": "81f6dbd682080b2423ad4b64991a3c71acbaea7b7e0a1a94fd37b5836dd29917",
+    "mean_rgb": [
+      220.8,
+      222.3,
+      227.8
+    ],
+    "edge_mean": 240.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0328.png",
+    "name": "IMG_20260729_0328.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 55101663,
+    "sha256": "9ff741d5fb941d19a10248b7f12f05d9ef88ae27bb0c42c7d4957cd520c6d23a",
+    "mean_rgb": [
+      208.0,
+      199.9,
+      197.0
+    ],
+    "edge_mean": 250.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0329.png",
+    "name": "IMG_20260729_0329.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 55864824,
+    "sha256": "5b3ecd5af597a3a069a12d5a4707c46ccd45526e4cba10082a3091a822d07f24",
+    "mean_rgb": [
+      183.0,
+      179.8,
+      182.0
+    ],
+    "edge_mean": 247.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0330.png",
+    "name": "IMG_20260729_0330.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 55278464,
+    "sha256": "6069c47ef34453ce7ce41474e0168cba5b413733faa551fde1c3729b259b7260",
+    "mean_rgb": [
+      182.1,
+      179.1,
+      179.4
+    ],
+    "edge_mean": 251.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0331.png",
+    "name": "IMG_20260729_0331.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 63637005,
+    "sha256": "ff303312c6b6b4ee0cb009edcd89aa9ef0efaedeeeb0a7727f17376209125aea",
+    "mean_rgb": [
+      86.5,
+      198.2,
+      224.7
+    ],
+    "edge_mean": 181.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0332.png",
+    "name": "IMG_20260729_0332.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 59937085,
+    "sha256": "140c2261bc170baaf44ea6c019e7fe5d18b548cf952eb5fda74cf29ba7bf68f7",
+    "mean_rgb": [
+      88.6,
+      204.5,
+      232.5
+    ],
+    "edge_mean": 181.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0333.png",
+    "name": "IMG_20260729_0333.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 65679065,
+    "sha256": "7de4c17867825a08043018427c30331f6433a2d337258aa83f3fc5e82a0b24ea",
+    "mean_rgb": [
+      65.7,
+      145.7,
+      166.9
+    ],
+    "edge_mean": 180.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0334.png",
+    "name": "IMG_20260729_0334.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 63382242,
+    "sha256": "2474b1d04336132a1f4d67c57598f80472c1ec0fd5aa0def95a189e1a9570ce0",
+    "mean_rgb": [
+      64.9,
+      143.2,
+      165.0
+    ],
+    "edge_mean": 181.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0335.png",
+    "name": "IMG_20260729_0335.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 65731097,
+    "sha256": "a5247395a31594ddc6378c217e3265b3162d28f534291960d7890164d11b84cb",
+    "mean_rgb": [
+      66.7,
+      146.6,
+      167.6
+    ],
+    "edge_mean": 179.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0336.png",
+    "name": "IMG_20260729_0336.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 63116654,
+    "sha256": "6d5f28e734bbf51730b7212d3e3201a64b12ad18060bbfc0b1e2a90f210b4ae9",
+    "mean_rgb": [
+      129.3,
+      195.7,
+      208.9
+    ],
+    "edge_mean": 199.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0338.png",
+    "name": "IMG_20260729_0338.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 41736967,
+    "sha256": "d9ec2750fd8dd858a9bcf397885adaa863941179cdcb7cd4f47aef289501e7b1",
+    "mean_rgb": [
+      231.2,
+      231.0,
+      231.1
+    ],
+    "edge_mean": 244.9
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0339.png",
+    "name": "IMG_20260729_0339.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 53630504,
+    "sha256": "7c7861b3e0a0ca64e9b5bfb403e07547023fa1f98d7810a9065cdfec570c8d1c",
+    "mean_rgb": [
+      134.0,
+      212.9,
+      231.3
+    ],
+    "edge_mean": 181.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0340.png",
+    "name": "IMG_20260729_0340.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 57872335,
+    "sha256": "0110015734eb86da43a4b883e8949f4582c93916d4cd8200c9118ee93acb2bb0",
+    "mean_rgb": [
+      100.9,
+      207.8,
+      233.2
+    ],
+    "edge_mean": 181.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0341.png",
+    "name": "IMG_20260729_0341.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 45671804,
+    "sha256": "046157555a8250d74136b013b283e566752e51f3da7b231b5a65752869560b8a",
+    "mean_rgb": [
+      228.7,
+      225.9,
+      227.1
+    ],
+    "edge_mean": 248.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0342.png",
+    "name": "IMG_20260729_0342.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 65181206,
+    "sha256": "8fa3bc3c5da8a2853e61876a07ffbd031b836ef46b646319853988a1e22e76c9",
+    "mean_rgb": [
+      79.3,
+      196.4,
+      224.4
+    ],
+    "edge_mean": 181.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0343.png",
+    "name": "IMG_20260729_0343.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 72978210,
+    "sha256": "6ffe3e9add04b9b401aeb941177ecfb85e835dcbf43273e8857f2b7204694aef",
+    "mean_rgb": [
+      94.8,
+      183.9,
+      209.5
+    ],
+    "edge_mean": 180.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0344.png",
+    "name": "IMG_20260729_0344.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 55205310,
+    "sha256": "2d6a47a5f250cd9d4cb8d0ccfce0efdc0d5a72d8bb3e3fe98c1dc44d21f8cb8f",
+    "mean_rgb": [
+      208.8,
+      214.7,
+      220.3
+    ],
+    "edge_mean": 249.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0345.png",
+    "name": "IMG_20260729_0345.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 54881928,
+    "sha256": "a31e62225b0eaae3842c005231b3d3456039a3f991c75b8bc123d4ff0d8d6886",
+    "mean_rgb": [
+      183.3,
+      187.2,
+      195.8
+    ],
+    "edge_mean": 240.3
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0346.png",
+    "name": "IMG_20260729_0346.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 40397899,
+    "sha256": "5182c85b51354a48b7367400224d604c4024a125803f2bc238cf1795c6eb1d62",
+    "mean_rgb": [
+      243.1,
+      243.2,
+      243.4
+    ],
+    "edge_mean": 240.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0347.png",
+    "name": "IMG_20260729_0347.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 36319188,
+    "sha256": "6fc3b9ec7b2d4cb1cd9d939a935676a530786f6a5b6f13b92910bc90d0048bfe",
+    "mean_rgb": [
+      249.1,
+      249.9,
+      250.7
+    ],
+    "edge_mean": 241.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0348.png",
+    "name": "IMG_20260729_0348.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 71596898,
+    "sha256": "6b4eab5aacce5c4ebc7936569a77a4fd28a9a511ed5c9a809b985b686eea3a30",
+    "mean_rgb": [
+      113.3,
+      180.4,
+      197.3
+    ],
+    "edge_mean": 178.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0349.png",
+    "name": "IMG_20260729_0349.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 50768340,
+    "sha256": "415d2aa3882621ec96eb71e79a6895545ff094fb60c45ad524eb35363514997c",
+    "mean_rgb": [
+      142.9,
+      219.9,
+      236.9
+    ],
+    "edge_mean": 188.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0350.png",
+    "name": "IMG_20260729_0350.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 66961185,
+    "sha256": "dbacefe083a97daacc66d321ad18b8241fb85128d51bbf254e9a3ab628d72988",
+    "mean_rgb": [
+      104.9,
+      158.4,
+      169.4
+    ],
+    "edge_mean": 200.4
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0351.png",
+    "name": "IMG_20260729_0351.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 69329179,
+    "sha256": "d8cbb1484e488ba9674091d2079527806cf08adf9be609cbb41601df3aab2111",
+    "mean_rgb": [
+      112.0,
+      177.8,
+      189.3
+    ],
+    "edge_mean": 181.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0352.png",
+    "name": "IMG_20260729_0352.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 68487209,
+    "sha256": "df1d6b73f36384b7ac979ef41ee874fbb94a86725b71f0f2ce970dfe959b2898",
+    "mean_rgb": [
+      108.7,
+      198.0,
+      220.7
+    ],
+    "edge_mean": 181.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0353.png",
+    "name": "IMG_20260729_0353.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 66157735,
+    "sha256": "8d62c38d8389751c4514d6de97a8edaf6918a5f194639c84cfbb7a14a514211b",
+    "mean_rgb": [
+      92.9,
+      153.7,
+      170.5
+    ],
+    "edge_mean": 191.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0354.png",
+    "name": "IMG_20260729_0354.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 66695441,
+    "sha256": "13cafa05942e7fe2902d748e2891250549f5665524ee0ed637be55a1d67d8bbf",
+    "mean_rgb": [
+      98.0,
+      158.5,
+      174.8
+    ],
+    "edge_mean": 206.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0355.png",
+    "name": "IMG_20260729_0355.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 51616965,
+    "sha256": "cced99db8e634f1c9f1369af19df35f43011166d21800dd08b9426e664d883bc",
+    "mean_rgb": [
+      143.7,
+      216.8,
+      233.0
+    ],
+    "edge_mean": 196.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0356.png",
+    "name": "IMG_20260729_0356.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 75052303,
+    "sha256": "3896cdbcfd3001e0a7b87578006a3687962f34f9774e9bc07c763f3990b33d3f",
+    "mean_rgb": [
+      83.5,
+      162.8,
+      181.9
+    ],
+    "edge_mean": 205.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0357.png",
+    "name": "IMG_20260729_0357.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 53821358,
+    "sha256": "e12334b58cf107e4106feb94466b0678d15130e19428bdb33f7e7fe9c36b4694",
+    "mean_rgb": [
+      113.8,
+      183.3,
+      201.2
+    ],
+    "edge_mean": 197.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0358.png",
+    "name": "IMG_20260729_0358.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 65089044,
+    "sha256": "4e22a75c5e8c0903e60013ab4c5237ef6f1c7e20dbce908f3dcd7e7391c47df0",
+    "mean_rgb": [
+      87.8,
+      194.4,
+      218.7
+    ],
+    "edge_mean": 181.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0359.png",
+    "name": "IMG_20260729_0359.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 69282305,
+    "sha256": "a93e6ce382325f7036834cd9a630ee314980489ce358abd3070811fed6b56a1b",
+    "mean_rgb": [
+      109.5,
+      182.1,
+      200.5
+    ],
+    "edge_mean": 181.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0360.png",
+    "name": "IMG_20260729_0360.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 52236984,
+    "sha256": "a4c968c2f294bcbe20808e51f1698367788dda8d0de84b929cfad00831c22848",
+    "mean_rgb": [
+      139.2,
+      214.6,
+      233.1
+    ],
+    "edge_mean": 190.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0361.png",
+    "name": "IMG_20260729_0361.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 68724709,
+    "sha256": "b54228b8e31db955d3dbd1ca8033999f2d04529779e353ed6318765f04d0edc8",
+    "mean_rgb": [
+      106.3,
+      185.3,
+      206.8
+    ],
+    "edge_mean": 187.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0362.png",
+    "name": "IMG_20260729_0362.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 59213386,
+    "sha256": "1809855e18283859e9164e90b88fe1dd82af6e77507259e848e7f0f11e245f1f",
+    "mean_rgb": [
+      116.9,
+      192.4,
+      212.9
+    ],
+    "edge_mean": 185.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0363.png",
+    "name": "IMG_20260729_0363.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 53226595,
+    "sha256": "a7626f6277562eaafea459ced5e80c6216efe3426a9d68fa207b01e2af0795b0",
+    "mean_rgb": [
+      229.5,
+      224.0,
+      222.7
+    ],
+    "edge_mean": 241.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0364.png",
+    "name": "IMG_20260729_0364.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 69434290,
+    "sha256": "b30ea502e23ff93a8b67f2e529018bcf3e0cc985b4b2fc1c80c5daa6f3136aa8",
+    "mean_rgb": [
+      105.6,
+      186.9,
+      211.7
+    ],
+    "edge_mean": 181.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0365.png",
+    "name": "IMG_20260729_0365.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 63384640,
+    "sha256": "ee64a5ba2bacc2062114b1ffabf67cf1c7c3ecce41a32e8a836b48647f40858d",
+    "mean_rgb": [
+      50.8,
+      131.7,
+      153.6
+    ],
+    "edge_mean": 181.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0366.png",
+    "name": "IMG_20260729_0366.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 58849967,
+    "sha256": "7174b84d2c5470e0b275194de257dfd3c196a87bd9e4bff38a69cc67f786dbc9",
+    "mean_rgb": [
+      196.2,
+      206.0,
+      217.7
+    ],
+    "edge_mean": 249.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0367.png",
+    "name": "IMG_20260729_0367.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 71381302,
+    "sha256": "0666f614728fcd2e1b367364a3a071b333dd2c2e88c941aa4f8063a1683022a5",
+    "mean_rgb": [
+      97.2,
+      185.2,
+      212.2
+    ],
+    "edge_mean": 180.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0368.png",
+    "name": "IMG_20260729_0368.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 43533358,
+    "sha256": "fb52996131b11205d07604c8dce9436eacc400ce2f6153e2138b81aac6742097",
+    "mean_rgb": [
+      223.2,
+      228.9,
+      234.8
+    ],
+    "edge_mean": 248.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0369.png",
+    "name": "IMG_20260729_0369.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 66499715,
+    "sha256": "975952bf38b9e57f9c579691ce31de1fb176b3ae1550109c6e1eb97109c8cacb",
+    "mean_rgb": [
+      107.0,
+      172.2,
+      189.6
+    ],
+    "edge_mean": 176.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0370.png",
+    "name": "IMG_20260729_0370.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 69774806,
+    "sha256": "bcd6651add1c99eb77e8fbe7df533350820caeddcd27f5e57a0f038caeada3a6",
+    "mean_rgb": [
+      98.2,
+      168.8,
+      183.1
+    ],
+    "edge_mean": 181.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0371.png",
+    "name": "IMG_20260729_0371.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 59833023,
+    "sha256": "96939591a6f72e29360a986c1c9849defecb8d5c72d6c2f9f7e4303d79bef152",
+    "mean_rgb": [
+      110.8,
+      189.5,
+      210.7
+    ],
+    "edge_mean": 180.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0372.png",
+    "name": "IMG_20260729_0372.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 63531836,
+    "sha256": "036f0f887af53308e90eb1fb2604b153da14f6fd806d175aa141fa1aea23c8f8",
+    "mean_rgb": [
+      123.3,
+      196.8,
+      219.3
+    ],
+    "edge_mean": 197.1
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0373.png",
+    "name": "IMG_20260729_0373.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 54108233,
+    "sha256": "ece7e09775d9004155f0d8847dd3978107cd3a22005bd0412a6d7dd00ab697f9",
+    "mean_rgb": [
+      142.4,
+      216.5,
+      235.0
+    ],
+    "edge_mean": 201.8
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0374.png",
+    "name": "IMG_20260729_0374.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 55683624,
+    "sha256": "71767db2737202cd03bd69bc0bc34028f0c055201acc4a607e578da58382feb5",
+    "mean_rgb": [
+      218.9,
+      210.2,
+      215.3
+    ],
+    "edge_mean": 250.2
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0375.png",
+    "name": "IMG_20260729_0375.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 55557472,
+    "sha256": "2e4520f7ba5d34b05932f49cd5f380bb18d4cb145547c8e6431fc5907d172c79",
+    "mean_rgb": [
+      217.5,
+      208.5,
+      213.6
+    ],
+    "edge_mean": 250.6
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0376.png",
+    "name": "IMG_20260729_0376.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60131580,
+    "sha256": "834415f334961d103fc0c8baf7e02c6d9c914f28fbe8b6c096658c0ae0a6421f",
+    "mean_rgb": [
+      105.0,
+      181.3,
+      203.1
+    ],
+    "edge_mean": 176.7
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0377.png",
+    "name": "IMG_20260729_0377.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 66422622,
+    "sha256": "bd0fd1824397b53af771dc48c9e66185b0cc5258fabef74a734fcec629b8cfa1",
+    "mean_rgb": [
+      116.6,
+      206.2,
+      229.0
+    ],
+    "edge_mean": 181.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0378.png",
+    "name": "IMG_20260729_0378.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 60183030,
+    "sha256": "81f7225f65378bee45040aa3eff873b2640889c24d4b1db7fa97ff7a915c98e7",
+    "mean_rgb": [
+      130.5,
+      213.1,
+      232.8
+    ],
+    "edge_mean": 182.0
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0379.png",
+    "name": "IMG_20260729_0379.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 68726498,
+    "sha256": "0869588f60de234ca9b2d2999ec5682de151139be58a69cc3891138e9f8a253f",
+    "mean_rgb": [
+      81.5,
+      174.0,
+      201.6
+    ],
+    "edge_mean": 181.5
+  },
+  {
+    "path": "D:\\扫描件\\IMG_20260729_0380.png",
+    "name": "IMG_20260729_0380.png",
+    "width": 5104,
+    "height": 7016,
+    "format": "PNG",
+    "mode": "RGB",
+    "bytes": 68264520,
+    "sha256": "fb555aaeda9f717120b654dbfb6ef6a69c1d597c4ea6ddcbdf47283891afc85e",
+    "mean_rgb": [
+      116.6,
+      199.7,
+      212.2
+    ],
+    "edge_mean": 181.6
+  }
+]
