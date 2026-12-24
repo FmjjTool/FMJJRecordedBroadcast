@@ -5793,7 +5793,7 @@ class ImageCropPage(BasePage):
     def _pick_folder(self):
         path = QFileDialog.getExistingDirectory(self, "选择图片文件夹")
         if path:
-            self.add_dropped_folder(path)
+            self.add_dropped_folder(path, auto_align=False)
 
     def _show_list_import_menu(self, position: QPoint):
         menu = QMenu(self.list_widget)
@@ -5806,29 +5806,33 @@ class ImageCropPage(BasePage):
         if self._active_module == "scan":
             self._ensure_scan_panel().add_paths(files)
             return
+        product = self._crop_mode == CROP_MODE_PRODUCT
         imgs = [f for f in files if os.path.splitext(f)[1].lower() in self._valid_exts()]
         if not imgs:
             self.app.toast("拖入的文件中没有受支持的图片格式（PNG/JPG/JPEG/WebP/BMP）"
-                           if self._crop_mode == CROP_MODE_PRODUCT else
+                           if product else
                            "拖入的文件中没有受支持的图片格式（PNG/JPG/JPEG/WebP）", "warning")
             return
-        self._load_paths(imgs)
+        self._load_paths(imgs, auto_align=product)
 
-    def add_dropped_folder(self, path: str):
+    def add_dropped_folder(self, path: str, *, auto_align: Optional[bool] = None):
         if self._active_module == "scan":
             self._ensure_scan_panel().add_paths([path])
             return
         if not os.path.isdir(path):
             return
+        product = self._crop_mode == CROP_MODE_PRODUCT
         exts = self._valid_exts()
         files = [os.path.join(path, f) for f in os.listdir(path)
                  if os.path.splitext(f)[1].lower() in exts]
         if not files:
             self.app.toast("该文件夹内没有图片文件", "warning")
             return
-        self._load_paths(files)
+        if auto_align is None:
+            auto_align = product
+        self._load_paths(files, auto_align=bool(auto_align and product))
 
-    def _load_paths(self, paths: list):
+    def _load_paths(self, paths: list, *, auto_align: bool = False):
         if self._import_running or self._auto_running or self._batch_running:
             self.app.toast("请等待当前图片任务完成", "info")
             return
@@ -5876,9 +5880,21 @@ class ImageCropPage(BasePage):
                 slots.append(slot)
             self._slots.extend(slots)
             self._rebuild_list()
-            self._select_slot(len(self._slots) - 1)
+            if not slots:
+                self._select_slot(len(self._slots) - 1)
+                self._sync_ui()
+                return
+            active_row = len(self._slots) - 1
+            run_auto = bool(auto_align and self._crop_mode == CROP_MODE_PRODUCT)
+            self._select_slot(active_row, load_source=not run_auto)
             if len(slots) > 1:
                 self.app.toast(f"已导入 {len(slots)} 张图片", "success")
+            if run_auto:
+                added_sids = {slot.sid for slot in slots}
+                rows = [index for index, slot in enumerate(self._slots)
+                        if slot.sid in added_sids]
+                self._set_selected_rows(rows, current_row=active_row)
+                self._auto_align()
 
         run_bg(job, done)
 
@@ -6066,7 +6082,7 @@ class ImageCropPage(BasePage):
         self._sync_ui()
         self.app.toast("已清空全部图片", "info")
 
-    def _select_slot(self, index: int):
+    def _select_slot(self, index: int, *, load_source: bool = True):
         if not (0 <= index < len(self._slots)):
             return
         self._active = index
@@ -6081,12 +6097,14 @@ class ImageCropPage(BasePage):
         for other in self._slots:
             if other is not slot:
                 other.profiles = None
-        self._start_source_load()
+        if load_source:
+            self._start_source_load()
         self._sync_ui()
 
     def _start_source_load(self):
         slot = self.active_slot()
-        if slot is None or self._source_loading or not self._view_visible:
+        if (slot is None or self._source_loading or not self._view_visible
+                or self._auto_running):
             return
         self._source_loading = True
         want_profiles = self.snap_mode and slot.profiles is None
@@ -6101,7 +6119,7 @@ class ImageCropPage(BasePage):
             preview = (image.scaled(QSize(1600, 1600), Qt.KeepAspectRatio, Qt.SmoothTransformation)
                        if image.width() > 1600 or image.height() > 1600 else image)
             profiles = compute_edge_profiles(image.convertToFormat(QImage.Format_Grayscale8)) if want_profiles else None
-            return image, preview, profiles
+            return key, image, preview, profiles
 
         def done(result, err):
             self._source_loading = False
@@ -6117,8 +6135,13 @@ class ImageCropPage(BasePage):
                 self._load_error = str(err)
                 self.app.toast(str(err), "error")
             else:
-                image, preview, profiles = result
-                self._originals[working_cache_key(slot)] = image
+                key, image, preview, profiles = result
+                if key != working_cache_key(slot):
+                    # 载入期间槽位已被自动对齐/裁切更新，丢弃旧结果并按新状态重读。
+                    self._sync_ui()
+                    self._start_source_load()
+                    return
+                self._originals[key] = image
                 self._active_original, self._active_preview = image, preview
                 if profiles is not None:
                     slot.profiles = profiles
@@ -6291,12 +6314,12 @@ class ImageCropPage(BasePage):
             else "自动识别内容边界并裁掉黑边")
         if self.hint_label is not None:
             self.hint_label.setText(
-                "拖入周边扫描件/文件夹，双击导入；支持 PNG / JPG / JPEG / WebP / BMP"
+                "拖入周边扫描件/文件夹后自动匹配规则并裁切；双击导入；支持 PNG / JPG / JPEG / WebP / BMP"
                 if product else
                 "拖入图片/文件夹，双击导入；支持 PNG / JPG / JPEG / WebP")
         if not self._slots:
             self.status_label.setText(
-                "将周边扫描件拖入窗口，或双击左侧图片列表导入图片或文件夹"
+                "将周边扫描件拖入窗口，自动匹配扫描规则并处理；或双击左侧图片列表导入图片或文件夹"
                 "（BMP 导入后导出 PNG）" if product else
                 "将图片拖入窗口，或双击左侧图片列表导入图片或文件夹")
             self.status_label.setToolTip(self.status_label.text())
@@ -6867,7 +6890,7 @@ class ImageCropPage(BasePage):
             self.file_label.setText("")
             self.file_label.setToolTip("")
             self.status_label.setText(
-                ("将周边扫描件拖入窗口，或双击左侧图片列表导入图片或文件夹"
+                ("将周边扫描件拖入窗口，自动匹配扫描规则并处理；或双击左侧图片列表导入图片或文件夹"
                  "（BMP 导入后导出 PNG）" if self._crop_mode == CROP_MODE_PRODUCT else
                  "将图片拖入窗口，或双击左侧图片列表导入图片或文件夹") if not self._slots else
                 "选择左侧图片开始裁切")
