@@ -12,6 +12,7 @@
        鉴权(7) + 心跳(2, 30s) + zlib(2) 解压，帧头大端
 """
 
+import base64
 import json
 import re
 import struct
@@ -316,6 +317,7 @@ MSG_TYPES = {
     "DANMU_MSG": ("弹幕", "chat"),
     "DANMU_MSG_EMOJI": ("表情弹幕", "chat"),
     "SEND_GIFT": ("礼物", "gift"),
+    "SEND_GIFT_V2": ("礼物", "gift"),
     "SUPER_CHAT_MESSAGE": ("礼物", "gift"),
     "GUARD_BUY": ("礼物", "gift"),
     "INTERACT_WORD": ("进场", "member"),
@@ -328,6 +330,108 @@ MSG_TYPES = {
     "ONLINE_RANK_COUNT": ("在线人数", "other"),
     "ROOM_REAL_TIME_MESSAGE_UPDATE": ("粉丝数", "other"),
 }
+
+
+def _pb_varint(data: bytes, pos: int = 0):
+    """读取 protobuf varint（仅用于 B站 SEND_GIFT_V2 的有限字段解析）。"""
+    value = 0
+    shift = 0
+    n = len(data)
+    while pos < n and shift <= 63:
+        b = data[pos]
+        pos += 1
+        value |= (b & 0x7F) << shift
+        if not b & 0x80:
+            return value, pos
+        shift += 7
+    raise ValueError("invalid protobuf varint")
+
+
+def _pb_fields(data):
+    """安全遍历 protobuf 顶层字段；截断/未知 wire type 时静默停止。"""
+    if not isinstance(data, (bytes, bytearray)):
+        return
+    pos = 0
+    n = len(data)
+    while pos < n:
+        try:
+            key, pos = _pb_varint(data, pos)
+        except ValueError:
+            return
+        field, wire = key >> 3, key & 7
+        if field <= 0:
+            return
+        if wire == 0:
+            try:
+                value, pos = _pb_varint(data, pos)
+            except ValueError:
+                return
+        elif wire == 1:
+            if pos + 8 > n:
+                return
+            value, pos = data[pos:pos + 8], pos + 8
+        elif wire == 2:
+            try:
+                length, pos = _pb_varint(data, pos)
+            except ValueError:
+                return
+            if length > n - pos:
+                return
+            value, pos = data[pos:pos + length], pos + length
+        elif wire == 5:
+            if pos + 4 > n:
+                return
+            value, pos = data[pos:pos + 4], pos + 4
+        else:
+            return
+        yield field, value
+
+
+def _pb_text(value) -> str:
+    if not isinstance(value, (bytes, bytearray)):
+        return ""
+    return bytes(value).decode("utf-8", "replace").strip()
+
+
+def _decode_gift_v2_item(blob: bytes) -> dict:
+    item = {"gift_name": "", "num": 1, "price": 0, "total_coin": 0,
+            "coin_type": "gold", "icon": ""}
+    for field, value in _pb_fields(blob):
+        if field == 2:
+            item["gift_name"] = _pb_text(value)
+        elif field == 3 and isinstance(value, int):
+            item["num"] = value
+        elif field == 5 and isinstance(value, int):
+            item["price"] = value
+        elif field == 7 and isinstance(value, int):
+            item["total_coin"] = value
+        elif field == 8:
+            item["coin_type"] = _pb_text(value) or "gold"
+        elif field == 35 and isinstance(value, (bytes, bytearray)):
+            # EventGiftInfo：1=img_basic，2=webp；优先 webp。
+            for gf, gv in _pb_fields(value):
+                if gf in (1, 2):
+                    text = _pb_text(gv)
+                    if text and (gf == 2 or not item["icon"]):
+                        item["icon"] = text
+    return item
+
+
+def _decode_send_gift_v2(blob: bytes) -> dict:
+    """解析 EventSendGift（SEND_GIFT_V2 的 data.pb base64 载荷）。"""
+    out = {"uid": 0, "uname": "", "face": "", "items": []}
+    for field, value in _pb_fields(blob):
+        if field == 1 and isinstance(value, int):
+            out["uid"] = value
+        elif field == 2:
+            out["uname"] = _pb_text(value)
+        elif field == 3:
+            out["face"] = _pb_text(value)
+        elif field == 10 and isinstance(value, (bytes, bytearray)):
+            item = _decode_gift_v2_item(value)
+            if item.get("gift_name"):
+                out["items"].append(item)
+    return out
 
 
 class BiliLiveFetcher:
@@ -430,21 +534,34 @@ class BiliLiveFetcher:
         """弹幕 WS 连接主循环（协议同 BililiveRecorder：鉴权→心跳→收帧）。"""
         import websocket
         auth = get_danmaku_auth(real_room) or {}
+        try:
+            uid = max(0, int(auth.get("uid") or 0))
+        except (TypeError, ValueError):
+            uid = 0
+        buvid = auth.get("buvid") or _guest_buvid()
         auth_body = json.dumps({
-            "uid": 0, "roomid": int(real_room), "protover": 2,
-            "buvid": _guest_buvid(), "platform": "web", "type": 2,
+            "uid": uid, "roomid": int(real_room), "protover": 2,
+            "buvid": buvid, "platform": "web", "type": 2,
             "key": (auth.get("token") or ""),
         }).encode()
         host = auth.get("host") or ""
         ws_url = host if host.startswith("wss://") else (f"wss://{host}/sub" if host else DANMAKU_WS)
+        ws_headers = {"User-Agent": UA, "Origin": "https://live.bilibili.com"}
+        if uid:
+            try:
+                from auth import get_cookie
+                login = get_cookie("bilibili") or ""
+                if login:
+                    ws_headers["Cookie"] = login
+            except Exception:
+                pass
         ws = websocket.WebSocket()
         self._ws = ws
         try:
             # recv 超时=心跳间隔：超时即发心跳（send/recv 同线程，websocket-client
             # 非线程安全，独立心跳线程并发写 socket 会被服务端当坏帧断连）
             ws.settimeout(HEARTBEAT_INTERVAL)
-            ws.connect(ws_url, header={"User-Agent": UA,
-                                       "Origin": "https://live.bilibili.com"})
+            ws.connect(ws_url, header=ws_headers)
             ws.send_binary(self._pack(7, auth_body))
             ws.send_binary(self._pack(2))
             authed = False
@@ -530,6 +647,8 @@ class BiliLiveFetcher:
             self._on_danmu(msg, now_ms)
         elif base == "SEND_GIFT":
             self._on_gift(msg, now_ms)
+        elif base == "SEND_GIFT_V2":
+            self._on_gift_v2(msg, now_ms)
         elif base == "SUPER_CHAT_MESSAGE":
             self._on_super_chat(msg, now_ms)
         elif base == "GUARD_BUY":
@@ -629,6 +748,40 @@ class BiliLiveFetcher:
              "giftIcon": icon, "repeatEnd": 1}
         self._emit(self.on_message, "礼物", self._fmt(nick, m["content"]), m)
 
+    def _on_gift_v2(self, msg, now_ms):
+        """新版礼物事件：data.pb 是 EventSendGift protobuf（可含多个 gift_items）。"""
+        data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
+        pb = data.get("pb")
+        if not pb and isinstance(data.get("data"), dict):
+            pb = data["data"].get("pb")
+        if not isinstance(pb, str) or not pb.strip():
+            return
+        try:
+            raw = pb.strip().replace("-", "+").replace("_", "/")
+            raw += "=" * (-len(raw) % 4)
+            blob = base64.b64decode(raw, validate=False)
+        except Exception:
+            return
+        parsed = _decode_send_gift_v2(blob)
+        if not parsed.get("items"):
+            return
+        uname = parsed.get("uname") or str(data.get("uname") or "")
+        for item in parsed["items"]:
+            try:
+                num = max(1, int(item.get("num") or 1))
+                price = max(0, int(item.get("price") or 0))
+                total = max(0, int(item.get("total_coin") or 0))
+            except (TypeError, ValueError):
+                num, price, total = 1, 0, 0
+            if price <= 0 and total > 0:
+                price = total // num
+            gift = {"uname": uname, "giftName": item.get("gift_name") or "礼物",
+                    "num": num, "price": price,
+                    "coin_type": item.get("coin_type") or "gold"}
+            if item.get("icon"):
+                gift["gift_info"] = {"gift_pic": item["icon"]}
+            self._on_gift({"data": gift}, now_ms)
+
     def _on_super_chat(self, msg, now_ms):
         data = msg.get("data") or {}
         nick = (data.get("user") or {}).get("uname") or ""
@@ -709,6 +862,18 @@ _danmu_auth_cache: dict = {}    # room_id -> {"token", "host", "ts"}（弹幕 WS
 _DANMU_AUTH_CACHE_MAX = 64
 
 
+def _cookie_value(cookie: str, name: str) -> str:
+    m = re.search(r"(?:^|;\s*)" + re.escape(name) + r"=([^;]*)", cookie or "")
+    return m.group(1).strip() if m else ""
+
+
+def _cookie_int(cookie: str, name: str) -> int:
+    try:
+        return max(0, int(_cookie_value(cookie, name) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _danmu_auth_cache_put(room_id: str, out: dict) -> None:
     """有界写入：超限按插入序淘汰最旧房间；顺带清掉已过期条目。"""
     now = time.time()
@@ -739,7 +904,11 @@ def get_danmaku_auth(room_id: str) -> dict:
     # 被风控时二级 Playwright 10s+）→ token 按 room 缓存 10 分钟
     c = _danmu_auth_cache.get(room_id)
     if c and c.get("token") and time.time() - c["ts"] < 600:
-        return {"token": c["token"], "host": c.get("host") or ""}
+        out = {"token": c["token"], "host": c.get("host") or ""}
+        for key in ("uid", "buvid", "login"):
+            if key in c:
+                out[key] = c[key]
+        return out
     if c is not None:
         _danmu_auth_cache.pop(room_id, None)
 
@@ -764,18 +933,21 @@ def get_danmaku_auth(room_id: str) -> dict:
             return out
     except Exception:
         pass
-    # 三级：登录 Cookie 重试
+    # 三级：登录 Cookie 重试（同样需要 WBI 签名，未签名会被 -352 拦截）
     try:
         from auth import get_cookie
-        from bili.wbi import build_cookie_header
+        from bili.wbi import build_cookie_header, sign_wbi
         login = get_cookie("bilibili") or ""
         if login:
             with httpx.Client(timeout=10) as c:
                 ck = build_cookie_header(c, login)
-                r = c.get(api, params={"id": room_id, "type": 0},
-                          headers={**hdr, "Cookie": ck})
+                url = sign_wbi(api, {"id": room_id, "type": 0}, c)
+                r = c.get(url, headers={**hdr, "Cookie": ck})
                 out = _parse(r.json().get("data") or {})
                 if out.get("token"):
+                    out["uid"] = _cookie_int(login, "DedeUserID")
+                    out["buvid"] = _cookie_value(ck, "buvid3") or _guest_buvid()
+                    out["login"] = True
                     _danmu_auth_cache_put(room_id, out)
                 return out
     except Exception:
