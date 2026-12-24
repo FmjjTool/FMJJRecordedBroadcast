@@ -137,6 +137,7 @@ class ImageSlot:
     auto_part: bool = False                # 自动拆分出的子图，导出不再追加 _cropped
     warp_size: Optional[QSize] = None      # 朝向/精细拉直前的工作图尺寸（quad 重建用）
     halo_inset: Optional[tuple] = None     # 自动去除的亮色残边 (left, top, right, bottom)
+    model_alpha: Optional[tuple] = None    # 模型精裁蒙版 (w, h, zlib_bytes, digest)
     quarter_turn: int = 0                  # 自动转正角度（顺时针 0/90/180/270）
     fine_tilt: float = 0.0                 # 转正后按文字行做的细微拉直（逆时针，度）
 
@@ -3145,6 +3146,63 @@ def _map_point_rot(x: float, y: float, w: int, h: int, angle: float):
     return nx, ny
 
 
+def _fit_circle_mask_box(mask, out_w: int, out_h: int) -> Optional[CropRect]:
+    """拟合小尺寸前景掩码的外圆并换算回输出图坐标。"""
+    if _np is None or mask is None:
+        return None
+    ys, xs = _np.where(mask)
+    if len(xs) < 200:
+        return None
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    pts = []
+    for yi in range(y0, y1):
+        row = mask[yi]
+        if row.any():
+            ix = _np.flatnonzero(row)
+            pts.append((float(ix[0]), float(yi)))
+            pts.append((float(ix[-1]), float(yi)))
+    if len(pts) < 8:
+        return None
+    pts = _np.array(pts, dtype=float)
+    keep = _np.ones(len(pts), dtype=bool)
+    ca = cb = cr = None
+    for _ in range(4):
+        q = pts[keep]
+        if len(q) < 8:
+            break
+        mat = _np.column_stack([2 * q[:, 0], 2 * q[:, 1], _np.ones(len(q))])
+        rhs = q[:, 0] ** 2 + q[:, 1] ** 2
+        sol, *_ = _np.linalg.lstsq(mat, rhs, rcond=None)
+        ca, cb = float(sol[0]), float(sol[1])
+        cr = math.sqrt(max(0.0, float(sol[2]) + ca * ca + cb * cb))
+        dist = _np.sqrt((pts[:, 0] - ca) ** 2 + (pts[:, 1] - cb) ** 2)
+        res = _np.abs(dist - cr)
+        thr = max(1.3, float(_np.median(res)) * 2.4)
+        nk = res <= thr
+        if int(nk.sum()) == int(keep.sum()):
+            break
+        keep = nk
+    if ca is None or cr is None or cr <= 0:
+        return None
+    sw, sh = mask.shape[1], mask.shape[0]
+    if sw <= 0 or sh <= 0:
+        return None
+    sx, sy = out_w / float(sw), out_h / float(sh)
+    bw, bh = x1 - x0, y1 - y0
+    if not (min(bw, bh) * 0.35 <= 2 * cr <= max(bw, bh) * 1.25):
+        return None
+    px, py = ca * sx, cb * sy
+    pr = (cr + 0.5) * (sx + sy) * 0.5
+    bx0 = max(0, int(round(px - pr)))
+    by0 = max(0, int(round(py - pr)))
+    bx1 = min(out_w, int(round(px + pr)))
+    by1 = min(out_h, int(round(py + pr)))
+    if bx1 - bx0 < 32 or by1 - by0 < 32:
+        return None
+    return CropRect(by0, by1, bx0, bx1)
+
+
 def _rectify_paper_object(image: QImage, region: CropRect):
     """白/灰纸背景上的物体：用页框 + 背景模型提取完整轮廓（含螺旋环），拉直并裁紧。"""
     if _np is None:
@@ -3154,6 +3212,14 @@ def _rectify_paper_object(image: QImage, region: CropRect):
     box = clamp_crop(CropRect(region.top - margin, region.bottom + margin,
                               region.left - margin, region.right + margin), w, h)
     region_image = image.copy(QRect(box.left, box.top, box.width, box.height))
+    # 圆形徽章优先走脚本椭圆裁剪，避免落入纸面单件分支后留下灰方底。
+    circle = _circle_focus_box(region_image)
+    if circle is not None:
+        work = region_image.copy(QRect(circle.left, circle.top, circle.width, circle.height))
+        if work.width() >= 32 and work.height() >= 32:
+            work = _apply_product_alpha(work, ("ellipse",))
+            return dict(work=work, angle=0.0, work_box=circle,
+                        shape=("ellipse",), source_box=box, quad=None)
     _edge_box, edge_angle, quad = _detect_edge_bounds(region_image, 1.02)
     angle = edge_angle if abs(edge_angle) >= 0.15 else 0.0
     rot = rotate_to_level(region_image, angle) if abs(angle) >= 0.01 else region_image
@@ -3167,6 +3233,26 @@ def _rectify_paper_object(image: QImage, region: CropRect):
     ys, xs = _np.where(fg)
     if len(xs) < 100:
         return None
+    # 圆形徽章：纸面背景模型已得到完整圆形前景时直接拟合外圆走脚本椭圆裁剪，
+    # 避免后续按页框保持成方形纸面件。
+    bw_s, bh_s = int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1)
+    aspect_s = bw_s / max(1.0, float(bh_s))
+    fill_s = len(xs) / max(1.0, float(bw_s * bh_s))
+    fx0, fx1 = int(xs.min()), int(xs.max()) + 1
+    fy0, fy1 = int(ys.min()), int(ys.max()) + 1
+    corner_w, corner_h = max(1, int(bw_s * 0.14)), max(1, int(bh_s * 0.14))
+    corners_s = (fg[fy0:fy0 + corner_h, fx0:fx0 + corner_w].mean()
+                 + fg[fy0:fy0 + corner_h, fx1 - corner_w:fx1].mean()
+                 + fg[fy1 - corner_h:fy1, fx0:fx0 + corner_w].mean()
+                 + fg[fy1 - corner_h:fy1, fx1 - corner_w:fx1].mean()) / 4.0
+    if (0.90 <= aspect_s <= 1.10 and 0.64 <= fill_s <= 0.86 and corners_s <= 0.12):
+        circle = _fit_circle_mask_box(fg, rot.width(), rot.height())
+        if circle is not None:
+            work = rot.copy(QRect(circle.left, circle.top,
+                                  circle.width, circle.height))
+            work = _apply_product_alpha(work, ("ellipse",))
+            return dict(work=work, angle=angle, work_box=circle,
+                        shape=("ellipse",), source_box=box, quad=None)
     sx = rot.width() / float(sw)
     sy = rot.height() / float(sh)
     min_x = float(xs.min() * sx)
@@ -4450,7 +4536,63 @@ def _extend_region_light_print(image: QImage, rect, limits):
         return rect
 
 
-def rectify_page(image: QImage) -> list:
+def _apply_model_alpha(work: QImage, packed) -> QImage:
+    """Apply a precomputed model matte in final upright coordinates."""
+    if _np is None or not packed:
+        return work
+    try:
+        from toolbox.scan_crop_models import unpack_alpha
+        w, h, raw = unpack_alpha(packed)
+        if w <= 0 or h <= 0 or work.width() <= 0 or work.height() <= 0:
+            return work
+        alpha = _np.frombuffer(raw, dtype=_np.uint8).reshape(h, w)
+        rgba = _np.empty((h, w, 4), dtype=_np.uint8)
+        rgba[:, :, 0:3] = 255
+        rgba[:, :, 3] = alpha
+        mask = QImage(rgba.tobytes(), w, h, w * 4, QImage.Format_ARGB32).copy()
+        if mask.size() != work.size():
+            mask = mask.scaled(work.size(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        out = work.convertToFormat(QImage.Format_ARGB32)
+        painter = QPainter(out)
+        painter.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+        painter.drawImage(0, 0, mask)
+        painter.end()
+        return out
+    except Exception:
+        return work
+
+
+def _model_refine_piece(piece: dict):
+    """Replace non-circular piece alpha with model matte; keep script on failure."""
+    shape = piece.get("shape") or ()
+    work = piece.get("work")
+    if not shape or work is None or work.isNull() or _np is None:
+        return
+    kind = shape[0]
+    if kind not in ("rounded", "rounded4", "contour", "paper_obj"):
+        return
+    try:
+        from toolbox import scan_crop_models
+        if not scan_crop_models.available():
+            return
+        rgb = work.convertToFormat(QImage.Format_RGB888)
+        bpl = rgb.bytesPerLine()
+        arr = _np.frombuffer(rgb.constBits(), dtype=_np.uint8).reshape(
+            rgb.height(), bpl)[:, :rgb.width() * 3].reshape(
+            rgb.height(), rgb.width(), 3).copy()
+        refined = scan_crop_models.refine_alpha(arr, kind)
+        if refined is None:
+            return
+        alpha, _name = refined
+        packed = scan_crop_models.pack_alpha(alpha)
+        piece["work"] = _apply_model_alpha(work, packed)
+        piece["model_alpha"] = packed
+        piece["model_name"] = _name
+    except Exception:
+        return
+
+
+def _rectify_page_script(image: QImage) -> list:
     """周边页级识别：优先拆出多张独立商品，再逐件拉直、透明化。"""
     regions = find_object_regions(image)
     if not regions:
@@ -4604,6 +4746,15 @@ def rectify_page(image: QImage) -> list:
                                   region.left - margin, region.right + margin), w, h)
         region_image = image.copy(QRect(box.left, box.top, box.width, box.height))
         collect(rectify_product(region_image, allow_full_bleed=False), box)
+    return pieces
+
+
+def rectify_page(image: QImage, *, use_models: bool = False) -> list:
+    """周边页级识别；use_models 时对圆角/异形/低对比件追加模型精裁。"""
+    pieces = _rectify_page_script(image)
+    if use_models and pieces:
+        for piece in pieces:
+            _model_refine_piece(piece)
     return pieces
 
 
@@ -4876,6 +5027,8 @@ def read_working_image(slot: ImageSlot) -> QImage:
             work = _apply_product_alpha(work, slot.alpha_shape)
         work = _apply_piece_postprocess(work, slot.halo_inset,
                                         slot.quarter_turn, slot.fine_tilt)
+        if slot.model_alpha:
+            work = _apply_model_alpha(work, slot.model_alpha)
         if work.size() != slot.work_size:
             raise RuntimeError("拉直结果与自动对齐记录不一致，请重新自动对齐")
         return work
@@ -4894,6 +5047,8 @@ def read_working_image(slot: ImageSlot) -> QImage:
         work = _apply_product_alpha(work, slot.alpha_shape)
     work = _apply_piece_postprocess(work, slot.halo_inset,
                                     slot.quarter_turn, slot.fine_tilt)
+    if slot.model_alpha:
+        work = _apply_model_alpha(work, slot.model_alpha)
     if slot.work_size is not None and work.size() != slot.work_size:
         raise RuntimeError("拉直结果与自动对齐记录不一致，请重新自动对齐")
     return work
@@ -4913,7 +5068,8 @@ def working_cache_key(slot: ImageSlot):
                 if slot.warp_size is not None else None)
     return (slot.path, slot.stamp, round(float(slot.angle), 4),
             box.top, box.bottom, box.left, box.right, shape, parts, source_key, quad_key,
-            warp_key, slot.halo_inset, int(slot.quarter_turn), round(float(slot.fine_tilt), 4))
+            warp_key, slot.halo_inset, int(slot.quarter_turn), round(float(slot.fine_tilt), 4),
+            slot.model_alpha[3] if slot.model_alpha else None)
 
 
 def save_cropped(image: QImage, crop: CropRect, out_path: str, *,
@@ -5431,6 +5587,7 @@ class ImageCropPage(BasePage):
                                     quad=s.quad, auto_part=s.auto_part,
                                     warp_size=QSize(s.warp_size) if s.warp_size else None,
                                     halo_inset=s.halo_inset, quarter_turn=s.quarter_turn,
+                                    model_alpha=s.model_alpha,
                                     fine_tilt=s.fine_tilt)
                                for s in self._slots]
 
@@ -5473,6 +5630,7 @@ class ImageCropPage(BasePage):
                 slot.auto_part = bool(r.get("auto_part"))
                 slot.warp_size = _coerce_qsize(r.get("warp_size"))
                 slot.halo_inset = r.get("halo_inset")
+                slot.model_alpha = r.get("model_alpha")
                 slot.quarter_turn = int(r.get("quarter_turn") or 0)
                 slot.fine_tilt = float(r.get("fine_tilt") or 0.0)
                 self._slots.append(slot)
@@ -6357,6 +6515,7 @@ class ImageCropPage(BasePage):
         target.quad = piece.get("quad")
         target.warp_size = piece.get("warp_size")
         target.halo_inset = piece.get("halo_inset")
+        target.model_alpha = piece.get("model_alpha")
         target.quarter_turn = int(piece.get("quarter_turn") or 0)
         target.fine_tilt = float(piece.get("fine_tilt") or 0.0)
         target.parts = None
@@ -6391,6 +6550,7 @@ class ImageCropPage(BasePage):
             work_size=work.size(), alpha_shape=piece["shape"],
             source_box=piece["source_box"], quad=piece.get("quad"),
             warp_size=piece.get("warp_size"), halo_inset=piece.get("halo_inset"),
+            model_alpha=piece.get("model_alpha"),
             quarter_turn=int(piece.get("quarter_turn") or 0),
             fine_tilt=float(piece.get("fine_tilt") or 0.0),
             auto_part=True)
@@ -6540,16 +6700,30 @@ class ImageCropPage(BasePage):
             return
         product = self._crop_mode == CROP_MODE_PRODUCT
         total = len(targets)
+        use_models = False
+        if product:
+            try:
+                from toolbox.config_manager import load_convert_config
+                from toolbox import scan_crop_models
+                use_models = (bool(load_convert_config().get("scan_crop_model_enabled", True))
+                              and scan_crop_models.available())
+            except Exception:
+                use_models = False
         self._auto_running = True
         self._sync_ui()
         # 自动识别耗时较长：显示忙碌/进度与阶段文案，结束/异常时关闭
         dlg = QProgressDialog(self)
         dlg.setWindowTitle("自动对齐")
-        dlg.setLabelText(
-            (f"正在批量识别 {total} 张图片的商品边界并拉直…" if total > 1
-             else "正在识别商品边界并拉直…") if product
-            else (f"正在批量识别 {total} 张图片的内容边界…" if total > 1
-                  else "正在识别内容边界…"))
+        if product and use_models:
+            label_text = (f"正在批量模型精裁 {total} 张图片…（单件约 1–3 分钟）"
+                          if total > 1 else "正在模型精裁并拉直…（单件约 1–3 分钟）")
+        else:
+            label_text = (
+                (f"正在批量识别 {total} 张图片的商品边界并拉直…" if total > 1
+                 else "正在识别商品边界并拉直…") if product
+                else (f"正在批量识别 {total} 张图片的内容边界…" if total > 1
+                      else "正在识别内容边界…"))
+        dlg.setLabelText(label_text)
         if total > 1:
             dlg.setRange(0, total)
             dlg.setValue(0)
@@ -6578,7 +6752,7 @@ class ImageCropPage(BasePage):
                     post_to_main(dlg.setValue, i)
                 try:
                     if product:
-                        res = rectify_page(read_original(slot))
+                        res = rectify_page(read_original(slot), use_models=use_models)
                     else:
                         res = find_content_bounds(read_working_image(slot))
                     results.append((slot, res, None))

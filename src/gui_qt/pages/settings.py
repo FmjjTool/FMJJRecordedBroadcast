@@ -1827,6 +1827,9 @@ class GlobalSettingsPage(BasePage):
         ("clip_model", "图识别模型", "_check_clip_model_detail",
          "以图搜图的 CLIP 视觉编码器（约 85MB，仅图识别使用）",
          "https://hf-mirror.com/", True, "clip_model"),
+        ("scan_crop_model", "扫描精裁模型", "_check_scan_crop_model_detail",
+         "周边扫描件圆角卡/异形件/低对比白卡精裁（约 1.4GB；圆形仍走脚本）",
+         "https://github.com/ZhengPeng7/BiRefNet/releases", True, "scan_crop_model"),
         ("local_llm_runtime", "本地总结模块", "_check_local_llm_runtime_detail",
          "可选 CPU / GPU 推理模块，可在右侧选择下载或卸载；FULL 版也不内置",
          "https://github.com/ggml-org/llama.cpp/releases", True, "local_llm"),
@@ -1891,6 +1894,19 @@ class GlobalSettingsPage(BasePage):
                             continue
                     extra["model_files"] = bool(files)
                     extra["model_size"] = size
+            elif key == "scan_crop_model":
+                from toolbox import scan_crop_models
+                snap = scan_crop_models.status()
+                extra["model_present"] = bool(snap.get("present") or snap.get("partial"))
+                extra["model_partial"] = bool(snap.get("partial"))
+                extra["model_size"] = int(snap.get("size") or 0)
+                extra["model_runtime"] = bool(snap.get("runtime"))
+                extra["model_root"] = str(snap.get("root") or "")
+                try:
+                    extra["model_enabled"] = bool(
+                        load_convert_config().get("scan_crop_model_enabled", True))
+                except Exception:
+                    extra["model_enabled"] = True
             elif key == "proxy_core":
                 extra["verified"] = bool(ok)
                 if ok:
@@ -2150,6 +2166,28 @@ class GlobalSettingsPage(BasePage):
                     h.addWidget(uninstall)
             elif action == "clip_model" and not ok:
                 h.addWidget(self._dep_btn("下载", self._download_clip_model))
+            elif action == "scan_crop_model":
+                enabled_cb = QCheckBox("启用模型精裁")
+                enabled_cb.setChecked(bool(extra.get("model_enabled", True)))
+                enabled_cb.setToolTip(
+                    "圆角卡、异形件和低对比白卡使用 BiRefNet_HR / SAM 2.1；"
+                    "圆形继续走脚本椭圆裁剪，失败自动回退脚本")
+                enabled_cb.toggled.connect(self._set_scan_crop_model_enabled)
+                h.addWidget(enabled_cb)
+                if not extra.get("model_present"):
+                    dl_btn = self._dep_btn("下载", self._download_scan_crop_model)
+                    dl_btn.setToolTip(
+                        "下载到统一模型目录（约 1.4GB，逐文件校验长度与 SHA-256）")
+                    h.addWidget(dl_btn)
+                else:
+                    from toolbox import scan_crop_models
+                    size = int(extra.get("model_size") or 0)
+                    self._add_uninstall_btn(
+                        h, "扫描精裁模型",
+                        "只删除统一模型目录 models/scan_crop 中的扫描模型（当前约 %s），"
+                        "不影响转写模型、CLIP 或其它文件；删除后可重新下载。"
+                        % format_size(size),
+                        scan_crop_models.uninstall)
             elif action == "local_llm":
                 shortcut_layout = h
                 if self._dependency_compact:
@@ -2428,6 +2466,50 @@ class GlobalSettingsPage(BasePage):
             return False, ""
         name = ready[0].split("（")[0]
         return True, (f"{name} 等 {len(ready)} 个" if len(ready) > 1 else name)
+
+    def _check_scan_crop_model_detail(self):
+        from toolbox import scan_crop_models
+        snap = scan_crop_models.status()
+        if not snap.get("runtime"):
+            return False, "缺 onnxruntime"
+        if snap.get("present"):
+            size = int(snap.get("size") or 0)
+            return True, (f"BiRefNet_HR + SAM 2.1 · {size / 1024 ** 3:.2f}GB"
+                          if size else "BiRefNet_HR + SAM 2.1")
+        if snap.get("partial"):
+            return False, "文件不完整，请卸载后重下"
+        return False, "未下载"
+
+    def _set_scan_crop_model_enabled(self, checked):
+        from toolbox.config_manager import set_scan_crop_model_enabled
+        try:
+            set_scan_crop_model_enabled(bool(checked))
+        except Exception:
+            self.app.toast("保存扫描精裁模型开关失败", "error")
+            self._refresh_dependencies(force=True)
+            return
+        text = "扫描精裁模型：已启用" if checked else "扫描精裁模型：已关闭（继续使用纯脚本）"
+        self.dep_status.setText(text)
+        self.dep_status.setStyleSheet(
+            "color: palette(link-visited); font-size: 11px;")
+        self._refresh_dependencies(force=True)
+
+    def _download_scan_crop_model(self):
+        from toolbox import scan_crop_models
+
+        def work(report):
+            def on_progress(done, total):
+                total = total or 1
+                pct = max(0.0, min(100.0, done * 100.0 / total))
+                report(f"{pct:.1f}% · {done / 1024 ** 2:.1f} / {total / 1024 ** 2:.1f} MB")
+
+            try:
+                scan_crop_models.download(progress=on_progress)
+            except Exception as exc:
+                raise scan_crop_models.ScanModelError(
+                    scan_crop_models.error_text(exc)) from None
+
+        self._start_dep_download("扫描精裁模型", work)
 
     def _check_clip_model_detail(self):
         from toolbox import image_embedding

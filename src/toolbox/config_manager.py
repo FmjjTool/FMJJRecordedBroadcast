@@ -387,6 +387,8 @@ DEFAULT_CONVERT_CONFIG_DICT = {
     # 资产页「图识别（以图搜图）」：CLIP 图像编码器 ONNX（空 = config/models 自动查找）
     "image_search_model": "",
     "image_search_topk": 30,
+    # 周边页自动对齐：扫描件精裁模型开关（模型统一放在 models/scan_crop/）
+    "scan_crop_model_enabled": True,
     # 本地资料站：webwiki / webwiki-api 代码目录、GitHub 登录、2 个本地端口
     "webwiki_dir": "",
     "webwiki_backend_port": 8000,
@@ -525,6 +527,12 @@ def save_convert_config(config: Dict[str, Any]):
     if "subtitle_formats" in config:
         data["subtitle_formats"] = config["subtitle_formats"]
     _write_json(_cfg_path(), data)
+
+
+def set_scan_crop_model_enabled(enabled: bool):
+    cfg = load_convert_config()
+    cfg["scan_crop_model_enabled"] = bool(enabled)
+    save_convert_config(cfg)
 
 
 # ==================== 转换缓存 ====================

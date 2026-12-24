@@ -176,6 +176,61 @@ ASR_MODEL_FILES = {
 }
 
 
+# 周边扫描件精裁模型（可选，存放于统一模型目录 models/scan_crop/）。
+# BiRefNet 官方 GitHub Release v1 固定资产，大小与 SHA-256 由隔离评测下载后实测。
+SCAN_BIREFNET_HR = AssetSpec(
+    "scan-birefnet-hr-general", "birefnet-hr-general-epoch-130",
+    "https://github.com/ZhengPeng7/BiRefNet/releases/download/v1/"
+    "BiRefNet_HR-general-epoch_130.onnx",
+    1098928953,
+    "db0217e99b25e0c4f6f4dca2892ff1f7ea7aba38fb6ad84f93122a4024be536a",
+    ("release-assets.githubusercontent.com", "objects.githubusercontent.com"),
+)
+# 官方 GitHub 不可达时的备用传输；仍按官方发布资产长度与 SHA-256 逐字节校验。
+SCAN_BIREFNET_HR_MIRROR = AssetSpec(
+    "scan-birefnet-hr-general-mirror", "birefnet-hr-general-epoch-130",
+    "https://gh-proxy.com/https://github.com/ZhengPeng7/BiRefNet/releases/download/"
+    "v1/BiRefNet_HR-general-epoch_130.onnx",
+    1098928953,
+    "db0217e99b25e0c4f6f4dca2892ff1f7ea7aba38fb6ad84f93122a4024be536a",
+    (),
+)
+
+# HuggingFace 社区 ONNX 仓库固定提交 d5b7de42af8e81934c516f391925cc7aad95f507；
+# 文件名、长度和 SHA-256 均取自官方 HF API 在该提交下的 LFS 元数据。
+_SAM_COMMIT = "d5b7de42af8e81934c516f391925cc7aad95f507"
+_SAM_SPECS_RAW = {
+    "vision_encoder.onnx": (
+        702836, "6fd992cf796e6ad5a29f3b92a127f2ce33f7f320d63c8b3f02bf3775f5f692f4"),
+    "vision_encoder.onnx_data": (
+        305746496, "f8a5f1b14d02eb7ed3b3576ad6774b8ebcfef6cc20674d5f316d6144c60a08a5"),
+    "prompt_encoder_mask_decoder.onnx": (
+        213114, "f39eeec20243ed1c8f2cd013812e77813d937ddbc800fa4bc703761adc7e63cd"),
+    "prompt_encoder_mask_decoder.onnx_data": (
+        20958208, "445cd3f72a218815db10e336f4f1c46a6eb2713a0160a85af5365134607f32a7"),
+}
+
+
+def _sam_specs(host):
+    return MappingProxyType({
+        name: AssetSpec(
+            "scan-sam21-" + name.replace("_", "-").replace(".", "-"),
+            "sam2.1-base-plus-" + _SAM_COMMIT[:12],
+            f"https://{host}/onnx-community/sam2.1-hiera-base-plus-ONNX/resolve/"
+            f"{_SAM_COMMIT}/onnx/{name}",
+            size, digest,
+            ("cas-bridge.xethub.hf.co", "cdn-lfs.huggingface.co",
+             "cdn-lfs-us-1.hf.co", "cdn-lfs-eu-1.hf.co"),
+        )
+        for name, (size, digest) in _SAM_SPECS_RAW.items()
+    })
+
+
+SCAN_SAM21_FILES = _sam_specs("huggingface.co")
+# 官方主机不可达时的备用传输；内容仍须逐文件匹配官方提交的 LFS 长度与 SHA-256。
+SCAN_SAM21_MIRROR_FILES = _sam_specs("hf-mirror.com")
+
+
 def model_specs(key):
     if not isinstance(key, str) or key not in ASR_MODEL_FILES:
         raise ComponentTrustError("转写模型不在固定可信清单中，已停止操作")

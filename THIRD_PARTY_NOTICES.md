@@ -93,6 +93,8 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 | **FFmpeg / ffprobe** | 视频转换、切割、合并、抽帧、元数据写入均调用用户本机已有的 FFmpeg。本项目不打包、不附带其二进制，用户需自行安装并遵守其许可证。若使用 `--enable-gpl` 构建版本，其 GPL 义务由使用者自行承担；建议使用 LGPL 构建版。 |
 | **faster-whisper** | 可选的字幕转写后端，由用户自行安装，本项目不随包分发。 |
 | **CLIP 图像编码器（ONNX）** | 资产页「图识别（以图搜图）」的可选本地模型，由用户自行下载，本项目不随包分发；模型许可证以下载来源的发布页为准（推荐 Xenova/clip-vit-base-patch32，其来源模型为 MIT）。 |
+| **BiRefNet_HR（ONNX）** | 图片裁切页「周边」模式的可选扫描精裁模型，由用户在全局设置按需下载到 `models/scan_crop/`，不随安装包分发；来源：<https://github.com/ZhengPeng7/BiRefNet/releases/tag/v1>，仓库许可证为 **MIT**。固定发布资产 `BiRefNet_HR-general-epoch_130.onnx`，下载逐字节校验长度与 SHA-256。 |
+| **SAM 2.1 base_plus（ONNX）** | 可选扫描精裁模型，由用户按需下载到 `models/scan_crop/`，不随安装包分发；来源：<https://huggingface.co/onnx-community/sam2.1-hiera-base-plus-ONNX>（基于 `facebook/sam2.1-hiera-base-plus` 的 ONNX 转换），模型卡声明 **Apache-2.0**。固定提交逐文件校验长度与 SHA-256，使用前须遵守原始模型及仓库许可。 |
 | **必剪 / 剪映** | 字幕转换通过其公开接口调用，不包含任何其客户端代码或资源。 |
 | **mihomo（Clash Meta）内核** | 「网络代理」页的内置代理内核，可选组件，由用户在该页或全局设置中自行下载，本项目不随仓库分发其二进制。内核按 **GPL-3.0** 授权，来源：<https://github.com/MetaCubeX/mihomo>。本项目只以其命令行方式启动并调用其本地控制接口，未修改内核代码；分发该二进制时须同时提供其对应源码与许可证。节点（提供商）内容由用户自行提供，与本项目无关。 |
 | **llama.cpp（本地总结 CPU / Vulkan GPU 引擎）** | 可选的本地文本推理组件，固定官方版本 **b12758**，用户在全局设置中按需下载 CPU 或 Vulkan GPU 模块，标准版与 FULL 安装包均不内置。来源：<https://github.com/ggml-org/llama.cpp/releases/tag/b12758>；核心项目许可证为 **MIT**，原文：<https://github.com/ggml-org/llama.cpp/blob/b12758/LICENSE>。本项目只调用未修改的独立程序及本机接口，不引入 `llama-cpp-python`；下载组件必须保留其随附的 LICENSE、NOTICE 与第三方声明，Vulkan 等第三方库/驱动仍按各自许可证使用，不将核心 MIT 声明当作其全部依赖的统一许可。 |
