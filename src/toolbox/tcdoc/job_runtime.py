@@ -992,6 +992,14 @@ def _command():
             [executable, "-I", "-B", str(Path(__file__).resolve()), "--worker"])
 
 
+def _worker_cwd():
+    # Frozen modules live in the PYZ; __file__.parent is a virtual path that
+    # need not exist on disk. The executable directory is the fixed app root.
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
 def run(operation, args=(), kwargs=None, *, data_root, expected_token,
         check, timeout=MAX_SECONDS, on_status=None, before_resume=None, is_cancelled=None):
     """Return bounded JSON only after the worker tree has fully stopped.
@@ -1155,7 +1163,7 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
         try:
             process = subprocess.Popen(_command(), shell=False, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
-                cwd=str(Path(__file__).resolve().parent), env=_environment(),
+                cwd=str(_worker_cwd()), env=_environment(),
                 creationflags=subprocess.CREATE_NO_WINDOW | 0x00000004)
         except (OSError, ValueError):
             raise JobRuntimeError("start") from None

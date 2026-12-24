@@ -131,8 +131,15 @@ _PRIVACY_PLACEHOLDERS = {
 
 # Only reviewed public false-positive findings are deferred, never whole files.
 # Raw file SHA-256, exact byte count AND the complete finding set must match.
-# Provenance/review: Progress/security/SEC-15_2026-12-03.md. No path exception.
+# Provenance/review: Progress/security/SEC-15_2026-12-03.md and
+# Progress/security/RELEASE-3.0.6_2026-12-24.md. No path exception.
 _PRIVACY_REVIEWED_PUBLIC = {
+    # Public transport.py at 78978f3d (CRLF archive bytes): two runtime calls,
+    # module.proxy_ts_token(...), are not static ENV credentials.
+    "9d74619a5945787d66b0f41db6329f916ac5efdb896d1ebc123d66257a896c4d": (11720, frozenset({
+        ("env", "d2642d7ebdca8a50689fed50270eabde6046a039d188ee951499da00107d3ff5"),
+        ("env", "f35eaec45eaa433970b4a4b29312f7c07f5c67257f2ea08c2acc5ec1e1defee9"),
+    })),
     # CPython 3.12.0 sqlite3.dll (official Windows AMD64 distribution).
     "8aa8b909a39fcc33d1ec2ad51eac6714a318c6efd04f963d21b75d8f64809ad6": (1504024, frozenset({
         ("quoted", "88fe05620c41b3f766545ded3e521944eeda74e2652b43881346632b9a2a3432"),

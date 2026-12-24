@@ -780,6 +780,14 @@ def _environment():
     return result
 
 
+def _worker_cwd():
+    # Frozen modules live in the PYZ; __file__.parent is a virtual path that
+    # need not exist on disk. The executable directory is the fixed app root.
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
 def _result(data, policy):
     result = _json(data)
     if type(result) is not dict or type(result.get("ok")) is not bool:
@@ -1197,7 +1205,7 @@ def _run_probe(data, policy, timeout, check):
         try:
             process = subprocess.Popen(command, shell=False, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
-                cwd=str(Path(__file__).resolve().parent), env=_environment(),
+                cwd=str(_worker_cwd()), env=_environment(),
                 creationflags=subprocess.CREATE_NO_WINDOW | 0x00000004)
         except (OSError, ValueError):
             raise ImageProbeError("start") from None
@@ -1306,7 +1314,7 @@ def _run_batch_probe_process(check=None):
     try:
         process = subprocess.Popen(command, shell=False, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
-            cwd=str(Path(__file__).resolve().parent), env=_environment(),
+            cwd=str(_worker_cwd()), env=_environment(),
             creationflags=subprocess.CREATE_NO_WINDOW | 0x00000004)
     except (OSError, ValueError):
         job.stop(time.monotonic() + 2.0)
