@@ -1035,6 +1035,179 @@ def _detect_edge_bounds(image: QImage, full_guard: float = None):
     return None, fallback_angle, None
 
 
+_EDGE_REFINE_BAND_RATIO = 0.015   # 全分辨率边线精修搜索半宽比例
+_EDGE_REFINE_BAND_MIN = 10.0
+_EDGE_REFINE_BAND_MAX = 36.0
+_EDGE_REFINE_SAMPLES = 360
+
+
+def _fit_edge_line_fullres(arr, p0, p1, band):
+    """在原始分辨率上沿粗边线法向搜索最强颜色突变点，鲁棒拟合精确直线。
+
+    返回 ((a, b), 内点数) 或 (None, 0)。水平边拟合 y=a*x+b，竖直边拟合 x=a*y+b。
+    """
+    h, w = arr.shape[:2]
+    x0, y0 = float(p0[0]), float(p0[1])
+    x1, y1 = float(p1[0]), float(p1[1])
+    dx, dy = x1 - x0, y1 - y0
+    horizontal = abs(dx) >= abs(dy)
+    pts = []
+    if horizontal:
+        if abs(dx) < 16.0:
+            return None, 0
+        slope = dy / dx
+        inter = y0 - slope * x0
+        for u in _np.linspace(0.08, 0.92, _EDGE_REFINE_SAMPLES):
+            x = int(round(x0 + dx * float(u)))
+            if x < 4 or x >= w - 4:
+                continue
+            yc = slope * x + inter
+            lo = max(2, int(math.floor(yc - band)))
+            hi = min(h - 3, int(math.ceil(yc + band)))
+            if hi - lo < 6:
+                continue
+            strip = arr[lo - 1:hi + 2, x - 2:x + 3].mean(axis=1)
+            grad = _np.abs(strip[2:] - strip[:-2]).max(axis=1)
+            k = int(grad.argmax())
+            if float(grad[k]) < 4.0:
+                continue
+            sub = 0.0
+            if 0 < k < len(grad) - 1:
+                g0, g1, g2 = float(grad[k - 1]), float(grad[k]), float(grad[k + 1])
+                den = g0 - 2.0 * g1 + g2
+                if abs(den) > 1e-6:
+                    sub = max(-0.5, min(0.5, 0.5 * (g0 - g2) / den))
+            pts.append((float(x), float(lo + k) + sub))
+    else:
+        if abs(dy) < 16.0:
+            return None, 0
+        slope = dx / dy
+        inter = x0 - slope * y0
+        for u in _np.linspace(0.08, 0.92, _EDGE_REFINE_SAMPLES):
+            y = int(round(y0 + dy * float(u)))
+            if y < 4 or y >= h - 4:
+                continue
+            xc = slope * y + inter
+            lo = max(2, int(math.floor(xc - band)))
+            hi = min(w - 3, int(math.ceil(xc + band)))
+            if hi - lo < 6:
+                continue
+            strip = arr[y - 2:y + 3, lo - 1:hi + 2].mean(axis=0)
+            grad = _np.abs(strip[2:] - strip[:-2]).max(axis=1)
+            k = int(grad.argmax())
+            if float(grad[k]) < 4.0:
+                continue
+            sub = 0.0
+            if 0 < k < len(grad) - 1:
+                g0, g1, g2 = float(grad[k - 1]), float(grad[k]), float(grad[k + 1])
+                den = g0 - 2.0 * g1 + g2
+                if abs(den) > 1e-6:
+                    sub = max(-0.5, min(0.5, 0.5 * (g0 - g2) / den))
+            pts.append((float(y), float(lo + k) + sub))
+    pts = _np.asarray(pts, dtype=float)
+    if len(pts) < 24:
+        return None, 0
+    design = _np.column_stack([pts[:, 0], _np.ones(len(pts), dtype=float)])
+    keep = _np.ones(len(pts), dtype=bool)
+    sol = None
+    for _ in range(4):
+        if int(keep.sum()) < 24:
+            return None, 0
+        sol, *_ = _np.linalg.lstsq(design[keep], pts[keep, 1], rcond=None)
+        resid = _np.abs(pts[:, 1] - design @ sol)
+        med = float(_np.median(resid[keep]))
+        mad = float(_np.median(_np.abs(resid[keep] - med))) + 1e-6
+        next_keep = resid <= max(1.2, med + 3.0 * mad)
+        if int(next_keep.sum()) < 24:
+            break
+        keep = next_keep
+    inliers = int(keep.sum())
+    if sol is None or inliers < max(24, int(len(pts) * 0.25)):
+        return None, inliers
+    return (float(sol[0]), float(sol[1])), inliers
+
+
+def _refine_quad_edges(image: QImage, quad):
+    """按原始分辨率重新拟合四条外轮廓直线并求交点，精修透视裁剪四角。
+
+    粗边线是在 800px 缩略图上按 0.005 斜率网格搜索得到的，斜边两端与底部
+    阴影/圆角处会有几像素到十几像素误差；直接 warp 会残留约 0.2°~0.4° 的
+    轻微梯形/倾斜。这里对每条粗边在 ±band 内逐点取全分辨率最强颜色边缘，
+    剔除圆角/局部花纹离群点后用最小二乘拟合直线，四线交点即精确四角。
+    """
+    if _np is None or not quad or len(quad) != 4:
+        return quad
+    w, h = image.width(), image.height()
+    if w < 64 or h < 64:
+        return quad
+    try:
+        xs = [float(p[0]) for p in quad]
+        ys = [float(p[1]) for p in quad]
+    except (TypeError, ValueError, IndexError):
+        return quad
+    band = max(_EDGE_REFINE_BAND_MIN,
+               min(_EDGE_REFINE_BAND_MAX, max(w, h) * _EDGE_REFINE_BAND_RATIO))
+    pad = int(math.ceil(band * 2.0 + 16.0))
+    x0 = max(0, int(math.floor(min(xs) - pad)))
+    y0 = max(0, int(math.floor(min(ys) - pad)))
+    x1 = min(w, int(math.ceil(max(xs) + pad)))
+    y1 = min(h, int(math.ceil(max(ys) + pad)))
+    if x1 - x0 < 64 or y1 - y0 < 64:
+        return quad
+    crop = image.copy(x0, y0, x1 - x0, y1 - y0)
+    try:
+        arr = _rgb_array(crop).astype(_np.float32)
+    except Exception:
+        return quad
+    if arr.ndim != 3 or arr.shape[0] != crop.height() or arr.shape[1] != crop.width():
+        return quad
+    q = [(px - x0, py - y0) for px, py in zip(xs, ys)]
+    tl, tr, br, bl = q
+    top, nt = _fit_edge_line_fullres(arr, tl, tr, band)
+    bottom, nb = _fit_edge_line_fullres(arr, bl, br, band)
+    left, nl = _fit_edge_line_fullres(arr, tl, bl, band)
+    right, nr = _fit_edge_line_fullres(arr, tr, br, band)
+    if top is None or bottom is None or left is None or right is None:
+        return quad
+    if min(nt, nb, nl, nr) < 24:
+        return quad
+
+    def intersect(v_line, h_line):
+        av, bv = v_line
+        ah, bh = h_line
+        den = 1.0 - av * ah
+        if abs(den) < 1e-6:
+            return None
+        x = (av * bh + bv) / den
+        return x, ah * x + bh
+
+    ntl = intersect(left, top)
+    ntr = intersect(right, top)
+    nbr = intersect(right, bottom)
+    nbl = intersect(left, bottom)
+    if ntl is None or ntr is None or nbr is None or nbl is None:
+        return quad
+    new_q = (ntl, ntr, nbr, nbl)
+    old_w = 0.5 * (math.hypot(tr[0] - tl[0], tr[1] - tl[1])
+                   + math.hypot(br[0] - bl[0], br[1] - bl[1]))
+    old_h = 0.5 * (math.hypot(bl[0] - tl[0], bl[1] - tl[1])
+                   + math.hypot(br[0] - tr[0], br[1] - tr[1]))
+    new_w = 0.5 * (math.hypot(ntr[0] - ntl[0], ntr[1] - ntl[1])
+                   + math.hypot(nbr[0] - nbl[0], nbr[1] - nbl[1]))
+    new_h = 0.5 * (math.hypot(nbl[0] - ntl[0], nbl[1] - ntl[1])
+                   + math.hypot(nbr[0] - ntr[0], nbr[1] - ntr[1]))
+    if min(new_w, new_h) < 32.0 or old_w < 32.0 or old_h < 32.0:
+        return quad
+    if (abs(new_w - old_w) > max(12.0, old_w * 0.08)
+            or abs(new_h - old_h) > max(12.0, old_h * 0.08)):
+        return quad
+    max_shift = max(20.0, 0.06 * min(w, h))
+    for old_pt, new_pt in zip((tl, tr, br, bl), new_q):
+        if math.hypot(new_pt[0] - old_pt[0], new_pt[1] - old_pt[1]) > max_shift:
+            return quad
+    return tuple((round(px + x0, 2), round(py + y0, 2)) for px, py in new_q)
+
+
 def _edge_box_clips_foreground(image: QImage, edge_box: Optional[CropRect], angle: float) -> bool:
     """直边定位框是否切掉了商品主体轮廓的明显部分（如两侧锯齿票根被框到内部花纹）。
 
@@ -1062,11 +1235,15 @@ def _edge_box_clips_foreground(image: QImage, edge_box: Optional[CropRect], angl
     # 圆角卡片四周常有中性灰阴影/白边落在直边框外，不能仅凭“框外有前景”就判成
     # 被切掉轮廓；真正的齿边/花边票根框外是连续的彩色实体（黄/粉等有饱和度），
     # 只有框外前景中以有色像素为主时才放弃直边框。
+    # 海报/印品常贴在深色垫板上：暗色边框/桌面不是商品彩色花边，不能算作被切轮廓。
     rgb = arr[ys[outside] * step, xs[outside] * step].astype(_np.float64)
     mx = rgb.max(axis=1)
     mn = rgb.min(axis=1)
     sat = (mx - mn) / _np.maximum(mx, 1.0)
-    return float((sat > 0.08).mean()) > 0.45
+    colored = (sat > 0.08) & (mx >= 80.0)
+    if not bool(colored.any()):
+        return False
+    return float(colored.mean()) > 0.45
 
 
 def find_product_bounds(img: QImage) -> Optional[CropRect]:
@@ -3051,24 +3228,34 @@ def _paper_object_alpha_image(image: QImage, shape) -> Optional[QImage]:
     res = _paper_object_fg_small(image, rw, rh, ox, oy, thresh, coef, max_w=1000)
     if res is not None:
         fg, sw, sh, lum = res
-        gx = ox + _np.arange(sw, dtype=_np.float64) * (w / float(sw))
-        gy = oy + _np.arange(sh, dtype=_np.float64) * (h / float(sh))
-        X, Y = _np.meshgrid(gx, gy)
-        # 纸面外只保留高亮金属线圈，排除线圈投影在桌面的灰影
-        extra = fg & (X >= float(strip_left)) & (lum > 168.0)
-        if bool(extra.any()):
-            from PIL import Image as PILImage, ImageFilter as PILImageFilter
-            ex = PILImage.fromarray((extra * 255).astype(_np.uint8)).filter(PILImageFilter.MaxFilter(3))
-            extra = _np.asarray(ex) > 128
-            coil = _np.zeros((sh, sw, 4), dtype=_np.uint8)
-            coil[:, :, :3] = 255
-            coil[:, :, 3] = _np.where(extra, 255, 0).astype(_np.uint8)
-            coil_img = QImage(coil.data, sw, sh, sw * 4, QImage.Format_RGBA8888).copy()
-            coil_full = coil_img.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-            cf = coil_full.convertToFormat(QImage.Format_RGBA8888)
-            raw = _np.frombuffer(cf.constBits(), dtype=_np.uint8).reshape(
-                h, cf.bytesPerLine())[:, :w * 4].reshape(h, w, 4)
-            alpha = _np.maximum(page_arr, raw[:, :, 3].copy())
+        if not quad_rot:
+            # 无直边框的柔性物体（布套、枕套等）：直接采用背景模型前景轮廓，
+            # 不能依赖页框多边形（否则整图会被判为全不透明）。
+            gray = QImage(_np.ascontiguousarray(fg.astype(_np.uint8) * 255).tobytes(),
+                          sw, sh, sw, QImage.Format_Grayscale8).copy()
+            gray = gray.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            g = gray.convertToFormat(QImage.Format_Grayscale8)
+            alpha = _np.frombuffer(g.constBits(), dtype=_np.uint8).reshape(
+                h, g.bytesPerLine())[:, :w].copy()
+        else:
+            gx = ox + _np.arange(sw, dtype=_np.float64) * (w / float(sw))
+            gy = oy + _np.arange(sh, dtype=_np.float64) * (h / float(sh))
+            X, Y = _np.meshgrid(gx, gy)
+            # 纸面外只保留高亮金属线圈，排除线圈投影在桌面的灰影
+            extra = fg & (X >= float(strip_left)) & (lum > 168.0)
+            if bool(extra.any()):
+                from PIL import Image as PILImage, ImageFilter as PILImageFilter
+                ex = PILImage.fromarray((extra * 255).astype(_np.uint8)).filter(PILImageFilter.MaxFilter(3))
+                extra = _np.asarray(ex) > 128
+                coil = _np.zeros((sh, sw, 4), dtype=_np.uint8)
+                coil[:, :, :3] = 255
+                coil[:, :, 3] = _np.where(extra, 255, 0).astype(_np.uint8)
+                coil_img = QImage(coil.data, sw, sh, sw * 4, QImage.Format_RGBA8888).copy()
+                coil_full = coil_img.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                cf = coil_full.convertToFormat(QImage.Format_RGBA8888)
+                raw = _np.frombuffer(cf.constBits(), dtype=_np.uint8).reshape(
+                    h, cf.bytesPerLine())[:, :w * 4].reshape(h, w, 4)
+                alpha = _np.maximum(page_arr, raw[:, :, 3].copy())
     if int(alpha.max()) == 0:
         return None
     rgba = _np.zeros((h, w, 4), dtype=_np.uint8)
@@ -3146,28 +3333,11 @@ def _map_point_rot(x: float, y: float, w: int, h: int, angle: float):
     return nx, ny
 
 
-def _fit_circle_mask_box(mask, out_w: int, out_h: int) -> Optional[CropRect]:
-    """拟合小尺寸前景掩码的外圆并换算回输出图坐标。"""
-    if _np is None or mask is None:
-        return None
-    ys, xs = _np.where(mask)
-    if len(xs) < 200:
-        return None
-    x0, x1 = int(xs.min()), int(xs.max()) + 1
-    y0, y1 = int(ys.min()), int(ys.max()) + 1
-    pts = []
-    for yi in range(y0, y1):
-        row = mask[yi]
-        if row.any():
-            ix = _np.flatnonzero(row)
-            pts.append((float(ix[0]), float(yi)))
-            pts.append((float(ix[-1]), float(yi)))
-    if len(pts) < 8:
-        return None
-    pts = _np.array(pts, dtype=float)
+def _circle_fit_points(pts, iterations: int, min_thr: float, thr_k: float):
+    """迭代最小二乘拟合圆，返回 (cx, cy, r, 保留掩码) 或 (None, None, None, None)。"""
     keep = _np.ones(len(pts), dtype=bool)
     ca = cb = cr = None
-    for _ in range(4):
+    for _ in range(iterations):
         q = pts[keep]
         if len(q) < 8:
             break
@@ -3178,22 +3348,88 @@ def _fit_circle_mask_box(mask, out_w: int, out_h: int) -> Optional[CropRect]:
         cr = math.sqrt(max(0.0, float(sol[2]) + ca * ca + cb * cb))
         dist = _np.sqrt((pts[:, 0] - ca) ** 2 + (pts[:, 1] - cb) ** 2)
         res = _np.abs(dist - cr)
-        thr = max(1.3, float(_np.median(res)) * 2.4)
+        thr = max(float(min_thr), float(_np.median(res)) * float(thr_k))
         nk = res <= thr
         if int(nk.sum()) == int(keep.sum()):
             break
         keep = nk
     if ca is None or cr is None or cr <= 0:
+        return None, None, None, None
+    return ca, cb, cr, keep
+
+
+def _fit_circle_mask_box(mask, out_w: int, out_h: int,
+                         lum=None) -> Optional[CropRect]:
+    """拟合小尺寸前景掩码的外圆并换算回输出图坐标。
+
+    背景掩码阈值较低时会连同徽章投影一起纳入，投影通常偏在物体一侧，
+    按掩码行边缘拟合会让圆心偏移甚至把裁切框推到画布外。提供亮度图时，
+    优先沿包围框中心向外找最外层强梯度边界（实体外缘），排除软投影影响；
+    找不到足够强边缘时再回退到原掩码边缘拟合。
+    """
+    if _np is None or mask is None:
         return None
+    ys, xs = _np.where(mask)
+    if len(xs) < 200:
+        return None
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
     sw, sh = mask.shape[1], mask.shape[0]
     if sw <= 0 or sh <= 0:
         return None
-    sx, sy = out_w / float(sw), out_h / float(sh)
     bw, bh = x1 - x0, y1 - y0
+    sx, sy = out_w / float(sw), out_h / float(sh)
+    ca = cb = cr = None
+    if lum is not None and lum.shape == mask.shape:
+        dx = _np.zeros_like(lum)
+        dy = _np.zeros_like(lum)
+        dx[:, 1:-1] = _np.abs(lum[:, 2:] - lum[:, :-2])
+        dy[1:-1, :] = _np.abs(lum[2:, :] - lum[:-2, :])
+        grad = _np.hypot(dx, dy)
+        bcx, bcy = (x0 + x1 - 1) * 0.5, (y0 + y1 - 1) * 0.5
+        edge_pts = []
+        max_t = 0.5 * max(bw, bh) + 2.0
+        for ang in _np.linspace(0.0, 2.0 * math.pi, 360, endpoint=False):
+            ox, oy = math.cos(float(ang)), math.sin(float(ang))
+            last = None
+            t = 2.0
+            while t <= max_t:
+                x = int(round(bcx + ox * t))
+                y = int(round(bcy + oy * t))
+                if x < 0 or y < 0 or x >= sw or y >= sh or not mask[y, x]:
+                    break
+                if grad[y, x] > 18.0:
+                    last = (bcx + ox * t, bcy + oy * t)
+                t += 0.5
+            if last is not None:
+                edge_pts.append(last)
+        if len(edge_pts) >= 36:
+            eca, ecb, ecr, _keep = _circle_fit_points(
+                _np.asarray(edge_pts, dtype=float), 6, 1.5, 2.0)
+            if (eca is not None and ecr is not None
+                    and math.hypot(eca - bcx, ecb - bcy) <= max(bw, bh) * 0.10
+                    and 0.80 * min(bw, bh) <= 2.0 * ecr <= 1.15 * max(bw, bh)
+                    and bool(mask[int(round(ecb)), int(round(eca))])):
+                ca, cb, cr = eca, ecb, ecr
+    if ca is None:
+        pts = []
+        for yi in range(y0, y1):
+            row = mask[yi]
+            if row.any():
+                ix = _np.flatnonzero(row)
+                pts.append((float(ix[0]), float(yi)))
+                pts.append((float(ix[-1]), float(yi)))
+        if len(pts) < 8:
+            return None
+        ca, cb, cr, _keep = _circle_fit_points(
+            _np.asarray(pts, dtype=float), 4, 1.3, 2.4)
+        if ca is None or cr is None or cr <= 0:
+            return None
     if not (min(bw, bh) * 0.35 <= 2 * cr <= max(bw, bh) * 1.25):
         return None
+    pad = max(1.0, cr * 0.006)
     px, py = ca * sx, cb * sy
-    pr = (cr + 0.5) * (sx + sy) * 0.5
+    pr = (cr + pad) * (sx + sy) * 0.5
     bx0 = max(0, int(round(px - pr)))
     by0 = max(0, int(round(py - pr)))
     bx1 = min(out_w, int(round(px + pr)))
@@ -3218,8 +3454,13 @@ def _rectify_paper_object(image: QImage, region: CropRect):
         work = region_image.copy(QRect(circle.left, circle.top, circle.width, circle.height))
         if work.width() >= 32 and work.height() >= 32:
             work = _apply_product_alpha(work, ("ellipse",))
-            return dict(work=work, angle=0.0, work_box=circle,
-                        shape=("ellipse",), source_box=box, quad=None)
+            quarter_turn, fine_tilt = _detect_piece_orientation(work, ("ellipse",))
+            warp_size = work.size()
+            upright = _apply_piece_postprocess(work, None, quarter_turn, fine_tilt)
+            return dict(work=upright, angle=0.0, work_box=circle,
+                        shape=("ellipse",), source_box=box, quad=None,
+                        warp_size=warp_size, quarter_turn=quarter_turn,
+                        fine_tilt=fine_tilt)
     _edge_box, edge_angle, quad = _detect_edge_bounds(region_image, 1.02)
     angle = edge_angle if abs(edge_angle) >= 0.15 else 0.0
     rot = rotate_to_level(region_image, angle) if abs(angle) >= 0.01 else region_image
@@ -3246,13 +3487,18 @@ def _rectify_paper_object(image: QImage, region: CropRect):
                  + fg[fy1 - corner_h:fy1, fx0:fx0 + corner_w].mean()
                  + fg[fy1 - corner_h:fy1, fx1 - corner_w:fx1].mean()) / 4.0
     if (0.90 <= aspect_s <= 1.10 and 0.64 <= fill_s <= 0.86 and corners_s <= 0.12):
-        circle = _fit_circle_mask_box(fg, rot.width(), rot.height())
+        circle = _fit_circle_mask_box(fg, rot.width(), rot.height(), lum_rot)
         if circle is not None:
             work = rot.copy(QRect(circle.left, circle.top,
                                   circle.width, circle.height))
             work = _apply_product_alpha(work, ("ellipse",))
-            return dict(work=work, angle=angle, work_box=circle,
-                        shape=("ellipse",), source_box=box, quad=None)
+            quarter_turn, fine_tilt = _detect_piece_orientation(work, ("ellipse",))
+            warp_size = work.size()
+            upright = _apply_piece_postprocess(work, None, quarter_turn, fine_tilt)
+            return dict(work=upright, angle=angle, work_box=circle,
+                        shape=("ellipse",), source_box=box, quad=None,
+                        warp_size=warp_size, quarter_turn=quarter_turn,
+                        fine_tilt=fine_tilt)
     sx = rot.width() / float(sw)
     sy = rot.height() / float(sh)
     min_x = float(xs.min() * sx)
@@ -4181,11 +4427,11 @@ def _jpeg_sample_bytes(image: QImage) -> bytes:
         buf.close()
 
 
-def _orientation_samples(work: QImage):
+def _orientation_samples(work: QImage, max_side: int = 900):
     """生成 4 个顺时针旋转角度的全图缩略与中心区域，供系统 OCR/人脸探测。"""
     if work.width() < 8 or work.height() < 8:
         return None
-    base = work.scaled(900, 900, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    base = work.scaled(max_side, max_side, Qt.KeepAspectRatio, Qt.SmoothTransformation)
     if base.isNull() or base.width() < 16 or base.height() < 16:
         return None
     samples = {}
@@ -4244,44 +4490,48 @@ def _detect_piece_orientation(work: QImage, shape):
     """按中心文字/人脸判断是否需要 90° 转正，返回 (顺时针角度, 逆时针细调角度)。"""
     w, h = work.width(), work.height()
     kind = shape[0] if shape else ""
-    is_paper = kind == "paper_bg"
-    # 只处理满版海报、卡片与横向满版件；轮廓/薄片/透明件已有自身方向，竖版商品照保持原向。
-    if kind not in ("paper_bg", "full", "rounded", "rounded4"):
+    is_paper = kind in ("paper_bg", "ellipse")
+    # 处理满版海报、卡片、圆形徽章与异形件；薄片/透明件已有自身方向，竖版商品照保持原向。
+    if kind not in ("paper_bg", "full", "rounded", "rounded4", "ellipse", "contour"):
         return 0, 0.0
-    if not is_paper and not (w > h * 1.12 and w >= 480):
+    if kind not in ("ellipse", "contour") and not is_paper and not (w > h * 1.12 and w >= 480):
         return 0, 0.0
-    samples = _orientation_samples(work)
-    if samples is None:
-        return 0, 0.0
-    try:
-        from toolbox.image_orientation import detect_orientations
-        result = detect_orientations(samples)
-    except Exception:
-        result = None
-    if not result:
-        return 0, 0.0
-    ocr_scores = {cw: _ocr_orientation_score(result.get(cw, {}).get("text", ""))
-                  for cw in (0, 90, 180, 270)}
-    ranked_ocr = sorted(ocr_scores.items(), key=lambda kv: kv[1], reverse=True)
-    best_cw, best_score = ranked_ocr[0]
-    second_score = ranked_ocr[1][1] if len(ranked_ocr) > 1 else 0.0
-    if best_score >= 3.2 and best_score >= max(second_score * 1.18, second_score + 0.8):
-        rotated = (work.transformed(QTransform().rotate(best_cw), Qt.SmoothTransformation)
-                   if best_cw else work)
-        tilt = _detect_text_tilt_ccw(rotated)
-        return int(best_cw), float(tilt)
-    face_scores = {}
-    sample_base = work.scaled(900, 900, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-    base_w, base_h = max(1, sample_base.width()), max(1, sample_base.height())
-    for cw in (0, 90, 180, 270):
-        rot_w, rot_h = (base_h, base_w) if cw in (90, 270) else (base_w, base_h)
-        face_scores[cw] = _face_orientation_score(
-            result.get(cw, {}).get("faces", []), rot_w, rot_h)
-    ranked_faces = sorted(face_scores.items(), key=lambda kv: kv[1], reverse=True)
-    face_cw, face_best = ranked_faces[0]
-    face_second = ranked_faces[1][1] if len(ranked_faces) > 1 else 0.0
-    if face_best >= 0.012 and face_best >= max(face_second * 1.8, face_second + 0.0008):
-        return int(face_cw), 0.0
+    # 圆形徽章常是大幅动漫人物特写，900px 缩略下系统人脸探测容易漏检；
+    # 未判出方向时用 720px 再试一次。
+    attempts = (900, 720) if kind == "ellipse" else (900,)
+    for max_side in attempts:
+        samples = _orientation_samples(work, max_side)
+        if samples is None:
+            continue
+        try:
+            from toolbox.image_orientation import detect_orientations
+            result = detect_orientations(samples)
+        except Exception:
+            result = None
+        if not result:
+            continue
+        ocr_scores = {cw: _ocr_orientation_score(result.get(cw, {}).get("text", ""))
+                      for cw in (0, 90, 180, 270)}
+        ranked_ocr = sorted(ocr_scores.items(), key=lambda kv: kv[1], reverse=True)
+        best_cw, best_score = ranked_ocr[0]
+        second_score = ranked_ocr[1][1] if len(ranked_ocr) > 1 else 0.0
+        if best_score >= 3.2 and best_score >= max(second_score * 1.18, second_score + 0.8):
+            rotated = (work.transformed(QTransform().rotate(best_cw), Qt.SmoothTransformation)
+                       if best_cw else work)
+            tilt = 0.0 if kind == "ellipse" else _detect_text_tilt_ccw(rotated)
+            return int(best_cw), float(tilt)
+        face_scores = {}
+        sample_base = work.scaled(max_side, max_side, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        base_w, base_h = max(1, sample_base.width()), max(1, sample_base.height())
+        for cw in (0, 90, 180, 270):
+            rot_w, rot_h = (base_h, base_w) if cw in (90, 270) else (base_w, base_h)
+            face_scores[cw] = _face_orientation_score(
+                result.get(cw, {}).get("faces", []), rot_w, rot_h)
+        ranked_faces = sorted(face_scores.items(), key=lambda kv: kv[1], reverse=True)
+        face_cw, face_best = ranked_faces[0]
+        face_second = ranked_faces[1][1] if len(ranked_faces) > 1 else 0.0
+        if face_best >= 0.012 and face_best >= max(face_second * 1.8, face_second + 0.0008):
+            return int(face_cw), 0.0
     return 0, 0.0
 
 
@@ -4562,7 +4812,52 @@ def _apply_model_alpha(work: QImage, packed) -> QImage:
         return work
 
 
-def _model_refine_piece(piece: dict):
+def _model_context_input(image: QImage, piece: dict):
+    """返回带真实纸面留白的模型输入及映射方式，避免把紧裁件直接交给模型。"""
+    if image is None or image.isNull():
+        return None
+    source = piece.get("source_box")
+    if source is None:
+        return None
+    try:
+        sw, sh = int(source.width), int(source.height)
+        if sw <= 0 or sh <= 0:
+            return None
+        region = image.copy(QRect(int(source.left), int(source.top), sw, sh))
+        if region.isNull():
+            return None
+        quad = piece.get("quad")
+        if quad is not None:
+            warp = piece.get("warp_size")
+            if isinstance(warp, QSize) and warp.width() > 0 and warp.height() > 0:
+                return {"image": region, "mode": "quad", "quad": quad,
+                        "warp": (warp.width(), warp.height())}
+            return None
+        wb = piece.get("work_box")
+        if wb is None:
+            return None
+        angle = float(piece.get("angle") or 0.0)
+        rot = rotate_to_level(region, angle) if abs(angle) >= 0.01 else region
+        width, height = int(wb.width), int(wb.height)
+        if width <= 0 or height <= 0:
+            return None
+        margin = max(24, int(round(max(width, height) * 0.025)))
+        x0 = max(0, int(wb.left) - margin)
+        y0 = max(0, int(wb.top) - margin)
+        x1 = min(rot.width(), int(wb.right) + margin)
+        y1 = min(rot.height(), int(wb.bottom) + margin)
+        ix, iy = int(wb.left) - x0, int(wb.top) - y0
+        if ix < 0 or iy < 0 or ix + width > x1 - x0 or iy + height > y1 - y0:
+            return None
+        tile = rot.copy(QRect(x0, y0, x1 - x0, y1 - y0))
+        if tile.isNull():
+            return None
+        return {"image": tile, "mode": "crop", "crop": (ix, iy, width, height)}
+    except Exception:
+        return None
+
+
+def _model_refine_piece(piece: dict, image: QImage = None):
     """Replace non-circular piece alpha with model matte; keep script on failure."""
     shape = piece.get("shape") or ()
     work = piece.get("work")
@@ -4575,21 +4870,177 @@ def _model_refine_piece(piece: dict):
         from toolbox import scan_crop_models
         if not scan_crop_models.available():
             return
-        rgb = work.convertToFormat(QImage.Format_RGB888)
-        bpl = rgb.bytesPerLine()
-        arr = _np.frombuffer(rgb.constBits(), dtype=_np.uint8).reshape(
-            rgb.height(), bpl)[:, :rgb.width() * 3].reshape(
-            rgb.height(), rgb.width(), 3).copy()
-        refined = scan_crop_models.refine_alpha(arr, kind)
-        if refined is None:
-            return
-        alpha, _name = refined
-        packed = scan_crop_models.pack_alpha(alpha)
+        context = _model_context_input(image, piece) if image is not None else None
+        if context is not None:
+            model_q = context["image"]
+            rgb = model_q.convertToFormat(QImage.Format_RGB888)
+            bpl = rgb.bytesPerLine()
+            arr = _np.frombuffer(rgb.constBits(), dtype=_np.uint8).reshape(
+                rgb.height(), bpl)[:, :rgb.width() * 3].reshape(
+                rgb.height(), rgb.width(), 3).copy()
+            refined = scan_crop_models.refine_alpha(arr, kind)
+            if refined is None:
+                return
+            alpha, _name = refined
+            if alpha.shape[:2] != (model_q.height(), model_q.width()):
+                return
+            if context["mode"] == "quad":
+                rgba = _np.empty((model_q.height(), model_q.width(), 4), dtype=_np.uint8)
+                rgba[:, :, :3] = 255
+                rgba[:, :, 3] = alpha
+                mask_src = QImage(rgba.tobytes(), model_q.width(), model_q.height(),
+                                  model_q.width() * 4, QImage.Format_RGBA8888).copy()
+                ww, wh = context["warp"]
+                mask_img = _warp_quad_to_rect(mask_src, context["quad"], ww, wh)
+                if mask_img is None:
+                    return
+            else:
+                ix, iy, iw, ih = context["crop"]
+                alpha = alpha[iy:iy + ih, ix:ix + iw]
+                rgba = _np.empty((ih, iw, 4), dtype=_np.uint8)
+                rgba[:, :, :3] = 255
+                rgba[:, :, 3] = alpha
+                mask_img = QImage(rgba.tobytes(), iw, ih, iw * 4,
+                                  QImage.Format_RGBA8888).copy()
+            mask_img = _apply_piece_postprocess(
+                mask_img, piece.get("halo_inset"),
+                int(piece.get("quarter_turn") or 0),
+                float(piece.get("fine_tilt") or 0.0))
+            if (mask_img.width() != work.width()
+                    or mask_img.height() != work.height()):
+                return
+            mask_img = mask_img.convertToFormat(QImage.Format_RGBA8888)
+            mpl = mask_img.bytesPerLine()
+            mbuf = _np.frombuffer(mask_img.constBits(), dtype=_np.uint8).reshape(
+                mask_img.height(), mpl)[:, :mask_img.width() * 4].reshape(
+                mask_img.height(), mask_img.width(), 4)
+            packed = scan_crop_models.pack_alpha(mbuf[:, :, 3].copy())
+        else:
+            rgb = work.convertToFormat(QImage.Format_RGB888)
+            bpl = rgb.bytesPerLine()
+            arr = _np.frombuffer(rgb.constBits(), dtype=_np.uint8).reshape(
+                rgb.height(), bpl)[:, :rgb.width() * 3].reshape(
+                rgb.height(), rgb.width(), 3).copy()
+            refined = scan_crop_models.refine_alpha(arr, kind)
+            if refined is None:
+                return
+            alpha, _name = refined
+            packed = scan_crop_models.pack_alpha(alpha)
         piece["work"] = _apply_model_alpha(work, packed)
         piece["model_alpha"] = packed
         piece["model_name"] = _name
+        # 异形件在模型清理前常因纸底干扰判断不出朝向；清掉透明区残留纸色后再判一次。
+        if (kind == "contour" and not piece.get("halo_inset")
+                and int(piece.get("quarter_turn") or 0) == 0
+                and abs(float(piece.get("fine_tilt") or 0.0)) < 0.25):
+            cleaned = piece["work"].convertToFormat(QImage.Format_RGBA8888)
+            pl = cleaned.bytesPerLine()
+            pbuf = _np.frombuffer(cleaned.constBits(), dtype=_np.uint8).reshape(
+                cleaned.height(), pl)[:, :cleaned.width() * 4].reshape(
+                cleaned.height(), cleaned.width(), 4).copy()
+            pbuf[pbuf[:, :, 3] == 0, :3] = 0
+            probe = QImage(pbuf.tobytes(), cleaned.width(), cleaned.height(),
+                           cleaned.width() * 4, QImage.Format_RGBA8888).copy()
+            probe = probe.convertToFormat(QImage.Format_ARGB32)
+            turn, tilt = _detect_piece_orientation(probe, shape)
+            if turn or abs(tilt) >= 0.25:
+                turned = _apply_piece_postprocess(cleaned, None, turn, tilt)
+                ww, hh, raw = scan_crop_models.unpack_alpha(packed)
+                alpha = _np.frombuffer(raw, dtype=_np.uint8).reshape(hh, ww)
+                rgba = _np.empty((hh, ww, 4), dtype=_np.uint8)
+                rgba[:, :, :3] = 255
+                rgba[:, :, 3] = alpha
+                mask_img = QImage(rgba.tobytes(), ww, hh, ww * 4,
+                                  QImage.Format_RGBA8888).copy()
+                mask_img = _apply_piece_postprocess(mask_img, None, turn, tilt)
+                mask_img = mask_img.convertToFormat(QImage.Format_RGBA8888)
+                mpl = mask_img.bytesPerLine()
+                mbuf = _np.frombuffer(mask_img.constBits(), dtype=_np.uint8).reshape(
+                    mask_img.height(), mpl)[:, :mask_img.width() * 4].reshape(
+                    mask_img.height(), mask_img.width(), 4)
+                piece["work"] = turned
+                piece["model_alpha"] = scan_crop_models.pack_alpha(mbuf[:, :, 3].copy())
+                piece["quarter_turn"] = int(turn)
+                piece["fine_tilt"] = float(tilt)
     except Exception:
         return
+
+
+def _alpha_visible_bbox(image: QImage) -> Optional[CropRect]:
+    """返回 alpha > 0 像素的紧外接框；空白或无效图返回 None。"""
+    if _np is None or image is None or image.isNull():
+        return None
+    q = image.convertToFormat(QImage.Format_RGBA8888)
+    buf = _np.frombuffer(q.constBits(), dtype=_np.uint8).reshape(
+        q.height(), q.bytesPerLine())[:, :q.width() * 4].reshape(
+        q.height(), q.width(), 4)
+    vis = buf[:, :, 3] > 0
+    if not bool(vis.any()):
+        return None
+    ys, xs = _np.where(vis)
+    x0, y0 = int(xs.min()), int(ys.min())
+    x1, y1 = int(xs.max()) + 1, int(ys.max()) + 1
+    if x1 - x0 < 1 or y1 - y0 < 1:
+        return None
+    return CropRect(y0, y1, x0, x1)
+
+
+def _alpha_opaque_fraction(image: QImage) -> float:
+    """粗略统计可见主体占比（alpha > 128），用于校验背景模型轮廓是否漏掉大半件。"""
+    if _np is None or image is None or image.isNull():
+        return 0.0
+    q = image.convertToFormat(QImage.Format_RGBA8888)
+    buf = _np.frombuffer(q.constBits(), dtype=_np.uint8).reshape(
+        q.height(), q.bytesPerLine())[:, :q.width() * 4].reshape(
+        q.height(), q.width(), 4)
+    if buf.size == 0:
+        return 0.0
+    return float((buf[:, :, 3] > 128).mean())
+
+
+def _paper_region_is_tall_soft_sheet(region: CropRect, w: int, h: int) -> bool:
+    """窄长且占幅较大的纸面单件（布套、枕套等柔性织物）走背景轮廓裁剪。"""
+    if w <= 0 or h <= 0:
+        return False
+    area = region.width * region.height / float(w * h)
+    aspect = max(region.width, region.height) / max(1.0, float(min(region.width, region.height)))
+    return area >= 0.30 and aspect >= 2.1
+
+
+def _rough_touches_page_edge(rough: CropRect, w: int, h: int) -> bool:
+    """粗检框贴住至少两条页面边缘，视为铺满整页的连续薄片/织物。"""
+    mx = max(2, int(round(w * 0.015)))
+    my = max(2, int(round(h * 0.015)))
+    touches = ((rough.left <= mx) + (rough.top <= my)
+               + (rough.right >= w - mx) + (rough.bottom >= h - my))
+    return touches >= 2
+
+
+def _rectify_full_textile_sheet(image: QImage, rough: CropRect):
+    """整页铺展的织物/毛巾：按粗检外框整片保留，不把印花碎片拆成多件。"""
+    box = clamp_crop(rough, image.width(), image.height())
+    if box.width < 32 or box.height < 32:
+        return None
+    work = image.copy(QRect(box.left, box.top, box.width, box.height))
+    shape = ("full",)
+    # 织物底部若只剩整条白色扫描台，裁到可见主体外接框（仍保留透明边形状）。
+    probe = _apply_product_alpha(work.copy(), ("white_border",))
+    vis = _alpha_visible_bbox(probe)
+    if vis is not None and vis.width >= 32 and vis.height >= 32:
+        vis_area = vis.width * vis.height
+        base_area = box.width * box.height
+        if 0.75 * base_area <= vis_area < 0.98 * base_area:
+            box = CropRect(box.top + vis.top, box.top + vis.bottom,
+                           box.left + vis.left, box.left + vis.right)
+            work = work.copy(QRect(vis.left, vis.top, vis.width, vis.height))
+            shape = ("white_border",)
+            work = _apply_product_alpha(work, shape)
+    warp_size = work.size()
+    quarter_turn, fine_tilt = _detect_piece_orientation(work, ("full",))
+    upright = _apply_piece_postprocess(work, None, quarter_turn, fine_tilt)
+    return dict(work=upright, angle=0.0, work_box=box, shape=shape,
+                source_box=None, quad=None, warp_size=warp_size,
+                quarter_turn=quarter_turn, fine_tilt=fine_tilt)
 
 
 def _rectify_page_script(image: QImage) -> list:
@@ -4633,11 +5084,21 @@ def _rectify_page_script(image: QImage) -> list:
                 return [strip]
         # 浅灰/白纸渐变背景上的单件物体：标准流程把整页当单个对象时，
         # 用背景模型提取真实物体轮廓（保留螺旋环等突出部），避免整页不裁切。
-        if r0.width >= w * 0.97 and r0.height >= h * 0.97:
+        if paper_regions is None:
             paper_regions = _paper_object_regions(image)
-            if paper_regions and len(paper_regions) == 1 and any(
-                    r.width * r.height < w * h * 0.80 for r in paper_regions):
+        r0_full = r0.width >= w * 0.97 and r0.height >= h * 0.97
+        if paper_regions and len(paper_regions) == 1 and any(
+                r.width * r.height < w * h * 0.80 for r in paper_regions):
+            if r0_full or _paper_region_is_tall_soft_sheet(paper_regions[0], w, h):
                 piece = _rectify_paper_object(image, paper_regions[0])
+                if piece is not None:
+                    if r0_full or _alpha_opaque_fraction(piece["work"]) >= 0.72:
+                        return [piece]
+        elif len(paper_regions) > 1 and r0_full:
+            # 满页织物/毛巾：印花会被背景模型拆成若干碎片，不能当多件商品拆分。
+            rough = find_product_bounds(image)
+            if rough is not None and _rough_touches_page_edge(rough, w, h):
+                piece = _rectify_full_textile_sheet(image, rough)
                 if piece is not None:
                     return [piece]
     pieces = []
@@ -4749,13 +5210,59 @@ def _rectify_page_script(image: QImage) -> list:
     return pieces
 
 
-def rectify_page(image: QImage, *, use_models: bool = False) -> list:
-    """周边页级识别；use_models 时对圆角/异形/低对比件追加模型精裁。"""
-    pieces = _rectify_page_script(image)
-    if use_models and pieces:
+def _scan_layer_page_script(context, pieces):
+    from toolbox.scan_crop import CropLayer, LayerResult
+    return LayerResult(
+        pieces=_rectify_page_script(context.image),
+        handled=True,
+        metadata={"coverage": [CropLayer.L1_PAGE_CLASSIFY, CropLayer.L2_GEOMETRY,
+                               CropLayer.L3_SHAPE_ALPHA, CropLayer.L4_ORIENTATION]},
+    )
+
+
+def _scan_layer_model_refine(context, pieces):
+    if context.use_models and pieces:
         for piece in pieces:
-            _model_refine_piece(piece)
+            _model_refine_piece(piece, context.image)
     return pieces
+
+
+def _scan_replay_working_image_impl(slot):
+    return _read_working_image_impl(slot)
+
+
+def _register_builtin_scan_architecture():
+    from toolbox.scan_crop import (CropLayer, LayerHandler, register_builtin_handler,
+                                    register_builtin_replay_provider)
+    register_builtin_handler(LayerHandler(
+        name="builtin.page_script",
+        layer=CropLayer.L1_PAGE_CLASSIFY,
+        run=_scan_layer_page_script,
+        priority=100,
+        description="页级脚本分类、定框、透明化与朝向（当前为 L1–L4 复合实现）",
+        builtin=True,
+        covers=(CropLayer.L1_PAGE_CLASSIFY, CropLayer.L2_GEOMETRY,
+                CropLayer.L3_SHAPE_ALPHA, CropLayer.L4_ORIENTATION),
+    ))
+    register_builtin_handler(LayerHandler(
+        name="builtin.model_refine",
+        layer=CropLayer.L5_MODEL_REFINE,
+        run=_scan_layer_model_refine,
+        priority=100,
+        description="脚本定框后按门禁运行 BiRefNet / SAM 精裁",
+        builtin=True,
+    ))
+    register_builtin_replay_provider(
+        "builtin.legacy_replay", _scan_replay_working_image_impl, priority=1000)
+
+
+def rectify_page(image: QImage, *, use_models: bool = False) -> list:
+    """周边页级识别；按 L0–L5 分层架构经 toolbox.scan_crop 编排执行。"""
+    from toolbox.scan_crop import run_page_crop
+    return run_page_crop(image, use_models=use_models)
+
+
+_register_builtin_scan_architecture()
 
 
 def rectify_product(img: QImage, *, allow_full_bleed: bool = True):
@@ -4838,10 +5345,14 @@ def rectify_product(img: QImage, *, allow_full_bleed: bool = True):
                     shape, focus = _product_shape(work, True)
                     if focus is not None:
                         work, shape = None, None
-    if (work is None and full_scan and allow_full_bleed
-            and not _is_paper_scan(img)):
+    near_full = (rough is not None
+                 and rough.width >= img.width() * 0.90
+                 and rough.height >= img.height() * 0.90)
+    dark_full_bleed = (not _is_paper_scan(img) and _is_dark_full_bleed(img))
+    if (work is None and allow_full_bleed and not _is_paper_scan(img)
+            and (full_scan or (near_full and dark_full_bleed))):
         # 满版海报贴在白纸上：只按可见白纸边轻微拉直并裁掉白边，不做四面均匀内缩
-        frame = _full_bleed_paper_frame(img)
+        frame = _full_bleed_paper_frame(img) if full_scan else None
         if frame is not None:
             frame_angle, frame_box = frame
             rotated_frame = rotate_to_level(img, frame_angle)
@@ -4855,18 +5366,28 @@ def rectify_product(img: QImage, *, allow_full_bleed: bool = True):
                 angle = frame_angle
                 out_quad = None
                 shape = ("full",)
-        elif _is_dark_full_bleed(img):
-            # 满幅黑色织物（黑 T 恤等）铺满整幅：不再做 2.2% 四面内缩（会切掉衣身/边缘），
-            # 保持整幅原尺寸，只把角上连到边界的白色扫描背景设为透明。
-            work = img.copy()
-            core = CropRect(0, img.height(), 0, img.width())
+        elif dark_full_bleed:
+            # 满幅黑色织物（黑 T 恤、深色布料等）铺满整幅：不再做 2.2% 四面内缩
+            # （会切掉衣身/边缘），保持整幅原尺寸，只把连到边界的白色扫描背景设为透明；
+            # 若底部整条扫描台已成透明边，裁到可见 alpha 外接框，避免输出拖一条空带。
+            probe = _apply_product_alpha(img.copy(), ("white_border",))
+            vis_box = _alpha_visible_bbox(probe)
+            if vis_box is not None and vis_box.width >= 32 and vis_box.height >= 32:
+                core = vis_box
+                work = img.copy(QRect(vis_box.left, vis_box.top,
+                                      vis_box.width, vis_box.height))
+            else:
+                work = img.copy()
+                core = CropRect(0, img.height(), 0, img.width())
             box = core
             angle = 0.0
             out_quad = None
             shape = ("white_border",)
     mat_region = (not allow_full_bleed and _mat_border_fraction(img) >= 0.30)
     if edge_box is not None and quad is not None:
-        # 透视纠正：四边交点围成的四边形（含轻微梯形畸变）映射成矩形
+        # 透视纠正：四边交点围成的四边形（含轻微梯形畸变）映射成矩形；
+        # 先用原始分辨率沿四边精修直线与角点，避免缩略图粗直线残留零点几度倾斜。
+        quad = _refine_quad_edges(img, quad)
         tl, tr, br, bl = quad
         width_top = math.hypot(tr[0] - tl[0], tr[1] - tl[1])
         width_bottom = math.hypot(br[0] - bl[0], br[1] - bl[1])
@@ -5007,7 +5528,7 @@ def _coerce_qsize(value) -> Optional[QSize]:
     return None
 
 
-def read_working_image(slot: ImageSlot) -> QImage:
+def _read_working_image_impl(slot: ImageSlot) -> QImage:
     """读取槽位用于编辑/导出的工作图：有周边拉直记录时重新生成同样结果。"""
     image = read_original(slot)
     if slot.source_box is not None:
@@ -5052,6 +5573,12 @@ def read_working_image(slot: ImageSlot) -> QImage:
     if slot.work_size is not None and work.size() != slot.work_size:
         raise RuntimeError("拉直结果与自动对齐记录不一致，请重新自动对齐")
     return work
+
+
+def read_working_image(slot: ImageSlot) -> QImage:
+    """L6 回放入口：经 toolbox.scan_crop 回放 provider 注册表执行。"""
+    from toolbox.scan_crop import replay_working_image
+    return replay_working_image(slot)
 
 
 def working_cache_key(slot: ImageSlot):
