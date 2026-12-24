@@ -22,6 +22,13 @@ import time
 import uuid
 from pathlib import Path, PureWindowsPath
 
+
+def _is_reserved(name):
+    # PureWindowsPath.is_reserved 在 3.15 已移除；3.13+ 使用 os.path.isreserved。
+    check = getattr(os.path, "isreserved", None)
+    return check(name) if check is not None else PureWindowsPath(name).is_reserved()
+
+
 _MAX_BYTES = 512 * 1024
 _MAX_ITEMS = 1200
 _TTL = 10 * 60
@@ -125,7 +132,7 @@ def _read_report(root: Path, name, prefix: str) -> tuple[dict, str]:
     if (not isinstance(name, str) or not name.startswith(prefix + "_")
             or not name.endswith(".json") or len(name) > 160
             or any(character in name for character in ("/", "\\", ":", "\x00"))
-            or PureWindowsPath(name).is_reserved()):
+            or _is_reserved(name)):
         raise ValueError("请选择报告目录内对应类型的 JSON 文件名")
     target = root / name
     try:

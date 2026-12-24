@@ -4,7 +4,7 @@
 
 ## 当前状态与两形态
 
-**2026-11-30 现行状态**：build.py保留--prepare-full与--edition standard|full入口，但FULL准备、装配和构建因CLIP/浏览器缺发布者独立完整性清单、完整分发审查未完成而明确拒绝；拒绝发生在复制主机组件、清理构建目录或写入FULL_EDITION之前。标准构建先核对CPython 3.12 Windows AMD64的59包运行时版本锁，--skip-build不绕过。运行时仍由src/toolbox/edition.py判断形态，updater.py保留分流。下表的FULL内容是形态/恢复验收契约，不表示当前可构建或已完成发行验收。
+**2026-11-30 现行状态**：build.py保留--prepare-full与--edition standard|full入口，但FULL准备、装配和构建因CLIP/浏览器缺发布者独立完整性清单、完整分发审查未完成而明确拒绝；拒绝发生在复制主机组件、清理构建目录或写入FULL_EDITION之前。标准构建按目标解释器核对对应运行时版本锁：CPython 3.12 Windows AMD64为59包正式锁；Python 3.15.3候选分支另有59包候选锁（本地源码构建的onnxruntime来源不自动下载，需显式提供wheel），切换正式环境前生产目标仍为3.12。--skip-build不绕过。运行时仍由src/toolbox/edition.py判断形态，updater.py保留分流。下表的FULL内容是形态/恢复验收契约，不表示当前可构建或已完成发行验收。
 
 | 项 | 标准版 | FULL 内置版 |
 | --- | --- | --- |

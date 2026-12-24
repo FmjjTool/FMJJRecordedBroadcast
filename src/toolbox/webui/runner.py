@@ -81,6 +81,7 @@ def main(argv=None, *, token=None) -> int:
         return 1
     _safe_print("WebUI 已启动；请使用全局设置中的访问地址或已配置的访问口令。")
     _safe_print("按 Ctrl+C 停止服务。")
+    stop_failed = False
     try:
         while True:
             time.sleep(3600)
@@ -91,8 +92,8 @@ def main(argv=None, *, token=None) -> int:
             app.stop()
         except Exception:
             _safe_print("WebUI 停止失败，请检查服务状态。")
-            return 1
-    return 0
+            stop_failed = True
+    return 1 if stop_failed else 0
 
 
 if __name__ == "__main__":

@@ -19,6 +19,13 @@ import time
 import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+
+def _is_reserved(name):
+    # PureWindowsPath.is_reserved 在 3.15 已移除；3.13+ 使用 os.path.isreserved。
+    check = getattr(os.path, "isreserved", None)
+    return check(name) if check is not None else PureWindowsPath(name).is_reserved()
+
+
 _MAX_FILES = 50
 _MAX_SCAN = 2000
 _MAX_BYTES = 256 * 1024 * 1024
@@ -111,7 +118,7 @@ def _resolve(root: Path, value: str) -> Path:
     parts = PurePosixPath(value).parts
     if (not parts or value.startswith("/") or ":" in value
             or any(part in (".", "..") or part.endswith((".", " "))
-                   or PureWindowsPath(part).is_reserved() for part in parts)):
+                   or _is_reserved(part) for part in parts)):
         raise ValueError("只支持音乐目录内的相对路径")
     target = root
     for part in parts:

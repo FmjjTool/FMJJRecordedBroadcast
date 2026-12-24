@@ -312,7 +312,7 @@ def install_dependency(key, *, progress=None, cancel=None, timeout=300) -> dict:
         importlib.invalidate_caches()
         _report(progress, None, "安装程序已结束，正在校验" + name + "…")
         status = dependency_status(key, cancel=stopped)
-        expected = dependency_lock.LOCKED_PACKAGES[re.sub(r"[-_.]+", "-", distribution).lower()][0]
+        expected = dependency_lock.locked_version(re.sub(r"[-_.]+", "-", distribution).lower())
         if not status["installed"] or status.get("version") != expected:
             raise DependencyInstallError(name + "安装校验未通过：" + status["reason"])
         remaining()

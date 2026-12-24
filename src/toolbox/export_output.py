@@ -15,6 +15,13 @@ import secrets
 import stat
 import threading
 
+
+def _is_reserved(name):
+    # PureWindowsPath.is_reserved 在 3.15 已移除；3.13+ 使用 os.path.isreserved。
+    check = getattr(os.path, "isreserved", None)
+    return check(name) if check is not None else PureWindowsPath(name).is_reserved()
+
+
 MAX_TOTAL_BYTES = 512 * 1024 * 1024
 MAX_ENTRIES = 4096
 MAX_FILE_BYTES = 32 * 1024 * 1024
@@ -88,7 +95,7 @@ class ExportOutputs:
                 parts = raw.parts[1:] if raw.anchor else raw.parts
                 if (not raw.is_absolute() or any(
                         part in (".", "..") or part.endswith((".", " "))
-                        or PureWindowsPath(part).is_reserved()
+                        or _is_reserved(part)
                         or any(c in '<>:"|?*' or ord(c) < 32 or ord(c) == 127 for c in part)
                         for part in parts)):
                     self.reject()

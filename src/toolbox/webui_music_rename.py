@@ -21,6 +21,13 @@ from music import tags_io
 from music.tag_rename_rules import DEFAULT_PATTERN, PRESETS, TOKENS, render_rename_pattern
 from toolbox import webui_music_tag as tag_api
 
+
+def _is_reserved(name):
+    # PureWindowsPath.is_reserved 在 3.15 已移除；3.13+ 使用 os.path.isreserved。
+    check = getattr(os.path, "isreserved", None)
+    return check(name) if check is not None else PureWindowsPath(name).is_reserved()
+
+
 MAX_FILES = 100
 MAX_PLANS = 3
 TTL_SECONDS = 30 * 60
@@ -47,7 +54,7 @@ def _pattern(value):
             or any(ord(char) < 32 or ord(char) == 127 for char in value)):
         raise _RenameError("文件名模板须为 1 到 240 个字符，请重新填写")
     value = value.strip()
-    if value in (".", "..") or value.endswith(".") or PureWindowsPath(value).is_reserved():
+    if value in (".", "..") or value.endswith(".") or _is_reserved(value):
         raise _RenameError("文件名模板不能是保留名称或以句点结尾")
     return value
 
@@ -65,7 +72,7 @@ def _rels(values):
         if value.startswith("/") or any(part in ("", ".", "..") for part in value.split("/")):
             raise _RenameError("只允许音乐目录内的相对路径")
         parts = PurePosixPath(value).parts
-        if any(PureWindowsPath(part).is_reserved() or part.endswith((".", " ")) for part in parts):
+        if any(_is_reserved(part) or part.endswith((".", " ")) for part in parts):
             raise _RenameError("音乐文件路径含保留名称，请重新选择文件")
         if value.casefold() not in {item.casefold() for item in result}:
             result.append(value)
@@ -145,7 +152,7 @@ def _snapshot(root, path, *, optional=False, is_cancelled=lambda: False):
 
 def _valid_name(name):
     if (not name or name in (".", "..") or name.endswith((".", " "))
-            or PureWindowsPath(name).is_reserved()
+            or _is_reserved(name)
             or any(ord(char) < 32 or char in '\\/:*?"<>|' for char in name)
             or len(name.encode("utf-16-le")) // 2 > 240):
         raise _RenameError("标签生成的文件名无效或过长，请调整模板或标签")

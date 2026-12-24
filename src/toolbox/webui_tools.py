@@ -34,6 +34,13 @@ from toolbox.date_folders import today_str
 from toolbox.subtitle_engine import SubtitleConverter
 from toolbox.utils import VIDEO_EXTS
 
+
+def _is_reserved(name):
+    # PureWindowsPath.is_reserved 在 3.15 已移除；3.13+ 使用 os.path.isreserved。
+    check = getattr(os.path, "isreserved", None)
+    return check(name) if check is not None else PureWindowsPath(name).is_reserved()
+
+
 _MAX_FILES = 2000
 _MAX_TASK_FILES = 200
 _SUBTITLE_EXTS = {".bcc", ".json", ".ass", ".srt", ".txt"}
@@ -1988,7 +1995,7 @@ def _launcher_target_path(value: str) -> Path:
     if (not re.fullmatch(r"[A-Za-z]:", win.drive) or win.root != "\\"
             or len(win.parts) < 2 or len(win.parts) > 64
             or any(part in ("", ".", "..") or ":" in part
-                   or part.endswith((".", " ")) or PureWindowsPath(part).is_reserved()
+                   or part.endswith((".", " ")) or _is_reserved(part)
                    for part in parts[1:])):
         raise ValueError("仅支持本地绝对路径，不支持设备、共享、链接或特殊路径")
     return Path(str(win))

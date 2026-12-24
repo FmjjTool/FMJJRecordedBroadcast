@@ -7,6 +7,7 @@
 备份并升级为 schema 2。
 """
 import json
+import os
 import sqlite3
 import stat
 import time
@@ -17,6 +18,12 @@ from pathlib import Path, PureWindowsPath
 from toolbox.config_manager import get_config_dir_readonly
 
 
+def _is_reserved(name):
+    # PureWindowsPath.is_reserved 在 3.15 已移除；3.13+ 使用 os.path.isreserved。
+    check = getattr(os.path, "isreserved", None)
+    return check(name) if check is not None else PureWindowsPath(name).is_reserved()
+
+
 class StoreError(ValueError):
     pass
 
@@ -24,7 +31,7 @@ class StoreError(ValueError):
 def local_path(raw, *, file=False):
     path = Path(raw)
     if (not path.is_absolute() or str(path).startswith(('\\\\', '//')) or '..' in path.parts
-            or any(':' in p or p.endswith((' ', '.')) or PureWindowsPath(p).is_reserved()
+            or any(':' in p or p.endswith((' ', '.')) or _is_reserved(p)
                    for p in path.parts[1:])):
         raise StoreError('路径不安全，请选择本机普通文件或目录')
     for part in (*reversed(path.parents), path):

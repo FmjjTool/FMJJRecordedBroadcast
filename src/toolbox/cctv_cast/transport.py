@@ -31,9 +31,9 @@ class Ledger:
             for line in body.splitlines():
                 if not line.strip() or line.startswith('#'):continue
                 try:
-                    token=module.proxy_ts_token(line)
-                    if token:
-                        url=module.decode_proxy_ts_url(token)
+                    ts_key=module.proxy_ts_token(line)
+                    if ts_key:
+                        url=module.decode_proxy_ts_url(ts_key)
                         self.segments[hashlib.sha256(url.encode()).hexdigest()]={**ticket,'upstreamSequence':sequence}
                 except (ValueError,module.YsptpError):pass
                 sequence+=1
@@ -139,9 +139,9 @@ def install(module,event_path,ticket_step_wait=1.0):
             if path not in ('/proxy.ts','/proxy'):return super().do_GET(head_only)
             committed=False
             try:
-                token=module.proxy_ts_token(self.path)
-                if not token:return self._send(400,'missing proxy ts token\n',head_only=head_only)
-                try:url=module.decode_proxy_ts_url(token)
+                ts_key=module.proxy_ts_token(self.path)
+                if not ts_key:return self._send(400,'missing proxy ts token\n',head_only=head_only)
+                try:url=module.decode_proxy_ts_url(ts_key)
                 except module.YsptpError:return self._send(400,'invalid proxy ts token\n',head_only=head_only)
                 range_value=self.headers.get('Range');phase=self.headers.get('X-TVLab-Phase','external')
                 cached=module.global_ts_cache.get(url) if not range_value else None

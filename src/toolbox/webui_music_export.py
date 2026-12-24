@@ -31,6 +31,13 @@ from toolbox.native_export_file import NativeExportFile as _NativeExportFile
 
 from toolbox.public_json import checked_public
 
+
+def _is_reserved(name):
+    # PureWindowsPath.is_reserved 在 3.15 已移除；3.13+ 使用 os.path.isreserved。
+    check = getattr(os.path, "isreserved", None)
+    return check(name) if check is not None else PureWindowsPath(name).is_reserved()
+
+
 MAX_RESULTS = 3
 MAX_ROWS = 300
 MAX_MEMORY = 24 * 1024 * 1024
@@ -203,7 +210,7 @@ class _ExportOutputs:
         try:
             relative = path.relative_to(self.root)
             if any(part == '..' or part.endswith(('.', ' ')) or
-                   PureWindowsPath(part).is_reserved() or
+                   _is_reserved(part) or
                    any(char in '<>:"|?*' or ord(char) < 32 or ord(char) == 127 for char in part)
                    for part in relative.parts):
                 self.reject()

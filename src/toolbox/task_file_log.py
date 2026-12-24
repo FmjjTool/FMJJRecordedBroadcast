@@ -15,6 +15,13 @@ from pathlib import Path, PureWindowsPath
 
 from toolbox.output_privacy import clean_text, final_log_text
 
+
+def _is_reserved(name):
+    # PureWindowsPath.is_reserved 在 3.15 已移除；3.13+ 使用 os.path.isreserved。
+    check = getattr(os.path, "isreserved", None)
+    return check(name) if check is not None else PureWindowsPath(name).is_reserved()
+
+
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_LINE_BYTES = 16 * 1024
 _REJECTED = "[日志内容已拒绝]"
@@ -46,7 +53,7 @@ def _checked_path(path):
     if (os.name != "nt" or len(path.drive) != 2 or path.drive[1] != ":"
             or ".." in path.parts or len(path.parents) > 128
             or path.suffix.lower() != ".log" or ":" in path.name
-            or path.name.endswith((".", " ")) or PureWindowsPath(path.name).is_reserved()):
+            or path.name.endswith((".", " ")) or _is_reserved(path.name)):
         raise OSError("日志路径校验失败")
     for parent in path.parents:
         info = parent.lstat()
@@ -102,44 +109,50 @@ def append_line(path, message, *, max_bytes=MAX_FILE_BYTES):
     """Append or continue in a new bounded part. Unsafe paths and IO fail closed."""
     fd = None
     locked = False
+    close_failed = False
+
+    def _append(message):
+        nonlocal fd, locked
+        try:
+            if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_FILE_BYTES:
+                return False
+            message = _clean_message(message)
+            line = clean_text(f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}") + "\n"
+            if final_log_text(line) != line:
+                return False
+            data = line.encode("utf-8")
+            if len(data) > MAX_LINE_BYTES or len(data) > max_bytes:
+                return False
+            locked = _LOCK.acquire(timeout=0.25)
+            if not locked:
+                return False
+            base = _checked_path(path)
+            current, part = _PARTS.get(base, (base, 0))
+            fd = _open_exclusive(current)
+            size = os.fstat(fd).st_size
+            if size > max_bytes - len(data):
+                os.close(fd)
+                fd = None
+                if base not in _PARTS and len(_PARTS) >= 256:
+                    return False
+                part += 1
+                current = base.with_name(f"{base.stem}_{_SESSION}_part{part:05d}.log")
+                fd = _open_exclusive(current, create_new=True)
+                _PARTS[base] = current, part
+            os.lseek(fd, 0, os.SEEK_END)
+            offset = 0
+            while offset < len(data):
+                written = os.write(fd, data[offset:])
+                if type(written) is not int or not 0 < written <= len(data) - offset:
+                    return False
+                offset += written
+            return True
+        except Exception:
+            return False
+
     try:
-        if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_FILE_BYTES:
-            return False
-        message = _clean_message(message)
-        line = clean_text(f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}") + "\n"
-        if final_log_text(line) != line:
-            return False
-        data = line.encode("utf-8")
-        if len(data) > MAX_LINE_BYTES or len(data) > max_bytes:
-            return False
-        locked = _LOCK.acquire(timeout=0.25)
-        if not locked:
-            return False
-        base = _checked_path(path)
-        current, part = _PARTS.get(base, (base, 0))
-        fd = _open_exclusive(current)
-        size = os.fstat(fd).st_size
-        if size > max_bytes - len(data):
-            os.close(fd)
-            fd = None
-            if base not in _PARTS and len(_PARTS) >= 256:
-                return False
-            part += 1
-            current = base.with_name(f"{base.stem}_{_SESSION}_part{part:05d}.log")
-            fd = _open_exclusive(current, create_new=True)
-            _PARTS[base] = current, part
-        os.lseek(fd, 0, os.SEEK_END)
-        offset = 0
-        while offset < len(data):
-            written = os.write(fd, data[offset:])
-            if type(written) is not int or not 0 < written <= len(data) - offset:
-                return False
-            offset += written
-        return True
-    except Exception:
-        return False
+        result = _append(message)
     finally:
-        close_failed = False
         if fd is not None:
             try:
                 os.close(fd)
@@ -147,5 +160,6 @@ def append_line(path, message, *, max_bytes=MAX_FILE_BYTES):
                 close_failed = True
         if locked:
             _LOCK.release()
-        if close_failed:
-            return False
+    if close_failed:
+        return False
+    return result

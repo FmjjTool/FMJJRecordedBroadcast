@@ -23,6 +23,13 @@ from pathlib import Path, PureWindowsPath
 from urllib.parse import quote, urlsplit
 from unittest.mock import patch
 
+
+def _is_reserved(name):
+    # PureWindowsPath.is_reserved 在 3.15 已移除；3.13+ 使用 os.path.isreserved。
+    check = getattr(os.path, "isreserved", None)
+    return check(name) if check is not None else PureWindowsPath(name).is_reserved()
+
+
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT / "src") not in sys.path:
@@ -2665,7 +2672,7 @@ def _snapshot_manifest_path(target) -> Path:
     try:
         directory = revision._history_dir("中间层")
         target = revision._output_path(target)
-        if (any(PureWindowsPath(part).is_reserved() for part in target.parts[1:])
+        if (any(_is_reserved(part) for part in target.parts[1:])
                 or target == directory or not target.is_relative_to(directory)
                 or target.exists() and not target.is_file()):
             raise ValueError("invalid manifest output")

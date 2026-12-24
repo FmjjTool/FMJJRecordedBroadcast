@@ -13,10 +13,18 @@ import copy
 import hashlib
 import io
 import json
+import os
 import warnings
 from pathlib import Path, PureWindowsPath
 
 from music import tags_io
+
+
+def _is_reserved(name):
+    # PureWindowsPath.is_reserved 在 3.15 已移除；3.13+ 使用 os.path.isreserved。
+    check = getattr(os.path, "isreserved", None)
+    return check(name) if check is not None else PureWindowsPath(name).is_reserved()
+
 
 MAX_BYTES = 20 * 1024 * 1024
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -145,7 +153,7 @@ def _upload_name(value) -> str:
             or value in (".", "..") or value.endswith((".", " "))
             or any(ord(char) < 32 for char in value)
             or any(char in value for char in '/\\:*?"<>|')
-            or PureWindowsPath(value).is_reserved()
+            or _is_reserved(value)
             or PureWindowsPath(value).name != value):
         raise ValueError("图片名称无效，请只提供文件名")
     return value

@@ -177,6 +177,22 @@ _PRIVACY_REVIEWED_PUBLIC = {
         ("private", "3021d90eb9437b2d8f30e8363695c4418b5e5f1870801b5c317e9398ee0f572d"),
         ("private", "dec643eed02d96980d7003df682d77b28a23f90a6d2a0961886c8953c2e8cb4e"),
     })),
+    # CPython 3.15.3 sqlite3.dll (official Windows AMD64 distribution).
+    "2315ad5697237a82f2ff20be34325b09cbbb9b5d6d48c87105c859b8b6a80300": (1724128, frozenset({
+        ("quoted", "8ae98686084cc6b028ca96f944209dbbefa5f6b54140aff3bc52ef954c8ab250"),
+        ("quoted", "88fe05620c41b3f766545ded3e521944eeda74e2652b43881346632b9a2a3432"),
+    })),
+    # ONNX Runtime 1.32.0 official source build (isolated cp315 wheel SHA-256
+    # 5fa590ab6eed870c36a04f981d095e19aceac0f5f2acfa10dd50d550b2a22b6f):
+    # capi/onnxruntime.dll and capi/onnxruntime_pybind11_state.pyd.
+    "0d3c0dc6a4de9e9f74caab2b78b201b6a4dc4d9165ae3b0c945e2b07298f3c4d": (23695872, frozenset({
+        ("quoted", "8ae98686084cc6b028ca96f944209dbbefa5f6b54140aff3bc52ef954c8ab250"),
+        ("quoted", "88fe05620c41b3f766545ded3e521944eeda74e2652b43881346632b9a2a3432"),
+    })),
+    "72c2d89a0a10b334fb89fe4a38cb3862e75adf69fb229bdb88718a0e25be51d0": (25247744, frozenset({
+        ("quoted", "8ae98686084cc6b028ca96f944209dbbefa5f6b54140aff3bc52ef954c8ab250"),
+        ("quoted", "88fe05620c41b3f766545ded3e521944eeda74e2652b43881346632b9a2a3432"),
+    })),
 }
 _PRIVACY_REVIEWED_SIGNATURES = frozenset(
     item for _size, findings in _PRIVACY_REVIEWED_PUBLIC.values() for item in findings)

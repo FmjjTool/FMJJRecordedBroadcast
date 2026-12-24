@@ -27,8 +27,11 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent
 LOCK_NAME = "requirements-build.lock.cp312-win_amd64.txt"
+LOCK_NAME_315 = "requirements-build.lock.cp315-win_amd64.txt"
 TARGET = "CPython 3.12 Windows AMD64 (build packages only)"
+TARGET_315 = "CPython 3.15 Windows AMD64 (build packages only)"
 # name: version, wheel filename, bytes, independently pinned PyPI SHA-256
+# The same 8 version-independent wheels are pinned for CPython 3.12 and 3.15.
 PINS = {
     "pip": ("26.3.1", "pip-26.3.1-py3-none-any.whl", 1951159,
             "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb"),
@@ -60,10 +63,17 @@ def _fail(message):
 
 
 def _target():
-    if (sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12)
+    if (sys.implementation.name != "cpython" or sys.version_info[:2] not in ((3, 12), (3, 15))
             or sys.platform != "win32" or struct.calcsize("P") != 8
             or platform.machine().lower() not in ("amd64", "x86_64")):
         _fail("构建工具链尚无此 Python / 平台的已验证固定锁，已停止构建")
+
+
+def _target_info():
+    _target()
+    if sys.version_info[:2] == (3, 15):
+        return LOCK_NAME_315, TARGET_315
+    return LOCK_NAME, TARGET
 
 
 def _local_path(path):
@@ -189,8 +199,8 @@ def _runtime_import_paths(roots):
     return (*roots, *(layouts[0] if layouts else ()))
 
 
-def _lock():
-    text = _read(ROOT / LOCK_NAME, 16384).decode("utf-8")
+def _lock(lock_name):
+    text = _read(ROOT / lock_name, 16384).decode("utf-8")
     actual = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
     expected = [*_OPTIONS, *(f"{name}=={pin[0]} --hash=sha256:{pin[3]}" for name, pin in sorted(PINS.items()))]
     if actual != expected:
@@ -239,8 +249,8 @@ def _installed(payload, prefix, name, roots):
 
 
 def _verify(wheelhouse):
-    _target()
-    _lock()
+    lock_name, target = _target_info()
+    _lock(lock_name)
     wheelhouse = _local_path(wheelhouse or os.environ.get("FMJJ_BUILD_WHEELHOUSE")
                              or ROOT / "_smoking" / "build-toolchain-wheels")
     roots = _installation_roots()
@@ -252,7 +262,7 @@ def _verify(wheelhouse):
         if set(staged).intersection(payload):
             _fail("构建 wheel 文件所有权重叠，已停止构建")
         staged.update(payload)
-    return {"target": TARGET, "packages": len(PINS), "verified_files": count}, staged, roots
+    return {"target": target, "packages": len(PINS), "verified_files": count}, staged, roots
 
 
 def verify_build_toolchain(*, wheelhouse=None):

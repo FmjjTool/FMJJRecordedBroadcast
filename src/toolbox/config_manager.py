@@ -913,8 +913,13 @@ def get_log_path(name, category=None):
     if (type(name) is not str or not re.fullmatch(r"[\w.\-]{1,180}\.log", name)
             or name.startswith(".") or ":" in name):
         raise ValueError("invalid_log_filename")
-    from pathlib import PureWindowsPath
-    if PureWindowsPath(name).is_reserved():
+    is_reserved = getattr(os.path, "isreserved", None)
+    if is_reserved is not None:
+        reserved = is_reserved(name)
+    else:
+        from pathlib import PureWindowsPath
+        reserved = PureWindowsPath(name).is_reserved()
+    if reserved:
         raise ValueError("invalid_log_filename")
     return get_log_dir(category) / name
 

@@ -11,6 +11,12 @@ import tempfile
 from pathlib import Path, PureWindowsPath
 
 
+def _is_reserved(name):
+    # PureWindowsPath.is_reserved 在 3.15 已移除；3.13+ 使用 os.path.isreserved。
+    check = getattr(os.path, "isreserved", None)
+    return check(name) if check is not None else PureWindowsPath(name).is_reserved()
+
+
 def create_bytes(path: Path, data: bytes, *, root: Path,
                  max_bytes: int) -> Path:
     """Publish a complete new file; an existing destination is never overwritten."""
@@ -18,7 +24,7 @@ def create_bytes(path: Path, data: bytes, *, root: Path,
         raise ValueError("invalid output size")
     root = Path(root).resolve(strict=True)
     path = Path(path)
-    if (not path.name or PureWindowsPath(path.name).is_reserved()
+    if (not path.name or _is_reserved(path.name)
             or path.name.endswith((".", " ")) or ":" in path.name):
         raise ValueError("invalid output name")
     parent = path.parent.resolve(strict=True)

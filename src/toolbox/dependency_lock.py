@@ -1,8 +1,10 @@
-"""Official-wheel production pins for the explicitly scoped CPython 3.12 Win64 target.
+"""Official-wheel production pins for the explicitly scoped Win64 targets.
 
-Dependency installer consumes exact URL/size/SHA-256 before offline pip. This is
-not a claim that other Python/OS matrices or installed host bytes were audited.
-The static closure was resolved from official PyPI JSON, without executing wheels.
+CPython 3.12 has the verified production lock; CPython 3.15 carries a candidate lock
+whose onnxruntime wheel is a local source build (``local-build`` source marker, never
+downloaded automatically). Dependency installer consumes exact URL/size/SHA-256 before
+offline pip. This is not a claim that other Python/OS matrices or installed host bytes
+were audited. The static closure was resolved from official PyPI JSON, without executing wheels.
 """
 from __future__ import annotations
 
@@ -15,6 +17,8 @@ import sys
 from .component_trust import AssetSpec
 
 TARGET = "CPython 3.12 Windows AMD64"
+TARGET_315 = "CPython 3.15 Windows AMD64"
+LOCAL_BUILD_SOURCE = "local-build"
 
 # name: (version, wheel filename, official URL, exact bytes, SHA-256, dependencies)
 LOCKED_PACKAGES = {'annotated-types': ('0.8.0',
@@ -372,13 +376,385 @@ LOCKED_PACKAGES = {'annotated-types': ('0.8.0',
                       'e1a673830a9c7bfa47b1cd3d5e4178f4c9651d80a4eab02c9c23a1c3ec6250ce',
                       ())}
 
+# CPython 3.15 candidate: official PyPI wheels except onnxruntime (local source build, fixed hash).
+LOCKED_PACKAGES_315 = {'annotated-types': ('0.8.0',
+                     'annotated_types-0.8.0-py3-none-any.whl',
+                     'https://files.pythonhosted.org/packages/99/91/8acff4f5e50511b911bbccb72b8628a49c68ce14148cd9f6431094859a90/annotated_types-0.8.0-py3-none-any.whl',
+                     13427,
+                     'f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0',
+                     ()),
+ 'anyio': ('4.16.0',
+           'anyio-4.16.0-py3-none-any.whl',
+           'https://files.pythonhosted.org/packages/a9/16/7757fb84c819accc7d7e9af5291b261e4abb8627ee040f99e7d35ef2457a/anyio-4.16.0-py3-none-any.whl',
+           134521,
+           'c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026',
+           ('idna',)),
+ 'beautifulsoup4': ('4.15.0',
+                    'beautifulsoup4-4.15.0-py3-none-any.whl',
+                    'https://files.pythonhosted.org/packages/88/c6/92fcd42f1ba33e1184263f25bfabf3d27c383410470f169e4b8163bf9c17/beautifulsoup4-4.15.0-py3-none-any.whl',
+                    109924,
+                    'd6f88de62e1d4e38ecb1077eb9724cd0eff29d2a08ca16a401e9b9e93f117cf9',
+                    ('soupsieve', 'typing-extensions')),
+ 'certifi': ('2026.11.20',
+             'certifi-2026.11.20-py3-none-any.whl',
+             'https://files.pythonhosted.org/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl',
+             127913,
+             '7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f',
+             ()),
+ 'cffi': ('2.1.1',
+          'cffi-2.1.1-cp315-cp315-win_amd64.whl',
+          'https://files.pythonhosted.org/packages/e0/31/5158704cc474ab65c1647932e88be78dc0873f47130e253be38bcaf13d01/cffi-2.1.1-cp315-cp315-win_amd64.whl',
+          187897,
+          'e6e8cff14d6fb0be70a09c0bdc58096f501952d04624ebf867e0e56da2df8960',
+          ('pycparser',)),
+ 'charset-normalizer': ('3.5.3',
+                        'charset_normalizer-3.5.3-cp315-cp315-win_amd64.whl',
+                        'https://files.pythonhosted.org/packages/4b/16/c6cdbdf7f3b92c43fdacc074202db46e4f85af1be7fb2fa3fc015167c8a8/charset_normalizer-3.5.3-cp315-cp315-win_amd64.whl',
+                        218469,
+                        '2978c799237eb66619d8951d2ab7efd317414cb6682160e05614ce1c8b5c905f',
+                        ()),
+ 'colorama': ('0.4.6',
+              'colorama-0.4.6-py2.py3-none-any.whl',
+              'https://files.pythonhosted.org/packages/d1/d6/3965ed04c63042e047cb6a3e6ed1a63a35087b6a609aa3a15ed8ac56c221/colorama-0.4.6-py2.py3-none-any.whl',
+              25335,
+              '4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6',
+              ()),
+ 'cryptography': ('51.0.1',
+                  'cryptography-51.0.1-cp315-abi3.abi3t-win_amd64.whl',
+                  'https://files.pythonhosted.org/packages/91/76/b4babd9382361ec837c7e6f8fb660472dcff0c6304fe3069604a23c9a6b3/cryptography-51.0.1-cp315-abi3.abi3t-win_amd64.whl',
+                  4295205,
+                  '68713d40dab5766a3549bd8b1d07e9aa0ba268c149cf72e2e6f074f095dc6104',
+                  ('cffi',)),
+ 'et-xmlfile': ('2.0.0',
+                'et_xmlfile-2.0.0-py3-none-any.whl',
+                'https://files.pythonhosted.org/packages/c1/8b/5fe2cc11fee489817272089c4203e679c63b570a5aaeb18d852ae3cbba6a/et_xmlfile-2.0.0-py3-none-any.whl',
+                18059,
+                '7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa',
+                ()),
+ 'flatbuffers': ('26.12.11',
+                 'flatbuffers-26.12.11-py3-none-any.whl',
+                 'https://files.pythonhosted.org/packages/e6/7f/bcc7654037a71c703a330be75a85a76b0b548c8d0edbfe092a662d268724/flatbuffers-26.12.11-py3-none-any.whl',
+                 30962,
+                 'd66fbef33012bcb895eed8254f91ced8c3d5ef4ed6019ae3fe96195edd53e6b3',
+                 ()),
+ 'greenlet': ('3.5.6',
+              'greenlet-3.5.6-cp315-cp315-win_amd64.whl',
+              'https://files.pythonhosted.org/packages/de/56/12941ed2711400451c89d544e10f831800a2770f19dd55eac8f0f7f2003b/greenlet-3.5.6-cp315-cp315-win_amd64.whl',
+              327739,
+              '7969bffa322c097bd46ae595ada6a931cefda613f18ba64587e9cff4cb320756',
+              ()),
+ 'h11': ('0.16.0',
+         'h11-0.16.0-py3-none-any.whl',
+         'https://files.pythonhosted.org/packages/04/4b/29cac41a4d98d144bf5f6d33995617b185d14b22401f75ca86f384e87ff1/h11-0.16.0-py3-none-any.whl',
+         37515,
+         '63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86',
+         ()),
+ 'httpcore': ('1.0.9',
+              'httpcore-1.0.9-py3-none-any.whl',
+              'https://files.pythonhosted.org/packages/7e/f5/f66802a942d491edb555dd61e3a9961140fd64c90bce1eafd741609d334d/httpcore-1.0.9-py3-none-any.whl',
+              78784,
+              '2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55',
+              ('certifi', 'h11')),
+ 'httpx': ('0.29.0',
+           'httpx-0.29.0-py3-none-any.whl',
+           'https://files.pythonhosted.org/packages/82/c6/dddba524648da23345e446e6413530474e19e44122dba752d34ae7c4ae57/httpx-0.29.0-py3-none-any.whl',
+           73532,
+           '6734dcf742ced6e8018e45d3f9f7728975b6b3e1085a24f3e2c056069d858bd1',
+           ('anyio', 'certifi', 'httpcore', 'idna')),
+ 'idna': ('3.22',
+          'idna-3.22-py3-none-any.whl',
+          'https://files.pythonhosted.org/packages/30/a7/caf58945e4b58d65a2e1600a58874c054186ed409c4ea39de423a0862dcb/idna-3.22-py3-none-any.whl',
+          70668,
+          '31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4',
+          ()),
+ 'lxml': ('6.2.1',
+          'lxml-6.2.1-cp315-cp315-win_amd64.whl',
+          'https://files.pythonhosted.org/packages/c9/56/60c25ff9877ec9a2f61916cf8d5bec1e29688e3913c15bef467fd30f0370/lxml-6.2.1-cp315-cp315-win_amd64.whl',
+          4143059,
+          '504bf647f8ee612360e215b6d93d9cb3b3fd5b7f6816c43451eb911a6aa8fadd',
+          ()),
+ 'markdown-it-py': ('4.4.0',
+                    'markdown_it_py-4.4.0-py3-none-any.whl',
+                    'https://files.pythonhosted.org/packages/18/9e/fe8e0e95757f448e97099819bdfcd0efeea28b85abb4944c13fa9165fe16/markdown_it_py-4.4.0-py3-none-any.whl',
+                    100181,
+                    '54aabf22be5c222fb6267aa11bed4c616658c7cee1ba0dc9bd87a1e3258395ad',
+                    ('mdurl',)),
+ 'mdurl': ('0.1.2',
+           'mdurl-0.1.2-py3-none-any.whl',
+           'https://files.pythonhosted.org/packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl',
+           9979,
+           '84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8',
+           ()),
+ 'mutagen': ('1.48.1',
+             'mutagen-1.48.1-py3-none-any.whl',
+             'https://files.pythonhosted.org/packages/47/d8/a29e4e3991765e7ce4ed1f7e4074fe1ba9da03e0048639734de60f9cadb9/mutagen-1.48.1-py3-none-any.whl',
+             195706,
+             '4f077fe87d3fc7fba259aa63d8c026b18382ca6a42ef37c61e16f1b1b5b82fe7',
+             ()),
+ 'networkx': ('3.7',
+              'networkx-3.7-py3-none-any.whl',
+              'https://files.pythonhosted.org/packages/7e/cd/fe58041e9011f307c490e3e17dd48cc516448f7c698a3f2d9d9d65d7e6a8/networkx-3.7-py3-none-any.whl',
+              2142205,
+              'e3fd2c13a7814cee3746340d8d7f8598a67f16a58bf47fb7f8793fab6efca1b0',
+              ()),
+ 'numpy': ('2.5.5',
+           'numpy-2.5.5-cp315-cp315-win_amd64.whl',
+           'https://files.pythonhosted.org/packages/5a/7e/a4c5b4b30dbab285b380130dbf780bccece06de020221491058ea2c66310/numpy-2.5.5-cp315-cp315-win_amd64.whl',
+           12710024,
+           'ae9cfe4e985139c5f2db69d4310de7348bd0abc02cfdc06991c4419065f6fdca',
+           ()),
+ 'onnxruntime': ('1.32.0',
+                 'onnxruntime-1.32.0-cp315-cp315-win_amd64.whl',
+                 'local-build',
+                 18660436,
+                 '5fa590ab6eed870c36a04f981d095e19aceac0f5f2acfa10dd50d550b2a22b6f',
+                 ('flatbuffers', 'numpy', 'packaging', 'protobuf')),
+ 'openpyxl': ('3.1.5',
+              'openpyxl-3.1.5-py2.py3-none-any.whl',
+              'https://files.pythonhosted.org/packages/c0/da/977ded879c29cbd04de313843e76868e6e13408a94ed6b987245dc7c8506/openpyxl-3.1.5-py2.py3-none-any.whl',
+              250910,
+              '5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2',
+              ('et-xmlfile',)),
+ 'packaging': ('26.4',
+               'packaging-26.4-py3-none-any.whl',
+               'https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl',
+               140049,
+               '81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2',
+               ()),
+ 'pillow': ('13.0.0',
+            'pillow-13.0.0-cp315-cp315-win_amd64.whl',
+            'https://files.pythonhosted.org/packages/44/05/fdb6a79aee10861165526b41b7b440e36ee1ff58613b2fbefe3acbf06d4f/pillow-13.0.0-cp315-cp315-win_amd64.whl',
+            7281107,
+            'd4737f50d23ddd11d6685faacbb9252887dde0bc7997127757247983d74399d6',
+            ()),
+ 'pillow-heif': ('1.9.0',
+                 'pillow_heif-1.9.0-cp315-cp315-win_amd64.whl',
+                 'https://files.pythonhosted.org/packages/2a/1c/f343f61bc524675f9df446fe14ca1db9070d9b748d298fa8c69eab21074e/pillow_heif-1.9.0-cp315-cp315-win_amd64.whl',
+                 6813250,
+                 '1caba2d6530d604ba11f4b2f39940048ee2bfc0f0375330790d13c2e289024ae',
+                 ('pillow',)),
+ 'playwright': ('1.66.0',
+                'playwright-1.66.0-py3-none-win_amd64.whl',
+                'https://files.pythonhosted.org/packages/f6/8c/5432c73bf7e2226ec91a2abbe326ac9a626c3191ed9b8eb960f75a110b3b/playwright-1.66.0-py3-none-win_amd64.whl',
+                42725282,
+                '7e5dc3ecbe73242f85dc0379dcb18f39938a9ab2463cc960662bd7cd3becaf7d',
+                ('greenlet',)),
+ 'protobuf': ('7.37.0',
+              'protobuf-7.37.0-cp310-abi3-win_amd64.whl',
+              'https://files.pythonhosted.org/packages/2d/4f/8f5e5c666de369b3eb8d4db6419425c7bbc7dd1ff8cddad21b0030960772/protobuf-7.37.0-cp310-abi3-win_amd64.whl',
+              473735,
+              'ede61b5c93df06bbb412067ea5b07cd150e1eddafe368a4434186947a4ae4522',
+              ()),
+ 'psutil': ('7.2.2',
+            'psutil-7.2.2-cp37-abi3-win_amd64.whl',
+            'https://files.pythonhosted.org/packages/b4/90/e2159492b5426be0c1fef7acba807a03511f97c5f86b3caeda6ad92351a7/psutil-7.2.2-cp37-abi3-win_amd64.whl',
+            137737,
+            'eb7e81434c8d223ec4a219b5fc1c47d0417b12be7ea866e24fb5ad6e84b3d988',
+            ()),
+ 'pycparser': ('3.12',
+               'pycparser-3.12-py3-none-any.whl',
+               'https://files.pythonhosted.org/packages/b6/ae/315bbeee126a769cbde43cf4908acb4b40408d8bf8bbf334dd7368d8dadf/pycparser-3.12-py3-none-any.whl',
+               62600,
+               'a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e',
+               ()),
+ 'pycryptodome': ('4.8.0',
+                  'pycryptodome-4.8.0-cp39-abi3-win_amd64.whl',
+                  'https://files.pythonhosted.org/packages/10/c5/2b3a1b6a9ca5578903f78a51bae4f2e7bd23f9c3bd2670cecb3f88bea841/pycryptodome-4.8.0-cp39-abi3-win_amd64.whl',
+                  2030413,
+                  'c8898b32d09d64b8101f02092f398e4754436a979c3d2a7897cfa8af2bccf008',
+                  ()),
+ 'pycryptodomex': ('3.24.2',
+                   'pycryptodomex-3.24.2-cp37-abi3-win_amd64.whl',
+                   'https://files.pythonhosted.org/packages/21/f9/4363334c762c2463d9d403894e83922959d9392e7cfa15bb1335e790851d/pycryptodomex-3.24.2-cp37-abi3-win_amd64.whl',
+                   1825945,
+                   '6e912e3a21061bf8f4ce89223cb46f5e98a6b32420d08d770605891a2be266c6',
+                   ()),
+ 'pydantic': ('2.14.4',
+              'pydantic-2.14.4-py3-none-any.whl',
+              'https://files.pythonhosted.org/packages/8a/8c/824a686c4ba815ddb0722f9e66272088bccd4e1ae1d2f7015375e4a4fc7f/pydantic-2.14.4-py3-none-any.whl',
+              494865,
+              '653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc',
+              ('annotated-types', 'pydantic-core', 'typing-extensions', 'typing-inspection')),
+ 'pydantic-core': ('2.50.5',
+                   'pydantic_core-2.50.5-cp315-cp315-win_amd64.whl',
+                   'https://files.pythonhosted.org/packages/c6/81/abd633f5fafcb06991a311293b37783ea3ea0b23c11845282bf24d7ddab8/pydantic_core-2.50.5-cp315-cp315-win_amd64.whl',
+                   2285739,
+                   '0d4edc3350e21e0ef773ef9395227ca072832f05e484cadcf4d8663b63a231c0',
+                   ('typing-extensions',)),
+ 'pyee': ('16.1.0',
+          'pyee-16.1.0-py3-none-any.whl',
+          'https://files.pythonhosted.org/packages/92/59/21807600b85ab28826c5096772d7ec3cca74c767ef07dc33df5ef3906098/pyee-16.1.0-py3-none-any.whl',
+          17220,
+          '45aaa35313906a780c539bd640ffba106d86dd63d3fd46b76d718bd611682995',
+          ('typing-extensions',)),
+ 'pygments': ('2.21.0',
+              'pygments-2.21.0-py3-none-any.whl',
+              'https://files.pythonhosted.org/packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl',
+              1250147,
+              '2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9',
+              ()),
+ 'pymupdf': ('2.3',
+             'pymupdf-2.3-cp311-abi3-win_amd64.whl',
+             'https://files.pythonhosted.org/packages/9b/26/6456d1f90d0099b0ad6b058c0ccc6bc779fd2a1f6c7e0875028b50426554/pymupdf-2.3-cp311-abi3-win_amd64.whl',
+             63087546,
+             'd6c767516bfe00c9b36edbd6f699f8a49638a1504bfeb07b46e248de15513bec',
+             ('networkx',
+              'numpy',
+              'onnxruntime',
+              'psutil',
+              'pymupdf-layout',
+              'pymupdf4llm',
+              'pyyaml',
+              'tabulate')),
+ 'pymupdf-layout': ('2.3',
+                    'pymupdf_layout-2.3-py3-none-any.whl',
+                    'https://files.pythonhosted.org/packages/b7/d9/6145ef1e3c192d3698ef20013bdee244a4bef7bf838a32450b46697e67e4/pymupdf_layout-2.3-py3-none-any.whl',
+                    1498,
+                    '224f4a876d68bbec91a560c1dd279ee6fa1364353225c67364cb34a6c2229f7d',
+                    ('pymupdf', 'pymupdf4llm')),
+ 'pymupdf4llm': ('2.3',
+                 'pymupdf4llm-2.3-py3-none-any.whl',
+                 'https://files.pythonhosted.org/packages/d5/dd/4dd5ebb6a76ebc7041cbc1a64498f834c7f6fe623369202cb56d94bf4213/pymupdf4llm-2.3-py3-none-any.whl',
+                 1024,
+                 'aa7d6925e5d0955a6eaaec41c4e8a50248c80fadc9a4ff6a80e16b781f4818e2',
+                 ('pymupdf', 'pymupdf-layout')),
+ 'pyside6': ('6.12.1',
+             'pyside6-6.12.1-cp310-abi3-win_amd64.whl',
+             'https://files.pythonhosted.org/packages/82/1f/fba083bb3863b45492da1a639313bf2c50136fab08e7cfdc9597fa48fc3d/pyside6-6.12.1-cp310-abi3-win_amd64.whl',
+             3641,
+             '16e83d63c1d859e028c0073459119afeed041fd37d6d3bd04915460e1bdfedc6',
+             ('pyside6-addons', 'pyside6-essentials', 'pyside6-pdf', 'pyside6-webengine')),
+ 'pyside6-addons': ('6.12.1',
+                    'pyside6_addons-6.12.1-cp310-abi3-win_amd64.whl',
+                    'https://files.pythonhosted.org/packages/0a/26/fcf4afdbba5c9594b3dab24891363561ef1aafbcbd966914ab834923315e/pyside6_addons-6.12.1-cp310-abi3-win_amd64.whl',
+                    40544147,
+                    '14c5264550e47d0a0647cee989bb1568021c37c8cec976c39a492a14e9ca2bb7',
+                    ('pyside6-essentials',)),
+ 'pyside6-essentials': ('6.12.1',
+                        'pyside6_essentials-6.12.1-cp310-abi3-win_amd64.whl',
+                        'https://files.pythonhosted.org/packages/6f/f0/8db372b4730d9a847edd7c1007f23a468e5ee529a322a2e7d26fc788186f/pyside6_essentials-6.12.1-cp310-abi3-win_amd64.whl',
+                        81906382,
+                        'b5b31abbf2d5c64e8b756d81b198744ef62b0a3c47f0e33ca87523fdd369a9ea',
+                        ('shiboken6',)),
+ 'pyside6-pdf': ('6.12.1.140',
+                 'pyside6_pdf-6.12.1.140-cp310-abi3-win_amd64.whl',
+                 'https://files.pythonhosted.org/packages/b3/f1/51187623a8d9d226e720f44577cca2319a02dbee69677275c863185b7dde/pyside6_pdf-6.12.1.140-cp310-abi3-win_amd64.whl',
+                 2988697,
+                 'e52e2bdac52639e09ad5067ef7b1e91f3a1dc992107658e1f500ff2b35bd4f75',
+                 ('pyside6-essentials',)),
+ 'pyside6-webengine': ('6.12.1.140',
+                       'pyside6_webengine-6.12.1.140-cp310-abi3-win_amd64.whl',
+                       'https://files.pythonhosted.org/packages/ee/09/342258fc4f1aa13ac3e7052a83d5ad92fdc2bbbceca6a7f47963efee08f8/pyside6_webengine-6.12.1.140-cp310-abi3-win_amd64.whl',
+                       131976157,
+                       '53e48784eb270d75e2f6551bcb7285a9774f2a645c75d9be1f001d45caea65b6',
+                       ('pyside6-addons',)),
+ 'python-docx': ('1.2.0',
+                 'python_docx-1.2.0-py3-none-any.whl',
+                 'https://files.pythonhosted.org/packages/d0/00/1e03a4989fa5795da308cd774f05b704ace555a70f9bf9d3be057b680bcf/python_docx-1.2.0-py3-none-any.whl',
+                 252987,
+                 '3fd478f3250fbbbfd3b94fe1e985955737c145627498896a8a6bf81f4baf66c7',
+                 ('lxml', 'typing-extensions')),
+ 'pywin32': ('312',
+             'pywin32-312-cp315-cp315-win_amd64.whl',
+             'https://files.pythonhosted.org/packages/0f/cd/7e1de64a4a6f69c04214169657ccab0d93a670ea50e35eb8f489d7378249/pywin32-312-cp315-cp315-win_amd64.whl',
+             7025293,
+             'c2f03a0f73f804a13c2735b99392b0cd426bb4f2c4d0178e5ac966a0f21618d5',
+             ()),
+ 'pyyaml': ('6.0.5',
+            'pyyaml-6.0.5-cp315-cp315-win_amd64.whl',
+            'https://files.pythonhosted.org/packages/09/89/d70e2bee1405712b4ae761246a58840216cbd3d7719bb0056742a5d41f63/pyyaml-6.0.5-cp315-cp315-win_amd64.whl',
+            158076,
+            'e5e6d932c47ac683ea3d13749264b9d79595bf0dc0bf8d978fb118f10c6b9f32',
+            ()),
+ 'pyzipper': ('0.4.0',
+              'pyzipper-0.4.0-py3-none-any.whl',
+              'https://files.pythonhosted.org/packages/1e/9a/db7b20df854ea3a7f25ee9d7bc31ff3ecce085843bcf4c06bd9c1dcc34e0/pyzipper-0.4.0-py3-none-any.whl',
+              36643,
+              'aa7b8a0fe741d67aac36ead85f6e735af107b72f84e0775f2ed565fc0d3a2f02',
+              ('pycryptodomex',)),
+ 'qrcode': ('8.3.1',
+            'qrcode-8.3.1-py3-none-any.whl',
+            'https://files.pythonhosted.org/packages/cb/3b/1d8a6af6db744ba52478a23957c081691a16276bd81543abf99635b64ad1/qrcode-8.3.1-py3-none-any.whl',
+            68622,
+            '2676ce398e63997f1b56398940dd7371188de4953c6443f42f4d039f17a0f905',
+            ('colorama',)),
+ 'requests': ('2.34.2',
+              'requests-2.34.2-py3-none-any.whl',
+              'https://files.pythonhosted.org/packages/a0/f4/c67b0b3f1b9245e8d266f0f112c500d50e5b4e83cb6f3b71b6528104182a/requests-2.34.2-py3-none-any.whl',
+              73075,
+              '2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0',
+              ('certifi', 'charset-normalizer', 'idna', 'urllib3')),
+ 'rich': ('15.0.0',
+          'rich-15.0.0-py3-none-any.whl',
+          'https://files.pythonhosted.org/packages/82/3b/64d4899d73f91ba49a8c18a8ff3f0ea8f1c1d75481760df8c68ef5235bf5/rich-15.0.0-py3-none-any.whl',
+          310654,
+          '33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb',
+          ('markdown-it-py', 'pygments')),
+ 'send2trash': ('2.2.0',
+                'send2trash-2.2.0-py3-none-any.whl',
+                'https://files.pythonhosted.org/packages/b2/de/7a9e77bd4c5f6eb11d90eb75807c1e1f0ea54997b05ae86d6fc5fa080c04/send2trash-2.2.0-py3-none-any.whl',
+                17436,
+                '7f540296d59744fbf2f88b0d6f3a484af78c94d3c20e0875a4d5eed61aef037c',
+                ()),
+ 'shiboken6': ('6.12.1',
+               'shiboken6-6.12.1-cp310-abi3-win_amd64.whl',
+               'https://files.pythonhosted.org/packages/d7/6e/afda9ab9c5a148af65ac154815b1a857407e35c3b9a629bf08bceb308ff2/shiboken6-6.12.1-cp310-abi3-win_amd64.whl',
+               1284082,
+               '2f1946526681a6b18c5cb9bc3dd40c30d1eb1e074d5ae092ab05ecdd9b50b8ff',
+               ()),
+ 'soupsieve': ('4.1.5',
+               'soupsieve-4.1.5-py3-none-any.whl',
+               'https://files.pythonhosted.org/packages/c5/3b/91a60d8304276888a5f4cbf0430de9d8fe68e5ac15e0721f858d368c4011/soupsieve-4.1.5-py3-none-any.whl',
+               62697,
+               'dc826c879da19a5f4bac5bc326dbf02972eaae9fb63da33737ffa176112e073e',
+               ()),
+ 'tabulate': ('0.10.0',
+              'tabulate-0.10.0-py3-none-any.whl',
+              'https://files.pythonhosted.org/packages/99/55/db07de81b5c630da5cbf5c7df646580ca26dfaefa593667fc6f2fe016d2e/tabulate-0.10.0-py3-none-any.whl',
+              39814,
+              'f0b0622e567335c8fabaaa659f1b33bcb6ddfe2e496071b743aa113f8774f2d3',
+              ()),
+ 'typing-extensions': ('4.16.0',
+                       'typing_extensions-4.16.0-py3-none-any.whl',
+                       'https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl',
+                       45571,
+                       '481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8',
+                       ()),
+ 'typing-inspection': ('0.4.5',
+                       'typing_inspection-0.4.5-py3-none-any.whl',
+                       'https://files.pythonhosted.org/packages/de/0c/ea2544850a7c135e15033a5c7a8e7211136184b7ae63e2239d557c2b3019/typing_inspection-0.4.5-py3-none-any.whl',
+                       14874,
+                       'bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39',
+                       ('typing-extensions',)),
+ 'urllib3': ('2.8.1',
+             'urllib3-2.8.1-py3-none-any.whl',
+             'https://files.pythonhosted.org/packages/2a/6c/4df62db7d535c9b55abf7dfc92f86f15234eb82f7f45ce9ffc2be9f70743/urllib3-2.8.1-py3-none-any.whl',
+             137362,
+             '12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435',
+             ()),
+ 'websocket-client': ('1.9.2',
+                      'websocket_client-1.9.2-py3-none-any.whl',
+                      'https://files.pythonhosted.org/packages/d5/d2/cc4dc1271e464942db7ee278baae2daa99ee77cb2af744025c04da585a3e/websocket_client-1.9.2-py3-none-any.whl',
+                      95786,
+                      'e1a673830a9c7bfa47b1cd3d5e4178f4c9651d80a4eab02c9c23a1c3ec6250ce',
+                      ())}
+
 
 class DependencyLockError(RuntimeError):
     pass
 
 
+def _packages():
+    version = sys.version_info[:2]
+    if version == (3, 12):
+        return LOCKED_PACKAGES
+    if version == (3, 15):
+        return LOCKED_PACKAGES_315
+    raise DependencyLockError("当前 Python / 平台尚缺已验证依赖锁，已停止自动安装或构建")
+
+
 def require_target():
-    if (sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12)
+    if (sys.implementation.name != "cpython" or sys.version_info[:2] not in ((3, 12), (3, 15))
             or sys.platform != "win32" or struct.calcsize("P") != 8
             or platform.machine().lower() not in ("amd64", "x86_64")):
         raise DependencyLockError("当前 Python / 平台尚缺已验证依赖锁，已停止自动安装或构建")
@@ -386,15 +762,16 @@ def require_target():
 
 def closure(names):
     require_target()
+    packages = _packages()
     selected = set()
     def add(name):
         name = re.sub(r"[-_.]+", "-", str(name)).lower()
-        if name not in LOCKED_PACKAGES:
+        if name not in packages:
             raise DependencyLockError("依赖不在固定生产清单中，已停止安装")
         if name in selected:
             return
         selected.add(name)
-        for child in LOCKED_PACKAGES[name][5]:
+        for child in packages[name][5]:
             add(child)
     for name in names:
         add(name)
@@ -403,17 +780,27 @@ def closure(names):
 
 def wheel_spec(name):
     try:
-        version, filename, url, size, digest, _deps = LOCKED_PACKAGES[name]
+        version, filename, url, size, digest, _deps = _packages()[name]
     except (KeyError, TypeError):
         raise DependencyLockError("依赖不在固定生产清单中，已停止安装") from None
+    if url == LOCAL_BUILD_SOURCE:
+        raise DependencyLockError("该依赖在当前 Python 只有本地自建 wheel，不在官方下载锁内，请在隔离环境手工安装")
     return filename, AssetSpec("python-wheel-" + name, version, url, size, digest)
+
+
+def locked_version(name):
+    try:
+        return _packages()[name][0]
+    except (KeyError, TypeError):
+        raise DependencyLockError("依赖不在固定生产清单中，已停止安装") from None
 
 
 def verify_runtime_lock(names=None):
     require_target()
-    selected = closure(names if names is not None else LOCKED_PACKAGES)
+    packages = _packages()
+    selected = closure(names if names is not None else packages)
     for name in selected:
-        record = LOCKED_PACKAGES[name]
+        record = packages[name]
         try:
             installed = importlib.metadata.version(name)
         except Exception:

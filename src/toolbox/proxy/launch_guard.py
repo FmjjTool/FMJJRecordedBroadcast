@@ -14,6 +14,13 @@ import re
 import sys
 import threading
 
+
+def _is_reserved(name):
+    # PureWindowsPath.is_reserved 在 3.15 已移除；3.13+ 使用 os.path.isreserved。
+    check = getattr(os.path, "isreserved", None)
+    return check(name) if check is not None else PureWindowsPath(name).is_reserved()
+
+
 _owners_lock = threading.RLock()
 _owners = []
 _blocked = False
@@ -32,7 +39,7 @@ def local_path(value: str) -> Path:
     if (not re.fullmatch(r"[A-Za-z]:", path.drive) or path.root != "\\"
             or not 2 <= len(path.parts) <= 64
             or any(part in ("", ".", "..") or ":" in part or part.endswith((".", " "))
-                   or PureWindowsPath(part).is_reserved() for part in parts[1:])):
+                   or _is_reserved(part) for part in parts[1:])):
         raise LaunchGuardError("代理启动仅支持本地绝对路径，已停止操作")
     return Path(str(path))
 
