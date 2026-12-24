@@ -19,7 +19,8 @@ IM_HOST = "imapi.douyin.com"
 WEB_HOST = "www.douyin.com"
 SELF_API = "https://www.douyin.com/aweme/v1/web/user/profile/self/"
 USER_INFO_API = "https://www.douyin.com/aweme/v1/web/im/user/info/"
-MEDIA_SUFFIXES = ("douyinpic.com", "byteimg.com", "douyin.com", "pstatp.com", "snssdk.com")
+MEDIA_SUFFIXES = ("douyinpic.com", "byteimg.com", "douyin.com", "pstatp.com", "snssdk.com",
+                  "douyinstatic.com")
 MAX_PROTO_BYTES = 8 * 1024 * 1024
 _DIGITS = re.compile(r"[0-9]{1,30}\Z")
 _SEC_UID = re.compile(r"[A-Za-z0-9._-]{1,256}\Z")

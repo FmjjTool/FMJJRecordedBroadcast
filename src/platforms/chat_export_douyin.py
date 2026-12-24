@@ -28,8 +28,8 @@ from toolbox.chat_export_common import (
     normalize_only_ids,
     platform_meta,
 )
-from .chat_export_http import cookie_pairs
-from .chat_export_douyin_http import DouyinChatHTTP
+from .chat_export_http import SafeHTTP, cookie_pairs
+from .chat_export_douyin_http import DouyinChatHTTP, MEDIA_SUFFIXES
 
 CHAT_URL = "https://www.douyin.com/chat?isPopup=1"
 CHAT_FALLBACK_URL = "https://www.douyin.com/chat"
@@ -38,8 +38,10 @@ SEL_CONV_TITLE = 'div[class*="conversationConversationItemtitle"], [class*="Conv
 USER_INFO_API = "https://www.douyin.com/aweme/v1/web/im/user/info/"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
-MEDIA_SUFFIXES = ("douyinpic.com", "byteimg.com", "douyin.com", "pstatp.com", "snssdk.com")
 MAX_SINGLE_MEDIA = 25 * 1024 * 1024
+VOICE_HEADERS = {"User-Agent": UA, "Referer": "https://www.douyin.com/chat"}
+_VOICE_EXT_RE = re.compile(r"\.[a-z0-9]{1,5}\Z")
+_VOICE_ID_RE = re.compile(r"[0-9A-Za-z_-]{1,80}\Z")
 
 
 def _pause(seconds: float, should_stop) -> None:
@@ -212,6 +214,88 @@ def _downscale_avatar(context, out_dir: Path, url: str, cache: dict, should_stop
     if log:
         log("  ! 头像下载失败，保留在线链接")
     cache[value] = value
+    return value
+
+
+def _is_remote_url(value) -> bool:
+    return type(value) is str and value.startswith(("https://", "http://"))
+
+
+def _voice_relative_existing(out_dir: Path, msg_id: str) -> str:
+    if not _VOICE_ID_RE.fullmatch(str(msg_id or "")):
+        return ""
+    directory = ensure_within(out_dir, out_dir / "voice")
+    if not directory.is_dir():
+        return ""
+    for candidate in sorted(directory.glob(str(msg_id) + ".*")):
+        if candidate.is_file() and candidate.stem == str(msg_id):
+            return candidate.relative_to(out_dir).as_posix()
+    return ""
+
+
+def _voice_suffix(url: str) -> str:
+    suffix = Path(urlparse(url).path).suffix.lower()
+    return suffix if _VOICE_EXT_RE.fullmatch(suffix) else ".mpeg"
+
+
+def _download_voice(context, out_dir: Path, url: str, msg_id: str, cache: dict,
+                    should_stop, log) -> str:
+    """Save one voice message under ``voice/<msg_id>.<ext>``; failures keep the URL."""
+    value = _https(url)
+    if not value.startswith("https://"):
+        return value
+    if not _VOICE_ID_RE.fullmatch(str(msg_id or "")):
+        return value
+    key = (str(msg_id), value)
+    if key in cache:
+        return cache[key]
+    if should_stop and should_stop():
+        raise ChatExportError("cancelled")
+    try:
+        existing = _voice_relative_existing(out_dir, str(msg_id))
+        if existing:
+            cache[key] = existing
+            return existing
+        check_host(value, schemes=("https",), suffixes=MEDIA_SUFFIXES)
+        directory = ensure_within(out_dir, out_dir / "voice")
+        target = ensure_within(out_dir, directory / (str(msg_id) + _voice_suffix(value)))
+        if isinstance(context, SafeHTTP):
+            context.download(value, target, base_dir=out_dir, max_bytes=MAX_SINGLE_MEDIA,
+                             headers=VOICE_HEADERS)
+        else:
+            response = context.request.get(value, headers=VOICE_HEADERS,
+                                           timeout=45000, max_redirects=0)
+            if not response.ok:
+                raise RuntimeError("bad status")
+            content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if (content_type.startswith("text/") or "json" in content_type
+                    or "xml" in content_type or "svg" in content_type):
+                raise RuntimeError("not audio")
+            body = response.body()
+            if not body or len(body) > MAX_SINGLE_MEDIA:
+                raise RuntimeError("bad size")
+            directory.mkdir(parents=True, exist_ok=True)
+            temp = target.with_name("." + target.name + ".tmp")
+            try:
+                temp.write_bytes(body)
+                temp.replace(target)
+            finally:
+                if temp.exists():
+                    try:
+                        temp.unlink()
+                    except OSError:
+                        pass
+        result = target.relative_to(out_dir).as_posix()
+        cache[key] = result
+        return result
+    except ChatExportError as exc:
+        if exc.code in ("cancelled", "identity"):
+            raise
+    except Exception:
+        pass
+    if log:
+        log("  ! 语音下载失败，保留在线链接")
+    cache[key] = value
     return value
 
 
@@ -1512,6 +1596,42 @@ def fetch_conversations(cookie: str, *, should_stop=None, identity_check=None,
         return items
 
 
+def localize_profile_voices(out_dir: Path, payload: dict, *, should_stop=None,
+                            log=None, progress=None) -> dict:
+    """Save voice messages still pointing at remote URLs in an existing payload."""
+    log = log or (lambda _message: None)
+    progress = progress or (lambda _done, _total, _label: None)
+    out_dir = Path(out_dir)
+    jobs: list[dict] = []
+    for conv in payload.get("convs") or []:
+        if not isinstance(conv, dict):
+            continue
+        for message in conv.get("messages") or []:
+            if isinstance(message, dict) and _is_remote_url(message.get("audio")):
+                jobs.append(message)
+    if not jobs:
+        log("语音均已保存在本地，无需导出")
+        return {"total": 0, "downloaded": 0, "failed": 0, "remaining": 0}
+    log(f"待导出语音：{len(jobs)} 条")
+    begin_stage(log, progress, "导出消息语音")
+    cache: dict[tuple[str, str], str] = {}
+    downloaded = failed = 0
+    with SafeHTTP("", hosts=(), suffixes=MEDIA_SUFFIXES, should_stop=should_stop) as http:
+        for index, message in enumerate(jobs, 1):
+            if should_stop and should_stop():
+                raise ChatExportError("cancelled")
+            relative = _download_voice(http, out_dir, str(message.get("audio") or ""),
+                                       str(message.get("id") or ""), cache, should_stop, log)
+            if _is_remote_url(relative):
+                failed += 1
+            else:
+                message["audio"] = relative
+                downloaded += 1
+            progress(index, len(jobs), "导出消息语音")
+    return {"total": len(jobs), "downloaded": downloaded, "failed": failed,
+            "remaining": failed}
+
+
 def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str = "",
            only_ids: list[str] | None = None, max_messages: int = 50000,
            remark: str = "", template_path: Path,
@@ -1798,6 +1918,24 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
             for uid, item in previous.items():
                 if uid not in conversations:
                     conversations[uid] = item
+        begin_stage(log, progress, "下载消息语音")
+        voice_jobs = [
+            message for conv_item in conversations.values()
+            for message in conv_item.get("messages", [])
+            if isinstance(message, dict) and _is_remote_url(message.get("audio"))
+        ]
+        voice_cache: dict[tuple[str, str], str] = {}
+        for index, message in enumerate(voice_jobs, 1):
+            if should_stop and should_stop():
+                raise ChatExportError("cancelled")
+            check_identity()
+            message["audio"] = _download_voice(
+                context, out_dir, str(message.get("audio") or ""),
+                str(message.get("id") or ""), voice_cache, should_stop, log)
+            if index == len(voice_jobs) or index % 5 == 0:
+                progress(index, len(voice_jobs), "下载消息语音")
+        if voice_jobs:
+            log(f"消息语音：{len(voice_jobs)} 条")
         if isinstance(page, DouyinChatHTTP) and page.self_info()["uid"] != me["uid"]:
             raise ChatExportError("identity")
         check_identity()

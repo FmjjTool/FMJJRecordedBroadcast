@@ -340,6 +340,10 @@ class ChatPlatformPanel(QWidget):
         self._avatar_pixmap_cache: dict[tuple[str, str, int], QPixmap] = {}
         self._sender_avatars: dict[str, str] = {}
         self._sender_avatar_names: dict[str, str] = {}
+        self._voice_player = None
+        self._voice_output = None
+        self._voice_button: QPushButton | None = None
+        self._voice_target = ""
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.timeout.connect(self._request_current_messages)
@@ -440,12 +444,22 @@ class ChatPlatformPanel(QWidget):
         self.stop_btn = self._button("停止", "stop", "danger")
         self.stop_btn.setEnabled(False)
         self.refresh_btn = self._button("刷新记录", "refresh", "secondary")
+        self.voice_btn: QPushButton | None = None
+        if self.platform == "douyin":
+            self.voice_btn = self._button("导出语音", "download", "secondary")
+            self.voice_btn.setToolTip("把本机记录中仍为在线链接的语音保存到本地 voice 文件夹")
+            self.voice_btn.setEnabled(False)
+            self.voice_btn.clicked.connect(self._start_localize_voices)
         self.open_dir_btn = self._button("打开导出目录", "folder", "secondary")
         self.start_btn.clicked.connect(self._start_export)
         self.stop_btn.clicked.connect(self._stop_export)
         self.refresh_btn.clicked.connect(lambda: self.refresh_local_data(force=True))
         self.open_dir_btn.clicked.connect(self._open_export_dir)
-        for button in (self.start_btn, self.stop_btn, self.refresh_btn, self.open_dir_btn):
+        buttons = [self.start_btn, self.stop_btn, self.refresh_btn]
+        if self.voice_btn is not None:
+            buttons.append(self.voice_btn)
+        buttons.append(self.open_dir_btn)
+        for button in buttons:
             actions_row.addWidget(button)
         actions_row.addStretch(1)
         self.summary_label = QLabel("本机暂无导出记录")
@@ -696,6 +710,9 @@ class ChatPlatformPanel(QWidget):
             "将当前会话固定在本机列表顶部，重启后保留"
         )
         self.pin_conv_btn.setEnabled(enabled and not self._loading)
+        if self.voice_btn is not None:
+            self.voice_btn.setEnabled(
+                bool(self._conversations) and not self._busy and not self._loading)
 
     def _show_conv_menu(self, pos) -> None:
         item = self.conv_list.itemAt(pos)
@@ -774,6 +791,7 @@ class ChatPlatformPanel(QWidget):
         return max(160, viewport - self.VIRTUAL_MARGIN_X - self.VIRTUAL_MARGIN_RIGHT)
 
     def _clear_virtual_widgets(self) -> None:
+        self._stop_voice()
         self._more_button = None
         for widget in self._virtual_widgets.values():
             widget.hide()
@@ -1296,6 +1314,12 @@ class ChatPlatformPanel(QWidget):
         for index in list(self._virtual_widgets):
             if index < start or index >= end:
                 widget = self._virtual_widgets.pop(index)
+                if self._voice_button is not None:
+                    try:
+                        if widget is self._voice_button or widget.isAncestorOf(self._voice_button):
+                            self._stop_voice()
+                    except RuntimeError:
+                        self._stop_voice()
                 if self._virtual_items[index].get("kind") == "more":
                     self._more_button = None
                 widget.hide()
@@ -1505,7 +1529,17 @@ class ChatPlatformPanel(QWidget):
             caption.setProperty("role", "caption")
             col.addWidget(caption)
         if audio:
-            media_buttons.append(self._media_button("打开语音", audio))
+            if audio.startswith(("https://", "http://")):
+                media_buttons.append(self._media_button("打开语音", audio))
+            else:
+                play_btn = QPushButton("播放语音")
+                play_btn.setProperty("variant", "secondary")
+                play_btn.setCursor(Qt.PointingHandCursor)
+                play_btn.setToolTip("在页面内直接播放这段本地语音")
+                play_btn.clicked.connect(
+                    lambda _checked=False, v=audio, b=play_btn: self._toggle_voice(v, b)
+                )
+                media_buttons.append(play_btn)
         if video:
             media_buttons.append(self._media_button("打开视频", video))
         if media_buttons:
@@ -1556,6 +1590,107 @@ class ChatPlatformPanel(QWidget):
             self._append_log("附件文件不存在或路径无效，无法打开")
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def _ensure_voice_player(self):
+        if self._voice_player is not None:
+            return self._voice_player
+        try:
+            from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+        except Exception:
+            self._append_log("语音播放失败：当前环境不支持内置音频播放")
+            return None
+        player = QMediaPlayer(self)
+        output = QAudioOutput(self)
+        player.setAudioOutput(output)
+        player.errorOccurred.connect(self._on_voice_error)
+        player.mediaStatusChanged.connect(self._on_voice_status)
+        self._voice_player = player
+        self._voice_output = output
+        return player
+
+    def _toggle_voice(self, value: str, button: QPushButton) -> None:
+        if self._voice_button is button and self._voice_target:
+            self._stop_voice()
+            return
+        self._stop_voice()
+        value = str(value or "").strip()
+        if not value:
+            return
+        try:
+            base = chat_export.export_dir(self.platform, create=False).resolve()
+            target = (base / value).resolve()
+            if base not in target.parents or not target.is_file():
+                raise ValueError("missing")
+        except Exception:
+            self._append_log("语音文件不存在或路径无效，无法播放")
+            return
+        player = self._ensure_voice_player()
+        if player is None:
+            return
+        self._voice_target = str(target)
+        self._voice_button = button
+        button.setText("停止播放")
+        player.setSource(QUrl.fromLocalFile(str(target)))
+        player.play()
+
+    def _stop_voice(self) -> None:
+        player = self._voice_player
+        if player is not None:
+            try:
+                player.stop()
+                player.setSource(QUrl())
+            except RuntimeError:
+                pass
+        button = self._voice_button
+        self._voice_button = None
+        self._voice_target = ""
+        if button is not None:
+            try:
+                button.setText("播放语音")
+            except RuntimeError:
+                pass
+
+    def _release_voice_player(self) -> None:
+        self._stop_voice()
+        player = self._voice_player
+        output = self._voice_output
+        self._voice_player = None
+        self._voice_output = None
+        for obj in (player, output):
+            if obj is not None:
+                try:
+                    obj.deleteLater()
+                except RuntimeError:
+                    pass
+
+    def _on_voice_error(self, error, _error_string) -> None:
+        if self._voice_button is None:
+            return
+        try:
+            from PySide6.QtMultimedia import QMediaPlayer
+            if error == QMediaPlayer.NoError:
+                return
+        except Exception:
+            pass
+        self._append_log("语音播放失败：当前环境无法播放该音频")
+        self._stop_voice()
+
+    def _on_voice_status(self, status) -> None:
+        if self._voice_button is None:
+            return
+        try:
+            from PySide6.QtMultimedia import QMediaPlayer
+        except Exception:
+            return
+        if status == QMediaPlayer.EndOfMedia:
+            self._stop_voice()
+        elif status == QMediaPlayer.InvalidMedia:
+            self._append_log("语音播放失败：当前环境无法播放该音频")
+            self._stop_voice()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._stop_voice()
+        super().hideEvent(event)
 
     def _schedule_message_filter(self) -> None:
         self._search_timer.start(180)
@@ -1633,6 +1768,66 @@ class ChatPlatformPanel(QWidget):
             lambda result, err: self._page._update_done(self.platform, result, err),
             owner=self._page,
         )
+
+    def _start_localize_voices(self) -> None:
+        if self._busy:
+            return
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+        self._set_busy(True, cancellable=True)
+        self.log_view.clear()
+        self._append_log("开始导出本机记录中的语音到本地")
+        run_bg(
+            lambda: chat_export.localize_voices(
+                self.platform,
+                log=lambda line: post_to_main(self._page._log_from_worker, self.platform, line),
+                progress=lambda done, total, label: post_to_main(
+                    self._page._progress_from_worker, self.platform, done, total, label),
+                cancel_event=cancel_event,
+            ),
+            lambda result, err: self._finish_localize_voices(result, err),
+            owner=self._page,
+        )
+
+    def _finish_localize_voices(self, result, err) -> None:
+        self._set_busy(False)
+        if err:
+            if isinstance(err, ChatExportError):
+                if err.code == "cancelled":
+                    self.progress_label.setText("已取消")
+                    self._append_log("导出语音已取消")
+                    self._page.app.toast("导出语音已取消", "warning")
+                    return
+                message = err.public_message()
+            else:
+                message = str(err) or "导出语音失败"
+            self.progress_label.setText(f"失败：{message}")
+            self._append_log(f"导出语音失败：{message}")
+            self._page.app.toast(f"导出语音失败：{message}", "error")
+            return
+        result = result if isinstance(result, dict) else {}
+        total = int(result.get("total") or 0)
+        downloaded = int(result.get("downloaded") or 0)
+        failed = int(result.get("failed") or 0)
+        self.progress_bar.setRange(0, 1)
+        self.progress_bar.setValue(1)
+        if total == 0:
+            self.progress_label.setText("已完成：语音均已保存在本地")
+            self._append_log("本机记录中的语音均已保存在本地 voice 文件夹")
+            self._page.app.toast("语音均已保存在本地", "success")
+            return
+        if failed:
+            self.progress_label.setText(f"已完成：{downloaded} 条已保存，{failed} 条失败")
+            self._append_log(
+                f"语音导出完成：{downloaded} 条已保存到本地 voice 文件夹，"
+                f"{failed} 条下载失败并保留在线链接")
+            self._page.app.toast(
+                f"语音导出完成：{downloaded} 条已保存，{failed} 条失败", "warning")
+        else:
+            self.progress_label.setText(f"已完成：{downloaded} 条语音已保存")
+            self._append_log(f"语音导出完成：{downloaded} 条已保存到本地 voice 文件夹")
+            self._page.app.toast(f"{downloaded} 条语音已保存到本地", "success")
+        self.refresh_local_data(force=True)
 
     def _fetch_worker(self, cancel_event: threading.Event) -> dict:
         try:
@@ -1960,10 +2155,20 @@ class ChatExportPage(BasePage):
     def has_active_tasks(self) -> bool:
         return any(panel.has_active_tasks() for panel in self._panels.values())
 
+    def on_hide(self):
+        for panel in self._panels.values():
+            panel._stop_voice()
+
     def shutdown(self):
         for panel in self._panels.values():
             if panel._cancel_event is not None:
                 panel._cancel_event.set()
+            panel._release_voice_player()
+
+    def on_unload(self):
+        for panel in self._panels.values():
+            panel._release_voice_player()
+        super().on_unload()
 
     def on_theme_changed(self) -> None:
         for panel in self._panels.values():

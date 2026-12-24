@@ -589,3 +589,31 @@ def update_conversation(platform: str, conv_uid: str, *,
         "added": max(0, after - before),
     })
     return result
+
+
+def localize_voices(platform: str, *, log=None, progress=None,
+                    cancel_event=None) -> dict:
+    """Save voice messages still pointing at remote URLs into the local export folder."""
+    _platform(platform)
+    if platform != "douyin":
+        raise ChatExportError("unsupported", detail="当前平台的语音随导出保存到本地")
+    log = log or (lambda _message: None)
+    progress = progress or (lambda _done, _total, _label: None)
+    should_stop = cancel_event.is_set if cancel_event is not None else None
+    lock = _OUTPUT_LOCKS[platform]
+    if not lock.acquire(blocking=False):
+        raise ChatExportError("blocked", detail="该平台已有任务在进行")
+    try:
+        out_dir = export_dir(platform, create=False)
+        payload = _read_payload(platform)
+        if not payload:
+            raise ChatExportError("empty", detail="本机暂无导出记录")
+        from platforms.chat_export_douyin import localize_profile_voices
+        result = localize_profile_voices(
+            out_dir, payload, should_stop=should_stop, log=log, progress=progress)
+        if result.get("downloaded"):
+            write_baseline(out_dir, platform, payload)
+            reread_viewer(out_dir, TEMPLATE_PATH, platform, payload)
+        return result
+    finally:
+        lock.release()
