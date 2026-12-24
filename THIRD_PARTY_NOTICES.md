@@ -65,13 +65,13 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 - 版本与来源：7-Zip 26.06 x64 官方发行版，未修改二进制内容。
 - 许可证：主要部分按 **GNU LGPL-2.1-or-later** 分发；其中 unRAR 代码带有额外限制
   （仅可用于解压 RAR，不得用于开发 RAR 压缩程序），本项目只调用其解压能力。
-- 用途：网盘下载完成后的可选解压，以及项目内的压缩包处理；发布包通过 `build.py`
+- 用途：网盘下载完成后的可选解压，以及项目内的压缩包处理；发布包通过 `tools/build.py`
   的 `ADD_DATA` 一并携带，未改变其授权条件。
 
 ### 关于内置 CCTV 投屏取流引擎
 
 - 文件：`src/toolbox/cctv_cast/worker.py`、`pool.py`、`transport.py`、`quality.py`、
-  `vendor/ysp-live.py`、`vendor/UPSTREAM.json`，随 `build.py` 的 `ADD_DATA` 一并携带。
+  `vendor/ysp-live.py`、`vendor/UPSTREAM.json`，随 `tools/build.py` 的 `ADD_DATA` 一并携带。
 - 来源：[akiralereal/iptv](https://github.com/akiralereal/iptv)（GPL-3.0）的
   `extractors/yangshipin/cast/`；其中 `vendor/ysp-live.py` 上游为
   [waastudios/ysptp-docker](https://github.com/waastudios/ysptp-docker) v9.5.0

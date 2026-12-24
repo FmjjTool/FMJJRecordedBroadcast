@@ -25,15 +25,15 @@
 
 **现有一键检查工具**：
 
-根目录 [check_git_sync.py](../../../../check_git_sync.py) 是仓库开发工具，仅依赖 Python 3.10+ 标准库与 Git；Windows 可双击 [检查本地云端差异.cmd](../../../../检查本地云端差异.cmd)。它不属于单个 skill 导出包，不复制进 skills。命令在仓库根目录执行：
+仓库根目录 `tools/commit_code.py`（[文件](../../../../tools/commit_code.py)）同时提供差异检查（`--check`）与快捷提交/推送，仅依赖 Python 3.10+ 标准库与 Git。它不属于单个 skill 导出包，不复制进 skills。命令在仓库根目录执行：
 
 | 场景 | 命令与含义 |
 | --- | --- |
-| 本次在线检查 | `python check_git_sync.py`，默认每组最多 20 项 |
-| 完整清单 | `python check_git_sync.py --limit 0`，不截断列表 |
-| 指定仓库 | `python check_git_sync.py --repo "D:/PythonApps/FMJJRecordedBroadcast"`；默认检查脚本所在仓库，不是终端当前目录 |
-| 明确远端目标 | `python check_git_sync.py --target origin/main`；main 默认 origin/main，其他分支默认取已配置的 origin upstream，但仍须先确认本次映射；detached HEAD 须显式指定 |
-| 仅缓存检查 | `python check_git_sync.py --offline`；不联网，不能满足更新前本次成功 fetch 门禁 |
+| 本次在线检查 | `python tools/commit_code.py --check`，默认每组最多 20 项 |
+| 完整清单 | `python tools/commit_code.py --check --limit 0`，不截断列表 |
+| 指定仓库 | `python tools/commit_code.py --check --repo "D:/PythonApps/FMJJRecordedBroadcast"`；默认检查脚本所在仓库，不是终端当前目录 |
+| 明确远端目标 | `python tools/commit_code.py --check --target origin/main`；main 默认 origin/main，其他分支默认取已配置的 origin upstream，但仍须先确认本次映射；detached HEAD 须显式指定 |
+| 仅缓存检查 | `python tools/commit_code.py --check --offline`；不联网，不能满足更新前本次成功 fetch 门禁 |
 
 - 必须先完成步骤 1 的 status、基线及必要非提交恢复点核对；检查器是在 fetch 后读取工作区状态，不能替代此前置动作，也不要求新建备份提交。
 - 退出码 `0` 表示比较一致且工作区干净，`1` 表示检查完成但发现历史 / 文件 / 工作区差异，`2` 表示失败或不完整，`130` 表示用户取消。不能把 `1` 一律当网络失败；`0/1` 仍须辨别在线 / 离线来源，只有本次在线 fetch 成功且比较完整才满足远端检查。

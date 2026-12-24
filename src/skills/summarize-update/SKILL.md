@@ -1,7 +1,7 @@
 ---
 name: summarize-update
 agent_created: true
-description: "按请求区分更新总结、Git 推送与版本发布，总结默认不推送。构建标准 / FULL、修改 build.py、内置清单、依赖解析或排查缺依赖时同样使用；普通 push 不附带打包、改版本或 Release，双版本细节按需读取。"
+description: "按请求区分更新总结、Git 推送与版本发布，总结默认不推送。构建标准 / FULL、修改 tools/build.py、内置清单、依赖解析或排查缺依赖时同样使用；普通 push 不附带打包、改版本或 Release，双版本细节按需读取。"
 ---
 
 # 更新总结、构建与版本发布
@@ -29,7 +29,7 @@ description: "按请求区分更新总结、Git 推送与版本发布，总结�
 - 按总约定重新成功 fetch 并比较目标分支；分叉先列差异、等待明确取舍，禁止强制推送。推送前本地有多个未推送提交时，按总约定约定 2 先合并为一次更新提交（只合并未推送提交，不改写云端已有历史）。
 - 本次适用测试通过，未验证的真实 UI、平台和硬件行为明确列出。涉及发布、依赖或产物先读 [安全基线](../security-baseline/SKILL.md)。
 - 构建、打包态冒烟只在独立目录/程序副本执行，运行数据与端口隔离；不会清理或覆盖用户运行实例、真实 `config/` 或 `download/`。
-- 构建双版本、改 build.py / 内置清单 / 依赖查找顺序或排查缺依赖时，完整读取 [标准版与 FULL 内置版](references/release-editions.md)。
+- 构建双版本、改 tools/build.py / 内置清单 / 依赖查找顺序或排查缺依赖时，完整读取 [标准版与 FULL 内置版](references/release-editions.md)。
 
 ## 版本号
 
@@ -52,14 +52,14 @@ description: "按请求区分更新总结、Git 推送与版本发布，总结�
 
 ### 3. 构建与产物验证
 
-标准版：python build.py --edition standard。FULL 在明确要求时按双版本参考追加准备、构建与验收；同版本共用一个 Release。
+标准版：python tools/build.py --edition standard。FULL 在明确要求时按双版本参考追加准备、构建与验收；同版本共用一个 Release。
 
 - 构建环境使用当前可用的可信 Python、PyInstaller 和 Inno Setup，运行前探测能力；不把某个宿主路径、历史耗时、固定体积或“未安装 gh”等事实写成前提。
 - 不通过清空安全注入、卸载 shim、绕过删除保护或 ExecutionPolicy Bypass 来使构建通过。被保护阻止时按受支持路径处理并报告，不能禁用保护续跑。
-- build.py 的隐私扫描失败即中止整个发布；禁止绕过。验证实际安装器存在、非零字节，名称为 `FengMingToolbox_Setup_<版本>.exe` 或 `FengMingToolbox_Full_Setup_<版本>.exe`，文件名版本无 v 前缀。
+- tools/build.py 的隐私扫描失败即中止整个发布；禁止绕过。验证实际安装器存在、非零字节，名称为 `FengMingToolbox_Setup_<版本>.exe` 或 `FengMingToolbox_Full_Setup_<版本>.exe`，文件名版本无 v 前缀。
 - 打包态必须实际启动一次并检查关键懒加载页面；在 `_smoking/` 下的可写独立产物副本中启动，隔离 `config/`、`download/`、`logs/` 与端口。只记录“启动成功”不能代表所有页面通过；出现 Traceback、导入缺失或异常即停止发布。
 - 只有自己创建且完全隔离的进程可正常收尾。不要在待上传的 dist 里生成运行数据后再靠批量删除补救；最终待分发目录继续隐私扫描。
-- 页面懒加载的 hidden-import 以 build.py 当前按 src/gui_qt/pages/*.py 生成的收集逻辑核对；不能只信 PyInstaller 静态分析已收齐。
+- 页面懒加载的 hidden-import 以 tools/build.py 当前按 src/gui_qt/pages/*.py 生成的收集逻辑核对；不能只信 PyInstaller 静态分析已收齐。
 - 记录实际字节数、构建日志和 SHA-256。体积、耗时与完成条件以本次工具结果为准，不使用历史固定值作验收。
 
 ### 4. 更新说明与本地提交
@@ -99,7 +99,7 @@ Release 正文与非秘密临时辅助文件放本任务 `_smoking/` 子目录�
 
 统计取实际 `git log <上一tag>..HEAD` 与 `git diff --shortstat <上一tag>..HEAD`。上传**本次声明提供的全部安装器 + 一个 `SHA256SUMS.txt`**：标准单包通常共 2 个必需资产；标准/FULL 双包通常共 3 个必需资产。额外已授权资产另列，不把固定资产数作为唯一完成依据。
 
-`SHA256SUMS.txt` 由 build.py 按当前版本磁盘实际存在的安装器生成，每包一行。上传前核对它不含旧版本或本轮未验证的旧产物；缺该文件客户端拒绝自动安装，只允许手动下载。上传时长与超时按实测包体、网络和可用工具配置，不固化历史秒数。
+`SHA256SUMS.txt` 由 tools/build.py 按当前版本磁盘实际存在的安装器生成，每包一行。上传前核对它不含旧版本或本轮未验证的旧产物；缺该文件客户端拒绝自动安装，只允许手动下载。上传时长与超时按实测包体、网络和可用工具配置，不固化历史秒数。
 
 ## 验证与汇报
 

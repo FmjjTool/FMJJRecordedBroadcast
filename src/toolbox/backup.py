@@ -326,6 +326,13 @@ def encode_supported_config_payload(value, rel, redacted):
         raise BackupError("配置 JSON 损坏或结构不受支持，未导出") from None
     name = rel[-1]
     if name == "config.json":
+        # Legacy field removed from the schema: never carry it into backups,
+        # even when restoring an old config that still contains it.
+        if isinstance(value, dict) and isinstance(value.get("convert"), dict):
+            if "webwiki_dir" in value["convert"]:
+                value = dict(value)
+                value["convert"] = {k: v for k, v in value["convert"].items()
+                                    if k != "webwiki_dir"}
         allowed = {"convert", "rename", "work_dir", "export_dir", "subtitle_formats"}
         if not isinstance(value, dict) or set(value) - allowed:
             raise BackupError("配置包含尚未支持的设置分区，未导出；原设置保持不变")

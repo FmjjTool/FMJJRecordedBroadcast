@@ -105,11 +105,10 @@ def _settings_payload(payload, *, values=False):
             or re.fullmatch(r"[0-9a-f]{64}", payload["revision"]) is None):
         raise ValueError("资料站操作未开始：请刷新设置、核对内容并确认")
     if values:
-        fields = {"webwiki_dir", "webwiki_backend_port", "webwiki_site_port"}
+        fields = {"webwiki_backend_port", "webwiki_site_port"}
         supplied = payload["values"]
-        if (type(supplied) is not dict or set(supplied) != fields
-                or type(supplied.get("webwiki_dir")) is not str):
-            raise ValueError("资料站设置保存失败：目录或端口格式不正确，请检查后重试")
+        if type(supplied) is not dict or set(supplied) != fields:
+            raise ValueError("资料站设置保存失败：端口格式不正确，请检查后重试")
     return payload
 
 
@@ -123,24 +122,18 @@ def save_settings(payload: dict) -> dict:
         context = wiki_cfg.settings_context()
         if context["revision"] != payload["revision"]:
             raise ValueError("webwiki_settings_changed")
-        desired = payload["values"]["webwiki_dir"] or context["default_root"]
-        with _LOCK:
-            if _active(_SERVICE) and not _same_root(_SERVICE.root, desired):
-                raise ValueError("webwiki_service_active")
         saved = wiki_cfg.save_settings(payload["values"], payload["revision"])
         with _LOCK:
             if not _active(_SERVICE):
                 _SERVICE = None
         result = _settings_dto(saved, busy=False)
-        result["summary"] = ("资料站设置已保存；端口将在手动停止并再次启动网站后生效。"
-                             if result["restart_required"] else "资料站设置已保存。")
+        result["summary"] = ("资料站端口已保存；新端口将在手动停止并再次启动网站后生效。"
+                             if result["restart_required"] else "资料站端口已保存。")
         return result
     except ValueError as exc:
-        messages = {"webwiki_settings_changed": "资料站设置已变化，请刷新后重新核对并保存",
-                    "webwiki_service_active": "目录未保存：网站仍在运行，请先停止网站后更换目录",
-                    "webwiki_root_unavailable": "目录未保存：请选择已存在、可写的本机目录，且不能包含链接"}
+        messages = {"webwiki_settings_changed": "资料站设置已变化，请刷新后重新核对并保存"}
         raise ValueError(messages.get(str(exc),
-                         "资料站设置保存失败：目录或端口格式不正确，请检查后重试")) from None
+                         "资料站设置保存失败：端口格式不正确，请检查后重试")) from None
     except Exception:
         raise ValueError("资料站设置保存失败：配置不可用或正被占用，请稍后刷新并核对") from None
 

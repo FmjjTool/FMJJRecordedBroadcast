@@ -1,7 +1,7 @@
 """内置 AI Skill 库：定位、枚举、导出（设置页「下载 Skill」功能的数据层）。
 
 skill 资源位于 src/skills/<skill-name>/（SKILL.md + 任意子目录），
-打包时经 build.py ADD_DATA 收进 exe（frozen 后落在 sys._MEIPASS/skills）。
+打包时经 tools/build.py ADD_DATA 收进 exe（frozen 后落在 sys._MEIPASS/skills）。
 「下载」= 把选中 skill 的整个目录复制到用户指定的位置，供 AI 助手挂载使用。
 """
 

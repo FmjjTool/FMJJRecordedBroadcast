@@ -2348,7 +2348,9 @@ class NeteasePage(BasePage):
                         r = download_netease_song(
                             song, out_dir, "jymaster", fallback=use_fallback,
                             include_cover=include_cover, is_cancelled=cancel_event.is_set,
-                            cancel_event=cancel_event)
+                            cancel_event=cancel_event,
+                            progress_cb=lambda done, total, _label=label: card.handle_event(
+                                "bytes", _label, done, total))
                     else:
                         r = download_song_smart(song, out_dir, "", fallback=use_fallback,
                                                 include_cover=include_cover,
@@ -2535,7 +2537,9 @@ class NeteasePage(BasePage):
                     r = download_netease_song(
                         song, out_dir, quality, fallback=use_fallback,
                         include_cover=include_cover, is_cancelled=cancel_event.is_set,
-                        cancel_event=cancel_event)
+                        cancel_event=cancel_event,
+                        progress_cb=lambda done, total, _name=name: card.handle_event(
+                            "bytes", _name, done, total))
                     okf = bool(r and r.success and not r.is_preview)
                     is_preview = bool(r and r.success and r.is_preview)
                     via = (getattr(r, "via_platform", "") or "") if okf or is_preview else ""

@@ -578,10 +578,12 @@ def _try_netease(song: SongInfo, out_dir: str, quality: str = "highest",
                 album_name=str(album.get("name") or ""),
                 duration=round(detail["dt"] / 1000),
                 cover_url=str(album.get("picUrl") or ""), platform="netease")
-            result = download_netease_song(
-                candidate, out_dir, native_quality, fallback=False,
-                include_cover=include_cover, is_cancelled=is_cancelled,
-                cancel_event=cancel_event)
+        # 文件传输与发布不占用外层身份租约：download_netease_song 自身只把
+        # 元数据请求放进租约，并在发布前核对当前账号未发生变化。
+        result = download_netease_song(
+            candidate, out_dir, native_quality, fallback=False,
+            include_cover=include_cover, is_cancelled=is_cancelled,
+            cancel_event=cancel_event)
     except Exception:
         if _smart_download_cancelled(is_cancelled, cancel_event):
             return _cancelled_download_result()
@@ -984,9 +986,27 @@ def _netease_safe_error(code) -> str:
     return _NETEASE_SAFE_ERRORS.get(code, "网易云下载失败，请稍后重试")
 
 
+def _netease_identity_unchanged(snapshot) -> bool:
+    """发布前核对当前网易云身份（开关/凭据值/存储代次）与下载启动时一致。"""
+    if snapshot is None:
+        return False
+    try:
+        from auth import cookie_identity_snapshot
+        current = cookie_identity_snapshot("netease")
+    except Exception:
+        return False
+    return current.token == snapshot.token and current.value == snapshot.value
+
+
+def _netease_auth_changed_result() -> DownloadResult:
+    return DownloadResult(error_message=_netease_safe_error("auth_required"),
+                          error_code="auth_required")
+
+
 def download_netease_song(song: SongInfo, out_dir: str, quality: str = "jymaster",
                            fallback: bool = True, include_cover: bool = True,
-                           is_cancelled=None, cancel_event=None) -> DownloadResult:
+                           is_cancelled=None, cancel_event=None,
+                           progress_cb=None) -> DownloadResult:
     """Download the original ID; typed transport failures may change source.
 
     The native default/master and surround modes keep their existing highest
@@ -997,12 +1017,18 @@ def download_netease_song(song: SongInfo, out_dir: str, quality: str = "jymaster
     files. Publishing keeps the native basename and adds a suffix on collision.
     A supplied event also reaches native chunk/retry checks; a callback alone
     is bridged to the same native checks with a bounded polling wait.
+    progress_cb(done_bytes, total_bytes) forwards native transfer progress.
+    The credential identity lease covers only the short metadata request; the
+    media transfer runs outside the global credential lock and publishing
+    re-checks that the enabled NetEase identity did not change meanwhile.
     """
     from pathlib import Path
     import tempfile
     cancelled = DownloadResult(error_message="下载已取消", error_code="cancelled")
     if is_cancelled is not None and not callable(is_cancelled):
         return DownloadResult(error_message="取消参数无效")
+    if progress_cb is not None and not callable(progress_cb):
+        return DownloadResult(error_message="下载参数无效")
     if cancel_event is None and is_cancelled is not None:
         cancel_event = _CallbackCancelEvent(is_cancelled)
     if cancel_event is not None:
@@ -1040,6 +1066,7 @@ def download_netease_song(song: SongInfo, out_dir: str, quality: str = "jymaster
             transport_codes = _NETEASE_TRANSPORT_ERRORS
             NativeDownloadException = ()
             CookieIdentityErrorType = ()
+            identity_guard = None
             try:
                 from auth import cookie_identity_lease
                 from auth import CookieIdentityError as CookieIdentityErrorType
@@ -1052,13 +1079,26 @@ def download_netease_song(song: SongInfo, out_dir: str, quality: str = "jymaster
                     NativeDownloadException = ()
                 if _netease_cancelled(is_cancelled):
                     return cancelled
+                # 身份租约只覆盖带登录态的短元数据请求（地址/详情/歌词）。
+                info_options = {}
+                if cancel_event is not None:
+                    info_options["cancel_event"] = cancel_event
                 with cookie_identity_lease("netease") as identity:
+                    identity_guard = identity
                     native = MusicDownloader(download_dir=stage, cookie_string=identity.value)
-                    native_options = {"include_cover": include_cover}
-                    if cancel_event is not None:
-                        native_options["cancel_event"] = cancel_event
-                    native_result = native.download_music_file(
-                        int(song.song_id), native_quality, **native_options)
+                    music_info = native.get_music_info(int(song.song_id), native_quality,
+                                                       **info_options)
+                if _netease_cancelled(is_cancelled):
+                    return cancelled
+                # 媒体文件传输不持全局凭据锁：不阻塞 UI 线程读取登录态或其它任务，
+                # 多首歌曲的传输也才能真正并行；发布前再核对身份是否仍是同一账号。
+                native_options = {"include_cover": include_cover, "music_info": music_info}
+                if cancel_event is not None:
+                    native_options["cancel_event"] = cancel_event
+                if progress_cb is not None:
+                    native_options["progress_cb"] = progress_cb
+                native_result = native.download_music_file(
+                    int(song.song_id), native_quality, **native_options)
                 if _netease_cancelled(is_cancelled):
                     return cancelled
                 if getattr(native_result, "cancelled", False):
@@ -1071,6 +1111,8 @@ def download_netease_song(song: SongInfo, out_dir: str, quality: str = "jymaster
                     expected = _netease_expected_seconds(getattr(info, "duration", 0), song.duration)
                     best_ext = _inspect_netease_result(original, stage, expected, requested)
                     if not original.is_preview:
+                        if not _netease_identity_unchanged(identity_guard):
+                            return _netease_auth_changed_result()
                         return _publish_netease_result(original, stage, output, best_ext,
                                                        include_cover, is_cancelled)
                     best = original
@@ -1096,6 +1138,8 @@ def download_netease_song(song: SongInfo, out_dir: str, quality: str = "jymaster
                 return cancelled
             if not fallback or not retry_allowed:
                 if best is not None:
+                    if not _netease_identity_unchanged(identity_guard):
+                        return _netease_auth_changed_result()
                     return _publish_netease_result(best, stage, output, best_ext,
                                                    include_cover, is_cancelled)
                 return original
@@ -1161,6 +1205,8 @@ def download_netease_song(song: SongInfo, out_dir: str, quality: str = "jymaster
                             continue
                         return original
             if best is not None:
+                if not _netease_identity_unchanged(identity_guard):
+                    return _netease_auth_changed_result()
                 return _publish_netease_result(best, stage, output, best_ext,
                                                include_cover, is_cancelled)
             return original

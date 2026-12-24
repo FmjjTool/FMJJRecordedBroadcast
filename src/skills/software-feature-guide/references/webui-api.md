@@ -264,7 +264,7 @@ copy/move/delete计划可额外接受next_ref（空串表示本轮无指定下�
 | GET | /api/localwiki/analytics |
 | GET | /api/localwiki/settings |
 
-settings 只读返回三项公开设置、revision、默认／实际目录、当前自有服务端口及待生效状态，不创建目录或探测健康。POST /api/tools/localwiki/settings 严格接受 {values,revision,confirmed:true}，values 仅为 webwiki_dir / webwiki_backend_port / webwiki_site_port；由原配置 owner 执行 CAS 合并及读回，不迁移目录。POST /api/tools/localwiki/build 严格接受 {revision,confirmed:true}。当前可信启动／构建材料未齐：网站、小程序及全部启动范围、独立构建和依赖构建的部署／重建均在副作用前拒绝；启动拒绝不创建任务，已捕获自有服务仍可停止。设置保存通过不等于执行链开放或整页验收。
+settings 只读返回两项公开端口设置（webwiki_backend_port / webwiki_site_port）、revision、固定根目录（统一导出目录下的「本地资料站」）、当前自有服务端口及待生效状态，不创建目录或探测健康。POST /api/tools/localwiki/settings 严格接受 {values,revision,confirmed:true}，values 仅为 webwiki_backend_port / webwiki_site_port；由原配置 owner 执行 CAS 合并及读回；资料站目录固定，旧配置中的 webwiki_dir 被忽略并在保存时清理。POST /api/tools/localwiki/build 严格接受 {revision,confirmed:true}。当前可信启动／构建材料未齐：网站、小程序及全部启动范围、独立构建和依赖构建的部署／重建均在副作用前拒绝；启动拒绝不创建任务，已捕获自有服务仍可停止。设置保存通过不等于执行链开放或整页验收。
 
 analytics 是独立严格只读查询，只接受可选单个非空 scope=human/qualified/all；重复或未知字段拒绝，不调用旧 overview、不读取访问凭据、不建库。POST /api/tools/localwiki/collect 严格接受 {scope,mode,confirmed:true}，mode=today/date/recent7；date模式还须且仅可增加ISO date（北京时间今天至向前90天），recent7为昨天起七日。返回任务绑定口径、模式、日期顺序与逐日 saved/failed/needs_review/cancelled/not_started及verified，不把部分保存说成整批完成。全局互斥覆盖真实worker生命周期，未知提交不重放。响应必须包含实际整数code=0及相同scope/date；固定公网HTTPS、IP/TLS绑定和有界响应，存储原生持锁/CAS/读回、16MiB/2万快照/300日志/最多16份恢复副本（写入前清理最旧）与非空WAL拒绝。页面/服务/Windows隔离链通过，真实公网、完整build_app及frozen未验。
 

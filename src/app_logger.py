@@ -1,8 +1,9 @@
 """Continuous, private application logs in app-root/logs.
 
 A session is split into 16 MiB files, never stopped merely because a part is
-full. History is retained by default. Diagnostic frames/causes are filtered,
-without arbitrary exception formatting, source lines or local variables.
+full. Startup keeps the configured number of newest app_*.log files (default
+50; 0 disables cleanup). Diagnostic frames/causes are filtered, without
+arbitrary exception formatting, source lines or local variables.
 """
 
 import atexit
@@ -17,11 +18,12 @@ from toolbox.output_privacy import (
     PrivacyStream, clean_text, final_log_text, install_logging_filter,
     safe_exception_text,
 )
-from toolbox.config_manager import get_app_root, get_log_dir
+from toolbox.config_manager import get_app_root, get_log_dir, log_file_limit_readonly
 from toolbox.task_file_log import _open_exclusive
 
 LOG_DIR = get_app_root() / "logs"
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_APP_LOG_NAME_RE = re.compile(r"app_\d{8}_\d{6}_[0-9A-Za-z_.-]+\.log\Z")
 MAX_LOG_BYTES = 16 * 1024 * 1024
 _setup_done = False
 _original_stdout = None
@@ -189,17 +191,22 @@ class _PrivateFormatter(logging.Formatter):
 
 
 def _rotate_logs(max_files):
-    # Explicit legacy retention opt-in only. Default full history does not delete.
-    if type(max_files) is not int or max_files <= 0:
+    # Delete only timestamped application log files directly under LOG_DIR.
+    if type(max_files) is not int or not 1 <= max_files <= 100000:
         return
-    logs = sorted(LOG_DIR.glob("app_*.log"), key=lambda p: p.name)
+    if not LOG_DIR.is_dir():
+        return
+    logs = sorted((
+        path for path in LOG_DIR.glob("app_*.log")
+        if _APP_LOG_NAME_RE.fullmatch(path.name)
+        and not path.is_symlink() and path.is_file()
+    ), key=lambda path: path.name)
     while len(logs) >= max_files:
         path = logs.pop(0)
-        if not path.is_symlink() and path.is_file():
-            try:
-                path.unlink()
-            except OSError:
-                pass
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 def _excepthook(exc_type, exc_value, exc_tb):
@@ -236,11 +243,16 @@ def _flush_on_exit():
         _report_io_failure()
 
 
-def setup_logging(max_files=0, console=True):
-    """Idempotent setup. Full history by default; size controls segmentation."""
+def setup_logging(max_files=None, console=True):
+    """Idempotent setup; None reads the configured retention limit at startup."""
     global _setup_done, _original_stdout, _original_stderr, _log_file_obj, LOG_DIR
     if _setup_done:
         return ""
+    if max_files is None:
+        try:
+            max_files = log_file_limit_readonly()
+        except Exception:
+            max_files = 0
     install_logging_filter(full_errors=True)
     LOG_DIR = get_log_dir()
     _rotate_logs(max_files)

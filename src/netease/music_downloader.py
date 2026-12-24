@@ -429,27 +429,37 @@ class MusicDownloader:
                                     error_code="api_response") from None
     
     def download_music_file(self, music_id: int, quality: str = "jymaster",
-                            include_cover: bool = True, cancel_event=None) -> DownloadResult:
+                            include_cover: bool = True, cancel_event=None,
+                            progress_cb=None,
+                            music_info: Optional[MusicInfo] = None) -> DownloadResult:
         """下载音乐文件到本地
         
         Args:
             music_id: 音乐ID
             quality: 音质等级
             cancel_event: 可选 threading.Event，取消时保留已完成文件
+            progress_cb: 可选 progress_cb(done_bytes, total_bytes)；约每 0.2 秒、
+                首个分块、每次重试起点与完成时各回报一次
+            music_info: 可选已取得的音乐信息；长任务可只把获取元数据的请求
+                放进身份租约，再把结果传入，避免租约覆盖整段文件传输
             
         Returns:
             下载结果对象
         """
         part_path = None
         part_started = False
-        music_info = None
+        if not isinstance(music_info, MusicInfo):
+            music_info = None
+        if not callable(progress_cb):
+            progress_cb = None
         try:
             _check_cancel(cancel_event)
             # 获取音乐信息
-            if cancel_event is None:
-                music_info = self.get_music_info(music_id, quality)
-            else:
-                music_info = self.get_music_info(music_id, quality, cancel_event=cancel_event)
+            if music_info is None:
+                if cancel_event is None:
+                    music_info = self.get_music_info(music_id, quality)
+                else:
+                    music_info = self.get_music_info(music_id, quality, cancel_event=cancel_event)
             _check_cancel(cancel_event)
             
             # 生成文件名：带歌曲 ID，避免同名不同曲（原版/Live/Remix）互相覆盖
@@ -494,10 +504,30 @@ class MusicDownloader:
             part_path = file_path.with_name(file_path.name + ".part")
             expected_size = _expected_media_size(music_info.file_size)
             response_limit = expected_size or MAX_AUDIO_BYTES
+            progress_total = expected_size or 0
+            last_progress = [0.0]
+            first_chunk = [True]
+
+            def report_progress(done: int, *, force: bool = False) -> None:
+                if progress_cb is None:
+                    return
+                now = time.monotonic()
+                is_first_chunk = first_chunk[0] and done > 0
+                if not force and not is_first_chunk and now - last_progress[0] < 0.2:
+                    return
+                if done > 0:
+                    first_chunk[0] = False
+                last_progress[0] = now
+                try:
+                    progress_cb(int(done), int(progress_total))
+                except Exception:
+                    pass  # 进度回调只影响展示，不能中断下载
             for attempt in range(4):
                 try:
                     _check_cancel(cancel_event)
                     total = 0
+                    first_chunk[0] = True
+                    report_progress(0, force=True)
                     with _open_bounded_media_response(
                             music_info.download_url, timeout=(10, 30),
                             max_bytes=response_limit, cancel_event=cancel_event) as response:
@@ -509,6 +539,7 @@ class MusicDownloader:
                                 _check_cancel(cancel_event)
                                 total += len(chunk)
                                 f.write(chunk)
+                                report_progress(total)
                     _check_cancel(cancel_event)
                     if total == 0:
                         raise _IncompleteMediaTransfer("媒体服务未返回完整音频")
@@ -516,6 +547,7 @@ class MusicDownloader:
                         raise _IncompleteMediaTransfer("下载数据不完整")
                     part_path.replace(file_path)
                     part_started = False
+                    report_progress(total, force=True)
                     break
                 except (_MediaTransferInterrupted, _IncompleteMediaTransfer):
                     if part_started:

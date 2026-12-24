@@ -66,7 +66,7 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 | [字幕转换](references/subtitle-conversion.md) | `src/gui_qt/pages/subtitle.py` | 字幕格式批量转换与运行日志 |
 | [日历浏览](references/recording-workflow.md#日历浏览) | `src/gui_qt/pages/calendar.py` | 按年月日查找和打开工作目录中的日期文件夹 |
 | [文件迁移](references/recording-workflow.md#文件迁移) | `src/gui_qt/pages/migrate.py` | 按日期移动或复制文件夹，处理重复文件 |
-| [快捷跳转](references/recording-workflow.md#快捷跳转) | `src/gui_qt/pages/launcher.py` | 分页启动外部软件或链接，按项设置进程跟随 |
+| [快捷跳转](references/recording-workflow.md#快捷跳转) | `src/gui_qt/pages/launcher.py` | 网站多层收藏夹（导入书签 HTML / 搜索 / 编辑 / 新建文件夹与网站，图标按视口懒加载并缓存）与程序分页面板（程序固定 4 列 × 3 行槽位，不按数量合并放大），网站网格按实际行列铺满内容区，右侧中部直接标完整「网站 / 软件」的两个 28×28 圆形浮点按钮叠放在内容区上层（不占布局列）切换，按项设置进程跟随 |
 
 | [歌词转换](references/lyrics-conversion.md) | `src/gui_qt/pages/lyrics_tool.py` | 「字幕转换」内的「歌词转换」页签，支持歌词格式转换、KRC 加解密 |
 | [图片裁切](references/image-crop.md) | `src/gui_qt/pages/image_crop.py` | 四边参考线裁图与批量导出 |

@@ -108,6 +108,29 @@ def performance_auto_start_readonly() -> bool:
     section = data.get("convert", {}) if isinstance(data, dict) else {}
     return isinstance(section, dict) and section.get("performance_auto_start") is True
 
+
+def log_file_limit_readonly() -> int:
+    """启动日志入口读取保留上限；缺失按 50，损坏或非法值关闭清理。"""
+    path = get_config_dir_readonly() / "config.json"
+    if not path.exists():
+        return 50
+    try:
+        with open(path, "r", encoding="utf-8") as stream:
+            data = json.load(stream)
+    except Exception:
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    section = data.get("convert", {})
+    if not isinstance(section, dict):
+        return 0
+    if "max_log_files" not in section:
+        return 50
+    value = section.get("max_log_files")
+    if type(value) is not int or not 0 <= value <= 100000:
+        return 0
+    return value
+
 # 合并后的文件路径
 def _cfg_path() -> Path:
     return get_config_dir() / "config.json"
@@ -321,8 +344,10 @@ DEFAULT_CONVERT_CONFIG_DICT = {
     # 已获取页：导出微博帖子时附带评论区聊天记录的前 N 页（0 = 不抓）
     "weibo_comment_pages": 2,
     "launcher_items": [],
+    # 快捷跳转「网站」：多层收藏夹（浏览器导入的目录树与链接，独立于 launcher_items）
+    "launcher_bookmarks": {},
     "migrate_target_dir": "",
-    "max_log_files": 0,  # 保留旧键兼容；正常入口不再按文件数删除日志
+    "max_log_files": 50,  # 启动时仅保留最近 N 个 app_*.log；0 关闭清理
     "memory_limit_mb": 2048,  # 桌面工作集软回收线；0 关闭自动回收
     "page_unload_minutes": 15,  # 离开页面后卸载空闲页；0 关闭
     "unload_pages_on_memory_pressure": True,  # 超出软上限时卸载空闲页
@@ -389,8 +414,7 @@ DEFAULT_CONVERT_CONFIG_DICT = {
     "image_search_topk": 30,
     # 周边页自动对齐：扫描件精裁模型开关（模型统一放在 models/scan_crop/）
     "scan_crop_model_enabled": True,
-    # 本地资料站：webwiki / webwiki-api 代码目录、GitHub 登录、2 个本地端口
-    "webwiki_dir": "",
+    # 本地资料站：固定使用 统一导出目录/本地资料站；GitHub 登录、2 个本地端口
     "webwiki_backend_port": 8000,
     "webwiki_site_port": 8090,
     "webwiki_open_browser": True,
@@ -764,10 +788,29 @@ def load_launcher_items_readonly():
     return items
 
 
+def load_launcher_items_with_revision():
+    """Read launcher items together with their optimistic revision."""
+    from .convert_cache_store import _launcher_items
+    return _launcher_items(load_convert_config().get("launcher_items", []))
+
+
 def save_launcher_items_settings(items, expected_revision):
     """Replace only launcher items under an optimistic revision check."""
     from .convert_cache_store import save_launcher_settings
     return save_launcher_settings(*_recording_config_locations(), items, expected_revision)
+
+
+def save_launcher_bookmarks_settings(bookmarks, expected_revision):
+    """Replace only launcher bookmarks under an optimistic revision check."""
+    from .convert_cache_store import save_launcher_bookmarks
+    return save_launcher_bookmarks(*_recording_config_locations(), bookmarks, expected_revision)
+
+
+def migrate_launcher_links_settings(bookmarks, bookmarks_revision, items, items_revision):
+    """Atomically migrate legacy launcher link items into bookmarks root."""
+    from .convert_cache_store import migrate_launcher_links
+    return migrate_launcher_links(*_recording_config_locations(), bookmarks, bookmarks_revision,
+                                  items, items_revision)
 
 
 def save_audio_config_settings(patch):
@@ -1277,7 +1320,7 @@ def webwiki_settings_readonly_session():
 
 
 def save_webwiki_settings(values, expected_revision):
-    """Merge only the three site keys using the native owner's CAS publication."""
+    """Merge only the two site port keys using the native owner's CAS publication."""
     from .convert_cache_store import save_webwiki_settings as save
     primary, fallback = _recording_config_locations()
     return save(primary, fallback, values, expected_revision, primary.parent / "download")

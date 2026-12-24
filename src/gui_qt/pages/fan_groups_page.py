@@ -20,7 +20,7 @@ import os
 import time
 from io import StringIO
 
-from PySide6.QtCore import QSize, Qt, QUrl
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu,
@@ -30,9 +30,10 @@ from PySide6.QtWidgets import (
 from gui_qt import table_sort
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
-from gui_qt.safe_image import ImageSafetyError, image_qpixmap
+from gui_qt.safe_image import ImageSafetyError, qimage_from_raster
 from platforms import fan_groups as fg
 from toolbox.config_manager import load_convert_config, save_convert_config
+from toolbox.image_safety import image_raster
 
 _PLATFORMS = [
     ("douyin", "抖音"),
@@ -109,6 +110,11 @@ class FanGroupsPage(BasePage):
         self._cache_loaded_at = 0.0
         self._saved_platform = ""
         self._saved_owners = {}
+        self._avatar_cache: dict[tuple[str, int, int], QIcon | None] = {}
+        self._avatar_pending: set[tuple[str, int, int]] = set()
+        self._avatar_queue: list[tuple[tuple[str, int, int], str]] = []
+        self._avatar_worker_active = False
+        self._avatar_retries: dict[tuple[str, int, int], int] = {}
         self._load_view_prefs()
 
         layout = QVBoxLayout(self)
@@ -674,24 +680,122 @@ class FanGroupsPage(BasePage):
 
         run_bg(lambda: qgs.save_link(text), done)
 
-    def _avatar_icon(self, g: fg.FanGroup) -> QIcon:
-        path = g.avatar_path
-        if path:
-            try:
-                pm = image_qpixmap(path, side=_AVATAR_SIZE)
-            except ImageSafetyError:
-                pm = QPixmap()
-            if not pm.isNull():
-                return QIcon(pm.scaled(_AVATAR_SIZE, _AVATAR_SIZE,
-                                       Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        return QIcon()
+    @staticmethod
+    def _avatar_key(path: str):
+        if not path:
+            return None
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+
+    @staticmethod
+    def _icon_from_raster(raster) -> QIcon:
+        try:
+            image = qimage_from_raster(raster)
+            pm = QPixmap.fromImage(image)
+            if pm.isNull():
+                return QIcon()
+            return QIcon(pm.scaled(_AVATAR_SIZE, _AVATAR_SIZE,
+                                   Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        except Exception:  # noqa: BLE001 - 单张头像失败不能影响表格
+            return QIcon()
+
+    def _avatar_state(self, path: str):
+        """返回 (已缓存图标, 待加载项)；未命中缓存时不在主线程解码图片。"""
+        key = self._avatar_key(path)
+        if key is None:
+            return QIcon(), None
+        if key in self._avatar_cache:
+            return (self._avatar_cache[key] or QIcon()), None
+        return QIcon(), (key, path)
+
+    def _queue_avatar_loads(self, items):
+        added = False
+        for key, path in items:
+            if key in self._avatar_cache or key in self._avatar_pending:
+                continue
+            self._avatar_pending.add(key)
+            self._avatar_queue.append((key, path))
+            added = True
+        if added:
+            self._start_avatar_worker()
+
+    def _start_avatar_worker(self):
+        if self._avatar_worker_active or not self._avatar_queue:
+            return
+        batch = self._avatar_queue[:]
+        self._avatar_queue.clear()
+        self._avatar_worker_active = True
+
+        def work():
+            for key, path in batch:
+                try:
+                    raster = image_raster(path, side=_AVATAR_SIZE)
+                    post_to_main(self._avatar_ready, key, path, raster, "")
+                except ImageSafetyError as exc:
+                    post_to_main(
+                        self._avatar_ready, key, path, None,
+                        getattr(exc, "reason", "decode"))
+                except Exception:  # noqa: BLE001 - 解码失败只影响该头像
+                    post_to_main(self._avatar_ready, key, path, None, "decode")
+
+        def done(_result, err):
+            self._avatar_worker_active = False
+            if err:
+                for key, _path in batch:
+                    self._avatar_pending.discard(key)
+            if self._avatar_queue:
+                self._start_avatar_worker()
+
+        run_bg(work, done, owner=self)
+
+    def _avatar_ready(self, key, path, raster, reason):
+        self._avatar_pending.discard(key)
+        if raster is not None:
+            icon = self._icon_from_raster(raster)
+            self._avatar_cache[key] = icon if not icon.isNull() else None
+            self._prune_avatar_cache()
+            self._update_avatar_cells(key, icon)
+            return
+        if reason in ("busy", "timeout", "start"):
+            retries = self._avatar_retries.get(key, 0)
+            if retries < 3:
+                self._avatar_retries[key] = retries + 1
+                QTimer.singleShot(
+                    300, self,
+                    lambda k=key, p=path: self._queue_avatar_loads([(k, p)]))
+            else:
+                self._avatar_retries.pop(key, None)
+            return
+        self._avatar_retries.pop(key, None)
+        self._avatar_cache[key] = None
+        self._update_avatar_cells(key, QIcon())
+
+    def _prune_avatar_cache(self):
+        if len(self._avatar_cache) <= 512:
+            return
+        for stale in list(self._avatar_cache)[:len(self._avatar_cache) - 256]:
+            self._avatar_cache.pop(stale, None)
+
+    def _update_avatar_cells(self, key, icon: QIcon):
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is not None and item.data(Qt.UserRole) == key:
+                item.setIcon(icon)
 
     def _fill_table(self):
         self._sorter.attach(self._groups)
         self.table.setRowCount(len(self._groups))
+        pending_avatars = []
         for r, g in enumerate(self._groups):
             av = QTableWidgetItem()
-            av.setIcon(self._avatar_icon(g))
+            icon, pending = self._avatar_state(g.avatar_path)
+            av.setIcon(icon)
+            if pending is not None:
+                av.setData(Qt.UserRole, pending[0])
+                pending_avatars.append(pending)
             av.setToolTip(g.avatar or "无头像")
             self.table.setItem(r, 0, av)
             it = QTableWidgetItem(g.name)
@@ -703,15 +807,21 @@ class FanGroupsPage(BasePage):
             self.table.setItem(r, 5, _center(self._delta_text(g)))
             self.table.setItem(r, 6, _center(g.entry_limit or "-"))
         self._sorter.apply()
+        self._queue_avatar_loads(pending_avatars)
         self.export_btn.setEnabled(bool(self._groups))
         self.avatar_btn.setEnabled(bool(self._groups))
 
     def _fill_qq_table(self):
         self._sorter.attach(self._groups)
         self.table.setRowCount(len(self._groups))
+        pending_avatars = []
         for r, g in enumerate(self._groups):
             av = QTableWidgetItem()
-            av.setIcon(self._avatar_icon(g))
+            icon, pending = self._avatar_state(g.avatar_path)
+            av.setIcon(icon)
+            if pending is not None:
+                av.setData(Qt.UserRole, pending[0])
+                pending_avatars.append(pending)
             av.setToolTip(g.avatar_path or g.avatar or "无头像")
             self.table.setItem(r, 0, av)
             name = QTableWidgetItem(g.name or "-")
@@ -743,6 +853,7 @@ class FanGroupsPage(BasePage):
             link.setToolTip(tip)
             self.table.setItem(r, 6, link)
         self._sorter.apply()
+        self._queue_avatar_loads(pending_avatars)
         self.export_btn.setEnabled(bool(self._groups))
         self.avatar_btn.setEnabled(bool(self._groups))
 

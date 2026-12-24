@@ -18,7 +18,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+    QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QScrollArea, QSizePolicy, QSpinBox, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
@@ -427,7 +427,7 @@ class LocalWikiPage(BasePage):
         return card
 
     def _build_path_card(self):
-        card, box = self._card("目录与端口", "代码、数据库和构建产物都在这里")
+        card, box = self._card("目录与端口", "资料站固定位于统一导出目录下的“本地资料站”")
         row = QHBoxLayout()
         self.path_label = QLabel(str(wiki_cfg.root_dir()))
         self.path_label.setObjectName("wikiMuted")
@@ -435,10 +435,6 @@ class LocalWikiPage(BasePage):
         self.path_label.setWordWrap(True)
         self.path_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         row.addWidget(self.path_label, 1)
-        change = QPushButton("更改目录")
-        change.setObjectName("wikiButton")
-        change.clicked.connect(self._change_dir)
-        row.addWidget(change)
         box.addLayout(row)
 
         ports = QHBoxLayout()
@@ -1229,20 +1225,7 @@ class LocalWikiPage(BasePage):
                          lambda log: analytics.collect(scope=scope, log=log),
                          on_ok=lambda _row: self._refresh_analytics())
 
-    # ==================== 目录 / 端口 / 文档 ====================
-
-    def _change_dir(self):
-        if self.service.running:
-            QMessageBox.information(self, "更换目录", "服务运行中，请先停止服务再更换目录。")
-            return
-        path = QFileDialog.getExistingDirectory(
-            self, "选择资料站目录", str(wiki_cfg.root_dir()))
-        if not path:
-            return
-        wiki_cfg.set_root_dir(path)
-        self.service = server.SiteService(wiki_cfg.root_dir())
-        self._log(f"资料站目录已切换到：{path}")
-        self._refresh_status()
+    # ==================== 端口 / 文档 ====================
 
     def _open_dir(self):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(wiki_cfg.root_dir())))

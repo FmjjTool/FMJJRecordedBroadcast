@@ -57,17 +57,10 @@ REPO_LABELS = {item["name"]: item["label"] for item in REPO_OPTIONS}
 # ==================== 目录 ====================
 
 def root_dir() -> Path:
-    """资料站根目录（配置为空时用 统一导出目录/本地资料站）。"""
-    raw = str(load_convert_config().get("webwiki_dir") or "").strip()
-    root = Path(raw).expanduser() if raw else (get_export_dir() / "本地资料站")
+    """资料站固定根目录：统一导出目录/本地资料站（忽略旧配置中的 webwiki_dir）。"""
+    root = get_export_dir() / "本地资料站"
     root.mkdir(parents=True, exist_ok=True)
     return root
-
-
-def set_root_dir(path: str) -> None:
-    cfg = load_convert_config()
-    cfg["webwiki_dir"] = str(path or "").strip()
-    save_convert_config(cfg)
 
 
 def settings_context() -> dict:

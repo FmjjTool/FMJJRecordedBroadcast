@@ -2,7 +2,7 @@
 
 判定顺序：
 1. 环境变量 ``FMJJ_EDITION``（仅开发与测试用，取值 standard / full）；
-2. 程序目录下的 ``FULL_EDITION`` 标记文件（由 build.py --edition full 放入）；
+2. 程序目录下的 ``FULL_EDITION`` 标记文件（由 tools/build.py --edition full 放入）；
 3. 都没有 → standard。
 
 两种形态共用同一份代码、同一个版本号、同一个安装 AppId；edition 只影响

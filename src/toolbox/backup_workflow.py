@@ -36,7 +36,7 @@ _PATH_FIELDS = frozenset({
     "work_dir", "export_dir", "output_dir", "root_path", "audio_output_dir",
     "local_folder", "music_download_custom_dir", "wechat_custom_dir",
     "migrate_target_dir", "background_image_path", "ffmpeg_path",
-    "webwiki_dir", "livestream_summary_output_dir", "image_search_model",
+    "livestream_summary_output_dir", "image_search_model",
     "source_folders", "launcher_items",
 })
 _FILE_FIELDS = frozenset({"cache_filename", "cache_file", "log_file", "history_file"})

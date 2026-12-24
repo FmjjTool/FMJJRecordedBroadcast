@@ -6,7 +6,7 @@
   否则安装器会在 Program Files 里再装出第二套程序。
 - 程序常驻托盘，关闭主窗口只是隐藏，exe 仍被占用。因此安装前必须真正退出进程，
   由固定系统 PowerShell 等待进程句柄退出后再运行安装器，安装器负责拉起新版本。
-- 发布流程（build.py）会在 dist/installer 生成 SHA256SUMS.txt，需一并上传到 Release；
+- 发布流程（tools/build.py）会在 dist/installer 生成 SHA256SUMS.txt，需一并上传到 Release；
   下载后强校验，Release 缺校验文件时不走自动安装。
 """
 

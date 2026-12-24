@@ -4432,9 +4432,6 @@
       var wikiDraft = state.localwiki.draft;
       if (wikiDraft && wikiDraft.revision !== wikiSettings.revision) state.localwiki.checkRequired = true;
       var initialValues = wikiDraft ? wikiDraft.values : wikiSettings.values;
-      var rootInput = h('input', { class: 'input grow', type: 'text',
-        value: initialValues.webwiki_dir, placeholder: wikiSettings.default_root,
-        'aria-label': '资料站目录', style: 'min-width:0;width:100%' });
       var apiPortInput = h('input', { class: 'input', type: 'number', min: '1024', max: '65535', step: '1',
         value: String(initialValues.webwiki_backend_port), 'aria-label': 'API 端口', style: 'width:110px' });
       var sitePortInput = h('input', { class: 'input', type: 'number', min: '1024', max: '65535', step: '1',
@@ -4444,12 +4441,12 @@
       var savedRootValue = h('span', { class: 'ellipsis',
         style: 'flex:1;min-width:0;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' });
       var savedPortsValue = h('span');
-      var saveSettingsBtn = h('button', { class: 'btn primary', type: 'button' }, '保存目录与端口');
+      var saveSettingsBtn = h('button', { class: 'btn primary', type: 'button' }, '保存端口');
       var checkSettingsBtn = h('button', { class: 'btn', type: 'button' }, '核对已保存设置');
       var settingsSaving = false;
       function inputValues() {
-        return { webwiki_dir: rootInput.value.trim(),
-          webwiki_backend_port: Number(apiPortInput.value), webwiki_site_port: Number(sitePortInput.value) };
+        return { webwiki_backend_port: Number(apiPortInput.value),
+          webwiki_site_port: Number(sitePortInput.value) };
       }
       function sameValues(left, right) { return JSON.stringify(left) === JSON.stringify(right); }
       function rememberDraft() {
@@ -4462,11 +4459,11 @@
         settingsStatus.style.color = failed ? 'var(--danger)' : 'var(--text)';
       }
       function syncSettingsControls() {
-        [rootInput, apiPortInput, sitePortInput, checkSettingsBtn].forEach(function (control) {
+        [apiPortInput, sitePortInput, checkSettingsBtn].forEach(function (control) {
           control.disabled = settingsSaving || wikiBusy;
         });
         saveSettingsBtn.disabled = settingsSaving || wikiBusy || wikiSettings.busy || state.localwiki.checkRequired;
-        saveSettingsBtn.textContent = settingsSaving ? '保存中…' : '保存目录与端口';
+        saveSettingsBtn.textContent = settingsSaving ? '保存中…' : '保存端口';
         savedRootValue.textContent = wikiSettings.root;
         savedRootValue.title = wikiSettings.root;
         savedPortsValue.textContent = 'API ' + wikiSettings.values.webwiki_backend_port
@@ -4476,7 +4473,7 @@
           + (runtime.root || wikiSettings.root) + '；API ' + runtime.api_port + ' / 站点 ' + runtime.site_port
           + (wikiSettings.restart_required ? '。新端口已保存，手动停止并再次启动网站后生效。' : '。');
       }
-      [rootInput, apiPortInput, sitePortInput].forEach(function (control) {
+      [apiPortInput, sitePortInput].forEach(function (control) {
         control.addEventListener('input', rememberDraft);
       });
       [apiPortInput, sitePortInput].forEach(function (control) {
@@ -4493,8 +4490,7 @@
           (invalid || sitePortInput).focus();
           return;
         }
-        if (!window.confirm('保存资料站目录和端口？更换目录只选择新的现有目录，不会迁移文件。'
-            + '网站运行时不能更换目录；新端口会在手动停止并再次启动网站后生效。')) return;
+        if (!window.confirm('保存资料站端口？新端口会在手动停止并再次启动网站后生效。')) return;
         rememberDraft();
         var submittedDraft = state.localwiki.draft;
         settingsSaving = true;
@@ -4506,7 +4502,6 @@
             if (!currentWiki()) return;
             wikiSettings = result;
             wikiDraft = null;
-            rootInput.value = result.values.webwiki_dir;
             apiPortInput.value = String(result.values.webwiki_backend_port);
             sitePortInput.value = String(result.values.webwiki_site_port);
             settingsMessage(result.summary || '资料站设置已保存。');
@@ -4530,7 +4525,7 @@
           state.localwiki.checkRequired = false;
           rememberDraft();
           settingsMessage(state.localwiki.draft
-            ? '已核对保存值：目录 ' + (result.values.webwiki_dir || result.default_root)
+            ? '已核对保存值：目录 ' + result.root
               + '；API ' + result.values.webwiki_backend_port + ' / 站点 ' + result.values.webwiki_site_port
               + '。表单内容已保留，请核对差异后再保存。'
             : '已核对：当前表单与已保存设置一致。');
@@ -4652,9 +4647,6 @@
         h('div', { class: 'kv' },
           h('span', { class: 'muted', style: 'flex-shrink:0;white-space:nowrap' }, '已保存端口'), savedPortsValue),
         h('div', { style: 'margin-top:10px' },
-          h('label', { class: 'small' }, '资料站目录', rootInput),
-          h('div', { class: 'muted small', style: 'margin:6px 0' },
-            '填写运行软件的电脑上已存在的本机目录；留空使用默认目录。更换目录不会迁移文件。'),
           h('div', { class: 'toolbar' },
             h('label', null, 'API 端口 ', apiPortInput), h('label', null, '站点端口 ', sitePortInput)),
           runtimeStatus,

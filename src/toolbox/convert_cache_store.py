@@ -8,6 +8,7 @@ root are relative to held native directory handles.
 
 from __future__ import annotations
 
+import base64
 import copy
 import ctypes
 import hashlib
@@ -937,6 +938,176 @@ def save_launcher_settings(primary, fallback, items, expected_revision):
         return copy.deepcopy(items)
 
 
+_BOOKMARK_ICON_RE = re.compile(
+    r"data:image/(?:png|jpeg|webp|gif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/]+={0,2}")
+_BOOKMARK_STATE_KEYS = {"version", "root_name", "source", "imported_at", "items"}
+_BOOKMARK_FOLDER_KEYS = {"kind", "name", "children"}
+_BOOKMARK_LINK_KEYS = {"kind", "name", "url", "icon"}
+
+
+def _bookmark_text(value, limit, *, allow_empty=False):
+    if type(value) is not str or len(value) > limit:
+        raise ValueError("invalid_launcher_bookmarks")
+    if not allow_empty and not value.strip():
+        raise ValueError("invalid_launcher_bookmarks")
+    if any(ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF
+           for char in value):
+        raise ValueError("invalid_launcher_bookmarks")
+    return value
+
+
+def _bookmark_url(value):
+    from urllib.parse import urlsplit
+    value = _bookmark_text(value, 4096)
+    if any(ord(char) <= 32 for char in value):
+        raise ValueError("invalid_launcher_bookmarks")
+    try:
+        parts = urlsplit(value)
+        _ = parts.port
+    except ValueError:
+        raise ValueError("invalid_launcher_bookmarks") from None
+    if (parts.scheme.lower() not in ("http", "https") or not parts.hostname
+            or parts.username is not None or parts.password is not None):
+        raise ValueError("invalid_launcher_bookmarks")
+    return value
+
+
+def _launcher_bookmarks(state):
+    """Strict schema check for convert.launcher_bookmarks; returns (state, revision).
+
+    Empty ``{}`` is the registered default and normalizes to the empty tree.
+    """
+    if state == {}:
+        state = {"version": 1, "root_name": "个人收藏", "source": "",
+                 "imported_at": "", "items": []}
+    if type(state) is not dict or set(state) != _BOOKMARK_STATE_KEYS:
+        raise ValueError("invalid_launcher_bookmarks")
+    if type(state["version"]) is not int or state["version"] != 1:
+        raise ValueError("invalid_launcher_bookmarks")
+    root_name = _bookmark_text(state["root_name"], 64)
+    source = _bookmark_text(state["source"], 256, allow_empty=True)
+    imported_at = _bookmark_text(state["imported_at"], 32, allow_empty=True)
+    items = state["items"]
+    count = 0
+
+    def walk(nodes, depth):
+        nonlocal count
+        if type(nodes) is not list or depth > 12:
+            raise ValueError("invalid_launcher_bookmarks")
+        result = []
+        for node in nodes:
+            if type(node) is not dict:
+                raise ValueError("invalid_launcher_bookmarks")
+            count += 1
+            if count > 5000:
+                raise ValueError("invalid_launcher_bookmarks")
+            kind = node.get("kind")
+            if kind == "folder":
+                if set(node) != _BOOKMARK_FOLDER_KEYS:
+                    raise ValueError("invalid_launcher_bookmarks")
+                name = _bookmark_text(node["name"], 256)
+                children = node["children"]
+                if type(children) is not list:
+                    raise ValueError("invalid_launcher_bookmarks")
+                result.append({"kind": "folder", "name": name,
+                               "children": walk(children, depth + 1)})
+            elif kind == "link":
+                if set(node) != _BOOKMARK_LINK_KEYS:
+                    raise ValueError("invalid_launcher_bookmarks")
+                name = _bookmark_text(node["name"], 256, allow_empty=True)
+                url = _bookmark_url(node["url"])
+                icon = node["icon"]
+                if type(icon) is not str:
+                    raise ValueError("invalid_launcher_bookmarks")
+                if icon:
+                    if len(icon) > 128 * 1024 or _BOOKMARK_ICON_RE.fullmatch(icon) is None:
+                        raise ValueError("invalid_launcher_bookmarks")
+                    try:
+                        raw = base64.b64decode(icon.split(",", 1)[1], validate=True)
+                    except Exception:
+                        raise ValueError("invalid_launcher_bookmarks") from None
+                    if not raw or len(raw) > 512 * 1024:
+                        raise ValueError("invalid_launcher_bookmarks")
+                result.append({"kind": "link", "name": name, "url": url, "icon": icon})
+            else:
+                raise ValueError("invalid_launcher_bookmarks")
+        return result
+
+    normalized_items = walk(items, 1)
+    normalized = {"version": 1, "root_name": root_name, "source": source,
+                  "imported_at": imported_at, "items": normalized_items}
+    data = json.dumps(normalized, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(data) > 8 * 1024 * 1024:
+        raise ValueError("invalid_launcher_bookmarks")
+    return copy.deepcopy(normalized), hashlib.sha256(data).hexdigest()
+
+
+def save_launcher_bookmarks(primary, fallback, bookmarks, expected_revision):
+    """Replace only convert.launcher_bookmarks under an optimistic revision check."""
+    state, _ = _launcher_bookmarks(bookmarks)
+    if type(expected_revision) is not str or re.fullmatch(r"[0-9a-f]{64}", expected_revision) is None:
+        raise ValueError("invalid_launcher_bookmark_revision")
+    with _open_document_transaction(primary, fallback, filename="config.json",
+                                     lock_name=".subtitle-settings.lock") as session:
+        document = copy.deepcopy(session._document)
+        convert = document.get("convert", {})
+        if type(convert) is not dict:
+            raise ConvertCacheError()
+        _, revision = _launcher_bookmarks(convert.get("launcher_bookmarks", {}))
+        if revision != expected_revision:
+            raise ValueError("launcher_bookmarks_changed")
+        document["convert"] = dict(convert, launcher_bookmarks=state)
+        try:
+            session._save_document(document)
+        except ConvertCacheError:
+            raise
+        except Exception:
+            raise ConvertCacheError() from None
+        return copy.deepcopy(state)
+
+
+def migrate_launcher_links(primary, fallback, bookmarks, bookmarks_revision,
+                           items, items_revision):
+    """Atomically move legacy launcher link items into bookmarks root.
+
+    Both keys are validated and CAS-checked in one locked document save so a
+    link is never dropped from launcher_items without landing in bookmarks.
+    Returns (bookmarks, bookmarks_revision, items, items_revision).
+    """
+    state, _ = _launcher_bookmarks(bookmarks)
+    items, _ = _launcher_items(items)
+    for value, error in ((bookmarks_revision, "invalid_launcher_bookmark_revision"),
+                         (items_revision, "invalid_launcher_revision")):
+        if type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+            raise ValueError(error)
+    with _open_document_transaction(primary, fallback, filename="config.json",
+                                     lock_name=".subtitle-settings.lock") as session:
+        document = copy.deepcopy(session._document)
+        convert = document.get("convert", {})
+        if type(convert) is not dict:
+            raise ConvertCacheError()
+        _, current_bookmarks_revision = _launcher_bookmarks(
+            convert.get("launcher_bookmarks", {}))
+        if current_bookmarks_revision != bookmarks_revision:
+            raise ValueError("launcher_bookmarks_changed")
+        _, current_items_revision = _launcher_items(convert.get("launcher_items", []))
+        if current_items_revision != items_revision:
+            raise ValueError("launcher_settings_changed")
+        document["convert"] = dict(convert, launcher_bookmarks=state,
+                                   launcher_items=items)
+        try:
+            session._save_document(document)
+        except ConvertCacheError:
+            raise
+        except Exception:
+            raise ConvertCacheError() from None
+        _, state_revision = _launcher_bookmarks(state)
+        _, new_items_revision = _launcher_items(items)
+        return (copy.deepcopy(state), state_revision,
+                copy.deepcopy(items), new_items_revision)
+
+
 def save_audio_settings(primary, fallback, patch):
     booleans = {"asr_enabled", "asr_skip_existing", "asr_output_txt", "asr_delete_audio"}
     enums = {"asr_engine": {"bijian", "jianying", "local", "whisper_api"},
@@ -1530,34 +1701,26 @@ def save_collection_settings(primary, fallback, patch):
         return result
 
 
-_WEBWIKI_FIELDS = {"webwiki_dir", "webwiki_backend_port", "webwiki_site_port"}
+_WEBWIKI_FIELDS = {"webwiki_backend_port", "webwiki_site_port"}
 
 
 def _webwiki_values(values):
     if type(values) is not dict or set(values) != _WEBWIKI_FIELDS:
         raise ValueError("invalid_webwiki_settings")
-    root = values["webwiki_dir"]
-    if type(root) is not str:
-        raise ValueError("invalid_webwiki_root")
-    if root:
-        try:
-            root, _ = _local_path(root)
-        except (ConvertCacheError, UnicodeError, TypeError):
-            raise ValueError("invalid_webwiki_root") from None
     api, site = values["webwiki_backend_port"], values["webwiki_site_port"]
     if (type(api) is not int or type(site) is not int
             or not 1024 <= api <= 65535 or not 1024 <= site <= 65535 or api == site):
         raise ValueError("invalid_webwiki_ports")
-    return {"webwiki_dir": root, "webwiki_backend_port": api, "webwiki_site_port": site}
+    return {"webwiki_backend_port": api, "webwiki_site_port": site}
 
 
 def _webwiki_settings_context(document, default_export):
     convert = document.get("convert", {})
     if type(convert) is not dict:
         raise ValueError("invalid_webwiki_settings")
-    values = _webwiki_values({"webwiki_dir": convert.get("webwiki_dir", ""),
-                             "webwiki_backend_port": convert.get("webwiki_backend_port", 8000),
-                             "webwiki_site_port": convert.get("webwiki_site_port", 8090)})
+    values = _webwiki_values({
+        "webwiki_backend_port": convert.get("webwiki_backend_port", 8000),
+        "webwiki_site_port": convert.get("webwiki_site_port", 8090)})
     export = document.get("export_dir", "")
     if type(export) is not str:
         raise ValueError("invalid_webwiki_root")
@@ -1568,12 +1731,12 @@ def _webwiki_settings_context(document, default_export):
         raise ValueError("invalid_webwiki_root") from None
     raw = json.dumps({"values": values, "export_dir": export}, sort_keys=True,
                      ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return {"values": values, "root": values["webwiki_dir"] or default_root,
+    return {"values": values, "root": default_root,
             "default_root": default_root, "revision": hashlib.sha256(raw).hexdigest()}
 
 
 def save_webwiki_settings(primary, fallback, values, expected_revision, default_export):
-    """CAS only the three public site keys; never migrate a selected directory."""
+    """CAS only the two public site port keys; root is fixed to 导出目录/本地资料站."""
     values = _webwiki_values(values)
     if type(expected_revision) is not str or re.fullmatch(r"[0-9a-f]{64}", expected_revision) is None:
         raise ValueError("invalid_webwiki_revision")
@@ -1594,22 +1757,12 @@ def _commit_webwiki_settings(primary, fallback, values, expected_revision, defau
         before = _webwiki_settings_context(document, default_export)
         if before["revision"] != expected_revision:
             raise ValueError("webwiki_settings_changed")
-        document["convert"] = dict(document.get("convert", {}), **values)
-        after = _webwiki_settings_context(document, default_export)
-        directory = None
-        try:
-            if ntpath.normcase(after["root"]) != ntpath.normcase(before["root"]):
-                directory = _PinnedDirectory(_WindowsApi(), after["root"])
-                try:
-                    directory.open(create=False, writable=True)
-                except Exception:
-                    raise ValueError("webwiki_root_unavailable") from None
-            if document != session._document:
-                session._save_document(document)
-            return _webwiki_settings_context(session._document, default_export)
-        finally:
-            if directory is not None:
-                directory.close()
+        convert = dict(document.get("convert", {}), **values)
+        convert.pop("webwiki_dir", None)
+        document["convert"] = convert
+        if document != session._document:
+            session._save_document(document)
+        return _webwiki_settings_context(session._document, default_export)
 
 
 def _music_tag_settings_context(document):

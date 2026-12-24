@@ -1,10 +1,10 @@
 # 标准版与 FULL 内置版
 
-本文件是双版本发布的唯一正文，入口为 [summarize-update](../SKILL.md)。修改 build.py、内置清单、依赖解析或排查“装了仍缺依赖”，以及构建/发布 FULL 时完整读取。总约定、真实凭据与实例保护仍适用；读取本文件不授权构建、发布或接入真实数据。
+本文件是双版本发布的唯一正文，入口为 [summarize-update](../SKILL.md)。修改 tools/build.py、内置清单、依赖解析或排查“装了仍缺依赖”，以及构建/发布 FULL 时完整读取。总约定、真实凭据与实例保护仍适用；读取本文件不授权构建、发布或接入真实数据。
 
 ## 当前状态与两形态
 
-**2026-11-30 现行状态**：build.py保留--prepare-full与--edition standard|full入口，但FULL准备、装配和构建因CLIP/浏览器缺发布者独立完整性清单、完整分发审查未完成而明确拒绝；拒绝发生在复制主机组件、清理构建目录或写入FULL_EDITION之前。标准构建按目标解释器核对对应运行时版本锁：CPython 3.12 Windows AMD64为59包正式锁；Python 3.15.3候选分支另有59包候选锁（本地源码构建的onnxruntime来源不自动下载，需显式提供wheel），切换正式环境前生产目标仍为3.12。--skip-build不绕过。运行时仍由src/toolbox/edition.py判断形态，updater.py保留分流。下表的FULL内容是形态/恢复验收契约，不表示当前可构建或已完成发行验收。
+**2026-12-24 现行状态**：tools/build.py保留--prepare-full与--edition standard|full入口，但FULL准备、装配和构建因CLIP/浏览器缺发布者独立完整性清单、完整分发审查未完成而明确拒绝；拒绝发生在复制主机组件、清理构建目录或写入FULL_EDITION之前。标准构建只核对唯一的 CPython 3.15.3 Windows AMD64 59包运行时锁（其中 onnxruntime 为本地源码构建来源，不自动下载，需显式提供wheel），构建工具链只接受 CPython 3.15 Windows AMD64 与 `tools/requirements-build.lock.cp315-win_amd64.txt`。--skip-build不绕过。运行时仍由src/toolbox/edition.py判断形态，updater.py保留分流。下表的FULL内容是形态/恢复验收契约，不表示当前可构建或已完成发行验收。
 
 | 项 | 标准版 | FULL 内置版 |
 | --- | --- | --- |
@@ -28,7 +28,7 @@
 | FFmpeg / ffprobe | `bin/`；utils.py 当前明确自定义优先，留空时安全绝对 PATH → 程序目录（包根、bin、ffmpeg 等候选）→ 受管目录；选定来源校验失败不切换其它版本 | 本机自选工具与应用分发组件区分；捆绑 / 受管组件继续固定包校验，FULL 准备门禁不变；干净环境确认无需系统 PATH |
 | Playwright headless shell | `browsers/chromium_headless_shell-<rev>/`；frozen 且包内目录存在时 browsers_dir() 选包内，否则用户 LocalAppData | 只放 headless shell，不放完整 Chromium 或浏览器 profile；启动前设置 PLAYWRIGHT_BROWSERS_PATH |
 | 本地转写程序 | `models/whisper-faster.exe` | 从可信的纯程序文件准备，不整目录复制用户 models |
-| 转写模型 | `models/faster-whisper-base/`；build.py 的 `WHISPER_MODELS` 当前仅 base | 仅打指定 base；small/medium/large 按需，不因本机已下载而带入 |
+| 转写模型 | `models/faster-whisper-base/`；tools/build.py 的 `WHISPER_MODELS` 当前仅 base | 仅打指定 base；small/medium/large 按需，不因本机已下载而带入 |
 | CLIP 图识别 | 形态约定目录为 `models/clip/`；当前 image_embedding.py 只使用用户显式选择的本地 ONNX，不自动挑选包内或默认目录未知模型 | 恢复自动发现前，建立固定可信清单并在每次加载前复验；当前不表示包内模型已可自动使用 |
 | 抖音签名 node | Playwright driver 自带 node.exe；multi_downloader._find_node() 为 PATH → driver → 常规/宿主安装位 | 复用已有 driver node，不额外塞 `bin/node/node.exe`；内置 node 不含 npm，不能当作资料站前端构建环境 |
 | 7-Zip | 既有 `_internal/toolbox/bin` 资源 | 保持既有 ADD_DATA 与第三方声明 |
@@ -55,16 +55,16 @@
 - asr_engine.get_models_dir()已改为无写探针的安全目录选择；程序与模型下载使用固定修订、逐文件长度/hash及受控发布，执行前复验。目录可选不代表Program Files权限及整组模型运行兼容已验收；只读安装条件和真实转写仍须在隔离环境单独验证。
 - 全局设置的 `_FULL_BUNDLED` 当前覆盖 ffmpeg、ffprobe、pw_shell、asr_program、asr_model、clip_model，且检测 ok 才标“已内置”。不要写成“所有检测项均已内置、无条件零缺失”。
 
-本轮若只是技能维护，只记录这些边界，不为文档整理自动修改 build.py、运行时、用户安装或真实配置。
+本轮若只是技能维护，只记录这些边界，不为文档整理自动修改 tools/build.py、运行时、用户安装或真实配置。
 
 ## 构建与隐私
 
 1. 完整发布按主入口授权与版本流程。准备独立构建目录，使用已确认的本次发布源码（含待提交的版本号修改），不引用用户运行目录。最终 tag 内容必须与构建源码对应。标准版先构建并验收，再构建 FULL；后一次构建会清理共享 `dist/<name>` 与 `build/`，先保存前一形态的验证结论和安装器。
-2. python build.py --prepare-full当前明确停止，不复制PATH中FFmpeg、宿主转写程序或浏览器缓存。恢复时只能使用已审查的固定组件清单，核对来源、长度/hash、许可与输出范围；供应商目录不能含账户、profile、日志或历史输出，不以已有本机文件替代可信来源。
-3. 标准版使用 python build.py --edition standard；FULL 使用 python build.py --edition full。FULL 装配把 `bin/`、`models/`、`browsers/` 追加到 `dist/<name>/` 并写 `FULL_EDITION`。标准版产物中不得有该标记或残留 FULL 组件。
+2. python tools/build.py --prepare-full当前明确停止，不复制PATH中FFmpeg、宿主转写程序或浏览器缓存。恢复时只能使用已审查的固定组件清单，核对来源、长度/hash、许可与输出范围；供应商目录不能含账户、profile、日志或历史输出，不以已有本机文件替代可信来源。
+3. 标准版使用 python tools/build.py --edition standard；FULL 使用 python tools/build.py --edition full。FULL 装配把 `bin/`、`models/`、`browsers/` 追加到 `dist/<name>/` 并写 `FULL_EDITION`。标准版产物中不得有该标记或残留 FULL 组件。
 4. 不使用 --skip-build 把残留 FULL 目录直接重新封成标准版；若显式跳过构建，必须先验证目录正是本次指定源码与形态。失败停止，不能绕过隐私扫描或删除保护。
-5. build.py 隐私扫描和可选 LLM 排除必须通过。`config/`、`logs/`、`download/`、真实 Cookie/Token、账号数据、浏览器 profile、用户缓存不得入包。模型本身的 `models/**/config.json` 是参数文件，不等于真实应用配置；仅按当前扫描的明确例外核对，不扩成通用 config 白名单。
-6. 对每个实际声明发布的安装器记录名称、字节数、形态与 SHA-256。build.py 按本版本磁盘存在的标准/FULL 安装器写 `SHA256SUMS.txt`，每包一行；清单中的每包都必须来自本次已验证产物，不能悄悄混入旧文件。
+5. tools/build.py 隐私扫描和可选 LLM 排除必须通过。`config/`、`logs/`、`download/`、真实 Cookie/Token、账号数据、浏览器 profile、用户缓存不得入包。模型本身的 `models/**/config.json` 是参数文件，不等于真实应用配置；仅按当前扫描的明确例外核对，不扩成通用 config 白名单。
+6. 对每个实际声明发布的安装器记录名称、字节数、形态与 SHA-256。tools/build.py 按本版本磁盘存在的标准/FULL 安装器写 `SHA256SUMS.txt`，每包一行；清单中的每包都必须来自本次已验证产物，不能悄悄混入旧文件。
 7. 同一个 Release 上传安装器与一份校验文件：标准单包通常 2 个必需资产，标准+FULL 通常 3 个；有额外获准资产时按实际清单核对，不固化资产数。
 
 `build_full_vendor/` 是本地构建材料，不提交不推送。体积预算应来自本次组件测量，模型权重压缩率不能沿用可执行文件的估值。若工具或托管限制导致需分卷，先给出安装/更新兼容方案，不擅自变更发行格式。

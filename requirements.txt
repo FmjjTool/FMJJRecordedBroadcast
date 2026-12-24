@@ -1,8 +1,8 @@
 # PySide6 版依赖（GUI 用 PySide6，引擎层依赖与原版一致）
 # 本文件保留源码开发兼容范围，不作为生产/打包锁；版本下限已对齐
-# CPython 3.12 Windows AMD64 已验证的运行时锁（59 包，含官方 wheel SHA-256，
+# CPython 3.15.3 Windows AMD64 已验证的运行时锁（59 包，含官方 wheel SHA-256，
 # 固定在 src/toolbox/dependency_lock.py）；自动依赖安装与标准构建入口核对内置锁。
-# 打包工具链另见 requirements-build.lock.cp312-win_amd64.txt。
+# 打包工具链另见 tools/requirements-build.lock.cp315-win_amd64.txt。
 
 PySide6>=6.12.1
 

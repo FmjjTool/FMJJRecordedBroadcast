@@ -8,7 +8,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("FMJJRecordedBroadcast 启动器")]
 [assembly: AssemblyDescription("自动识别项目位置并启动 main.py（不打包，仅启动）")]
-[assembly: AssemblyProduct("凤鸣工具箱")]
+[assembly: AssemblyProduct("封茗囧菌工具箱")]
 [assembly: AssemblyFileVersion("1.1.0.0")]
 [assembly: AssemblyVersion("1.1.0.0")]
 
@@ -43,7 +43,7 @@ internal static class Launcher
             if (python == null)
             {
                 Fail("未找到可用的 Python 解释器（pythonw.exe）。\n\n"
-                     + "请先安装 Python 3.12 并勾选 Add Python to PATH，\n"
+                     + "请先安装 Python 3.15.3 并勾选 Add Python to PATH，\n"
                      + "或在项目目录下创建 .venv 虚拟环境后重试。");
                 return;
             }
@@ -257,7 +257,7 @@ internal static class Launcher
                 return candidate;
         }
 
-        // 2. 注册表里已安装的 Python（优先 3.12，其次最高 3.x）
+        // 2. 注册表里已安装的 Python（优先 3.15，其次最高 3.x）
         string fromRegistry = FindPythonFromRegistry();
         if (fromRegistry != null)
             return fromRegistry;
@@ -336,7 +336,7 @@ internal static class Launcher
                                 if (!File.Exists(path))
                                     continue;
 
-                                // 3.12 视为最稳版本（项目实测环境），其余取最高
+                                // 3.15 视为项目版本（项目实测环境），其余取最高
                                 bool better;
                                 if (bestVersion == null)
                                     better = true;
@@ -365,7 +365,7 @@ internal static class Launcher
 
     private static bool IsStableVersion(Version version)
     {
-        return version.Major == 3 && version.Minor == 12;
+        return version.Major == 3 && version.Minor == 15;
     }
 
     private static bool TryParsePythonVersion(string name, out Version version)
