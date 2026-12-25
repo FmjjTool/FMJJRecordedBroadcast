@@ -11,13 +11,16 @@
 """
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
+from copy import copy, deepcopy
 from typing import Callable, Optional
 
-from .contracts import (CropLayer, LAYER_ORDER, LayerHandler, LayerResult,
-                        PipelineContext, TraceEvent)
+from .contracts import (CropLayer, LAYER_ORDER, MAX_GEOMETRY_COORD, LayerHandler, LayerResult,
+                        PipelineContext, TraceEvent, valid_print_transform)
+from .shape_registry import valid_quad, valid_shape
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{2,63}$")
 _BUILTIN_PREFIX = "builtin."
@@ -26,6 +29,15 @@ _MAX_PIECES = 512
 _PRIORITY_MIN = -1000
 _PRIORITY_MAX = 1000
 _ORDER_INDEX = {layer: index for index, layer in enumerate(LAYER_ORDER)}
+_PENDING_INPUT = {
+    CropLayer.L2_GEOMETRY: "_routes",
+    CropLayer.L3_SHAPE_ALPHA: "_shape_plan",
+    CropLayer.L4_ORIENTATION: "_orient",
+}
+_INTERNAL_KEYS = frozenset((*_PENDING_INPUT.values(), "_contour_probe",
+                            "_rotation_backup", "_alternatives"))
+_REPLAY_KEYS = frozenset(("angle", "work_box", "source_box", "quad", "shape", "warp_size",
+                          "halo_inset", "quarter_turn", "fine_tilt", "print_transform"))
 
 
 class HandlerRegistrationError(ValueError):
@@ -33,7 +45,7 @@ class HandlerRegistrationError(ValueError):
 
 
 class LayerOutputError(RuntimeError):
-    """内置 handler 破坏了返回值契约。"""
+    """处理器返回值不满足当前层的契约。"""
 
 
 def validate_pieces(value) -> bool:
@@ -42,20 +54,133 @@ def validate_pieces(value) -> bool:
     for piece in value:
         if not isinstance(piece, dict):
             return False
-        if piece.get("work") is None:
+        work = piece.get("work")
+        if work is None or (callable(getattr(work, "isNull", None)) and work.isNull()):
             return False
         shape = piece.get("shape")
-        if shape is not None and not isinstance(shape, (tuple, list)):
+        if shape is not None and not valid_shape(shape):
             return False
-        angle = piece.get("angle", 0.0)
-        if isinstance(angle, bool) or not isinstance(angle, (int, float)):
+        for key in ("angle", "fine_tilt"):
+            angle = piece.get(key, 0.0)
+            if (isinstance(angle, bool) or not isinstance(angle, (int, float))
+                    or not -360 <= angle <= 360 or not math.isfinite(angle)):
+                return False
+        turn = piece.get("quarter_turn", 0)
+        if type(turn) is not int or turn not in (0, 90, 180, 270):
             return False
+        if "print_transform" in piece:
+            if (not valid_print_transform(piece["print_transform"]) or piece.get("quad") is not None
+                    or piece.get("angle", 0) != 0 or piece.get("work_box") is None):
+                return False
+        # 多源文件只能来自批处理已核验的导入项，单页扩展不得注入额外读取路径。
+        if "poster" in piece:
+            return False
+    return True
+
+
+def _extension_inputs(context, pieces):
+    """只为扩展隔离可变状态。图像使用写时复制，框、候选组和嵌套列表各自复制。"""
+    memo, seen = {}, set()
+
+    def collect(value):
+        if id(value) in seen:
+            return
+        if isinstance(value, (dict, list, tuple)):
+            seen.add(id(value))
+            for child in value.values() if isinstance(value, dict) else value:
+                collect(child)
+        elif id(value) not in memo and callable(getattr(value, "isNull", None)):
+            # 图像支持值复制但未必支持 pickle / deepcopy，写入时才分配像素缓冲。
+            memo[id(value)] = copy(value)
+
+    collect(context.image)
+    collect(pieces)
+    return deepcopy((context, pieces), memo)
+
+
+def _valid_geometry(piece) -> bool:
+    """拒绝无法交给裁切、透视和回放函数的扩展字段，不依赖具体图像库。"""
+    for key in ("work_box", "source_box"):
+        box = piece.get(key)
+        if box is None:
+            if key == "work_box" and key in piece:
+                return False
+            continue
+        edges = [getattr(box, name, None) for name in ("left", "top", "right", "bottom")]
+        if (not all(type(v) is int and 0 <= v <= MAX_GEOMETRY_COORD for v in edges)
+                or box.left >= box.right or box.top >= box.bottom):
+            return False
+    if piece.get("quad") is not None and not valid_quad(piece["quad"]):
+        return False
+    size = piece.get("warp_size")
+    if size is not None and not (isinstance(size, type(piece["work"].size()))
+                                 and 0 < size.width() <= MAX_GEOMETRY_COORD
+                                 and 0 < size.height() <= MAX_GEOMETRY_COORD):
+        return False
+    halo = piece.get("halo_inset")
+    return (halo is None or (isinstance(halo, (list, tuple)) and len(halo) == 4
+                             and all(type(v) is int and 0 <= v <= MAX_GEOMETRY_COORD for v in halo)))
+
+
+def _matches_stage(old, piece) -> bool:
+    """匹配同阶段的一件。扩展可以调整图像、框及形状，不得注入内部处理策略。"""
+    if not isinstance(piece["work"], type(old["work"])):
+        return False
+    if not _REPLAY_KEYS.intersection(old).issubset(piece):
+        return False
+    if "shape" in old and piece.get("shape") is None:
+        return False
+    if "work_box" in old:
+        box_type = type(old["work_box"])
+        if (not isinstance(piece.get("work_box"), box_type)
+                or "angle" not in piece or "source_box" not in piece
+                or (piece["source_box"] is not None and not isinstance(piece["source_box"], box_type))):
+            return False
+    if _INTERNAL_KEYS.intersection(piece) != _INTERNAL_KEYS.intersection(old):
+        return False
+    for key in _PENDING_INPUT.values():
+        if piece.get(key) != old.get(key):
+            return False
+    if "_contour_probe" in old:
+        probe = piece["_contour_probe"]
+        if not isinstance(probe, type(old["_contour_probe"])) or probe.isNull():
+            return False
+    if "_rotation_backup" in old and not _valid_extension_output(
+            [old["_rotation_backup"]], [piece["_rotation_backup"]]):
+        return False
+    if "_alternatives" in old:
+        group = piece["_alternatives"]
+        if len(group) != len(old["_alternatives"]) or not _valid_extension_output(old["_alternatives"], group):
+            return False
+    return True
+
+
+def _valid_extension_output(previous, result, *, image=None, pending=None) -> bool:
+    """允许重排和增删件，拒绝残缺的中间结果及备用几何。"""
+    if not validate_pieces(result):
+        return False
+    for piece in result:
+        if not _valid_geometry(piece) or (pending and pending in piece):
+            return False
+        if previous:
+            if not any(_matches_stage(old, piece) for old in previous):
+                return False
+        elif _INTERNAL_KEYS.intersection(piece):
+            return False
+        elif callable(getattr(image, "isNull", None)):
+            # 空批次没有可继承的内部策略。直接提交的图像必须已经可以生成槽位。
+            if (not isinstance(piece["work"], type(image)) or piece.get("shape") is None
+                    or not {"work_box", "source_box", "angle"}.issubset(piece)):
+                return False
     return True
 
 
 def _coerce_output(result) -> tuple[list, bool]:
     if isinstance(result, LayerResult):
-        return list(result.pieces), bool(result.handled)
+        if (not isinstance(result.pieces, (list, tuple)) or len(result.pieces) > _MAX_PIECES
+                or type(result.handled) is not bool):
+            raise LayerOutputError("LayerResult 的件列表或接管标志无效")
+        return list(result.pieces), result.handled
     if isinstance(result, list):
         return result, False
     raise LayerOutputError("handler 返回值必须是 LayerResult 或 pieces 列表")
@@ -75,7 +200,7 @@ class LayerRegistry:
     def _validate_handler(self, handler: LayerHandler) -> None:
         if not isinstance(handler, LayerHandler):
             raise HandlerRegistrationError("handler 必须是 LayerHandler")
-        if not isinstance(handler.name, str) or not _NAME_RE.match(handler.name):
+        if not isinstance(handler.name, str) or not _NAME_RE.fullmatch(handler.name):
             raise HandlerRegistrationError("handler 名称格式非法")
         if handler.builtin and not handler.name.startswith(_BUILTIN_PREFIX):
             raise HandlerRegistrationError("内置 handler 必须使用 builtin. 前缀")
@@ -150,7 +275,6 @@ class LayerRegistry:
         covered: dict[CropLayer, str] = {}
         for handler in self.handlers(layer):
             started = time.perf_counter()
-            note = ""
             if handler.builtin:
                 raw = handler.run(context, current)
                 result_pieces, handled = _coerce_output(raw)
@@ -162,11 +286,12 @@ class LayerRegistry:
                         layer=layer, handler=handler.name, status="ok",
                         elapsed_ms=round((time.perf_counter() - started) * 1000, 2)))
             else:
-                snapshot = [dict(piece) for piece in current]
                 try:
-                    raw = handler.run(context, [dict(piece) for piece in current])
+                    raw = handler.run(*_extension_inputs(context, current))
                     result_pieces, handled = _coerce_output(raw)
-                    if not validate_pieces(result_pieces):
+                    pending = _PENDING_INPUT.get(layer) if handled else None
+                    if not _valid_extension_output(current, result_pieces, image=context.image,
+                                                   pending=pending):
                         raise LayerOutputError("扩展 handler 输出不满足 pieces 契约")
                     current = result_pieces
                     if trace is not None:
@@ -174,7 +299,6 @@ class LayerRegistry:
                             layer=layer, handler=handler.name, status="ok",
                             elapsed_ms=round((time.perf_counter() - started) * 1000, 2)))
                 except Exception as exc:
-                    current = snapshot
                     if trace is not None:
                         trace.append(TraceEvent(
                             layer=layer, handler=handler.name, status="rejected",

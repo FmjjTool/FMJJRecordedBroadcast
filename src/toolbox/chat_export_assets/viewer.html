@@ -45,7 +45,8 @@
   .conv .body{flex:1;min-width:0}
   .conv .t{display:flex;justify-content:space-between;align-items:baseline;gap:6px}
   .conv .nm{font-size:13.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .conv .tm{font-size:11px;color:var(--sub);flex:0 0 auto}
+  .conv .clock{font-size:11px;color:var(--sub);flex:0 0 auto}
+  .conv .tm{font-size:12px;color:var(--sub);margin-top:3px;white-space:nowrap}
   .conv .pv{font-size:12px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:3px}
   .conv.on .pv{color:var(--text)}
   .tag{display:inline-block;font-size:10px;padding:1px 5px;border-radius:3px;background:var(--hover);
@@ -53,8 +54,10 @@
   .main{flex:1;display:flex;flex-direction:column;min-width:0;background:var(--panel)}
   .head{min-height:56px;flex:0 0 auto;border-bottom:1px solid var(--line);display:flex;align-items:center;
     justify-content:space-between;padding:8px 18px;gap:12px;flex-wrap:wrap}
-  .head .h1{font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px;min-width:0}
-  .head .h1 span{font-size:12px;color:var(--sub);font-weight:400}
+  .head .h1{font-size:15px;font-weight:600;display:flex;align-items:center;gap:4px 8px;min-width:0;
+    flex:1 1 320px;flex-wrap:wrap;overflow-wrap:anywhere}
+  .head .h1 .name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;font-weight:inherit}
+  .head .h1 span{font-size:12px;color:var(--sub);font-weight:400;white-space:nowrap}
   .btns{display:flex;gap:8px;flex:0 0 auto}
   button{font-family:inherit;font-size:12.5px;padding:6px 12px;border-radius:6px;border:1px solid var(--line);
     background:var(--panel);color:var(--text);cursor:pointer}
@@ -99,6 +102,10 @@
   ::-webkit-scrollbar-thumb{background:var(--scroll);border-radius:5px;border:2px solid transparent;background-clip:content-box}
   @media (max-width:760px){
     .side{width:230px;flex-basis:230px}.row .col{max-width:86%}.btns{flex-wrap:wrap}
+  }
+  @media (max-width:540px){
+    .app{flex-direction:column}.side{width:100%;flex:0 0 36%;min-height:0}.main{min-height:0}
+    .head{padding:8px 12px;gap:6px}.head .h1{flex-basis:100%}
   }
 </style>
 </head>
@@ -146,6 +153,18 @@ function fmtTime(ts){
   if (d.getFullYear() === n.getFullYear()) return md+' '+hm;
   return d.getFullYear()+'年'+md+' '+hm;
 }
+function latestTime(c){
+  // Messages are sorted chronologically. Use local time, including at midnight.
+  for (let i = c.messages.length - 1; i >= 0; i--){
+    if (!['string','number'].includes(typeof c.messages[i].ts)) continue;
+    const ts = Number(c.messages[i].ts), d = new Date(ts);
+    if (!(ts > 0) || !Number.isFinite(d.getTime()) || d.getFullYear() > 9999) continue;
+    const pad = n => String(n).padStart(2,'0');
+    return {date:'最新日期：'+d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate()),
+            clock:pad(d.getHours())+':'+pad(d.getMinutes())};
+  }
+  return {date:'最新日期：—',clock:''};
+}
 function fmtDay(ts){
   const d = new Date(ts), n = new Date();
   if (d.toDateString() === n.toDateString()) return '今天';
@@ -183,6 +202,7 @@ function displayText(m){
 }
 
 const listEl = $('list');
+const latestTimes = DATA.convs.map(latestTime);
 DATA.convs.forEach((c, i) => {
   const last = c.messages[c.messages.length-1];
   const div = document.createElement('div');
@@ -192,7 +212,8 @@ DATA.convs.forEach((c, i) => {
   div.innerHTML = avatar+
     '<div class="body"><div class="t"><span class="nm">'+esc(c.name || c.uid || '未命名')+
     (c.isGroup ? '<span class="tag">群</span>' : '')+'</span>'+
-    '<span class="tm">'+(last ? fmtTime(last.ts) : '')+'</span></div>'+
+    '<span class="clock">'+latestTimes[i].clock+'</span></div>'+
+    '<div class="tm">'+latestTimes[i].date+'</div>'+
     '<div class="pv">'+(last ? esc(displayText(last).replace(/\s+/g,' ').slice(0,42) || '[媒体消息]') : '暂无消息')+
     '</div></div>';
   div.onclick = () => openConv(i);
@@ -445,8 +466,9 @@ function openConv(i){
   document.querySelectorAll('.conv').forEach(e => e.classList.toggle('on', +e.dataset.i === i));
   const c = DATA.convs[i];
   if (!c) return;
-  $('title').innerHTML = esc(c.name || c.uid || '未命名')+(c.isGroup ? ' <span class="tag">群</span>' : '')+
-    ' <span>'+(c.count || c.messages.length)+' 条</span>';
+  $('title').innerHTML = '<strong class="name">'+esc(c.name || c.uid || '未命名')+'</strong>'+
+    (c.isGroup ? '<span class="tag">群</span>' : '')+
+    '<span>'+c.messages.length+' 条</span><span>'+latestTimes[i].date+'</span>';
   const box = $('msgs');
   resetVirtual();
   if (!c.messages.length){

@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -19,6 +21,8 @@ from . import (
     config as cfg_mod, http_api, images, job_runtime, metrics_generations as metrics_store,
     resource_guard, schedule_settings, storage, storage_guard, tables,
 )
+
+from .task_progress import Reporter, decode, receiver
 
 LOG_MAX_BYTES = 2 * 1024 * 1024
 PARALLEL_WORKERS = 2   # 定时任务并发路数（历史/表格混合，HTTP 请求）
@@ -33,6 +37,70 @@ def log(message: str) -> None:
         task_file_log.append_line(cfg_mod.log_path(), message, max_bytes=LOG_MAX_BYTES)
     except Exception:  # noqa: BLE001 - logging must not interrupt collection
         pass
+
+
+class _RunTrace:
+    """父进程侧的低频运行记录，避免长阶段没有任何可追溯线索。"""
+
+    def __init__(self, label: str):
+        self._label = label
+        self._tag = str(time.time_ns())[-10:]
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = None
+        self._stage = "尚未收到阶段进度"
+        self._done = self._total = 0
+        self._changed = self._written = time.monotonic()
+
+    def _write(self, text: str) -> None:
+        log(f"[运行记录 {self._tag}] {self._label} · {text}")
+
+    def start(self) -> None:
+        self._write("开始")
+        self._thread = threading.Thread(target=self._heartbeat, name="tcdoc-trace", daemon=True)
+        self._thread.start()
+
+    def update(self, stage: str, done: int, total: int) -> None:
+        now = time.monotonic()
+        with self._lock:
+            changed = (stage, done, total) != (self._stage, self._done, self._total)
+            stage_changed = stage != self._stage
+            self._stage, self._done, self._total = stage, done, total
+            if changed:
+                self._changed = now
+            if stage_changed or (changed and now - self._written >= 15):
+                self._written = now
+                count = f" {done}/{total}" if total else ""
+                text = f"进入阶段：{stage}{count}" if stage_changed else f"进度：{stage}{count}"
+            else:
+                text = None
+        if text:
+            self._write(text)
+
+    def _heartbeat(self) -> None:
+        while not self._stop.wait(30):
+            with self._lock:
+                idle = time.monotonic() - self._changed
+                elapsed = time.monotonic() - self._written
+                stage, done, total = self._stage, self._done, self._total
+            count = f" {done}/{total}" if total else ""
+            self._write(f"仍在执行：{stage}{count} · 距进度变化 {idle:.1f} 秒 · 心跳间隔 {elapsed:.1f} 秒")
+
+    def finish(self, result: dict | None) -> None:
+        status = result.get("status") if isinstance(result, dict) else "failed"
+        labels = {"success": "成功", "partial": "部分成功", "failed": "失败",
+                  "cancelled": "已取消", "skipped": "跳过", "busy": "未重复执行"}
+        with self._lock:
+            elapsed = time.monotonic() - self._changed
+            stage, done, total = self._stage, self._done, self._total
+        count = f" {done}/{total}" if total else ""
+        self._write(f"结束：{labels.get(status, '未完成')} · 最后阶段 {stage}{count} · "
+                    f"距最后进度变化 {elapsed:.1f} 秒")
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=0.5)
 
 
 # ==================== 首次就绪：导旧数据 + 建库 ====================
@@ -73,12 +141,14 @@ def collect_all(*, docs=None, on_status=None) -> list[dict]:
 
 
 
-def _store_history_results(samples) -> list[dict]:
+def _store_history_results(samples, *, defer_schedule=False, progress=None) -> list[dict]:
     """Only owner-issued samples; publication errors stop with prior currents kept."""
     http_api.check_job_identity()
     ts, day = storage.now_str(), storage.today_str()
     results = []
     for sample in samples:
+        if progress:
+            progress.stage("保存历史指标", len(results), len(samples))
         result = _identity_call(metrics_store.publish_sample, sample, ts=ts, day=day)
         metrics_store.check_result(result)
         results.append(result)
@@ -90,15 +160,14 @@ def _store_history_results(samples) -> list[dict]:
                 result.get("doc_key"), result.get("name") or result.get("doc_key"),
                 result.get("ok") is True, result.get("views"), result.get("members"),
                 log=log)
+        except http_api.SessionStopped:
+            raise
         except Exception:
-            pass  # 写回失败只记录日志，不改变指标采集回执与主流程
-        try:
-            from . import dashboard_metrics
-            dashboard_metrics.sync_schedule_after_metrics_capture(
-                result.get("doc_key"), result.get("name") or result.get("doc_key"),
-                result.get("ok") is True, log=log)
-        except Exception:
-            pass
+            log("管理后台指标写回未完成，未自动重试")
+        if progress:
+            progress.finished += 1
+    if not defer_schedule:
+        _refresh_schedule(history=results)
     ok_n = sum(1 for item in results if item["ok"])
     log(f"历史采集结束：成功 {ok_n}，失败 {len(results)-ok_n}")
     http_api.check_job_identity()
@@ -154,8 +223,7 @@ def _store_tables_locked(item: dict, info: dict, on_status=None, *, tab_ids: set
         item["tables_unchanged"] = True
         log(f"[{item['name']}] 文档未变化（rev={info.get('rev') or '-'}），跳过拉取")
         if not light:
-            _download_images(item, on_status, tab_ids)
-            _capture_table_version(item, complete=selected is None)
+            _capture_table_assets(item, on_status, tab_ids, complete=selected is None)
         return
     try:
         stats = _identity_call(tables.save_doc, dict(info), tab_ids=tab_ids,
@@ -178,11 +246,14 @@ def _store_tables_locked(item: dict, info: dict, on_status=None, *, tab_ids: set
         if light:
             # 定向刷新只服务当前上传目标：不导出整篇 Excel、不动版本号、不下载图片。
             return
+        if isinstance(on_status, Reporter):
+            on_status.stage("导出表格")
         excel_ok = True
         try:
             item["tables_excel"] = str(_identity_call(
-                tables.export_excel, item["doc_key"], item["name"]))
-        except http_api.SessionStopped:
+                tables.export_excel, item["doc_key"], item["name"],
+                on_status=on_status if isinstance(on_status, Reporter) else None))
+        except (http_api.SessionStopped, job_runtime.JobCancelled):
             raise
         except Exception as exc:  # noqa: BLE001 - Excel 被占用
             excel_ok = False
@@ -193,9 +264,8 @@ def _store_tables_locked(item: dict, info: dict, on_status=None, *, tab_ids: set
             _identity_call(tables.set_rev, item["doc_key"], "")
         elif excel_ok and info.get("rev"):
             _identity_call(tables.set_rev, item["doc_key"], info["rev"])
-        _download_images(item, on_status, tab_ids)
-        _capture_table_version(item, complete=not partial and selected is None)
-    except http_api.SessionStopped:
+        _capture_table_assets(item, on_status, tab_ids, complete=not partial and selected is None)
+    except (http_api.SessionStopped, job_runtime.JobCancelled):
         raise
     except resource_guard.ResourceLimitError:
         raise
@@ -221,13 +291,25 @@ def _version_failure_detail(exc: Exception) -> str:
     return f"内部错误（{type(exc).__name__}）"
 
 
-def _capture_table_version(item: dict, *, complete: bool) -> None:
+def _capture_table_assets(item: dict, on_status, tab_ids, *, complete: bool) -> None:
+    """同一轮校验仅在内存中共享，版本仍重新读取并核对原图内容。"""
+    from .table_image_batch import table_batch
+    with table_batch(item["doc_key"]):
+        if isinstance(on_status, Reporter):
+            on_status.stage("登记表格图片")
+        _download_images(item, on_status, tab_ids)
+        if isinstance(on_status, Reporter):
+            on_status.stage("生成采集版本")
+        _capture_table_version(item, complete=complete, on_status=on_status)
+
+
+def _capture_table_version(item: dict, *, complete: bool, on_status=None) -> None:
     """图片采集结束后保存不可变本地版本；失败不影响已提交的当前数据。"""
     try:
         from . import versions
         item["version"] = _identity_call(versions.capture_tables,
-            {"key": item["doc_key"], "name": item.get("name")}, complete=complete)
-    except http_api.SessionStopped:
+            {"key": item["doc_key"], "name": item.get("name")}, complete=complete, on_status=on_status)
+    except (http_api.SessionStopped, job_runtime.JobCancelled):
         raise
     except resource_guard.ResourceLimitError:
         raise
@@ -245,14 +327,14 @@ def _download_images(item: dict, on_status=None, tab_ids: set | None = None) -> 
         item["images"] = image_stats
         if image_stats["total"]:
             log(f"[{item['name']}] 表格图片：共 {image_stats['total']} 张，"
-                f"本次下载 {image_stats['downloaded']}，失败 {image_stats['failed']}")
+                f"复用 {image_stats['existing']}，本次下载 {image_stats['downloaded']}，失败 {image_stats['failed']}")
             details = list(image_stats.get("errors") or [])[:20]
             for detail in details:
                 log(f"[{item['name']}] {detail}")
             hidden = image_stats["failed"] - len(details)
             if hidden > 0:
                 log(f"[{item['name']}] 其余 {hidden} 张图片失败未逐条列出，可在图片记录中查看")
-    except http_api.SessionStopped:
+    except (http_api.SessionStopped, job_runtime.JobCancelled):
         raise
     except resource_guard.ResourceLimitError:
         raise
@@ -261,33 +343,57 @@ def _download_images(item: dict, on_status=None, tab_ids: set | None = None) -> 
         log(f"[{item['name']}] {item['images_error']}")
 
 
+def _refresh_schedule(*, history=(), synced=(), tab_ids=None) -> None:
+    """本轮只尝试一次日程同步。表格触发以实际落库的完整线下活动子表为准。"""
+    http_api.check_job_identity()
+    try:
+        from . import dashboard_metrics as dashboard
+        target = dashboard.DASHBOARD_DOC_KEY
+        events = dashboard.EVENT_TABLE_TAB_ID
+        main = next((item for item in history if item.get("doc_key") == target
+                     and item.get("ok") is True), None)
+        for item in synced:
+            if (item.get("doc_key") != target or item.get("tables_unchanged")
+                    or (tab_ids is not None and events not in tab_ids)):
+                continue
+            for tab in item.get("tables_delta") or ():
+                if tab.get("tab_id") != events:
+                    continue
+                if (item.get("ok") is not True or item.get("tables_error")
+                        or tab.get("complete") is not True or tab.get("pending")):
+                    log("线下活动表未完整保存，已跳过近期日程同步")
+                    return
+                main = item
+        if main is not None:
+            dashboard.sync_schedule_from_snapshot(log=log, label=main.get("name") or "")
+    except http_api.SessionStopped:
+        raise
+    except Exception:
+        log("近期日程同步未完成，未自动重试")
+    http_api.check_job_identity()
+
+
 def _store_table_results(results: list[dict], on_status=None, *, tab_ids: set | None = None,
-                         light: bool = False) -> list[dict]:
+                         light: bool = False, defer_schedule=False) -> list[dict]:
     """把表格同步结果逐篇落库/导出；调用方保证在主线程/单线程执行。"""
     http_api.check_job_identity()
-    for item in results:
+    for index, item in enumerate(results):
         http_api.check_job_identity()
+        if isinstance(on_status, Reporter):
+            on_status.stage("保存表格", index if light else 0, len(results) if light else 0)
         if item.get("ok"):
             _store_tables(item, item, on_status, tab_ids=tab_ids, light=light)
         else:
             log(f"[{item.get('name')}] 表格同步失败：{item.get('error')}")
+        if isinstance(on_status, Reporter):
+            on_status.finished += 1
     ok_n = sum(1 for item in results if item.get("ok"))
     changed_n = sum(1 for item in results
                     if item.get("ok") and not item.get("tables_unchanged"))
     log(f"表格同步结束：成功 {ok_n}（变更 {changed_n}，"
         f"未变化 {ok_n - changed_n}），失败 {len(results) - ok_n}")
-    try:
-        from . import dashboard_metrics
-        main_events = [
-            item for item in results if item.get("ok")
-            and (item.get("doc_key") or item.get("key")) == dashboard_metrics.DASHBOARD_DOC_KEY
-            and (tab_ids is None or dashboard_metrics.EVENT_TABLE_TAB_ID in tab_ids)
-        ]
-        if main_events:
-            dashboard_metrics.sync_schedule_from_snapshot(
-                log=log, label=main_events[0].get("name") or "")
-    except Exception:
-        pass  # 近期日程写回失败只记录日志，不影响表格同步结果
+    if not light and not defer_schedule:
+        _refresh_schedule(synced=results, tab_ids=tab_ids)
     http_api.check_job_identity()
     return results
 
@@ -312,12 +418,14 @@ def _known_revs(docs: list[dict]) -> dict[str, str]:
 @http_api.job_identity
 @job_runtime.supervised("sync_tables")
 def sync_tables(docs: list[dict] | None = None, on_status=None, cancel=None, *,
-                tab_ids: list[str] | None = None, light: bool = False) -> list[dict]:
+                tab_ids: list[str] | None = None, light: bool = False,
+                task_feedback: bool = False) -> list[dict]:
     """只同步表格数据（不动浏览量）。公开文档不需要登录态也能读。
 
     tab_ids：只拉取这些子表（上传前按当前目标定向刷新）；None = 全部可同步子表。
     light：定向刷新模式，只保存目标子表数据，不导出 Excel / 不更新版本号 / 不下载图片。
     """
+    quick = task_feedback and light and docs is None and tab_ids is None
     docs = docs or [d for d in _identity_call(cfg_mod.load_docs)
                     if (d.get("kind") or "").lower() in tables.SYNC_KINDS]
     if not docs:
@@ -328,6 +436,9 @@ def sync_tables(docs: list[dict] | None = None, on_status=None, cancel=None, *,
         if not wanted:
             raise RuntimeError("未指定要同步的子表")
     log(f"开始同步表格，共 {len(docs)} 个文档（纯 HTTP）")
+    if quick:
+        on_status = Reporter(on_status, cancel, len(docs))
+        on_status.stage("读取表格", 0, len(docs))
     generations = {}
     for doc in docs:
         key = str(doc.get("key") or tables.doc_key_of(doc.get("url")) or "")
@@ -342,8 +453,10 @@ def sync_tables(docs: list[dict] | None = None, on_status=None, cancel=None, *,
         if key not in generations:
             raise storage_guard.StaleCaptureError("表格采集目标不一致，未保存")
         captured.append(_TableCapture(result, generations[key]))
-    return _store_table_results(captured, on_status=on_status, tab_ids=wanted,
-                                light=light)
+    results = _store_table_results(captured, on_status=on_status, tab_ids=wanted, light=light)
+    if quick:
+        on_status.stage("汇总结果")
+    return results
 
 
 
@@ -405,38 +518,98 @@ def _fetch_table_one(doc: dict, rev: str = "") -> dict:
                 "sheets": [], "skipped": []}
 
 
-def _collect_scheduled_archive(action: str, doc: dict) -> bool:
-    """复用原 owner 拉取/保存单文档；部分名单不覆盖完整快照。"""
+def _archive_error(exc: Exception, phase: str) -> str:
+    """只解释已知的本地类别，未知异常、返回正文和文件路径不进入任务结果。"""
+    from .revision import RevisionError
+    if isinstance(exc, RevisionError) and len(exc.args) == 1 and type(exc.args[0]) is str:
+        message = exc.args[0]
+        page = re.fullmatch(r"第 ([1-9][0-9]{0,3}) 页(拉取失败|接口拒绝访问)", message)
+        if page:
+            detail = "请求失败" if page[2] == "拉取失败" else "接口拒绝访问，请核对查看权限"
+            return f"第 {int(page[1])} 页{detail}"
+        known = {
+            "文档骨架里没有 padId（可能无权限 / 文档已删除）": "未取得文档标识，请核对文档是否可访问",
+            "成员名单接口请求失败": "请求失败，请检查网络或稍后再试",
+            "成员名单接口拒绝访问": "接口拒绝访问，请核对成员管理权限",
+            "成员名单未完整返回，已保留原有名单": "返回不完整，已保留原有名单",
+            "本地记录数超出单次处理限制": "本地记录数超过单次处理上限",
+            "成员记录数超出单次处理限制": "记录数超过单次处理上限",
+            "修订记录数超出单次处理限制": "记录数超过单次处理上限",
+            "导出文件超出单次大小限制": "导出文件超过大小上限",
+            "历史工作簿结构不可用": "导出的工作簿未通过校验",
+        }
+        if message in known:
+            return known[message]
+    if isinstance(exc, PermissionError):
+        return f"{phase}时无法访问本地文件，请检查占用和权限"
+    if isinstance(exc, TimeoutError):
+        return f"{phase}超时"
+    if isinstance(exc, http_api.HttpError):
+        return "请求失败，请检查网络或稍后再试"
+    if isinstance(exc, OSError):
+        return f"{phase}时读写失败"
+    if isinstance(exc, resource_guard.ResourceLimitError):
+        return f"{phase}时达到处理上限"
+    if isinstance(exc, ValueError):
+        return f"{phase}时数据校验未通过"
+    return f"{phase}未完成，未确认存档成功"
+
+
+def _collect_scheduled_archive(action: str, doc: dict, *, position: int, failures: list) -> bool:
+    """复用原 owner 拉取/保存单文档，失败明细和日志使用同一固定原因。"""
     label = "修订记录" if action == "revisions" else "成员名单"
     name = doc.get("name") or doc.get("key") or "未命名文档"
+    phase = "采集"
+    rejected = ""
+    started = time.monotonic()
+
+    def fail(detail: str) -> bool:
+        reason = f"{label}：{detail}"
+        log(f"第 {position} 篇文档 · {reason}（耗时 {time.monotonic() - started:.1f} 秒）")
+        if len(failures) < task_run_store.MAX_FAILURES:
+            failures.append({"name": str(name), "reason": reason})
+        return False
+
     try:
         http_api.check_job_identity()
         key = str(doc.get("key") or tables.doc_key_of(doc.get("url")) or "")
         if not key:
-            log(f"[{name}] {label}目标无效，未采集")
-            return False
+            return fail("文档标识无效，未采集")
         from . import history
+
         def validate_result(result):
-            if (type(result) is not dict or result.get("doc_key") != key
-                    or result.get("ok") is False or result.get("error")
-                    or result.get("complete") is not True):
-                raise ValueError("定时历史采集结果不完整，保留完整旧代")
-            if action == "members" and (type(result.get("users")) is not list
-                                         or not result["users"]):
-                raise ValueError("定时成员名单为空或无效，保留完整旧代")
-        saved = _identity_call(history.capture_current, action, doc,
-                               incremental=True, validate_result=validate_result)
+            nonlocal rejected
+            if type(result) is not dict or result.get("doc_key") != key:
+                rejected = "返回的文档不匹配，未保存"
+            elif result.get("ok") is False or result.get("error"):
+                rejected = "接口返回失败，未保存"
+            elif result.get("complete") is not True:
+                rejected = "返回不完整，未覆盖原有记录"
+            elif action == "members":
+                if type(result.get("users")) is not list:
+                    rejected = "名单格式无效，未覆盖原有名单"
+                elif not result["users"]:
+                    rejected = ("接口未返回成员，请核对成员管理权限，已保留原有名单"
+                                if result.get("total_records") == 0 else
+                                "没有可用的成员记录，已保留原有名单")
+            if rejected:
+                raise ValueError("采集结果未通过保存前校验")
+
+        def before_save():
+            nonlocal phase
+            phase = "保存"
+
+        saved = _identity_call(history.capture_current, action, doc, incremental=True,
+                               validate_result=validate_result, before_save=before_save)
+        phase = "核对存档"
         history.check_result(saved)
         if (saved.get("doc_key") != key
                 or saved.get("ok") is False or saved.get("error")):
-            log(f"[{name}] {label}采集代回执异常，请检查当前存档")
-            return False
+            return fail("保存回执异常，请检查当前存档")
         failed_exports = [kind for kind in ("json", "excel")
                           if saved.get(f"{kind}_error")]
         if failed_exports:
-            log(f"[{name}] {label}已入库，但 {' / '.join(failed_exports).upper()}"
-                " 导出未完成；保留已保存结果，继续其余任务")
-            return False
+            return fail(f"已入库，但 {' / '.join(failed_exports).upper()} 导出未完成")
         if action == "revisions":
             log(f"[{name}] 修订记录增量完成：新增 {saved.get('added', 0)}，"
                 f"更新 {saved.get('updated', 0)}"
@@ -448,9 +621,7 @@ def _collect_scheduled_archive(action: str, doc: dict) -> bool:
     except http_api.SessionStopped:
         raise
     except Exception as exc:  # noqa: BLE001 - 单文档失败继续；不记录网络异常正文/凭据
-        log(f"[{name}] {label}采集或存档失败（{type(exc).__name__}），"
-            "未确认采集代成功，保留现场且不自动重试；继续其余任务")
-        return False
+        return fail(rejected or _archive_error(exc, phase))
 
 
 def _stored_ok(item) -> bool:
@@ -475,21 +646,63 @@ def _failure_reason(item, fallback: str) -> str:
     return "；".join(dict.fromkeys(reasons)) or fallback
 
 
-def run_quick_once() -> dict:
-    """只同步腾讯文档表格（不补图片、不生成采集版本），用于快速验证。"""
-    started_at = task_run_store.begin("tcdoc")
+def _task_failure(label: str, exc: Exception) -> dict:
+    """任务页和日志共用固定原因，不透传异常正文、请求参数或本地路径。"""
+    if isinstance(exc, job_runtime.JobRuntimeError):
+        reason = exc.reason
+    elif isinstance(exc, http_api.SessionStopped):
+        reason = http_api.session_reason(exc)
+    elif isinstance(exc, resource_guard.ResourceLimitError):
+        reason = "quota"
+    else:
+        reason = "operation"
+    summary = f"{label}失败：{job_runtime.failure_message(reason)}"
+    if reason == "timeout":
+        summary = f"{label}已达到整轮时间上限（{int(job_runtime.MAX_SECONDS // 60)} 分钟）。"
+        try:
+            stage, done, total = decode(exc.task_status)
+        except ValueError:
+            pass
+        else:
+            count = f" {done}/{total}" if total else ""
+            summary += f"最后进度：{stage}{count}。"
+        summary += "已提交的本地结果可能保留。"
+    log(summary)
+    return {"status": "failed", "ok": False, "summary": summary}
+
+
+def _run_task(label, collect, on_progress, is_cancelled):
+    trace = _RunTrace(label)
+    trace.start()
+    def traced_progress(stage, done=0, total=0):
+        trace.update(stage, done, total)
+        if on_progress is not None:
+            on_progress(stage, done, total)
+    def work():
+        try:
+            return collect(traced_progress, is_cancelled)
+        except job_runtime.JobCancelled:
+            summary = "腾讯文档采集已取消，已保存的结果保留"
+            log(summary)
+            return {"status": "cancelled", "ok": False, "summary": summary}
+        except Exception as exc:  # noqa: BLE001 - 只向任务页返回固定的安全原因
+            return _task_failure(label, exc)
     try:
-        with task_run_store.exclusive_run("tcdoc"):
-            results = sync_tables(light=True)
-    except task_run_store.RunBusy:
-        return task_run_store.finish("tcdoc", {
-            "status": "busy", "ok": False,
-            "summary": "同类任务正在运行，本次未重复执行",
-        }, started_at=started_at)
-    except Exception as exc:  # noqa: BLE001
-        log(f"快速测试失败：{type(exc).__name__}: {exc}")
-        return task_run_store.fail("tcdoc", "腾讯文档快速测试失败，请查看任务日志",
-                                   started_at=started_at)
+        result = task_run_store.run_guarded("tcdoc", work)
+        trace.finish(result)
+        return result
+    finally:
+        trace.close()
+
+
+def run_quick_once(*, on_progress=None, is_cancelled=None) -> dict:
+    """只同步腾讯文档表格（不补图片、不生成采集版本），用于快速验证。"""
+    return _run_task("快速测试", _quick_result, on_progress, is_cancelled)
+
+
+def _quick_result(on_progress, is_cancelled):
+    results = sync_tables(light=True, task_feedback=True, on_status=receiver(on_progress),
+                          cancel=is_cancelled)
     failures = [{"name": str(item.get("name") or "表格文档"),
                  "reason": _failure_reason(item, "表格采集或存档失败")}
                 for item in results if not _stored_ok(item)]
@@ -497,44 +710,24 @@ def run_quick_once() -> dict:
     status = "success" if not failures else ("partial" if ok else "failed")
     summary = f"腾讯文档快速测试：表格 {ok}/{len(results)}"
     log(summary)
-    return task_run_store.finish("tcdoc", {
+    return {
         "status": status, "ok": status == "success", "summary": summary,
         "total": len(results), "succeeded": ok, "failed": len(failures),
         "skipped": 0, "failures": failures,
-    }, started_at=started_at)
+    }
 
 
-def run_once() -> dict:
+def run_once(*, on_progress=None, is_cancelled=None) -> dict:
     """定时任务真实执行一次并记录结果（与 Windows 计划任务同一采集链路）。"""
-    started_at = task_run_store.begin("tcdoc")
-    try:
-        with task_run_store.exclusive_run("tcdoc"):
-            code = run_scheduled()
-    except task_run_store.RunBusy:
-        return task_run_store.finish("tcdoc", {
-            "status": "busy", "ok": False,
-            "summary": "同类任务正在运行，本次未重复执行",
-        }, started_at=started_at)
-    except http_api.SessionStopped:
-        log("定时采集安全校验失败，任务已停止；可能已有部分本地结果")
-        return task_run_store.fail("tcdoc", "定时采集安全校验失败，任务已停止",
-                                   started_at=started_at)
-    except Exception as exc:  # noqa: BLE001
-        log(f"定时采集失败：{exc}")
-        return task_run_store.fail("tcdoc", "定时采集执行异常，请查看任务日志",
-                                   started_at=started_at)
-    current = task_run_store.last("tcdoc")
-    if (current and current.get("status") != "running"
-            and current.get("started_at") == started_at):
-        return current
-    ok = code == 0
-    return task_run_store.finish("tcdoc", {
-        "status": "success" if ok else "failed", "ok": ok,
-        "summary": "腾讯文档监控已完成" if ok else "腾讯文档监控未完成，请查看任务日志",
-    }, started_at=started_at)
+    return _run_task("定时采集", _scheduled_result, on_progress, is_cancelled)
 
 
 def run_scheduled() -> int:
+    """保留无界面调用的整数退出码，任务详情由父进程直接接收并记录。"""
+    return 0 if run_once().get("ok") else 1
+
+
+def _scheduled_result(on_progress=None, is_cancelled=None) -> dict:
     """同一系统计划按已选内容采集（纯 HTTP，不启动浏览器）。
 
     历史与表格任务交错提交到同一个线程池（默认 2 路并发），写库/报表统一
@@ -545,39 +738,49 @@ def run_scheduled() -> int:
     """
     if not cfg_mod.auto_sync_enabled():
         log("自动维护已关闭（总开关），本次定时采集跳过；手动「立即采集 / 表格同步」不受影响")
-        task_run_store.finish("tcdoc", {
-            "status": "skipped", "ok": True,
-            "summary": "自动维护已关闭，本次定时采集跳过",
-        })
-        return 0
-    return _run_scheduled()
+        return {"status": "skipped", "ok": True,
+                "summary": "自动维护已关闭，本次定时采集跳过"}
+    outcome = _run_scheduled(on_status=receiver(on_progress), cancel=is_cancelled, task_feedback=True)
+    counts = outcome["counts"]
+    succeeded = sum(pair[0] for pair in counts.values())
+    total = sum(pair[1] for pair in counts.values())
+    status = "success" if succeeded == total else ("partial" if succeeded else "failed")
+    labels = (("history", "历史"), ("tables", "表格"), ("revisions", "修订"), ("members", "成员"))
+    detail = "，".join(f"{label} {counts[key][0]}/{counts[key][1]}" for key, label in labels)
+    images_summary = outcome.get("images")
+    if images_summary and sum(images_summary.values()):
+        detail += (f"。图片复用 {images_summary['existing']}，新增 {images_summary['downloaded']}，"
+                   f"失败 {images_summary['failed']}")
+        if images_summary["failed"] and status == "success":
+            status = "partial"
+    log(f"定时任务结束：{detail}")
+    return {
+        "status": status, "ok": status == "success", "summary": f"腾讯文档监控：{detail}",
+        "total": total, "succeeded": succeeded, "failed": total - succeeded,
+        "skipped": 0, "failures": outcome["failures"],
+    }
 
 
 @http_api.job_identity
 @job_runtime.supervised("run_scheduled")
-def _run_scheduled() -> int:
+def _run_scheduled(on_status=None, cancel=None, *, task_feedback: bool = False) -> dict:
     """仅活动采集建立身份边界；关闭的计划不读取账户状态。"""
     try:
         actions = schedule_settings.get_actions(cfg_mod.load_cfg())
     except ValueError:
-        log("定时采集内容无效，未执行；请在任务设置中至少勾选一项有效内容")
-        task_run_store.finish("tcdoc", {
-            "status": "failed", "ok": False,
-            "summary": "定时采集内容无效，未执行；请在任务设置中至少勾选一项有效内容",
-        })
-        return 1
+        raise job_runtime.JobRuntimeError("schedule_actions") from None
     docs = _identity_call(cfg_mod.load_docs)
     if not docs:
-        log("定时采集失败：尚未配置任何腾讯文档")
-        task_run_store.finish("tcdoc", {
-            "status": "failed", "ok": False, "summary": "尚未配置任何腾讯文档",
-        })
-        return 1
+        raise job_runtime.JobRuntimeError("no_documents")
     history_docs = docs if "history" in actions else []
     table_docs = ([d for d in docs
                    if (d.get("kind") or "").lower() in tables.SYNC_KINDS]
                   if "tables" in actions else [])
-    failed = False
+    planned = len(history_docs) + len(table_docs) + len(docs) * sum(
+        action in actions for action in ("revisions", "members"))
+    progress = Reporter(on_status, cancel, planned)
+    progress.stage("准备采集")
+    local_results: list[dict] = []
     # 本机库模式（桌面默认）：指标 / 修订 / 成员直接写本机旧库，不走账户
     # 采样与代次发布；否则生产主体契约为空会让每次定时任务固定失败。
     try:
@@ -586,18 +789,30 @@ def _run_scheduled() -> int:
     except Exception:  # noqa: BLE001 - 导入/配置异常按账户路径处理
         local_history = False
     if local_history:
+        progress.stage("读取历史指标", 0, len(history_docs))
+
+        def stored(item):
+            local_results.append(item)
+            progress.finished += 1
+            progress.stage("保存历史指标", len(local_results), len(history_docs))
+
         try:
-            from . import metrics_reader
             with http_api.job_identity_scope():
-                results, notes = metrics_reader._capture_local(
-                    [dict(doc) for doc in history_docs], None, None, include_history=True)
-            ok_count = sum(1 for item in results if item.get("ok"))
-            log(f"定时采集（本机库）：历史 {len(history_docs)} 篇，成功 {ok_count} 篇")
-            for note in notes[:4]:
-                log(f"定时采集备注：{note}")
-        except Exception as exc:  # noqa: BLE001 - 失败如实记录，不阻塞表格任务
-            log(f"定时采集失败：{str(exc)[:80]}")
-            failed = True
+                # 修订与成员由下面的勾选任务单独采一次，指标阶段只保存指标。
+                metrics_reader._capture_local(
+                    [dict(doc) for doc in history_docs], include_history=False,
+                    on_status=progress, cancel=cancel, on_stored=stored, defer_schedule=True)
+            progress.check()
+        except (http_api.SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobCancelled):
+            raise
+        except Exception:  # noqa: BLE001 - 已提交的文档仍计入结果，剩余文档不重试
+            log("本机库历史采集或存档中断，保留已保存的结果")
+        for doc in history_docs[len(local_results):]:
+            local_results.append({"name": doc.get("name"), "ok": False,
+                                  "error": "本机库历史采集或存档未完成"})
+        progress.finished = len(local_results)
+        ok_count = sum(1 for item in local_results if item.get("ok"))
+        log(f"定时采集（本机库）：历史 {len(history_docs)} 篇，成功 {ok_count} 篇")
         history_docs = []
     known = _identity_call(_known_revs, table_docs) if table_docs else {}
 
@@ -608,9 +823,9 @@ def _run_scheduled() -> int:
         if i < len(table_docs):
             tasks.append(("table", table_docs[i]))
 
-    log(f"定时任务开始：表格 {len(table_docs)} 篇，"
-        f"并发 {PARALLEL_WORKERS}（纯 HTTP）"
-        + ("；历史已在上面按本机库完成" if not history_docs and local_history else ""))
+    log(f"定时任务开始：表格 {len(table_docs)} 篇，并发 {PARALLEL_WORKERS}（纯 HTTP）")
+    if tasks:
+        progress.stage("读取文档", 0, len(tasks))
     history_results: list[dict] = []
     table_results: list[dict] = []
     with http_api.job_identity_scope() as scope, ThreadPoolExecutor(
@@ -618,6 +833,7 @@ def _run_scheduled() -> int:
         futures = {}
         try:
             for kind, doc in tasks:
+                progress.check()
                 scope.check()
                 if kind == "history":
                     fut = pool.submit(http_api.run_with_job_identity, scope,
@@ -649,57 +865,57 @@ def _run_scheduled() -> int:
                     state = "未变化"
                 log(f"[{doc.get('name')}] {label}采集{state}")
                 (history_results if kind == "history" else table_results).append(item)
-        except http_api.SessionStopped:
+                progress.stage("读取文档", len(history_results) + len(table_results), len(tasks))
+        except (http_api.SessionStopped, job_runtime.JobCancelled):
             # 已运行的同步I/O仍须等待返回；只取消尚未开始的任务。
             for fut in futures:
                 fut.cancel()
             raise
 
     # 逐文档交给既有 owner，避免某篇落库异常中断后续动作。
-    history_results = _store_history_results(history_results) if history_results else []
-    for results, store, label in (
-            (table_results, _store_table_results, "表格"),):
-        for item in results:
-            try:
-                _identity_call(store, [item])
-            except http_api.SessionStopped:
-                raise
-            except resource_guard.ResourceLimitError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - 单文档落盘失败继续
-                item["ok"] = False
-                log(f"[{item.get('name')}] {label}存档失败（{type(exc).__name__}），"
-                    "保留已保存结果并继续其余任务")
+    # 本机库回执已在采集时逐篇落库，只参与汇总，不再发布到账号库。
+    history_results = (_store_history_results(history_results, defer_schedule=True, progress=progress)
+                       if history_results else local_results)
+    for item in table_results:
+        try:
+            _identity_call(_store_table_results, [item], on_status=progress, defer_schedule=True)
+        except (http_api.SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobCancelled):
+            raise
+        except Exception as exc:  # noqa: BLE001 - 单文档落盘失败继续
+            progress.finished += 1
+            item["ok"] = False
+            log(f"[{item.get('name')}] 表格存档失败（{type(exc).__name__}），"
+                "保留已保存结果并继续其余任务")
+    if history_results or table_results:
+        progress.stage("核对近期日程")
+        _refresh_schedule(history=history_results, synced=table_results)
 
     stored_ok = _stored_ok
 
     ok_h = sum(1 for item in history_results if stored_ok(item))
     ok_t = sum(1 for item in table_results if stored_ok(item))
     archive_results = {"revisions": [], "members": []}
+    archive_failures = []
     archive_tasks = [(action, doc) for doc in docs
                      for action in archive_results if action in actions]
     for index, (action, doc) in enumerate(archive_tasks):
+        progress.stage("采集修订记录" if action == "revisions" else "采集成员名单",
+                       len(archive_results[action]), len(docs))
         http_api.check_job_identity()
         if index:
             time.sleep(ARCHIVE_INTERVAL_SECONDS)
-        archive_results[action].append(_identity_call(_collect_scheduled_archive, action, doc))
+        progress.check()
+        archive_results[action].append(_identity_call(
+            _collect_scheduled_archive, action, doc,
+            position=len(archive_results[action]) + 1, failures=archive_failures))
+        progress.finished += 1
+    progress.stage("汇总结果")
     ok_r = sum(archive_results["revisions"])
     ok_m = sum(archive_results["members"])
-    summary = (f"腾讯文档监控：历史 {ok_h}/{len(history_results)}，"
-               f"表格 {ok_t}/{len(table_results)}，"
-               f"修订 {ok_r}/{len(archive_results['revisions'])}，"
-               f"成员 {ok_m}/{len(archive_results['members'])}")
-    log(f"定时任务结束：历史 {ok_h}/{len(history_results)}，"
-        f"表格 {ok_t}/{len(table_results)}，"
-        f"修订 {ok_r}/{len(archive_results['revisions'])}，"
-        f"成员 {ok_m}/{len(archive_results['members'])}")
-    success = (not failed and ok_h == len(history_results)
-               and ok_t == len(table_results)
-               and ok_r == len(archive_results["revisions"])
-               and ok_m == len(archive_results["members"]))
+    counts = {"history": [ok_h, len(history_results)], "tables": [ok_t, len(table_results)],
+              "revisions": [ok_r, len(archive_results["revisions"])],
+              "members": [ok_m, len(archive_results["members"])]}
     failures = []
-    if failed:
-        failures.append({"name": "本机库历史", "reason": "历史采集失败，请查看任务日志"})
     for item in history_results:
         if not stored_ok(item):
             failures.append({"name": str(item.get("name") or "历史文档"),
@@ -708,26 +924,17 @@ def _run_scheduled() -> int:
         if not stored_ok(item):
             failures.append({"name": str(item.get("name") or "表格文档"),
                              "reason": _failure_reason(item, "表格采集或存档失败")})
-    for action, flags in archive_results.items():
-        action_label = "修订记录" if action == "revisions" else "成员名单"
-        docs_by_action = [doc for act, doc in archive_tasks if act == action]
-        for doc, good in zip(docs_by_action, flags):
-            if not good:
-                failures.append({"name": str(doc.get("name") or action_label),
-                                 "reason": action_label + "采集未完成，请查看任务日志"})
-    total = (len(history_results) + len(table_results)
-             + len(archive_results["revisions"]) + len(archive_results["members"]))
-    succeeded = ok_h + ok_t + ok_r + ok_m
-    status = "success" if success else ("partial" if succeeded else "failed")
-    task_run_store.finish("tcdoc", {
-        "status": status, "ok": status == "success", "summary": summary,
-        "total": total, "succeeded": succeeded, "failed": max(0, total - succeeded),
-        "skipped": 0, "failures": failures,
-    })
+    failures.extend(archive_failures)
+    # 发送前复用任务记录的脱敏和长度限制，不将采集对象、凭据或文件路径作为回执。
+    details = task_run_store._record("tcdoc", {"status": "failed", "failures": failures})["failures"]
     http_api.check_job_identity()
-    return 0 if success else 1
+    if not task_feedback:
+        return {"counts": counts, "failures": details}
+    image_counts = {key: sum((item.get("images") or {}).get(key, 0) for item in table_results)
+                    for key in ("existing", "downloaded", "failed")}
+    return {"counts": counts, "failures": details, "images": image_counts}
 
 
 def main() -> int:
     """无界面采集（Windows 计划任务 / 打包 exe --tcdoc-collect 调用）。"""
-    return 0 if run_once().get("ok") else 1
+    return run_scheduled()

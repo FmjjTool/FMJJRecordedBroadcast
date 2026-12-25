@@ -4,8 +4,11 @@ Capability: signed HTTPS song search and chart summaries/details; no playback,
 downloads, account fallback or chart-history reconstruction. Pages are bounded.
 
 | Platform | Single song | Search | Timeline/tracking | Identity | Fallback |
-| Kugou | chart metadata by album_audio_id | song candidates | unsupported | guest / injected enabled standard or lite identity | none |
+| Kugou | chart metadata by album_audio_id | song candidates | unsupported | guest / injected enabled standard or lite identity | L3 only: lite expiry → enabled standard once |
 
+Search and overview are always public. L3 selects lite if present, otherwise
+standard or guest. Only an explicit expired login can trigger a new standard
+attempt. L4 never picks accounts, refreshes them or follows redirects.
 Search pages contain at most 50 candidates; chart pages at most 100 entries,
 both stop at page 100. The documented guest detail request was rejected with
 code 20010; this is reported as ParseChanged, never as an empty result or proof
@@ -169,14 +172,20 @@ def _business_response(payload, route, page_size):
     """Recognize denial separately from an empty, successful result."""
     if type(payload) is not dict:
         raise RankingError("parse_changed")
-    error = payload.get("error_code", payload.get("err_code", payload.get("errcode", 0)))
-    if type(error) not in (str, int) or type(error) is bool:
+    codes = [payload[k] for k in ("error_code", "err_code", "errcode") if k in payload]
+    if any(type(code) not in (str, int) for code in codes):
         raise RankingError("parse_changed")
     try:
-        error = int(error)
+        error = int(codes[0]) if codes else 0
     except ValueError:
         raise RankingError("parse_changed") from None
+    # Conflicting codes must not be mistaken for success or trigger a retry.
+    if any(str(code) != str(error) for code in codes):
+        raise RankingError("parse_changed")
     if error in (20017, 20018):
+        status = payload.get("status")
+        if type(status) not in (int, str) or str(status) != "0":
+            raise RankingError("parse_changed")
         raise RankingError("auth_expired")
     if error == 20006:
         raise RankingError("auth_required")

@@ -51,33 +51,23 @@ def _public_text(value, *fallbacks):
     return str(_public_output(value))
 
 
-def _root() -> Path:
-    return dxi.index_dir()
-
-
 def _reports() -> list[dict]:
-    root = _root()
-    if not root.is_dir():
-        return []
+    from toolbox import douyin_index_service
+
     rows = []
-    for folder in sorted(root.iterdir()):
-        if not folder.is_dir():
-            continue
-        latest = folder / "latest.json"
-        if not latest.is_file():
-            continue
-        try:
-            data = json.loads(latest.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        meta = data.get("meta") or {}
-        author = data.get("author") or {}
+    for name, meta, author, history_only in douyin_index_service.iter_history_reports():
         fetched_value = meta.get("fetched_at")
+        if history_only or any(type(value) not in (str, int, float, type(None)) for value in (
+                fetched_value, meta.get("days"), meta.get("uid"), author.get("user_name"),
+                author.get("aweme_id"))):
+            rows.append(("", {"name": name, "nick": name, "uid": "",
+                              "fetched_at": "", "days": None, "history_only": True}))
+            continue
         fetched_text = _public_text(fetched_value, "")
         # Keep the validated raw key private so filtering cannot reorder rows.
         rows.append((str(fetched_value or ""), {
-            "name": folder.name,
-            "nick": _public_text(author.get("user_name"), folder.name),
+            "name": name,
+            "nick": _public_text(author.get("user_name"), name),
             "uid": _public_text(author.get("aweme_id"), meta.get("uid"), ""),
             "fetched_at": fetched_text,
             "days": meta.get("days"),
@@ -92,18 +82,6 @@ def overview() -> dict:
             "note": "抓取后保存指数快照，并按视频 ID 回写已有抖音资产；未匹配的作品不新建。"})
 
 
-def _find(name: str) -> Path:
-    name = str(name or "").strip()
-    if not name:
-        raise ValueError("缺少达人名称")
-    for row in _reports():
-        if row["name"] == name:
-            path = _root() / name / "latest.json"
-            if path.is_file():
-                return path
-    raise ValueError("未找到该达人的本地快照")
-
-
 def _count(value) -> str:
     return dxi.fmt_count(value) if value is not None else "-"
 
@@ -113,11 +91,9 @@ def _pct(value) -> str:
 
 
 def load_report(name: str) -> dict:
-    path = _find(name)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ValueError("快照文件读取失败") from exc
+    from toolbox import douyin_index_service
+
+    data = douyin_index_service.load_latest_report(name)
     meta = data.get("meta") or {}
     author = data.get("author") or {}
     core = data.get("core_metrics") or {}
@@ -250,6 +226,18 @@ def load_report(name: str) -> dict:
         "fans": fan_rows,
         "similar": similar,
     })
+
+
+def load_history(name: str) -> dict:
+    """Return bounded local snapshot metrics through the shared read-only use case."""
+    from toolbox import douyin_index_service
+
+    try:
+        return _public_output(douyin_index_service.load_history(name))
+    except ValueError as exc:
+        raise ValueError(str(exc)) from None
+    except Exception:
+        raise ValueError("无法安全读取抖音指数历史，请稍后刷新重试") from None
 
 
 def search(payload: dict) -> dict:

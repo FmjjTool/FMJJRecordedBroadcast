@@ -239,11 +239,18 @@ def _schema(conn):
 def _preflight(encoded, state):
     operation = _local().active_operation()
     operation.charge(_local()._utf8_size(encoded, MAX_JSON_BYTES))
+    value = _decode_json(encoded, state, operation.check)
+    _local().bounded_tree(value, operation=operation, max_nodes=MAX_NODES)
+    return value
+
+
+def _decode_json(encoded, state, check):
+    """只解析已限长的快照文本，调用方负责自己的身份、字节预算和树校验。"""
     depth = 0
     quoted = escaped = scalar = False
     for index, char in enumerate(encoded):
         if index % 4096 == 0:
-            operation.check()
+            check()
         if quoted:
             if escaped:
                 escaped = False
@@ -286,7 +293,6 @@ def _preflight(encoded, state):
         value = json.loads(encoded, object_pairs_hook=pairs, parse_constant=lambda _: _reject())
     except (ValueError, UnicodeError, RecursionError, OverflowError):
         _reject()
-    _local().bounded_tree(value, operation=operation, max_nodes=MAX_NODES)
     return value
 
 

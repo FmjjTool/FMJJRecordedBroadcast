@@ -10,9 +10,12 @@ import hashlib
 import html as html_lib
 import io
 import json
+import logging
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from threading import get_ident
 from typing import Callable, List, Optional, Tuple
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
@@ -25,7 +28,8 @@ WX_URL_RE = re.compile(r"https?://mp\.weixin\.qq\.com/[^\s<>\"']+", re.I)
 _IMAGE_HOSTS = {"mmbiz.qpic.cn", "mmbiz.qlogo.cn", "wx.qlogo.cn"}
 _VIDEO_HOSTS = {"mpvideo.qpic.cn"}
 _MPVIDEO_RE = re.compile(r"(?:https?:)?//mpvideo\.qpic\.cn/[^\"'\s<>]+?\.mp4(?:\?[^\"'\s<>]+)?", re.I)
-_SECRET_NAMES = {"key", "uin", "pass_ticket", "appmsg_token", "wxtoken", "token"}
+_SECRET_NAMES = {"key", "uin", "pass_ticket", "appmsg_token", "wxtoken", "token", "chksm"}
+_ARTICLE_FIELDS = ("__biz", "mid", "idx", "sn")
 _MAX_HTML, _MAX_IMAGE, _MAX_PIXELS = 8 * 1024 * 1024, 20 * 1024 * 1024, 20_000_000
 _MAX_VIDEO, _MAX_VIDEOS = 200 * 1024 * 1024, 5
 _IMG_MIN_SIDE, _IMG_MIN_AREA = 200, 80000
@@ -84,13 +88,22 @@ def _parts(url):
         raise Unsupported("链接格式不受支持", phase="url") from None
 
 
-def canonical_article_url(url: str) -> str:
-    """公开文章主键：只保留严格白名单的公开参数。"""
+def _upgrade_article_input(url: str) -> str:
+    """仅对输入的精确微信域升级协议，重定向和网络层仍须 HTTPS。"""
+    value = str(url or "").strip()
+    if value.lower().startswith("http://mp.weixin.qq.com/"):
+        return "https://" + value[7:]
+    return value
+
+
+def _article_urls(url: str, *, for_request: bool) -> tuple[str, str]:
+    """返回归档地址与正文请求地址。身份比对不依赖可选的分享校验参数。"""
     parts = _parts(url)
-    if parts.hostname != "mp.weixin.qq.com":
+    if parts.hostname != "mp.weixin.qq.com" or parts.username is not None:
         raise Unsupported("只支持微信公众平台文章链接", phase="url")
     if re.fullmatch(r"/s/[A-Za-z0-9_-]{1,128}", parts.path):
-        return "https://mp.weixin.qq.com" + parts.path
+        short = "https://mp.weixin.qq.com" + parts.path
+        return short, short
     if parts.path != "/s":
         raise Unsupported("只支持微信公众平台图文链接", phase="url")
     try:
@@ -99,7 +112,7 @@ def canonical_article_url(url: str) -> str:
         raise Unsupported("文章链接参数不正确", phase="url") from None
     values = {}
     for key, value in pairs:
-        if key in ("__biz", "mid", "idx", "sn"):
+        if key in _ARTICLE_FIELDS or (for_request and key == "chksm"):
             if key in values:
                 raise Unsupported("文章链接参数重复", phase="url")
             values[key] = value
@@ -108,25 +121,44 @@ def canonical_article_url(url: str) -> str:
             or not re.fullmatch(r"[0-9]{1,3}", values.get("idx", ""))
             or not re.fullmatch(r"[A-Fa-f0-9]{16,64}", values.get("sn", ""))):
         raise Unsupported("文章链接缺少有效公开参数", phase="url")
-    return "https://mp.weixin.qq.com/s?" + urlencode(
-        {key: values[key] for key in ("__biz", "mid", "idx", "sn")})
+    public = "https://mp.weixin.qq.com/s?" + urlencode({k: values[k] for k in _ARTICLE_FIELDS})
+    if "chksm" not in values:
+        return public, public
+    checksum = values["chksm"]
+    if not re.fullmatch(r"(?:[a-fA-F0-9]{2}){16,64}", checksum):
+        raise Unsupported("文章链接校验参数不正确", phase="url")
+    return public, public + "&chksm=" + checksum
+
+
+def canonical_article_url(url: str) -> str:
+    """归档、页面身份比对和成品链接均不包含请求专用参数。"""
+    return _article_urls(url, for_request=False)[0]
+
+
+def extract_article_links(text: str) -> dict[str, str]:
+    """按输入顺序返回归档地址到本次请求地址的映射，只有键可持久化。"""
+    # 同一文章仅请求一次，简版在前时用后续的完整分享链接补齐校验参数。
+    selected = {}
+    for match in WX_URL_RE.finditer(html_lib.unescape(text or "")):
+        try:
+            value = match.group(0).rstrip("），。；;])！!、")
+            # 从 Markdown 粘贴时，参数名和分隔符可能带有转义符。
+            value = value.replace(r"\&", "&").replace(r"\_", "_")
+            public, request = _article_urls(_upgrade_article_input(value), for_request=True)
+        except WechatAdapterError:
+            continue
+        if public not in selected or selected[public] == public:
+            selected[public] = request
+    return selected
 
 
 def extract_urls(text: str) -> List[str]:
-    seen, result = set(), []
-    for match in WX_URL_RE.finditer(html_lib.unescape(text or "")):
-        try:
-            value = canonical_article_url(match.group(0).rstrip("），。；;])！!、"))
-        except WechatAdapterError:
-            continue
-        if value not in seen:
-            seen.add(value)
-            result.append(value)
-    return result
+    """供链接输入框预检与传递，不能用作归档地址。"""
+    return list(extract_article_links(text).values())
 
 
 def _redact_text(value):
-    names = r"(?:key|uin|pass_ticket|appmsg_token|wxtoken|token)"
+    names = r"(?:key|uin|pass_ticket|appmsg_token|wxtoken|token|chksm)"
     return re.sub(r"(?i)(?:\b|%26|%3f)" + names + r"(?:=|%3d|%253d)[^\s&<>\"']*",
                   "[已移除阅读信息]", str(value or ""))
 
@@ -203,11 +235,25 @@ class _PublicOnlyAuth(requests.auth.AuthBase):
 
 
 def _upstream_article_url(value):
-    value = html_lib.unescape(str(value or ""))
-    # 平台历史响应仍可能使用明文协议地址；仅将精确微信域升级为 TLS。
-    if value.startswith("http://mp.weixin.qq.com/"):
-        value = "https://" + value[7:]
-    return canonical_article_url(value)
+    # 历史与页面元数据只参与身份比对和归档。
+    return canonical_article_url(_upgrade_article_input(html_lib.unescape(str(value or ""))))
+
+
+@contextmanager
+def _private_article_request():
+    # urllib3 可能单独记录相对请求路径，通用的完整 URL 脱敏无法识别。
+    # 仅在正文请求期间过滤当前线程，保留其它请求的日志与原有日志级别。
+    pool = logging.getLogger("urllib3.connectionpool")
+    owner = get_ident()
+
+    def allow_other_threads(record):
+        return get_ident() != owner
+
+    pool.addFilter(allow_other_threads)
+    try:
+        yield
+    finally:
+        pool.removeFilter(allow_other_threads)
 
 
 def _read_url(session, url, *, kind="html", params=None, authenticated=False):
@@ -233,13 +279,24 @@ def _read_url(session, url, *, kind="html", params=None, authenticated=False):
                     raise Blocked("平台要求重新验证，已停止访问", phase=kind, http_status=status,
                                   reason="redirect" if authenticated else "redirect_limit")
                 try:
-                    target = urljoin(url, response.headers.get("Location", ""))
+                    location = response.headers.get("Location", "").strip()
+                    target = urljoin(url, location)
                     if kind == "image":
                         target = _clean_url(target, image=True)
                     elif kind == "video":
                         target = _clean_video_url(target)
                     else:
-                        target = canonical_article_url(target)
+                        # 只采用新目标自身的合法参数，不跨文章转交校验信息。
+                        if not location or location.startswith("#"):
+                            raise ValueError
+                        parts = _parts(target)
+                        if (parts.hostname == "mp.weixin.qq.com"
+                                and parts.path == "/mp/wappoc_appmsgcaptcha"):
+                            raise Blocked("平台要求验证，已停止访问", phase=kind,
+                                          http_status=status, reason="verification")
+                        _, target = _article_urls(target, for_request=True)
+                except Blocked:
+                    raise
                 except (Unsupported, ValueError):
                     # 验证页和非文章目标均拒绝跟随；不能误当单篇类型不支持后继续整批。
                     raise Blocked("平台返回了验证或不受支持的跳转，已停止访问",
@@ -355,6 +412,7 @@ def _check_article_reflection(article, parameters):
     values = [getattr(article, name) for name in (
         "url", "title", "account", "author", "publish_time", "biz", "avatar", "content_html")]
     values.extend(image.url for image in article.images)
+    values.extend(video.url for video in article.videos)
     for value in values:
         for _ in range(4):
             if any(secret and secret in value for secret in parameters.values()):
@@ -421,20 +479,23 @@ def _fetch_article_html_browser(url, *, should_cancel=None, timeout_ms=30000):
 def fetch_article(url: str, session: Optional[requests.Session] = None, *,
                   session_snapshot=None, should_cancel: Optional[Callable[[], bool]] = None) -> WechatArticle:
     """默认公开读取；仅明确同公众号长链复用既有会话，认证拒绝不回退。"""
-    public_url = canonical_article_url(url)
-    biz = dict(parse_qsl(urlsplit(public_url).query)).get("__biz", "")
+    public_url, request_url = _article_urls(_upgrade_article_input(url), for_request=True)
+    query = dict(parse_qsl(urlsplit(request_url).query))
+    biz = query.get("__biz", "")
     authenticated = bool(session_snapshot is not None and biz and biz == session_snapshot.biz)
     parameters = _article_session_parameters(session_snapshot) if authenticated else {}
     owned, session = session is None, session or _make_session()
     try:
         try:
-            page = _read_url(session, public_url, params=parameters, authenticated=authenticated)
+            with _private_article_request():
+                page = _read_url(session, request_url, params=parameters, authenticated=authenticated)
             page = page.decode("utf-8", errors="replace")
         except (Blocked, ParseChanged) as exc:
-            if authenticated:
+            # 已拒绝的跳转不得交给会自动跟随跳转的浏览器再次访问。
+            if authenticated or exc.reason in ("untrusted_target", "redirect_limit", "verification"):
                 raise
             try:
-                page = _fetch_article_html_browser(public_url, should_cancel=should_cancel)
+                page = _fetch_article_html_browser(request_url, should_cancel=should_cancel)
             except NetworkError:
                 raise exc
         if authenticated:
@@ -502,7 +563,8 @@ def fetch_article(url: str, session: Optional[requests.Session] = None, *,
     art.content_html = content.decode_contents()
     if authenticated:
         _article_session_parameters(session_snapshot)
-        _check_article_reflection(art, parameters)
+    if parameters or "chksm" in query:
+        _check_article_reflection(art, {**parameters, "chksm": query.get("chksm", "")})
     return art
 
 

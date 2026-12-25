@@ -15,6 +15,7 @@ from toolbox.webui.services.collected import CollectedService
 from toolbox.webui.services.cover import CoverService
 from toolbox.webui.services.dashboard import DashboardService
 from toolbox.webui.services.certificate import CertificateService
+from toolbox.webui.services.day_counter import DayCounterService
 from toolbox.webui.services.douyin_index import DouyinIndexService
 from toolbox.webui.services.dependencies import DependencyService
 from toolbox.webui.services.fangroups import FanGroupService
@@ -58,6 +59,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     dashboard = DashboardService()
     cover = CoverService(jobs)
     certificates = CertificateService()
+    day_counter_web = DayCounterService()
     assets = AssetService(jobs)
     backup = BackupService(jobs)
     record = RecordService(jobs, isolated=isolated)
@@ -445,6 +447,15 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.get("/api/douyin-index/report", lambda req: douyin_index.report(
         req.q("name")))
 
+    def douyin_index_history(req):
+        values = req.query.get("name")
+        if (set(req.query) != {"name"} or not values or len(values) != 1
+                or not values[0].strip()):
+            raise ValueError("抖音指数历史查询参数无效")
+        return douyin_index.history(values[0])
+
+    server.get("/api/douyin-index/history", douyin_index_history)
+
     def search_douyin_index(req):
         return douyin_index.search(dict(req.json or {}))
     server.post("/api/douyin-index/search", search_douyin_index)
@@ -830,6 +841,14 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     def image_sorter_duplicates(req):
         return image_sorter.duplicates(req.json)
     server.post("/api/image-sorter/duplicates", image_sorter_duplicates)
+
+    server.get("/api/day-counter/events", lambda req: day_counter_web.list_events())
+    server.post("/api/day-counter/events/save",
+                lambda req: day_counter_web.save_event(req.json), max_body=64 * 1024)
+    server.post("/api/day-counter/events/pin",
+                lambda req: day_counter_web.set_pinned(req.json), max_body=16 * 1024)
+    server.post("/api/day-counter/events/delete",
+                lambda req: day_counter_web.delete_event(req.json), max_body=16 * 1024)
 
     server.get("/api/rename-batch", lambda req: rename_batch.overview())
 

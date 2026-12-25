@@ -15,6 +15,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from toolbox import task_run_store
+from toolbox.task_progress import cancelled_result
 from toolbox import task_scheduler as _scheduler
 from toolbox.task_file_log import append_line, clean_message
 
@@ -45,7 +46,7 @@ def log(message: str) -> None:
 # ==================== 采集 ====================
 
 def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None, stats=None,
-                failures=None) -> tuple[int, int]:
+                failures=None, *, feedback=None) -> tuple[int, int]:
     """抓取全部信息获取账号的最新作品，返回 (账号数, 入库条数)。"""
     from accounts_manager import Account, open_registry_session, unique_accounts
     from toolbox.account_collection import collect_accounts, validate_collection_limits
@@ -85,8 +86,14 @@ def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None, stats=None,
         if event.get("type") == "account" and stats is not None:
             if event.get("status") == "done":
                 stats["done"] = stats.get("done", 0) + 1
+            elif event.get("status") == "cancelled":
+                stats["cancelled"] = True
             else:
                 stats["failed_accounts"] = stats.get("failed_accounts", 0) + 1
+            # 只按账号的最终回执计数。抓取进度先于入库，也可能包含跳过的账号。
+            if feedback:
+                processed = stats.get("done", 0) + stats.get("failed_accounts", 0)
+                feedback.report("已处理账号", processed, len(accounts))
         if event.get("type") == "limited" and failures is not None:
             failures.append({"name": "信息获取", "reason": "达到安全预算，结果可能不完整"})
         if event.get("type") == "progress":
@@ -102,7 +109,7 @@ def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None, stats=None,
             if text:
                 emit(text)
                 if failures is not None and any(
-                        word in text for word in ("失败", "错误", "取消", "不支持",
+                        word in text for word in ("失败", "错误", "不支持",
                                                   "无法识别", "达到安全预算")):
                     failures.append({"name": "信息获取", "reason": text})
 
@@ -129,8 +136,11 @@ def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None, stats=None,
             stats["accounts"] = len(accounts)
         if not accounts:
             return 0, 0
+        if feedback:
+            feedback.report("已处理账号", 0, len(accounts))
         collect_accounts(
             accounts, count, incremental=True, on_event=on_event, persist_batch=persist,
+            cancel_event=feedback,
             max_items=MAX_TASK_ITEMS, max_seconds=MAX_TASK_SECONDS)
         if stats is not None:
             stats["added"] = added
@@ -139,16 +149,20 @@ def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None, stats=None,
         return len(accounts), added
 
 
-def run_once() -> dict:
+def run_once(*, feedback=None) -> dict:
     """定时任务真实执行一次并记录结果（与 Windows 计划任务同一采集链路）。"""
     def work():
         log("===== 信息获取增量定时任务开始 =====")
         stats = {"accounts": 0, "added": 0, "done": 0, "failed_accounts": 0}
         failures = []
         try:
+            if feedback:
+                feedback.report("读取账号列表")
+                if feedback.is_set():
+                    return cancelled_result()
             from toolbox.config_manager import init_all_configs
             init_all_configs()
-            n, total = collect_all(progress=None, stats=stats, failures=failures)
+            n, total = collect_all(stats=stats, failures=failures, feedback=feedback)
             if n == 0:
                 log("信息获取里没有可用账号，跳过")
                 return {"status": "skipped", "ok": True,
@@ -161,6 +175,8 @@ def run_once() -> dict:
         except RuntimeError:
             accounts = int(stats.get("accounts") or 0)
             done = int(stats.get("done") or 0)
+            if feedback and feedback.is_set() and stats.get("cancelled"):
+                return cancelled_result(accounts, done, failures, failed=stats["failed_accounts"])
             status = "partial" if done > 0 else "failed"
             if not failures:
                 failures.append({"name": "信息获取", "reason": "部分账号未完成，请查看任务日志"})

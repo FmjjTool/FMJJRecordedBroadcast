@@ -201,10 +201,13 @@ def _message(data: bytes) -> dict:
                 except (ValueError, TypeError, RecursionError):
                     obj = {}
                 if isinstance(obj, dict):
-                    result["_ref_msg"] = {"server_id": str(ref_id),
-                        "content": obj.get("content") or "", "nickname": obj.get("nickname") or "",
-                        "sec_uid": obj.get("refmsg_sec_uid") or "",
-                        "refmsg_content": obj.get("refmsg_content") or ""}
+                    result["_ref_msg"] = {
+                        "server_id": str(ref_id),
+                        **{key: obj[key] for key in (
+                            "content", "nickname", "refmsg_content", "type_code", "visible",
+                            "is_recalled", "recall", "isRecalled", "refmsg_is_recalled",
+                        ) if key in obj},
+                    }
     return result
 
 

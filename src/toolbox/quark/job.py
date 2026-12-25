@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 from toolbox import task_run_store
+from toolbox.task_progress import cancelled_result
 from toolbox.task_file_log import append_line
 
 LOG_MAX_BYTES = 2 * 1024 * 1024
@@ -32,12 +33,23 @@ def log(message: str) -> None:
         pass
 
 
-def run_once() -> dict:
+_BACKUP_STAGES = {
+    "mapping": "核对中 · 已处理文件", "run": "核对中 · 已处理文件",
+    "hash": "校验中 · 已处理文件", "file": "上传中 · 已处理文件",
+    "file_done": "已处理文件", "done": "已处理文件",
+}
+
+
+def run_once(*, feedback=None) -> dict:
     """定时任务真实执行一次并记录结果（与 Windows 计划任务同一条备份链路）。"""
     def work():
         from toolbox.quark import backup, config as qcfg
         from toolbox.quark.backup import QuarkAuthError
 
+        if feedback:
+            feedback.report("读取备份设置")
+            if feedback.is_set():
+                return cancelled_result()
         try:
             with qcfg.scheduled_mappings_readonly_session() as stored:
                 mappings = [m for m in stored if m.enabled and m.local_dir]
@@ -51,9 +63,29 @@ def run_once() -> dict:
                     "summary": "没有启用的备份目录，本次跳过",
                     "total": 0, "succeeded": 0, "failed": 0, "failures": []}
 
+        def progress(event):
+            # 只取整批文件计数。current/total 是单个目录的进度，不能当作整批。
+            phase = event.get("phase") if type(event) is dict else None
+            stage = _BACKUP_STAGES.get(phase) if type(phase) is str else None
+            if not stage:
+                return
+            done, total = event.get("processed_files"), event.get("total_files")
+            if phase == "file" and "sent" in event:
+                sent, size = event["sent"], event.get("size")
+                if (type(sent) is int and type(size) is int and 0 <= sent <= size
+                        and 0 < size < 2**63):
+                    feedback.report("已处理文件", done, total, file_percent=sent * 100 // size)
+                return
+            feedback.report(stage, done, total)
+
         log(f"开始备份：{len(mappings)} 组映射")
         try:
-            results = backup.run_all(mappings, log=log)
+            if feedback:
+                feedback.report("扫描备份目录")
+                if feedback.is_set():
+                    return cancelled_result(len(mappings))
+            results = backup.run_all(mappings, log=log, stop_event=feedback,
+                                     progress=progress if feedback else None)
         except QuarkAuthError as exc:
             log(f"未登录：{exc}")
             return {"status": "failed", "ok": False,
@@ -63,6 +95,10 @@ def run_once() -> dict:
             return {"status": "failed", "ok": False,
                     "summary": "备份异常终止，请查看任务日志"}
 
+        if feedback and feedback.is_set() and any(not r.ok for r in results):
+            errors = [{"name": "备份组", "reason": "部分文件备份失败"}
+                      for r in results if r.failed]
+            return cancelled_result(len(mappings), sum(r.ok for r in results), errors)
         failed = [r for r in results if not r.ok]
         failures = []
         for result in results:

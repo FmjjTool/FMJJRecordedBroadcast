@@ -13,8 +13,9 @@ import os
 from pathlib import Path, PureWindowsPath
 import secrets
 
+from .date_folders import date_folder_value, split_date_range
 from .media_file_guard import valid_name
-from .native_media_directory import _DirectoryNative
+from .native_media_directory import _DirectoryNative, locked_directory
 
 
 class CropOutputError(RuntimeError):
@@ -36,6 +37,50 @@ def _identity(info):
 def _check(cancel):
     if cancel is not None and cancel.is_set():
         raise CropExportCancelled("已取消图片导出")
+
+
+def crop_date_parts(source):
+    """只保留最靠近原图的有效日期目录，忽略文件名、普通目录和文件时间。"""
+    folders = PureWindowsPath(source).parent.parts
+    for i in range(len(folders) - 1, -1, -1):
+        name = folders[i]
+        if not valid_name(name):
+            continue
+        start, end = split_date_range(name.replace("_", "-"))
+        if start and start <= end:
+            return (name,)
+        # 兼容项目的「20260506_活动」目录，排除长数字编号和无效日期。
+        prefix = date_folder_value(name)
+        if (prefix and name[8:9] in ("_", "-", " ") and split_date_range(prefix)[0]):
+            return (name,)
+        if i >= 2:
+            parts = folders[i - 2:i + 1]
+            if all(part.isdecimal() for part in parts) and split_date_range("/".join(parts))[0]:
+                return parts
+    return ()
+
+
+class CropBatchOutput:
+    """一次批次固定统一导出根目录，按需安全创建日期子目录。"""
+
+    def __init__(self):
+        from .config_manager import export_output_dir
+        self.root = export_output_dir("image_crop")
+        self._created = set()
+
+    def path_for(self, source, filename):
+        if not valid_name(filename):
+            raise CropOutputError("图片导出失败，请检查文件名或缩短名称后重试")
+        parts = crop_date_parts(source)
+        folder = self.root.joinpath(*parts)
+        if parts and folder not in self._created:
+            try:
+                with locked_directory(folder, create=True):
+                    # 仅省略重复建目录。CropDestination 发布每张结果前仍逐层重新校验并锁定。
+                    self._created.add(folder)
+            except (OSError, ValueError):
+                raise CropOutputError("无法创建日期目录，请检查目录权限和链接后重试") from None
+        return str(folder / filename)
 
 
 class CropDestination:

@@ -25,6 +25,7 @@ from functools import wraps
 from pathlib import Path
 
 from . import storage_guard as guard
+from .task_progress import Steps
 
 CST = timezone(timedelta(hours=8))
 SCHEMA_VERSION = 1
@@ -233,12 +234,14 @@ def _image(data: bytes, probe=None) -> str:
 
 
 class _Assets:
-    def __init__(self, probe=None):
+    def __init__(self, probe=None, *, batch=None, on_status=None):
         # asset_id -> (受控本地路径, 字节数, MIME, 所属受控图片根)；不驻留图片字节。
         self.files: dict[str, tuple[Path, int, str, Path]] = {}
         self.total = 0
         self.missing = 0
         self._probe = probe
+        self.batch = batch
+        self.on_status = on_status
 
     @_capture_step
     def add(self, local_path, *, source: str, status="downloaded") -> dict:
@@ -268,9 +271,17 @@ class _Assets:
                         raise VersionError("本地图片不可用")
                 data = bytes(chunks)
             _check_active()
-            mime = _image(data, self._probe)
-            _check_active()
-            asset_id = _sha(data)
+            if self.batch is None:
+                asset_id = _sha(data)
+                mime = _image(data, self._probe)
+            else:
+                from .image_probe import ImageProbeError
+                try:
+                    asset_id, _, mime = self.batch.inspect(
+                        data, max_bytes=MAX_ASSET_BYTES, max_pixels=MAX_IMAGE_PIXELS,
+                        check=_check_active)
+                except ImageProbeError:
+                    raise VersionError("本地图片不可用") from None
             _check_active()
             if asset_id not in self.files:
                 if len(self.files) >= MAX_ENTRIES - 2:
@@ -378,8 +389,10 @@ def _publish_package(target, manifest, content, assets, meta):
                 _check_active()
                 package.writestr("content.json", content)
                 _check_active()
+                progress = Steps(assets.on_status, "写入版本图片", len(assets.files))
                 for asset_id, (path, size, _mime, controlled) in assets.files.items():
                     _write_asset(package, f"assets/{asset_id}", path, controlled, asset_id, size)
+                    progress.advance()
                     _check_active()
             _check_active()
             stream.flush()
@@ -440,17 +453,21 @@ def _probe_scope(check):
 
 
 @_capture_step
-def capture_tables(doc: dict, *, path=None, complete: bool = True) -> dict:
+def capture_tables(doc: dict, *, path=None, complete: bool = True, on_status=None) -> dict:
     """从已提交的表格库一致性只读快照创建版本；不经 init_db、不改原库。"""
     key = _key(doc.get("key") or doc.get("doc_key"))
     sheets = []
     count = 0
-    with _probe_scope(_check_active) as probe:
-        assets = _Assets(probe)
+    from .table_image_batch import table_batch
+    with table_batch(key) as batch:
+        assets = _Assets(batch=batch, on_status=on_status)
         with _read_database(Path(path or _data_root() / "tables.db")) as conn:
             names = {r[0] for r in _records(conn, "SELECT name FROM sqlite_master WHERE type='table'")}
             if not {"sheets", "rows"} <= names:
                 raise VersionError("暂无可保存的本地表格")
+            total = (conn.execute("SELECT COUNT(*) FROM images WHERE doc_key=?", (key,)).fetchone()[0]
+                     if "images" in names else 0)
+            progress = Steps(on_status, "核对版本图片", total)
             for item in _records(conn, "SELECT * FROM sheets WHERE doc_key=? ORDER BY rowid", (key,)):
                 sheet = {"tab_id": item["tab_id"], "tab_name": item["tab_name"],
                          "kind": item["kind"], "columns": _json_read(str(item["cols_json"] or "[]").encode()),
@@ -472,6 +489,7 @@ def capture_tables(doc: dict, *, path=None, complete: bool = True) -> dict:
                             row["images"].append({"field": image["field"], "index": image["idx"],
                                                   **assets.add(image["local_path"], source="tables",
                                                                status="downloaded" if image["status"] == "done" else image["status"])})
+                        progress.advance()
                 sheets.append(sheet)
             conn.rollback()
             _check_active()

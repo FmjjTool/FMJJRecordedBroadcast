@@ -321,10 +321,14 @@ class MusicRankingPage(BasePage):
             self.results_card.hide()
         self.details_scroll.verticalScrollBar().setValue(0)
         if details_error:
-            self.status_label.setText(
-                f"{details_error['message']}。已保留上榜概览和已读明细。")
+            count = data.get("detail_count", 0)
+            retained = f"上榜概览和 {count} 条明细" if count else "上榜概览"
+            status = f"{details_error['message']}。已保留{retained}。"
         else:
-            self.status_label.setText(f"已完成，当前歌曲的 {len(data['platforms'])} 个平台成就显示在下方。")
+            status = f"已完成，当前歌曲的 {len(data['platforms'])} 个平台成就显示在下方。"
+            if data.get("used_standard_fallback"):
+                status = "酷狗概念版登录已失效，已改用酷狗主版查询。" + status
+        self.status_label.setText(status)
         self.on_theme_changed()
 
     def _add_platform(self, platform, *, details_status="complete", details_error=None):

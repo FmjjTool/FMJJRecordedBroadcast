@@ -116,18 +116,34 @@ class _CheckedCursor:
         _check_active()
         return self.cursor.rowcount
 
+    def _count_rows(self, size):
+        self.count += size
+        if self.count > _MAX_STORAGE_ROWS:
+            raise RevisionError("本地记录数超出单次处理限制")
+
     def fetchone(self):
         _check_active()
         value = self.cursor.fetchone()
         _check_active()
         if value is not None:
-            self.count += 1
-            if self.count > _MAX_STORAGE_ROWS:
-                raise RevisionError("本地记录数超出单次处理限制")
+            self._count_rows(1)
         return value
 
     def fetchall(self):
-        return list(self)
+        # 整批返回前不对外暴露单行。分段复核身份，避免大名单逐行重复访问账户管理器。
+        rows = []
+        while True:
+            _check_active()
+            remaining = max(0, _MAX_STORAGE_ROWS - self.count)
+            try:
+                batch = self.cursor.fetchmany(min(128, remaining + 1))
+            finally:
+                # SQLite 可能把进度回调中的身份变更转成 interrupted。
+                _check_active()
+            self._count_rows(len(batch))
+            if not batch:
+                return rows
+            rows.extend(batch)
 
     def __iter__(self):
         while True:
@@ -568,10 +584,7 @@ def collect(doc: dict, on_status=None, max_pages: int | None = None,
       history.pages 页。
     max_pages 仅用于调试/冒烟；正式拉取传 None。
     """
-    jar = http_api._cookie_jar()
-    xsrf = http_api._xsrf(jar)
-    if not xsrf:
-        raise http_api.IdentityChanged("需要登录")
+    jar, xsrf = http_api._login_fields()
 
     name = doc.get("name") or doc.get("key")
     key = str(doc.get("key") or t.doc_key_of(doc.get("url")) or "")

@@ -14,6 +14,7 @@ class ConfigLayoutConflict(OSError):
 
 # 键是稳定的配置组名；目录浅且按用途分组。成员包括该组的锁和恢复副本。
 _GROUPS = {
+    "day_counter": ("day_counter.json", "day_counter.lock"),
     "certificates": ("certificate_prefixes.json", "certificate_prefixes.previous.json",
                      "certificate_prefixes.lock"),
     "tasks": ("content_collect.json", "content_collect_settings.lock",

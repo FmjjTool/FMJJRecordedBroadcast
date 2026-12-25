@@ -91,6 +91,8 @@ def safe_error(exc):
                       and status in (301, 302, 303, 307, 308) else '')
             return f'平台要求验证或返回不受支持的跳转{suffix}，已停止访问，请检查文章后重试'
         if reason == 'verification':
+            if getattr(exc, 'phase', '') in ('html', 'article'):
+                return '平台要求验证，请在「链接导出」重新粘贴完整的微信分享链接后重试'
             return '平台返回验证或非预期页面，请在微信中检查文章后重试'
         if reason == 'untrusted_target':
             suffix = (f'（HTTP {status}）' if type(status) is int
@@ -148,10 +150,11 @@ def _cooldown(cancel, seconds=1.2):
         event.wait(min(.1, max(0., deadline - time.monotonic())))
 
 
-def _urls(text):
+def _urls(text) -> dict[str, str]:
+    from platforms.wechat_article import extract_article_links
     if len(str(text or '')) > 200000:
         raise WechatUserError('链接文本过长，请分批处理')
-    urls = extract_urls(text)
+    urls = extract_article_links(str(text or ''))
     if not urls:
         raise WechatUserError('未识别到公众号文章链接，请检查后重试')
     if len(urls) > MAX_LINKS:
@@ -185,11 +188,11 @@ def collect_links(text, on_progress=None, on_log=None, is_cancelled=None):
     urls = _urls(text)
     ok = failed = account_unidentified = account_name_missing = 0
     cancelled = False
-    for n, url in enumerate(urls, 1):
+    for n, (url, request_url) in enumerate(urls.items(), 1):
         try:
             _check(is_cancelled)
             _progress(on_progress, n - 1, len(urls), f'抓取文章 {n}/{len(urls)}')
-            article = fetch_article(url)
+            article = fetch_article(request_url)
             _check(is_cancelled)
             _record(article)
             ok += 1
@@ -438,7 +441,8 @@ def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cance
     stop_reason = ''
     first_error = ''
     with exclusive_file_lock(out_dir / '.wechat-export.lock', timeout=0):
-        for n, url in enumerate(urls, 1):
+        for n, (url, request_url) in enumerate(urls.items(), 1):
+            # 只有映射的键是可入库的公开地址，值只交给正文适配器。
             key = store.article_id(url)
             phase = '读取正文'
             current_error = ''
@@ -455,7 +459,7 @@ def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cance
                 public_url = canonical_article_url(url)
                 target_biz = parse_qs(urlsplit(public_url).query).get('__biz', [''])[0]
                 if session_snapshot is None:
-                    read_mode = '公开读取（当前没有有效阅读信息）'
+                    read_mode = '通过公开链接直接读取'
                 elif not target_biz:
                     read_mode = '公开读取（短链接无法核对所属公众号）'
                 elif target_biz != session_snapshot.biz:
@@ -466,10 +470,10 @@ def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cance
                 # 日志回调与进度回调一样，不能在取消或身份变化后继续发请求。
                 _check(is_cancelled)
                 check_session()
-                article = (fetch_article(public_url, session_snapshot=session_snapshot,
+                article = (fetch_article(request_url, session_snapshot=session_snapshot,
                                          should_cancel=is_cancelled)
                            if session_snapshot is not None
-                           else fetch_article(public_url, should_cancel=is_cancelled))
+                           else fetch_article(request_url, should_cancel=is_cancelled))
                 _check(is_cancelled)
                 check_session()
                 phase = '写入归档'
@@ -484,8 +488,10 @@ def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cance
             except Exception as exc:
                 failed += 1
                 current_error = f'{phase}失败：{safe_error(exc)}'
-                if phase == '读取正文' and read_mode:
-                    current_error += f'；读取方式：{read_mode}'
+                if phase == '读取正文':
+                    current_error = f'本篇未生成文件。{current_error}'
+                    if read_mode:
+                        current_error += f'。读取方式为{read_mode}'
                 first_error = first_error or current_error
                 if store.get_article(key) is None:
                     store.upsert_article({'url': url, 'title': '待重试文章'})
@@ -531,7 +537,9 @@ def export_articles(ids, formats, out_dir=None, on_progress=None, on_log=None, i
     records = [store.get_article(key) for key in dict.fromkeys(str(key) for key in ids)]
     if any(r is None for r in records):
         raise WechatUserError('部分文章不存在，请刷新列表后重试')
-    return _export_urls([r['url'] for r in records], formats, out_dir, on_progress, on_log, is_cancelled,
+    # 归档不持久化分享校验参数，重试仍按已存的公开地址读取。
+    urls = {r['url']: r['url'] for r in records}
+    return _export_urls(urls, formats, out_dir, on_progress, on_log, is_cancelled,
                         require_reading_session=require_reading_session)
 
 

@@ -1396,13 +1396,24 @@ class MainWindow(QMainWindow):
         if not files:
             return
 
+        # 图片裁切一次接收整次拖放，避免第一个目录启动后台任务后漏掉其它来源。
+        if self.current_page == "image_crop":
+            page = self.pages.get("image_crop")
+            if page is not None and event.possibleActions() & Qt.CopyAction:
+                page.add_dropped_files(files)
+                event.setDropAction(Qt.CopyAction)
+                event.accept()
+            else:
+                event.ignore()
+            return
+
         dirs = [f for f in files if os.path.isdir(f)]
         file_list = [f for f in files if os.path.isfile(f)]
 
-        # 字幕转换页 / 歌词转换页 / 音乐标签页 / 图片裁切页 / 媒体筛选分类页 / 媒体压缩页
+        # 字幕转换页 / 歌词转换页 / 音乐标签页 / 媒体筛选分类页 / 媒体压缩页
         # / 音频提取页：接受拖放的文件或文件夹（本地列表，不改全局目录）
         if self.current_page in ("toolbox_subtitle",
-                                 "music_file_tools", "image_crop", "image_sorter",
+                                 "music_file_tools", "image_sorter",
                                  "toolbox_audio", "toolbox_editor"):
             p = self.pages.get(self.current_page)
             if p:

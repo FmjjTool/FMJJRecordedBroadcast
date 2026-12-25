@@ -32,6 +32,7 @@ import httpx
 from . import session
 from . import principal
 from . import tables as t
+from .task_progress import Reporter
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36")
@@ -74,6 +75,30 @@ class IdentityChanged(SessionStopped):
     """启动身份已不可用；本会话永久停止，不能自动换号。"""
 
 
+class LoginRequired(IdentityChanged):
+    """当前没有可用的登录状态。"""
+
+
+class LoginIncomplete(IdentityChanged):
+    """登录信息缺少采集所需的字段。"""
+
+
+class LoginRejected(IdentityChanged):
+    """平台明确返回未登录。"""
+
+
+class GuestIdentity(IdentityChanged):
+    """已登录请求被识别为游客。"""
+
+
+class AccessDenied(SessionStopped):
+    """平台拒绝访问，不能据此判定登录失效。"""
+
+
+class PreflightUnavailable(SessionStopped):
+    """登录预检请求未能完成。"""
+
+
 class PrincipalUnavailable(SessionStopped):
     """无可信服务器主体；不能选择账号持久化分区。"""
 
@@ -81,6 +106,29 @@ class PrincipalUnavailable(SessionStopped):
 _IDENTITY_UNAVAILABLE = "登录状态已变化，采集已停止"
 _JOB_STOPPED = "采集任务安全校验失败，已停止"
 _PRINCIPAL_UNAVAILABLE = "服务器账号身份暂不可核实，账户数据保存已停止"
+# 只跨进程传固定原因码。嵌套任务、父子进程均锁存首次停止的类型。
+_SESSION_FAILURES = {
+    SessionStopped: ("session", _JOB_STOPPED),
+    IdentityChanged: ("identity", _IDENTITY_UNAVAILABLE),
+    PrincipalUnavailable: ("principal", _PRINCIPAL_UNAVAILABLE),
+    LoginRequired: ("login_required", "采集需要登录腾讯文档"),
+    LoginIncomplete: ("login_incomplete", "腾讯文档登录信息不完整，采集已停止"),
+    LoginRejected: ("login_rejected", "腾讯文档返回未登录，采集已停止"),
+    GuestIdentity: ("guest", "腾讯文档返回游客身份，采集已停止"),
+    AccessDenied: ("access_denied", "腾讯文档拒绝访问，采集已停止"),
+    PreflightUnavailable: ("preflight", "腾讯文档登录验证请求失败，采集已停止"),
+}
+_SESSION_TYPES = {code: error for error, (code, _) in _SESSION_FAILURES.items()}
+
+
+def session_reason(exc: SessionStopped) -> str:
+    return _SESSION_FAILURES.get(type(exc), _SESSION_FAILURES[SessionStopped])[0]
+
+
+def session_error(reason: str) -> type[SessionStopped]:
+    return _SESSION_TYPES.get(reason, SessionStopped)
+
+
 _SELF_PATH = "/cgi-bin/online_docs/user_info"
 _SELF_URL = "https://docs.qq.com" + _SELF_PATH
 _JOB_IDENTITY: ContextVar[JobIdentityScope | None] = ContextVar(
@@ -128,12 +176,9 @@ class JobIdentityScope:
             if self._failure is None and self._render_budget.failed:
                 self._failure = (SessionStopped, _JOB_STOPPED)
             if self._failure is None:
-                if isinstance(error, type) and issubclass(error, IdentityChanged):
-                    self._failure = (IdentityChanged, _IDENTITY_UNAVAILABLE)
-                elif isinstance(error, type) and issubclass(error, PrincipalUnavailable):
-                    self._failure = (PrincipalUnavailable, _PRINCIPAL_UNAVAILABLE)
-                else:
-                    self._failure = (SessionStopped, _JOB_STOPPED)
+                if not isinstance(error, type) or error not in _SESSION_FAILURES:
+                    error = SessionStopped
+                self._failure = (error, _SESSION_FAILURES[error][1])
             failure, message = self._failure
         raise failure(message) from None
 
@@ -207,12 +252,12 @@ class JobIdentityScope:
             if key in data and type(code) is not int:
                 self.stop()
             if code == 12100:
-                self.stop(IdentityChanged)
+                self.stop(LoginRejected)
         if "login" in data:
             if type(data["login"]) is not bool:
                 self.stop()
             if self._identity and data["login"] is False:
-                self.stop(IdentityChanged)
+                self.stop(LoginRejected)
         self.check()
 
     def _accept_self_response(self, target, data: dict) -> None:
@@ -231,13 +276,13 @@ class JobIdentityScope:
                 self.stop()
             return
         if login is False or any(type(code) is int and code == 12100 for code in codes):
-            self.stop(IdentityChanged)
+            self.stop(LoginRejected)
         # The official client also constructs a login:true guest. These known
         # zero-subject sentinels cannot validate a credentialed task. They do
         # not establish a stable principal contract for nonzero subjects.
         if any(type(data.get(key)) in (int, str) and data[key] in (0, "0")
                for key in ("uid", "tinyid")):
-            self.stop(IdentityChanged)
+            self.stop(GuestIdentity)
         if login is not True or any(key in data and (
                 type(data[key]) is not int or data[key] != 0)
                 for key in ("retcode", "cgicode")):
@@ -496,12 +541,24 @@ def _cookie_jar() -> dict[str, str]:
         else:
             identity = session.identity_snapshot().value
         return session.parse_cookie_string(identity)
+    except SessionStopped:
+        raise
     except Exception:  # noqa: BLE001 - 不把读取/校验失败当成匿名身份
         raise IdentityChanged(_IDENTITY_UNAVAILABLE) from None
 
 
 def _xsrf(jar: dict[str, str]) -> str:
     return str(jar.get("TOK") or "")
+
+
+def _login_fields() -> tuple[dict[str, str], str]:
+    jar = _cookie_jar()
+    if not jar:
+        raise LoginRequired(_SESSION_FAILURES[LoginRequired][1])
+    xsrf = _xsrf(jar)
+    if not xsrf:
+        raise LoginIncomplete(_SESSION_FAILURES[LoginIncomplete][1])
+    return jar, xsrf
 
 
 def _trusted_url(value: str):
@@ -590,7 +647,9 @@ class _SessionClient:
             self.close()
             raise
 
-    def _stop(self, error: type[SessionStopped], message: str):
+    def _stop(self, error: type[SessionStopped], message: str | None = None):
+        if message is None:
+            message = _SESSION_FAILURES[error][1]
         self._failure = (error, message)
         try:
             self.close()
@@ -735,14 +794,14 @@ class _SessionClient:
                         timeout=min(TIMEOUT, remaining), follow_redirects=False))
                 self.check()
                 if resp.status_code == 401:
-                    self._stop(IdentityChanged, _IDENTITY_UNAVAILABLE)
+                    self._stop(LoginRejected)
                 if resp.status_code == 403:
-                    self._stop(SessionStopped, _JOB_STOPPED)
+                    self._stop(AccessDenied)
                 if 300 <= resp.status_code < 400:
                     self._stop(SessionStopped, "接口重定向已拒绝")
                 if not 200 <= resp.status_code < 300:
                     if is_self:
-                        self._stop(SessionStopped, "服务器身份预检失败，采集已停止")
+                        self._stop(PreflightUnavailable)
                     raise HttpError(f"HTTP {resp.status_code}")
                 mime = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
                 encoding = resp.headers.get("Content-Encoding", "identity").strip().lower()
@@ -772,7 +831,7 @@ class _SessionClient:
             raise
         except Exception:  # noqa: BLE001 - 传输/读取/关闭异常都不回显底层内容
             if is_self:
-                self._stop(SessionStopped, "服务器身份预检失败，采集已停止")
+                self._stop(PreflightUnavailable)
             self.check()
             raise HttpError("网络异常，请稍后重试") from None
         finally:
@@ -934,7 +993,7 @@ def doc_skeleton(client: _SessionClient, doc: dict, retries: int = 1) -> dict:
 @_response_boundary
 def _members(client: _SessionClient, doc: dict, pad_id: str, xsrf: str) -> int:
     if not xsrf:
-        raise IdentityChanged(_IDENTITY_UNAVAILABLE)
+        raise LoginIncomplete(_SESSION_FAILURES[LoginIncomplete][1])
     data = _post_json(client, f"{GET_COUNT_URL}?{urlencode({'u': '', 'xsrf': xsrf})}", doc,
                       {"pad_id": pad_id})
     if data.get("retcode") not in (0, None):
@@ -949,7 +1008,7 @@ def _members(client: _SessionClient, doc: dict, pad_id: str, xsrf: str) -> int:
 def _browse_metrics(client: _SessionClient, doc: dict, domain_id: str,
                     pad_id: str, xsrf: str) -> tuple[int | None, int | None]:
     if not xsrf:
-        raise IdentityChanged(_IDENTITY_UNAVAILABLE)
+        raise LoginIncomplete(_SESSION_FAILURES[LoginIncomplete][1])
     url = f"{BROWSER_LIST_URL}?{urlencode({'u': '', 'domain_id': domain_id, 'pad_id': pad_id, 'start': 0, 'limit': 15, 'xsrf': xsrf, 't': int(time.time() * 1000)})}"
     data = _get_json(client, url, doc)
     code = data.get("retcode", data.get("ret"))
@@ -966,16 +1025,16 @@ def collect_metrics(docs: list[dict], on_status=None) -> list[dict]:
     """纯 HTTP 采集浏览量 / 成员数 / 已查看人数。"""
     if not docs:
         raise RuntimeError("尚未配置任何腾讯文档，请先在「文档维护」里添加")
-    jar = _cookie_jar()
-    xsrf = _xsrf(jar)
-    if not xsrf:
-        raise IdentityChanged("需要登录")
+    jar, xsrf = _login_fields()
     results: list[dict] = []
     with _client(jar) as client:
         for i, doc in enumerate(docs, start=1):
             client.check()
             name = doc.get("name") or doc.get("key")
-            _emit(on_status, f"（{i}/{len(docs)}）正在读取指标：{name}")
+            if isinstance(on_status, Reporter):
+                on_status.stage("读取历史指标", i - 1, len(docs))
+            else:
+                _emit(on_status, f"（{i}/{len(docs)}）正在读取指标：{name}")
             key = doc.get("key") or t.doc_key_of(doc.get("url"))
             base = {"key": key, "doc_key": key, "name": name,
                     "url": doc.get("url"), "ok": False}
@@ -1092,7 +1151,10 @@ def collect_tables(docs: list[dict], on_status=None,
             name = doc.get("name") or doc.get("key")
             key = doc.get("key") or t.doc_key_of(doc.get("url"))
             t.validate_rendered_document({"doc_key": key, "name": name})
-            _emit(on_status, f"读取文档版本：{name}")
+            if isinstance(on_status, Reporter):
+                on_status.stage("读取文档", len(results), len(docs))
+            else:
+                _emit(on_status, f"读取文档版本：{name}")
             try:
                 sk = doc_skeleton(client, doc, retries=4)
             except SessionStopped:
@@ -1138,7 +1200,10 @@ def collect_tables(docs: list[dict], on_status=None,
                     skipped.append({"tab_id": tab.get("id"), "name": tab.get("name"),
                                     "kind": kind})
                     continue
-                _emit(on_status, f"读取表格 {tab.get('name')}（{index}/{total}）")
+                if isinstance(on_status, Reporter):
+                    on_status.stage("读取表格", index - 1, total)
+                else:
+                    _emit(on_status, f"读取表格 {tab.get('name')}（{index}/{total}）")
                 try:
                     sheet = _fetch_sheet(client, doc, tab)
                 except SessionStopped:

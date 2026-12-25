@@ -67,7 +67,7 @@
 下表由当前 app.py 的路由注册静态整理，并补充了服务端直接处理的认证路由和循环注册的动态路由。app.py 后续增删接口时，应在同一提交中更新本节。
 
 <!-- ROUTE_INDEX_START -->
-当前索引包含 376 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。2026-12-04 的独立静态清单展开为 430 个唯一 method/path；展示记录数与展开接口数采用不同口径，均不代表业务验收通过数。
+当前索引包含 382 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。2026-12-04 的独立静态清单展开为 430 个唯一 method/path；展示记录数与展开接口数采用不同口径，均不代表业务验收通过数。
 
 ### 账号配置（account-config）
 
@@ -158,6 +158,17 @@
 | --- | --- |
 | GET | /api/dashboard/overview |
 
+### 倒数日（day-counter）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/day-counter/events |
+| POST | /api/day-counter/events/save |
+| POST | /api/day-counter/events/pin |
+| POST | /api/day-counter/events/delete |
+
+列表返回事件 id、title、date、note、pinned 和相对服务端本地日期计算的有符号 days_left。保存请求需提供 title 与 date，可选 note、pinned 和编辑时的 id；事件名称最多 80 字符、备注最多 500 字符。置顶只接受 {id,pinned}，删除只接受 {id}，额外字段拒绝。写入经共享 toolbox.day_counter 用例完成，与桌面端共用本机数据。保存请求体上限 64 KiB，置顶和删除各为 16 KiB。所有路由沿用 WebUI 令牌 / 会话鉴权；POST 同时校验 Origin。删除前的确认由页面执行，HTTP 接口本身不提供独立确认票据。
+
 ### 抖音指数（douyin-index）
 
 | 方法 | 路径 |
@@ -165,7 +176,12 @@
 | GET | /api/douyin-index |
 | POST | /api/douyin-index/fetch |
 | GET | /api/douyin-index/report |
+| GET | /api/douyin-index/history |
 | POST | /api/douyin-index/search |
+
+历史接口通过请求头 `X-WebUI-Token` 验证令牌或会话。查询参数只接受一个非空的 `name`，取自列表的 `reports[].name`。重复、空值、多余字段、路径和无效目录名均拒绝。只读取本地快照，不请求平台或写入资产。
+
+响应含 `name`、`records`、已返回条数 `total`、读取范围标记 `truncated`、跳过文件数 `skipped`。按采集时间倒序最多返回 1,000 条。每条含采集时间 `fetched_at`、视频统计范围 `days`、数值 `values`、变化量 `changes`、前次采集时间 `previous_at`。同秒记录另有展示序号 `occurrence`。指标键为 `fans`、`likes`、`items`、`week_likes`、`week_fans`、`week_shares`、`week_comments`、`week_items`。缺值或无法比较时对应字段为 `null`。列表中 `history_only` 为真时仍可访问历史。
 
 ### 粉丝群（fangroups）
 

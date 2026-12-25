@@ -1287,7 +1287,7 @@ def _make_handler(app: WebUIServer):
                     # This endpoint rejects duplicate and unknown fields, including empty ones.
                     keep_blank_values=(parsed.path in {"/api/localwiki/analytics", "/api/info-accounts/collect/state",
                         "/api/trackers/music/history", "/api/trackers/media/history",
-                        "/api/image-sorter/playback/file"}))
+                        "/api/image-sorter/playback/file", "/api/douyin-index/history"}))
             except ValueError:
                 self.close_connection = True
                 self._send(_error(400, "too many query fields"))

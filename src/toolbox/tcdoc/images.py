@@ -4,7 +4,7 @@
 再增量下载到 download/腾讯文档数据/图片/<文档>/<工作表>/<字段>/。
 
 口径：
-- 同一张图片重复同步不重下（URL 路径作为图片身份，query 里的尺寸参数不算变化）；
+- 同一文档选中范围内，相同来源只请求一次，已校验的相同内容共用一份文件；
 - 已落盘路径记录在 images.local_path，字段/行标题改名后继续沿用旧路径；
 - 只下载腾讯文档图床（*.docs.qq.com），表格里其它外链不碰；
 - 图片字段 URL 变化时才重新下载，并保留旧文件不删除。
@@ -21,8 +21,9 @@ import stat
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing, ExitStack
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -36,6 +37,8 @@ from . import storage_guard as guard
 from . import tables as tables_mod
 from . import job_runtime
 from .tables import row_summary
+from .table_image_batch import table_batch
+from .task_progress import Reporter, Steps
 
 CST = timezone(timedelta(hours=8))
 IMAGE_TYPE = 5
@@ -118,7 +121,7 @@ def _emit(on_status, text: str) -> None:
             on_status(text)
         except Exception as exc:  # 普通状态回调错误忽略，安全停止必须穿透。
             from . import http_api
-            if isinstance(exc, http_api.SessionStopped):
+            if isinstance(exc, (http_api.SessionStopped, job_runtime.JobCancelled)):
                 raise
             pass
 
@@ -133,13 +136,21 @@ def _urls(text) -> list[str]:
     return out
 
 
-def _image_key(url: str) -> str:
-    """图片身份：只取路径，去掉 ?w=&h= 这类尺寸参数。"""
+def _image_source(url: str) -> tuple[str, str, str]:
+    """保留图床、完整路径和可能决定图片内容的参数，不凭文件名或短摘要合并。"""
     try:
-        path = urlsplit(url).path or url
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        query = parsed.query
+        if parsed.path.strip("/") and re.fullmatch(r"docimg[0-9]*\.docs\.qq\.com", host):
+            query = "&".join(p for p in query.split("&") if not re.fullmatch(r"[wh]=[0-9]+", p))
+        return host, parsed.path, query
     except ValueError:
-        path = url
-    return hashlib.md5(path.encode("utf-8")).hexdigest()[:12]
+        return "", url, ""
+
+
+def _image_key(url: str) -> str:
+    return hashlib.sha256(json.dumps(_image_source(url)).encode("utf-8")).hexdigest()
 
 
 def _allowed(url: str) -> bool:
@@ -195,7 +206,9 @@ def _target_path(doc_name: str, rec: dict) -> Path:
     rid = _folder_name(rec.get("record_id"), 16)
     idx = int(rec.get("idx") or 0) + 1
     suffix = _ext(rec.get("url") or "") or ".jpg"
-    key = _folder_name(rec.get("image_key"), 8)
+    key = str(rec.get("image_key") or "")
+    # 旧登记仍按原文件名补登记，新增、替换的图片使用更长的来源标识。
+    key = _folder_name(key, 16 if len(key) == 64 else 8)
     return field_dir / f"{summary}_{rid}_{key}_{idx:02d}{suffix}"
 
 
@@ -251,7 +264,7 @@ def _register_rows(conn, doc_key: str, sheet: dict, now: str,
             for idx, url in enumerate(urls):
                 key = _image_key(url)
                 old = conn.execute(
-                    "SELECT image_key FROM images WHERE doc_key=? AND tab_id=? "
+                    "SELECT url FROM images WHERE doc_key=? AND tab_id=? "
                     "AND record_id=? AND field=? AND idx=?",
                     (doc_key, tab_id, record_id, field, idx)).fetchone()
                 if old is None:
@@ -261,7 +274,7 @@ def _register_rows(conn, doc_key: str, sheet: dict, now: str,
                         "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'',0,'pending','',?)",
                         (doc_key, tab_id, record_id, field, idx, tab_name, row_no,
                          summary, url, key, now))
-                elif str(old[0] or "") != key:
+                elif _image_source(str(old[0] or "")) != _image_source(url):
                     # 图片被替换：保留旧文件，新图重新落盘
                     conn.execute(
                         "UPDATE images SET tab_name=?, row_no=?, summary=?, url=?, "
@@ -298,7 +311,7 @@ def register_sheet(doc_key: str, sheet: dict, path=None, prune: bool = False) ->
 
 
 @guard.serialized(lambda: cfg_mod.tables_db_path(), 1)
-def register_doc(doc_key: str, path=None, *, _check=None) -> int:
+def register_doc(doc_key: str, path=None, *, _check=None, _tab_ids=None) -> int:
     """从本地已同步的表格数据补登记图片（供「采集图片」按钮补采旧数据）。"""
     if _check:
         _check()
@@ -312,6 +325,8 @@ def register_doc(doc_key: str, path=None, *, _check=None) -> int:
             "SELECT tab_id, tab_name, cols_json FROM sheets WHERE doc_key=? AND skipped=0",
             (str(doc_key),)).fetchall()
         for tab_id, tab_name, cols_json in metas:
+            if _tab_ids is not None and tab_id not in _tab_ids:
+                continue
             if _check:
                 _check()
             try:
@@ -361,7 +376,10 @@ def _login_cookies(scope=None) -> dict:
 
 _TRANSIENT_IMAGE_STATUSES = frozenset((408, 425, 429, 500, 502, 503, 504))
 _HTTP_IMAGE_FAILURE_RE = re.compile(r"图片下载失败：图床返回 HTTP [1-5][0-9]{2}\Z")
+_INVALID_CACHE = "本地图片校验失败，已保留原文件"
+_IMAGE_CONFLICT = "图片保存位置已有其他文件，未覆盖"
 _SAFE_IMAGE_DOWNLOAD_FAILURES = frozenset((
+    _INVALID_CACHE, _IMAGE_CONFLICT,
     "图片下载失败，请稍后重试",
     "图片保存失败，请稍后重试",
     "图片下载失败：图床响应不是支持的图片格式",
@@ -378,8 +396,11 @@ class _ImageFetchError(RuntimeError):
 class _ImageBudget:
     """所有图片线程共享累计传输量和本轮截止，不因重试恢复配额。"""
 
-    def __init__(self, scope):
+    def __init__(self, scope, batch):
         self.scope = scope
+        self.batch = batch
+        self.publish_lock = threading.Lock()
+        self.by_digest: dict[str, _CheckedImage] = {}
         self.started = time.monotonic()
         self._bytes = 0
         self._failed = False
@@ -457,38 +478,80 @@ def _remove_part(part: Path | None, owned) -> None:
         pass
 
 
-def _validate_file(path, check, *, extension=None, probe=None):
-    """Bounded actual all-frame decoding, including pre-existing cache files。
+def _file_stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink
 
-    probe 为 probe_session() 提供的复用探测会话；为空时保持一次性 probe_image。
-    """
-    from .image_probe import probe_image
+
+@dataclass(frozen=True)
+class _CheckedImage:
+    path: Path
+    stamp: tuple
+    digest: str
+
+    def verify(self, scope):
+        if _file_stamp(_safe_image_path(self.path, scope).lstat()) != self.stamp:
+            scope.stop()
+
+
+def _validate_file(path, check, scope, *, batch, extension=None):
+    """每次按原文件大小有界读取；只有通过完整帧校验的同内容可复用。"""
+    from .image_probe import ImageProbeError
     check()
-    path = _safe_image_path(path)
+    path = _safe_image_path(path, scope)
+    stamp = _file_stamp(path.lstat())
+    if not 0 < stamp[2] <= MAX_BYTES:
+        raise ImageProbeError("size")
     with path.open("rb") as stream:
-        content = stream.read(MAX_BYTES + 1)
+        if _file_stamp(os.fstat(stream.fileno())) != stamp:
+            scope.stop()
+        content = stream.read(stamp[2] + 1)
+        if len(content) != stamp[2] or _file_stamp(os.fstat(stream.fileno())) != stamp:
+            scope.stop()
     check()
-    if probe is not None:
-        result = probe.probe(content, max_bytes=MAX_BYTES,
-                             max_pixels=MAX_IMAGE_PIXELS, check=check)
-    else:
-        result = probe_image(content, max_bytes=MAX_BYTES,
-                             max_pixels=MAX_IMAGE_PIXELS, check=check)
+    digest, actual, _ = batch.inspect(content, max_bytes=MAX_BYTES,
+                                      max_pixels=MAX_IMAGE_PIXELS, check=check)
     expected = str(extension if extension is not None else path.suffix).lower()
     if expected == ".jpeg":
         expected = ".jpg"
-    if result["extension"] != expected:
-        raise RuntimeError("图片格式校验失败")
     check()
-    return len(content)
+    image = _CheckedImage(path, stamp, digest)
+    image.verify(scope)
+    if actual != expected:
+        raise _ImageFetchError("图片格式校验失败")
+    return image
+
+
+def _cached_image(target, check, scope, *, batch, exact=False):
+    """只复用原路径或同一下载目标的 JPEG 等价后缀，不扫描或覆盖其他文件。"""
+    from .image_probe import ImageProbeError
+    candidates = [target]
+    alias = {".jpeg": ".jpg", ".jpg": ".jpeg"}.get(target.suffix.lower())
+    if alias and not exact:
+        candidates.append(target.with_suffix(alias))
+    for candidate in candidates:
+        check()
+        path = _safe_image_path(candidate, scope)
+        if not path.is_file():
+            continue
+        try:
+            image = _validate_file(path, check, scope, batch=batch)
+        except ImageProbeError as exc:
+            if exc.reason not in {"decode", "format", "size", "dimensions", "pixels", "frames"}:
+                raise
+            raise _ImageFetchError(_INVALID_CACHE) from None
+        except _ImageFetchError:
+            raise _ImageFetchError(_INVALID_CACHE) from None
+        check()
+        return image
+    return None
 
 
 def _download(url: str, target: Path, cookies: dict | None = None,
-              *, _budget=None) -> tuple[Path, int]:
+              *, _budget) -> tuple[_CheckedImage, bool]:
     from . import http_api
     from .resource_guard import ResourceLimitError, reserve
     with http_api.job_identity_scope() as scope:
-        budget = _budget if _budget is not None else _ImageBudget(scope)
+        budget = _budget
         if not isinstance(budget, _ImageBudget) or budget.scope is not scope:
             scope.stop()
         started = time.monotonic()
@@ -505,10 +568,11 @@ def _download(url: str, target: Path, cookies: dict | None = None,
         if not _allowed(url):
             scope.stop()
         target = _safe_image_path(target, scope)
-        if target.is_file() and target.stat().st_size > 0:
-            size = _validate_file(target, check)
-            check()
-            return target, size
+        cached = _cached_image(target, check, scope, batch=budget.batch)
+        if cached is not None:
+            with budget.publish_lock:
+                budget.by_digest.setdefault(cached.digest, cached)
+            return cached, False
         headers = dict(HEADERS)
         # 子域图床仅公开请求，账户 Cookie 绝不发往 CDN；响应 Cookie 不复用。
         if urlsplit(url).hostname == "docs.qq.com" and jar:
@@ -557,8 +621,8 @@ def _download(url: str, target: Path, cookies: dict | None = None,
                                 or len(length) > 12 or not 0 < int(length) <= MAX_BYTES):
                             raise _ImageFetchError("图片下载失败：图床响应长度异常")
                         final = _safe_image_path(target.with_suffix(ext), scope)
-                        if final != target and final.exists():
-                            scope.stop()  # 不因服务器修改后缀覆盖另一份已有文件。
+                        if final.exists():
+                            raise _ImageFetchError(_IMAGE_CONFLICT)
                         check()
                         reservation.enter_context(reserve(int(length) if length is not None else MAX_BYTES,
                                                           check=check))
@@ -597,19 +661,31 @@ def _download(url: str, target: Path, cookies: dict | None = None,
                         current = part.lstat()
                         if (current.st_dev, current.st_ino) != owned:
                             scope.stop()
-                        _validate_file(part, check, extension=ext)
-                        _safe_image_path(final, scope)
-                        check()
-                        with scope.effect():
+                        image = _validate_file(part, check, scope, batch=budget.batch, extension=ext)
+                        if image.stamp[:2] != owned or image.stamp[2] != done:
+                            scope.stop()
+                        # 不同地址可能返回相同原图。查重和发布串行，网络读取仍并发。
+                        with budget.publish_lock:
                             check()
-                            if os.name == "nt":
-                                os.rename(part, final)
-                            else:
-                                os.link(part, final)
-                                part.unlink()
-                        part = None
-                        check()
-                        return final, done
+                            previous = budget.by_digest.get(image.digest)
+                            if previous is not None:
+                                previous.verify(scope)
+                                return previous, False
+                            with scope.effect():
+                                check()
+                                image.verify(scope)
+                                _safe_image_path(final, scope)
+                                if os.name == "nt":
+                                    os.rename(part, final)
+                                else:
+                                    os.link(part, final)
+                                    part.unlink()
+                            part = None
+                            check()
+                            published = _CheckedImage(final, image.stamp, image.digest)
+                            published.verify(scope)
+                            budget.by_digest[image.digest] = published
+                            return published, True
             except http_api.SessionStopped as exc:
                 scope.stop(type(exc))
             except ResourceLimitError:
@@ -617,6 +693,9 @@ def _download(url: str, target: Path, cookies: dict | None = None,
             except _ImageFetchError as exc:
                 check()
                 raise RuntimeError(str(exc)) from None
+            except FileExistsError:
+                check()
+                raise _ImageFetchError(_IMAGE_CONFLICT) from None
             except httpx.TransportError:
                 check()
                 if attempt == 0:
@@ -789,12 +868,12 @@ def _failure_entry(index: int, rec: dict, message: str) -> str:
 def _download_owned(doc_key, doc_name, on_status=None, path=None,
                     limit=0, tab_ids=None):
     from . import http_api
-    with http_api.job_identity_scope() as scope:
-        budget = _ImageBudget(scope)
+    with http_api.job_identity_scope() as scope, table_batch(doc_key) as batch:
+        budget = _ImageBudget(scope, batch)
         try:
             return _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids,
                                  scope, budget)
-        except http_api.SessionStopped:
+        except (http_api.SessionStopped, job_runtime.JobCancelled):
             raise
         except Exception as exc:
             budget.check()
@@ -807,7 +886,10 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
     with http_api.job_identity_scope(scope):
         if not isinstance(budget, _ImageBudget) or budget.scope is not scope:
             scope.stop()
-    check = budget.check
+    def check():
+        budget.check()
+        if isinstance(on_status, Reporter):
+            on_status.check()
 
     def emit(text):
         check()
@@ -818,7 +900,7 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
     doc_key = str(doc_key)
     db = init_db(path)
     check()
-    register_doc(doc_key, db, _check=check)
+    register_doc(doc_key, db, _check=check, _tab_ids=tab_ids)
     check()
     with closing(guard.connect(db)) as conn, conn:
         conn.row_factory = sqlite3.Row
@@ -832,92 +914,142 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
     if tab_ids is not None:
         rows = [r for r in rows if r.get("tab_id") in tab_ids]
     total = len(rows)
-    existing = 0
-    pending: list[dict] = []
-    with ExitStack() as stack:
-        probe = None
-        try:
-            from .image_probe import probe_session
-            probe = stack.enter_context(probe_session(check=check))
-        except Exception as exc:
-            from .image_probe import ImageProbeError
-            if not isinstance(exc, ImageProbeError) or exc.reason != "busy":
-                raise
-        with closing(guard.connect(db)) as conn, conn:
-            guard.configure(conn)
-            conn.execute("BEGIN IMMEDIATE")
-            for rec in rows:
-                check()
-                if not _allowed(rec.get("url")):
-                    scope.stop()
-                local = (_safe_image_path(_absolute(rec["local_path"]), scope)
-                         if rec.get("local_path") else None)
-                if local is not None and local.is_file() and local.stat().st_size > 0:
-                    size = _validate_file(local, check, probe=probe)
-                    check()
-                    existing += 1
-                    if rec.get("status") != "done":
-                        _update(conn, rec, status="done", file_size=size, error="")
-                        check()
-                    continue
-                if rec.get("local_path"):
-                    _update(conn, rec, status="pending", local_path="", file_size=0)
-                    check()
-                    rec["local_path"] = ""
-                pending.append(rec)
-            check()
-            guard.commit(conn)
-            check()
-
-    if limit and limit > 0:
-        pending = pending[:limit]
-    stats = {"doc_key": doc_key, "total": total, "existing": existing,
-             "downloaded": 0, "failed": 0, "pending": len(pending),
-             "errors": []}
-    if not pending:
-        emit(f"图片已是最新（共 {total} 张）" if total else "该文档没有图片")
-        return stats
-
-    emit(f"开始下载图片：待处理 {len(pending)} 张（共 {total} 张）")
-    done = failed = 0
+    existing = done = failed = 0
     errors: list[str] = []
-    cookies = _login_cookies(scope)
+    missing = []
+    by_source = {}
+    pending = {}
+
+    def fail(rec, message):
+        nonlocal failed
+        failed += 1
+        _update(conn, rec, status="failed", error=message)
+        if len(errors) < 20:
+            errors.append(_failure_entry(failed, rec, message))
+
+    def attach(rec, image):
+        _update(conn, rec, status="done", local_path=_relative(image.path),
+                file_size=image.stamp[2], error="")
+
+    progress = Steps(emit, "检查本地图片", total)
     with closing(guard.connect(db)) as conn, conn:
         guard.configure(conn)
-        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-            futures = {}
+        conn.execute("BEGIN IMMEDIATE")
+        for rec in rows:
+            check()
+            if not _allowed(rec.get("url")):
+                scope.stop()
+            recorded = _absolute(rec["local_path"]) if rec.get("local_path") else None
             try:
-                for rec in pending:
+                cached = None
+                if recorded is not None:
+                    cached = _cached_image(recorded, check, scope, batch=budget.batch, exact=True)
+                if cached is None:
+                    # 发布已成功但登记事务未提交时，可在下轮补登记。
+                    cached = _cached_image(_target_path(doc_name, rec), check, scope,
+                                           batch=budget.batch)
+            except _ImageFetchError:
+                if not limit or failed < limit:
+                    fail(rec, _INVALID_CACHE)
+            else:
+                source = _image_source(rec["url"])
+                if cached is None:
+                    missing.append((source, rec))
+                else:
+                    existing += 1
+                    if (rec.get("status") != "done" or rec.get("file_size") != cached.stamp[2]
+                            or rec.get("error") or recorded != cached.path):
+                        attach(rec, cached)
+                    budget.by_digest.setdefault(cached.digest, cached)
+                    first = by_source.setdefault(source, cached)
+                    if first is not None and first.digest != cached.digest:
+                        # 同一来源已登记过多种内容，不能任意挑一份替其它行补图。
+                        by_source[source] = None
+            progress.advance()
+        # 完成扫描后再决定是否缺图，后面的行也能为前面的行提供已验证原件。
+        for source, rec in missing:
+            check()
+            cached = by_source.get(source)
+            if cached is not None:
+                cached.verify(scope)
+                attach(rec, cached)
+                existing += 1
+            else:
+                pending.setdefault(source, []).append(rec)
+        check()
+        guard.commit(conn)
+        check()
+
+    if pending and (not limit or failed < limit):
+        progress = Steps(emit, "下载缺失图片", len(pending))
+        cookies = _login_cookies(scope)
+        with closing(guard.connect(db)) as conn, conn, ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            guard.configure(conn)
+            futures = {}
+
+            def apply_result(future, group):
+                nonlocal done, existing
+                budget.check()
+                try:
+                    image, fresh = future.result()
+                except http_api.SessionStopped:
+                    raise
+                except Exception as exc:
+                    budget.check()
+                    message = _download_failure_message(exc)
+                    for rec in group:
+                        if limit and failed + done >= limit:
+                            break
+                        budget.check()
+                        fail(rec, message)
+                else:
+                    image.verify(scope)
+                    for rec in group:
+                        budget.check()
+                        attach(rec, image)
+                    done += int(fresh)
+                    existing += len(group) - int(fresh)
+
+            try:
+                groups = iter(pending.values())
+                # 每次只提交可立即执行的任务，取消后不继续补充队列。
+                # 调试限额按新增及失败登记计数，逐组确认后才启动下一组。
+                parallel = 1 if limit else WORKERS
+                while True:
                     check()
-                    target = _safe_image_path(_target_path(doc_name, rec), scope)
-                    futures[pool.submit(http_api.run_with_job_identity, scope, _download,
-                                        rec["url"], target, cookies, _budget=budget)] = rec
-                for i, future in enumerate(as_completed(futures), start=1):
-                    check()
-                    rec = futures[future]
-                    try:
-                        final, size = future.result()
+                    while len(futures) < parallel and (not limit or failed + done < limit):
+                        group = next(groups, None)
+                        if not group:
+                            break
                         check()
-                        final = _safe_image_path(final, scope)
-                        _update(conn, rec, local_path=_relative(final), file_size=size,
-                                status="done", error="")
-                        check()
-                        done += 1
-                    except http_api.SessionStopped:
-                        raise
-                    except Exception as exc:
-                        check()
-                        failed += 1
-                        message = _download_failure_message(exc)
-                        _update(conn, rec, status="failed", error=message)
-                        check()
-                        if len(errors) < 20:
-                            errors.append(_failure_entry(i, rec, message))
-                    if i % 10 == 0 or i == len(pending):
-                        check()
-                        guard.commit(conn)
-                        check()
-                        emit(f"下载表格图片 {i}/{len(pending)}（失败 {failed}）")
+                        rec = group[0]
+                        target = _safe_image_path(_target_path(doc_name, rec), scope)
+                        future = pool.submit(http_api.run_with_job_identity, scope, _download,
+                                             rec["url"], target, cookies, _budget=budget)
+                        futures[future] = group
+                    if not futures:
+                        break
+                    ready, _ = wait(futures, timeout=.2, return_when=FIRST_COMPLETED)
+                    for future in ready:
+                        apply_result(future, futures.pop(future))
+                        progress.advance()
+                        if progress.done % 10 == 0:
+                            check()
+                            guard.commit(conn)
+                            check()
+                check()
+                guard.commit(conn)
+                check()
+            except job_runtime.JobCancelled:
+                # 已经发出的请求正常收尾，登记已发布原图，避免下轮重复下载。
+                for future in futures:
+                    future.cancel()
+                for future, group in futures.items():
+                    if not future.cancelled():
+                        apply_result(future, group)
+                budget.check()
+                guard.commit(conn)
+                raise
             except http_api.SessionStopped as exc:
                 for future in futures:
                     future.cancel()
@@ -926,13 +1058,9 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
                 for future in futures:
                     future.cancel()
                 scope.stop()
-        check()
-        guard.commit(conn)
-        check()
-
-    stats.update(downloaded=done, failed=failed, pending=0, errors=errors)
-    check()
-    return stats
+    emit(f"图片共 {total} 张，复用 {existing}，新增 {done}，失败 {failed}" if total else "该文档没有图片")
+    return {"doc_key": doc_key, "total": total, "existing": existing,
+            "downloaded": done, "failed": failed, "pending": 0, "errors": errors}
 
 
 @guard.serialized(lambda: cfg_mod.tables_db_path(), 1)

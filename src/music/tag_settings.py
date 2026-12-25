@@ -56,4 +56,6 @@ def settings_from_section(section):
     selected = {key: value for key, value in section.items() if key in DEFAULTS}
     if selected:
         selected = validate_patch(selected, columns=True)
+    # Older settings don't mention album artist or song credits.
+    selected["modes"] = {**DEFAULTS["modes"], **selected.get("modes", {})}
     return dict(copy.deepcopy(DEFAULTS), **selected)

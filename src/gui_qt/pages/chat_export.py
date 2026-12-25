@@ -28,6 +28,7 @@ from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from gui_qt.table_columns import configure_table_columns
 from gui_qt.theme import color as theme_color, current_palette
+from gui_qt.toolbox_common import ElidedLabel
 from toolbox import chat_export
 from toolbox.chat_export_common import (
     ChatExportError, MAX_MESSAGES_PER_CONV, normalize_avatar_rel, resolve_conversation_avatar,
@@ -56,6 +57,15 @@ def _fmt_time(ts, with_day: bool = False) -> str:
             return moment.strftime("%m-%d %H:%M")
         return moment.strftime("%Y-%m-%d %H:%M" if moment.year != now.year else "%m-%d %H:%M")
     return moment.strftime("%H:%M")
+
+
+def _fmt_latest_date(ts) -> str:
+    try:
+        value = int(ts or 0) if not isinstance(ts, bool) else 0
+        date = datetime.fromtimestamp(value / 1000).date().isoformat() if value > 0 else "—"
+    except (TypeError, OSError, OverflowError, ValueError):
+        date = "—"
+    return f"最新日期：{date}"
 
 
 def _fmt_day(ts) -> str:
@@ -214,7 +224,7 @@ class ConversationPickerDialog(QDialog):
 class _ConversationCardDelegate(QStyledItemDelegate):
     """Paint each conversation as an independent card with avatar and meta."""
 
-    CARD_HEIGHT = 74
+    CARD_HEIGHT = 86
 
     def __init__(self, panel: "ChatPlatformPanel"):
         super().__init__(panel)
@@ -263,7 +273,7 @@ class _ConversationCardDelegate(QStyledItemDelegate):
         painter.setFont(name_font)
         painter.setPen(pal.color(QPalette.WindowText))
         name_fm = painter.fontMetrics()
-        name_rect = QRectF(text_x, rect.top() + 11, text_width, name_fm.height())
+        name_rect = QRectF(text_x, rect.top() + 8, text_width, name_fm.height())
         name = str(data.get("name") or "未命名")
         painter.drawText(
             name_rect, Qt.AlignLeft | Qt.AlignVCenter,
@@ -275,7 +285,7 @@ class _ConversationCardDelegate(QStyledItemDelegate):
         painter.setFont(sub_font)
         painter.setPen(pal.color(QPalette.Link) if selected else pal.color(QPalette.PlaceholderText))
         sub_fm = painter.fontMetrics()
-        sub_rect = QRectF(text_x, rect.top() + 33, text_width, sub_fm.height())
+        sub_rect = QRectF(text_x, name_rect.bottom() + 3, text_width, sub_fm.height())
         count = int(data.get("count") or 0)
         subtitle = ("群聊" if data.get("is_group") else "私聊") + f" · {count} 条"
         if data.get("pinned"):
@@ -283,6 +293,10 @@ class _ConversationCardDelegate(QStyledItemDelegate):
         painter.drawText(
             sub_rect, Qt.AlignLeft | Qt.AlignVCenter,
             sub_fm.elidedText(subtitle, Qt.ElideRight, text_width),
+        )
+        painter.drawText(
+            sub_rect.translated(0, sub_fm.height() + 2), Qt.AlignLeft | Qt.AlignVCenter,
+            data["latest_date"],
         )
         painter.restore()
 
@@ -538,8 +552,14 @@ class ChatPlatformPanel(QWidget):
         right_layout.setSpacing(6)
         header = QHBoxLayout()
         header.setSpacing(8)
-        self.conv_title = QLabel("选择一个会话")
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        self.conv_title = ElidedLabel("选择一个会话")
         self.conv_title.setProperty("role", "sectionTitle")
+        self.conv_latest = QLabel()
+        self.conv_latest.setProperty("role", "muted")
+        title_row.addWidget(self.conv_title, 1)
+        title_row.addWidget(self.conv_latest)
         self.update_conv_btn = self._button("更新此会话", "refresh", "secondary")
         self.update_conv_btn.setToolTip("仅增量更新当前选中的会话，其他会话保持不变")
         self.update_conv_btn.setEnabled(False)
@@ -554,7 +574,7 @@ class ChatPlatformPanel(QWidget):
         self.msg_search.setMinimumWidth(100)
         self.msg_search.setMaximumWidth(190)
         self.msg_search.textChanged.connect(self._schedule_message_filter)
-        right_layout.addWidget(self.conv_title)
+        right_layout.addLayout(title_row)
         header.addWidget(self.update_conv_btn)
         header.addWidget(self.delete_btn)
         header.addWidget(self.msg_search, 1)
@@ -656,7 +676,7 @@ class ChatPlatformPanel(QWidget):
             self._older_token += 1
             self._msg_token += 1
             self._update_selection_actions()
-            self._show_empty("暂无本机记录，点击「开始导出」生成")
+            self._render_current_messages(scroll_mode="top")
         elif self._selected_uid and any(str(c.get("uid")) == self._selected_uid for c in self._conversations):
             self._select_uid(self._selected_uid)
         else:
@@ -679,17 +699,19 @@ class ChatPlatformPanel(QWidget):
                 label = f"{name}{group} · {count}"
                 if conv.get("pinned"):
                     label = "置顶 · " + label
-                item = QListWidgetItem(label)
+                latest_date = _fmt_latest_date(conv.get("last_ts"))
+                item = QListWidgetItem(f"{label} · {latest_date}")
                 item.setData(Qt.UserRole, str(conv.get("uid") or ""))
                 item.setData(Qt.UserRole + 1, {
                     "name": name,
                     "is_group": is_group,
                     "count": count,
+                    "latest_date": latest_date,
                     "pinned": bool(conv.get("pinned")),
                     "avatar": resolve_conversation_avatar(self._avatar_files, self.platform, conv),
                 })
                 item.setSizeHint(QSize(0, _ConversationCardDelegate.CARD_HEIGHT))
-                item.setToolTip(label)
+                item.setToolTip(f"{label}\n{latest_date}")
                 self.conv_list.addItem(item)
                 if str(conv.get("uid") or "") == self._selected_uid:
                     self.conv_list.setCurrentItem(item)
@@ -1036,6 +1058,7 @@ class ChatPlatformPanel(QWidget):
         conv = self._current_conv()
         if not conv:
             self.conv_title.setText("选择一个会话")
+            self.conv_latest.clear()
             if self._conversations:
                 self._show_empty("从左侧选择一个会话查看聊天记录")
             else:
@@ -1047,6 +1070,7 @@ class ChatPlatformPanel(QWidget):
             raw_count = conv.get("count")
             total = int(raw_count) if raw_count is not None else len(conv.get("messages") or [])
         self.conv_title.setText(f"{name} · {total} 条")
+        self.conv_latest.setText(_fmt_latest_date(conv.get("last_ts")))
         messages = self._messages
         query = self.msg_search.text().strip()
         items: list[dict] = []
@@ -2074,13 +2098,20 @@ class ChatPlatformPanel(QWidget):
         result = result if isinstance(result, dict) else {}
         name = str(result.get("name") or "该会话")
         added = int(result.get("added") or 0)
+        repaired = int(result.get("repaired") or 0)
+        unresolved = int(result.get("unresolved") or 0)
         after = int(result.get("after") or 0)
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(1)
-        if added > 0:
-            self.progress_label.setText(f"已完成：新增 {added} 条")
-            self._append_log(f"「{name}」更新完成：新增 {added} 条，共 {after} 条")
-            self._page.app.toast(f"「{name}」已更新，新增 {added} 条消息", "success")
+        if added or repaired or unresolved:
+            detail = "，".join(part for part in (
+                f"新增 {added} 条" if added else "",
+                f"补全 {repaired} 条历史消息" if repaired else "",
+                f"仍有 {unresolved} 条仅显示占位" if unresolved else "",
+            ) if part)
+            self.progress_label.setText("已完成" if unresolved else f"已完成：{detail}")
+            self._append_log(f"「{name}」更新完成：{detail}，共 {after} 条")
+            self._page.app.toast(f"「{name}」已更新，{detail}", "warning" if unresolved else "success")
         else:
             self.progress_label.setText("已完成：无新消息")
             self._append_log(f"「{name}」已是最新，共 {after} 条")

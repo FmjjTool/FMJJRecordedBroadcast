@@ -35,6 +35,7 @@
     artifacts: { tab: 'comments' },
     netdisk: { tab: 'backup' },
     localwiki: { draft: null, checkRequired: false },
+    day_counter: { search: '', filter: 'all' },
     audio: { order: '', asc: true, selected: new Set() },
     summaryHandoff: null,
     organize: { order: '', asc: true, selected: new Set() },
@@ -66,6 +67,7 @@
     audio: { title: '音频提取', load: renderAudio },
     subtitle: { title: '字幕转换', load: renderSubtitle },
     calendar: { title: '日历浏览', load: renderCalendar },
+    day_counter: { title: '倒数日', load: renderDayCounter },
     migrate: { title: '文件迁移', load: renderMigrate },
     launcher: { title: '快捷跳转', load: renderLauncher },
 
@@ -111,6 +113,7 @@
   var musicTagRenderGeneration = 0;
   var launcherRenderGeneration = 0;
   var calendarRenderGeneration = 0;
+  var dayCounterRenderGeneration = 0;
   var musicTagDrafts = Object.create(null);
   var musicTagDraftRevision = 0;
   function musicTagDraftNotify() {
@@ -8894,6 +8897,273 @@
     }
   }
 
+  function renderDayCounter(host) {
+    var generation = ++dayCounterRenderGeneration;
+    var model = state.day_counter;
+    var events = [];
+    var requestSerial = 0;
+    function current() {
+      return host.isConnected && state.route === 'day_counter'
+        && generation === dayCounterRenderGeneration;
+    }
+
+    var search = h('input', { class: 'input day-counter-search', type: 'search',
+      value: model.search, placeholder: '搜索事件或备注', 'aria-label': '搜索事件或备注' });
+    var filters = h('div', { class: 'day-counter-filters', role: 'group', 'aria-label': '日期筛选' });
+    var summary = h('span', { class: 'muted small day-counter-summary', role: 'status' });
+    var listHost = h('div', { class: 'day-counter-list', 'aria-live': 'polite' });
+    var addButton = h('button', { class: 'btn primary', type: 'button' }, '添加事件');
+    var filterButtons = Object.create(null);
+    [['all', '全部'], ['upcoming', '即将'], ['past', '已过']].forEach(function (item) {
+      var button = h('button', { class: 'btn day-counter-filter', type: 'button',
+        'aria-pressed': model.filter === item[0] ? 'true' : 'false' }, item[1]);
+      button.addEventListener('click', function () {
+        if (!current()) return;
+        model.filter = item[0];
+        Object.keys(filterButtons).forEach(function (key) {
+          filterButtons[key].setAttribute('aria-pressed', key === model.filter ? 'true' : 'false');
+        });
+        drawList();
+      });
+      filterButtons[item[0]] = button;
+      filters.appendChild(button);
+    });
+    var toolbar = h('div', { class: 'toolbar day-counter-toolbar' },
+      search, filters, summary, addButton);
+    host.replaceChildren(toolbar, listHost);
+
+    search.addEventListener('input', function () {
+      if (!current()) return;
+      model.search = search.value;
+      drawList();
+    });
+    addButton.addEventListener('click', function () { if (current()) openEditor(null); });
+
+    function countdownText(days) {
+      if (days === 0) return '今天';
+      return days > 0 ? '还有 ' + days + ' 天' : '已过 ' + (-days) + ' 天';
+    }
+
+    function matches(event) {
+      if (model.filter === 'upcoming' && event.days_left < 0) return false;
+      if (model.filter === 'past' && event.days_left >= 0) return false;
+      var query = String(model.search || '').trim().toLocaleLowerCase('zh-CN');
+      if (!query) return true;
+      return (event.title + '\n' + event.note).toLocaleLowerCase('zh-CN').indexOf(query) >= 0;
+    }
+
+    function drawList() {
+      if (!current()) return;
+      var upcoming = events.filter(function (event) { return event.days_left >= 0; }).length;
+      summary.textContent = '共 ' + events.length + ' 个 · 即将 ' + upcoming
+        + ' 个 · 已过 ' + (events.length - upcoming) + ' 个';
+      var visible = events.filter(matches);
+      listHost.replaceChildren();
+      if (!visible.length) {
+        var emptyCard = h('div', { class: 'card day-counter-empty' },
+          h('div', { class: 'card-title' }, events.length ? '没有符合当前条件的事件' : '还没有倒数日'),
+          h('div', { class: 'muted small' }, events.length
+            ? '可清除搜索内容或切换筛选。' : '添加一个目标日期，开始记录剩余天数。'));
+        if (events.length) {
+          var clearButton = h('button', { class: 'btn day-counter-clear', type: 'button' }, '清除筛选');
+          clearButton.addEventListener('click', function () {
+            model.search = ''; model.filter = 'all'; search.value = '';
+            filterButtons.all.click();
+          });
+          emptyCard.appendChild(clearButton);
+        } else {
+          emptyCard.appendChild(h('button', { class: 'btn primary day-counter-clear',
+            type: 'button', onclick: function () { openEditor(null); } }, '添加事件'));
+        }
+        listHost.appendChild(emptyCard);
+        return;
+      }
+      visible.forEach(function (event) {
+        var details = h('div', { class: 'day-counter-details' },
+          h('div', { class: 'day-counter-title' }, event.title),
+          h('div', { class: 'muted small day-counter-date' }, event.date),
+          event.note ? h('div', { class: 'day-counter-note' }, event.note) : null);
+        var count = h('div', { class: 'day-counter-count', role: 'status' },
+          countdownText(event.days_left));
+        var pin = h('button', { class: 'btn day-counter-action', type: 'button',
+          'aria-pressed': event.pinned ? 'true' : 'false',
+          title: event.pinned ? '取消置顶' : '置顶' }, event.pinned ? '取消置顶' : '置顶');
+        var edit = h('button', { class: 'btn day-counter-action', type: 'button' }, '编辑');
+        var remove = h('button', { class: 'btn danger day-counter-action', type: 'button' }, '删除');
+        var actions = h('div', { class: 'day-counter-actions' }, pin, edit, remove);
+        var card = h('article', { class: 'card day-counter-item' }, details, count, actions);
+        pin.addEventListener('click', function () {
+          if (!current() || pin.disabled) return;
+          pin.disabled = true;
+          post('/api/day-counter/events/pin', { id: event.id, pinned: !event.pinned })
+            .then(function () { if (current()) { toast('置顶状态已更新', 'success'); loadEvents(); } })
+            .catch(function (error) {
+              if (!current()) return;
+              pin.disabled = false;
+              toast('更新置顶失败：' + error.message, 'error');
+            });
+        });
+        edit.addEventListener('click', function () { if (current()) openEditor(event); });
+        remove.addEventListener('click', function () {
+          if (!current() || remove.disabled) return;
+          openDeleteConfirmation(event);
+        });
+        listHost.appendChild(card);
+      });
+    }
+
+    function openDeleteConfirmation(event) {
+      var dialog = h('dialog', { class: 'day-counter-dialog day-counter-confirm',
+        'aria-labelledby': 'dayCounterDeleteTitle' });
+      var status = h('div', { class: 'day-counter-form-status', role: 'status' });
+      var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
+      var remove = h('button', { class: 'btn danger', type: 'button' }, '删除');
+      dialog.append(
+        h('div', { class: 'day-counter-dialog-title', id: 'dayCounterDeleteTitle' },
+          '删除「' + event.title + '」？'),
+        h('div', { class: 'small' }, '只会从本机倒数日清单移除此事件。'),
+        status, h('div', { class: 'day-counter-dialog-footer' }, cancel, remove));
+      host.appendChild(dialog);
+      function close() { dialog.close(); dialog.remove(); }
+      cancel.addEventListener('click', close);
+      dialog.addEventListener('cancel', function (dialogEvent) {
+        dialogEvent.preventDefault();
+        close();
+      });
+      remove.addEventListener('click', function () {
+        if (!current() || remove.disabled) return;
+        remove.disabled = true;
+        post('/api/day-counter/events/delete', { id: event.id })
+          .then(function () {
+            if (!current() || !dialog.isConnected) return;
+            close(); toast('倒数日已删除', 'success'); loadEvents();
+          }).catch(function (error) {
+            if (!current() || !dialog.isConnected) return;
+            remove.disabled = false;
+            status.textContent = '删除倒数日失败：' + error.message;
+          });
+      });
+      dialog.showModal();
+      cancel.focus();
+    }
+
+    function openEditor(event) {
+      var original = event ? { title: event.title, date: event.date, note: event.note }
+        : { title: '', date: '', note: '' };
+      var dialog = h('dialog', { class: 'day-counter-dialog', 'aria-labelledby': 'dayCounterDialogTitle' });
+      var titleInput = h('input', { class: 'input', type: 'text', maxlength: '160',
+        value: original.title, autocomplete: 'off', required: true });
+      var dateInput = h('input', { class: 'input', type: 'date', value: original.date, required: true });
+      var noteInput = h('textarea', { class: 'input', maxlength: '1000', rows: '4' }, original.note);
+      var titleError = h('div', { class: 'day-counter-field-error', role: 'alert' });
+      var dateError = h('div', { class: 'day-counter-field-error', role: 'alert' });
+      var noteError = h('div', { class: 'day-counter-field-error', role: 'alert' });
+      var status = h('div', { class: 'day-counter-form-status', role: 'status' });
+      var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
+      var save = h('button', { class: 'btn primary', type: 'button' }, '保存');
+      var form = h('div', { class: 'day-counter-form' },
+        h('label', { class: 'day-counter-field' },
+          h('span', null, '事件名称 *'), titleInput, titleError),
+        h('label', { class: 'day-counter-field' },
+          h('span', null, '目标日期 *'), dateInput, dateError),
+        h('label', { class: 'day-counter-field' },
+          h('span', null, '备注'), noteInput, noteError));
+      var footer = h('div', { class: 'day-counter-dialog-footer' }, cancel, save);
+      dialog.appendChild(h('div', { class: 'day-counter-dialog-title', id: 'dayCounterDialogTitle' },
+        event ? '编辑倒数日' : '添加倒数日'));
+      dialog.append(form, status, footer);
+      host.appendChild(dialog);
+      function dirty() {
+        return titleInput.value !== original.title || dateInput.value !== original.date
+          || noteInput.value !== original.note;
+      }
+      function finish() { dialog.close(); dialog.remove(); }
+      function requestClose() {
+        if (dirty() && cancel.textContent !== '放弃修改') {
+          cancel.textContent = '放弃修改';
+          status.textContent = '尚未保存修改，再次点「放弃修改」可关闭。';
+          cancel.focus();
+          return;
+        }
+        finish();
+      }
+      cancel.addEventListener('click', requestClose);
+      dialog.addEventListener('cancel', function (dialogEvent) {
+        dialogEvent.preventDefault();
+        requestClose();
+      });
+      dialog.addEventListener('click', function (clickEvent) {
+        if (clickEvent.target === dialog) requestClose();
+      });
+      function fieldError(input, label, message) {
+        label.textContent = message;
+        label.hidden = !message;
+        if (message) input.setAttribute('aria-invalid', 'true');
+        else input.removeAttribute('aria-invalid');
+      }
+      save.addEventListener('click', function () {
+        if (!current() || save.disabled) return;
+        fieldError(titleInput, titleError, '');
+        fieldError(dateInput, dateError, '');
+        fieldError(noteInput, noteError, '');
+        status.textContent = '';
+        var title = titleInput.value.trim();
+        var note = noteInput.value.trim();
+        if (!title || Array.from(title).length > 80) {
+          fieldError(titleInput, titleError, '事件名称不能为空且最多 80 个字符。');
+          titleInput.focus(); return;
+        }
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dateInput.value)) {
+          fieldError(dateInput, dateError, '请选择有效的目标日期。');
+          dateInput.focus(); return;
+        }
+        if (Array.from(note).length > 500) {
+          fieldError(noteInput, noteError, '备注最多 500 个字符。');
+          noteInput.focus(); return;
+        }
+        save.disabled = true;
+        var payload = { title: title, date: dateInput.value, note: note,
+          pinned: event ? !!event.pinned : false };
+        if (event) payload.id = event.id;
+        post('/api/day-counter/events/save', payload).then(function () {
+          if (!current() || !dialog.isConnected) return;
+          finish(); toast('倒数日已保存', 'success'); loadEvents();
+        }).catch(function (error) {
+          if (!current() || !dialog.isConnected) return;
+          save.disabled = false;
+          var message = error.message || '请检查输入后重试。';
+          if (message.indexOf('事件名称') === 0) fieldError(titleInput, titleError, message);
+          else if (message.indexOf('目标日期') === 0) fieldError(dateInput, dateError, message);
+          else if (message.indexOf('备注') === 0) fieldError(noteInput, noteError, message);
+          else status.textContent = '保存倒数日失败：' + message;
+        });
+      });
+      dialog.showModal();
+      titleInput.focus();
+    }
+
+    function loadEvents() {
+      var serial = ++requestSerial;
+      setLoading(listHost, '正在读取倒数日…');
+      api('/api/day-counter/events').then(function (data) {
+        if (!current() || serial !== requestSerial) return;
+        if (!data || !Array.isArray(data.events)) throw new Error('倒数日列表结果不完整，请刷新重试');
+        events = data.events.map(function (event) {
+          if (!event || typeof event.id !== 'string' || typeof event.title !== 'string'
+              || typeof event.date !== 'string' || typeof event.note !== 'string'
+              || typeof event.pinned !== 'boolean' || !Number.isInteger(event.days_left)) {
+            throw new Error('倒数日列表结果不完整，请刷新重试');
+          }
+          return event;
+        });
+        drawList();
+      }).catch(function (error) {
+        if (!current() || serial !== requestSerial) return;
+        setError(listHost, error, loadEvents);
+      });
+    }
+    loadEvents();
+  }
   function renderCalendar(host) {
     var generation = ++calendarRenderGeneration;
     var requestSerial = 0;
@@ -10237,11 +10507,13 @@
   function renderTasks(host) {
     var generation = ++tasksRenderGeneration;
     function current() { return state.route === 'tasks' && generation === tasksRenderGeneration && host.isConnected; }
-    host.replaceChildren();
-    setLoading(host, '正在读取计划任务…');
+    var loading = h('div');
+    host.replaceChildren(loading);
+    setLoading(loading, '正在读取计划任务…');
+    if (state.tasks.testing) mountCollection(state.tasks.testing);
     api('/api/tasks').then(function (data) {
       if (!current()) return;
-      host.replaceChildren();
+      loading.remove();
       var items = data.tasks || [];
       if (!items.length) {
         host.appendChild(empty('暂无计划任务。'));
@@ -10306,19 +10578,26 @@
       function startTaskTest(item, mode, button) {
         if (deletion.busy() || state.tasks.testing || !current()) return;
         var description = mode === 'quick'
-          ? '执行一次快速测试：只同步表格，不补图片、不生成采集版本，通常 1～2 分钟。'
+          ? '执行一次快速测试，只同步表格，跳过图片和采集版本。'
           : '使用当前设置真实执行一次，可能访问对应平台或备份目录并写入本地结果。';
-        if (!window.confirm(description + '\n\n不会改动已安装的 Windows 计划任务。是否继续？')) return;
-        state.tasks.testing = { id: item.id, job: '', label: item.label || '', mode: mode };
-        if (button) { button.disabled = true; button.textContent = '采集中…'; }
+        if (!window.confirm('「' + item.label + '」' + description + '\n\n不会改动已安装的 Windows 计划任务。是否继续？')) return;
+        var test = { id: item.id, job: '', label: item.label || '', mode: mode, started: Date.now() };
+        state.tasks.testing = test;
+        state.tasks.deletionView.sync();
+        if (test.id !== 'tcdoc') button.textContent = test.id === 'quark' ? '备份中…' : '采集中…';
+        mountCollection(test);
         post('/api/tasks/run', { id: item.id, confirmed: true, mode: mode }).then(function (result) {
           if (!result || !result.job) throw new Error('未取得任务标识');
-          state.tasks.testing.job = result.job;
-          renderTasks(host);
+          test.job = result.job;
+          if (state.tasks.testing !== test) return;
+          if (test.attach) {
+            test.attach();
+            delete test.attach;
+          } else if (state.route === 'tasks' && host.isConnected) renderTasks(host);
         }).catch(function (error) {
-          state.tasks.testing = null;
+          if (state.tasks.testing === test) state.tasks.testing = null;
           toast('测试启动失败：' + error.message, 'error');
-          renderTasks(host);
+          if (state.route === 'tasks' && host.isConnected) renderTasks(host);
         });
       }
       var columns = [
@@ -10330,6 +10609,7 @@
         { key: 'last_result', label: '上次采集' }
       ];
       var rows = sortRows(items, columns, state.tasks);
+      var taskRows = new Map();
       var head = h('tr', null, h('th', { style: 'width:32px;padding:4px' }, deletion.all));
       columns.forEach(function (column) {
         var mark = state.tasks.order === column.key
@@ -10338,7 +10618,14 @@
           class: 'sortable',
           onclick: function () {
             cycleSort(state.tasks, column.key);
-            renderTasks(host);
+            // 表头只重排当前十行，保留顶部进度、取消状态和同一轮轮询。
+            sortRows(items, columns, state.tasks).forEach(function (row) {
+              body.appendChild(taskRows.get(row.id));
+            });
+            columns.forEach(function (col, index) {
+              head.cells[index + 1].textContent = col.label + (state.tasks.order === col.key
+                ? (state.tasks.asc ? ' ↑' : ' ↓') : '');
+            });
           }
         }, column.label + mark));
       });
@@ -10351,7 +10638,9 @@
           if (!deletion.busy() && current()) openTaskForm(item);
         });
         var testBtn = h('button', { class: 'btn mini', type: 'button' }, '测试');
-        if (state.tasks.testing && state.tasks.testing.id === item.id) testBtn.textContent = '采集中…';
+        if (state.tasks.testing && state.tasks.testing.id === item.id && item.id !== 'tcdoc') {
+          testBtn.textContent = item.id === 'quark' ? '备份中…' : '采集中…';
+        }
         testBtn.disabled = !!state.tasks.testing;
         testBtn.title = '使用当前设置真实执行一次该定时任务';
         testBtn.addEventListener('click', function () {
@@ -10361,14 +10650,14 @@
         var quickBtn = null;
         if (item.id === 'tcdoc') {
           quickBtn = h('button', { class: 'btn mini', type: 'button' }, '快速测试');
-          quickBtn.title = '只同步腾讯文档表格，不补图片、不生成采集版本；通常 1～2 分钟';
+          quickBtn.title = '只同步腾讯文档表格，跳过图片和采集版本';
           quickBtn.disabled = !!state.tasks.testing;
           quickBtn.addEventListener('click', function () {
             startTaskTest(item, 'quick', quickBtn);
           });
           deletion.register(quickBtn);
         }
-        var actionBar = h('span', { style: 'display:inline-flex;gap:6px' });
+        var actionBar = h('span', { style: 'display:flex;flex-wrap:wrap;gap:6px' });
         [quickBtn, testBtn, action].forEach(function (button) {
           if (button) actionBar.appendChild(button);
         });
@@ -10379,7 +10668,7 @@
         if (result) resultCell.addEventListener('click', function () {
           if (current()) showTaskResult(item);
         });
-        body.appendChild(h('tr', null,
+        var tr = h('tr', null,
           h('td', { 'data-label': '选择', style: 'padding:4px' }, deletion.checkbox(item)),
           h('td', { 'data-label': '任务', style: 'overflow-wrap:anywhere' }, item.label || '-'),
           h('td', { 'data-label': '用途', class: 'muted small', style: 'overflow-wrap:anywhere' }, item.usage || '-'),
@@ -10387,32 +10676,15 @@
           h('td', { 'data-label': '状态' }, item.installed === null || item.query_state === 'unknown' ? '未知' : item.installed ? '已安装' : '未安装'),
           h('td', { 'data-label': '下次运行', style: 'overflow-wrap:anywhere' }, item.next_run || '-'),
           resultCell,
-          h('td', { 'data-label': '操作', style: 'white-space:nowrap' }, actionBar)));
+          h('td', { 'data-label': '操作', style: 'white-space:nowrap' }, actionBar));
+        taskRows.set(item.id, tr);
+        body.appendChild(tr);
       });
       var taskTable = h('table', { class: 'db-table task-overview-table task-readable-table', style: 'min-width:0;table-layout:fixed;width:100%' }, h('thead', null, head), body);
       var taskWidths = h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' });
       host.appendChild(h('div', { class: 'table-wrap' }, taskTable)); host.appendChild(taskWidths);
-      columnTools(taskTable, taskWidths, [{ key: 'row_no', label: '' }].concat(columns, [{ key: 'action', label: '操作' }]), rows, []);
-      if (state.tasks.testing && state.tasks.testing.job) {
-        var runCard = h('div', { class: 'card', style: 'margin-top:12px;min-width:0' });
-        runCard.appendChild(h('div', { class: 'row-title' },
-          (state.tasks.testing.mode === 'quick' ? '快速测试 · ' : '测试采集 · ')
-          + (state.tasks.testing.label || '')));
-        var runHost = h('div', { style: 'margin-top:8px' });
-        runCard.appendChild(runHost); host.appendChild(runCard);
-        watchJob(runHost, state.tasks.testing.job, null, {
-          indeterminate: true,
-          onSettled: function (job) {
-            if (!current()) { state.tasks.testing = null; return; }
-            var result = job && job.result;
-            state.tasks.testing = null;
-            var status = result && result.status;
-            toast((result && result.summary) || (job && job.error) || '测试已结束',
-              status === 'failed' ? 'error' : status === 'partial' ? 'warning' : 'success');
-            renderTasks(host);
-          }
-        });
-      }
+      columnTools(taskTable, taskWidths, [{ key: 'row_no', label: '' }].concat(columns, [{ key: 'action', label: '操作' }]), rows,
+        [0.4, 1, 1.2, 1, 0.7, 1, 1, 1.7]);
       host.appendChild(h('div', { class: 'muted small', style: 'margin-top:8px' },
         '安装 / 更新 / 删除会操作运行 WebUI 电脑上的 Windows 计划任务；'
         + '「测试」使用当前设置真实执行一次，与桌面端「任务」页共用结果记录。'));
@@ -10855,8 +11127,81 @@
       }
     }).catch(function (error) {
       if (!current()) return;
-      setError(host, error, function () { renderTasks(host); });
+      setError(loading.isConnected ? loading : host, error, function () { renderTasks(host); });
     });
+
+    function mountCollection(test) {
+      var backup = test.id === 'quark';
+      var runCard = h('div', { class: 'card', style: 'margin:0 0 12px;min-width:0' });
+      var title = (test.mode === 'quick' ? '快速测试 · ' : (test.id === 'tcdoc' ? '完整测试 · ' : '测试 · ')) + test.label;
+      var heading = h('div', { class: 'row-title' }, title);
+      runCard.appendChild(heading);
+      var runHost = h('div', { style: 'margin-top:8px', role: 'status' },
+        backup ? '正在准备备份…' : '正在准备采集…');
+      runCard.appendChild(runHost);
+      host.prepend(runCard);
+      // 导航栏固定在窗口顶部。只把卡片边缘滚到视口会挡住任务名和计时。
+      window.scrollTo(0, 0);
+      function active() { return current() && runCard.isConnected && state.tasks.testing === test; }
+      function elapsed() {
+        if (!active()) return;
+        var seconds = Math.max(0, Math.floor((Date.now() - test.started) / 1000));
+        heading.textContent = title + ' · 已用 ' + String(Math.floor(seconds / 60)).padStart(2, '0')
+          + ':' + String(seconds % 60).padStart(2, '0');
+        setTimeout(elapsed, 1000);
+      }
+      elapsed();
+      function attach() {
+        if (!active()) return;
+        var retries = 0;
+        watchJob(runHost, test.job, null, {
+          indeterminate: true, cancelable: true, clearPollErrorOnSuccess: true,
+          preserveCancelledProgress: true, preserveErrorProgress: true,
+          onPollError: function (_error, retry) {
+            if (!active()) return;
+            // 只重读同一任务。持续失败时停止轮询，不再次提交采集。
+            if (retries < 2) {
+              retries += 1;
+              setTimeout(function () { if (active()) retry(); }, 2000);
+              return;
+            }
+            var again = h('button', { class: 'btn mini', type: 'button' }, '重新读取进度');
+            again.addEventListener('click', function () {
+              again.remove();
+              retries = 0;
+              if (active()) retry();
+            });
+            runHost.appendChild(again);
+          },
+          onSettled: function (job) {
+            if (!active()) return;
+            var result = job && job.result;
+            state.tasks.testing = null;
+            var status = (result && result.status) || (job && job.status);
+            toast((result && result.summary) || (job && job.error) || (status === 'cancelled' ? '测试已取消' : '测试已结束'),
+              status === 'failed' || status === 'error' ? 'error' :
+                ['partial', 'cancelled', 'busy', 'skipped'].includes(status) ? 'warning' : 'success');
+            renderTasks(host);
+          }
+        });
+        // 同一轮沿用原取消按钮，切页时保留等待状态，取消请求失败也能恢复重试。
+        var cancel = runHost.querySelector('.job-head button');
+        if (test.cancelButton) cancel.replaceWith(test.cancelButton);
+        else test.cancelButton = cancel;
+        var log = runHost.querySelector('.job-log');
+        if (log) {
+          var history = h('details', null, h('summary', { class: 'muted small', style: 'cursor:pointer' }, '进度记录'));
+          log.replaceWith(history);
+          history.appendChild(log);
+        }
+      }
+      if (test.job) attach();
+      else {
+        // 收到任务编号就继续使用当前进度区，避免再次等待系统计划查询。
+        test.attach = attach;
+        runHost.appendChild(h('div', { class: 'progress is-indeterminate' }, h('i', { style: 'width:35%' })));
+      }
+    }
   }
 
   function renderSystem(host) {
@@ -12220,6 +12565,10 @@
               };
             } else {
               state.douyin.lastResult = done.result || {};
+              if (done.result && done.result.name) {
+                state.douyin.name = done.result.name;
+                state.douyin.history = null;
+              }
             }
             setFetching(false);
             fetchJobHost.replaceChildren();
@@ -12328,7 +12677,7 @@
         h('div', { class: 'toolbar', style: 'margin-top:8px' },
           keyword, daysSel, searchBtn,
           h('span', { class: 'muted small' },
-            '搜索需要登录；确认达人后自动抓取，保存指数快照并回写已有抖音资产。')),
+            '确认达人后自动抓取，保存指数快照并回写已有抖音资产。')),
         searchHost, fetchJobHost, fetchResultHost));
       setFetching(!!state.douyin.fetchTask);
       if (state.douyin.fetchTask) watchFetch(state.douyin.fetchTask);
@@ -12341,7 +12690,7 @@
       if (names.indexOf(state.douyin.name) < 0) {
         state.douyin.name = names[0];
       }
-      var select = h('select', { class: 'select' });
+      var select = h('select', { class: 'select', 'aria-label': '抖音指数达人', style: 'max-width:100%;min-width:0' });
       reports.forEach(function (item) {
         select.appendChild(h('option', {
           value: item.name,
@@ -12351,7 +12700,7 @@
       select.value = state.douyin.name;
       select.addEventListener('change', function () {
         state.douyin.name = select.value;
-        loadReport();
+        loadSelectedReport();
       });
       var refreshBtn = h('button', {
         class: 'btn', type: 'button'
@@ -12366,7 +12715,7 @@
       var tabHost = h('div');
       var TABS = [['core', '核心指标'], ['trend', '每日趋势'],
         ['videos', '达人视频'], ['fans', '粉丝分析'],
-        ['similar', '相似达人']];
+        ['similar', '相似达人'], ['history', '历史']];
       TABS.forEach(function (item) {
         tabs.appendChild(h('button', {
           class: 'tab' + (state.douyin.tab === item[0] ? ' active' : ''),
@@ -12384,13 +12733,14 @@
         h('div', { class: 'toolbar' },
           h('span', { class: 'muted small' }, '达人'), select,
           h('span', { class: 'muted small', style: 'margin-left:8px' },
-            '上方搜索达人后可抓取并回写已有资产'),
+            '切换达人只查看本地快照'),
           h('span', { style: 'flex:1' }), refreshBtn)));
       root.appendChild(summary);
       root.appendChild(tabs);
       root.appendChild(tabHost);
 
       var report = null;
+      var reportGeneration = 0;
 
       function deltaClass(raw) {
         if (typeof raw !== 'number') return '';
@@ -12405,10 +12755,16 @@
       }
 
       function loadReport() {
+        var target = state.douyin.name;
+        var generation = ++reportGeneration;
+        function current() {
+          return isCurrentView() && generation === reportGeneration
+            && state.douyin.name === target && state.douyin.tab !== 'history';
+        }
         setLoading(tabHost, '正在读取达人报表…');
-        api('/api/douyin-index/report?name='
-          + encodeURIComponent(state.douyin.name))
+        api('/api/douyin-index/report?name=' + encodeURIComponent(target))
           .then(function (result) {
+            if (!current()) return;
             report = result;
             var author = result.author || {};
             var meta = result.meta || {};
@@ -12421,13 +12777,37 @@
               + (meta.days ? ' · 统计 ' + meta.days + ' 天' : '');
             renderTab();
           }).catch(function (error) {
-            setError(tabHost, error, loadReport);
+            if (current()) setError(tabHost, error, loadReport);
           });
       }
 
+      function loadSelectedReport() {
+        var selected = reports.find(function (item) { return item.name === state.douyin.name; });
+        report = null;
+        summary.textContent = '';
+        var historyOnly = !!(selected && selected.history_only);
+        if (historyOnly) {
+          state.douyin.tab = 'history';
+          summary.textContent = '未找到可读取的最新报表，仍可查看本地历史。';
+        }
+        if (!state.douyin.history || state.douyin.history.target !== state.douyin.name) {
+          state.douyin.history = { target: state.douyin.name, selected: '', page: 1,
+            order: '', asc: true, weights: [] };
+        }
+        tabs.querySelectorAll('.tab').forEach(function (button, index) {
+          button.disabled = historyOnly && TABS[index][0] !== 'history';
+          button.classList.toggle('active', TABS[index][0] === state.douyin.tab);
+        });
+        renderTab();
+      }
+
       function renderTab() {
-        if (!report) return;
+        reportGeneration += 1;
         tabHost.replaceChildren();
+        var history = state.douyin.tab === 'history';
+        summary.hidden = history && !!report;
+        if (history) { renderHistory(); return; }
+        if (!report) { loadReport(); return; }
         if (state.douyin.tab === 'core') renderCore();
         else if (state.douyin.tab === 'trend') renderTrend();
         else if (state.douyin.tab === 'videos') renderVideos();
@@ -12552,6 +12932,125 @@
         tabHost.appendChild(tableOf(head, body));
       }
 
+      function renderHistory() {
+        var saved = state.douyin.history;
+        var generation = ++reportGeneration;
+        function current() {
+          return isCurrentView() && generation === reportGeneration
+            && state.douyin.tab === 'history' && state.douyin.name === saved.target;
+        }
+        setLoading(tabHost, '正在读取抖音指数历史…');
+        api('/api/douyin-index/history?name=' + encodeURIComponent(saved.target))
+          .then(function (result) {
+            if (!current()) return;
+            var rows = (result.records || []).map(function (record) {
+              var stamp = record.fetched_at + (record.occurrence ? ' · #' + record.occurrence : '');
+              return Object.assign({ fetched_at: record.fetched_at, stamp: stamp, source: record,
+                id: JSON.stringify([stamp, record.values]) }, record.values);
+            });
+            var scope = result.truncated ? '已载入 ' + rows.length + ' 次记录，部分记录超出读取范围'
+              : '共 ' + rows.length + ' 次记录';
+            if (result.skipped) scope += ' · 已跳过 ' + result.skipped + ' 份无法读取的快照';
+            if (rows.length) scope += ' · ↑↓ 表示与前次采集相比的变化，同秒记录不比较';
+            tabHost.replaceChildren(h('div', { class: 'muted small', style: 'margin:8px 0' }, scope));
+            if (!rows.length) {
+              tabHost.appendChild(empty('该达人没有可读取的历史快照，请检查文件或完成抓取后刷新。'));
+              return;
+            }
+            var columns = [
+              { key: 'fetched_at', label: '采集时间' }, { key: 'fans', label: '粉丝' },
+              { key: 'likes', label: '总获赞' }, { key: 'items', label: '作品' },
+              { key: 'week_likes', label: '7日新增点赞' }, { key: 'week_fans', label: '7日净增粉丝' },
+              { key: 'week_shares', label: '7日新增分享' }, { key: 'week_comments', label: '7日新增评论' },
+              { key: 'week_items', label: '7日新增作品' }
+            ];
+            var selection = h('div', { class: 'card', style: 'margin-bottom:10px', 'aria-live': 'polite' });
+            var tableHost = h('div');
+            tabHost.appendChild(selection);
+            tabHost.appendChild(tableHost);
+            function number(value) { return typeof value === 'number' ? fmtNumber(value) : '-'; }
+            function choose(row, tr) {
+              var previous = tableHost.querySelector('tr.selected');
+              if (previous) {
+                previous.classList.remove('selected');
+                previous.setAttribute('aria-selected', 'false');
+              }
+              saved.selected = row.id;
+              tr.classList.add('selected');
+              tr.setAttribute('aria-selected', 'true');
+              var values = h('div', { style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,clamp(135px,20%,240px)),1fr));gap:8px;margin-top:8px' });
+              columns.slice(1).forEach(function (column) {
+                values.appendChild(h('div', { style: 'overflow-wrap:anywhere' },
+                  h('span', { class: 'muted small' }, column.label + ' '), number(row[column.key])));
+              });
+              selection.replaceChildren(h('div', { class: 'row-title', style: 'overflow-wrap:anywhere' },
+                saved.target + ' · ' + row.stamp), values);
+            }
+            function draw(locate) {
+              var ordered = sortRows(rows, columns, saved);
+              var index = ordered.findIndex(function (row) { return row.id === saved.selected; });
+              if (locate) saved.page = index < 0 ? 1 : Math.floor(index / 200) + 1;
+              var start = (saved.page - 1) * 200;
+              var head = h('tr'), body = h('tbody');
+              columns.forEach(function (column, col) {
+                var active = saved.order === column.key;
+                var th = h('th', { class: 'sortable' + (col ? ' num' : ''), tabindex: '0',
+                  'aria-sort': !active ? 'none' : saved.asc ? 'ascending' : 'descending',
+                  style: 'white-space:normal;overflow-wrap:anywhere', title: '升序、降序、恢复采集顺序' },
+                  column.label + (active ? (saved.asc ? ' ↑' : ' ↓') : ''));
+                function sort() {
+                  cycleSort(saved, column.key);
+                  saved.page = 1;
+                  draw(false);
+                  tableHost.querySelectorAll('th')[col].focus({ preventScroll: true });
+                }
+                th.addEventListener('click', sort);
+                th.addEventListener('keydown', function (event) {
+                  if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); sort(); }
+                });
+                head.appendChild(th);
+              });
+              var shown = ordered.slice(start, start + 200);
+              shown.forEach(function (row) {
+                var tr = h('tr', { tabindex: '0', 'aria-selected': 'false', style: 'cursor:pointer' });
+                tr.addEventListener('click', function () { choose(row, tr); });
+                tr.addEventListener('keydown', function (event) {
+                  if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose(row, tr); }
+                });
+                columns.forEach(function (column, col) {
+                  var change = row.source.changes[column.key];
+                  var text = col ? number(row[column.key]) : row.stamp;
+                  if (change) text += (change > 0 ? ' ↑' : ' ↓') + fmtNumber(Math.abs(change));
+                  var tip = text + (typeof change === 'number' ? '\n前次采集：' + row.source.previous_at : '');
+                  tr.appendChild(h('td', { class: col ? 'num' + deltaClass(change) : '',
+                    'data-label': column.label, title: tip }, text));
+                });
+                body.appendChild(tr);
+              });
+              var table = h('table', { class: 'db-table task-overview-table task-readable-table',
+                'aria-label': '本地抖音指数历史记录', style: 'min-width:0;table-layout:fixed;width:100%' },
+                h('thead', null, head), body);
+              var paging = h('div', { class: 'pager', style: 'margin:0;flex-wrap:wrap' });
+              pager(paging, saved.page, Math.ceil(rows.length / 200), rows.length,
+                function (page) { saved.page = page; draw(false); });
+              var footer = h('div', { class: 'toolbar', style: 'margin-top:8px;justify-content:flex-end' }, paging);
+              var viewport = h('div', { class: 'table-wrap', style: 'max-height:clamp(300px,50vh,680px)' }, table);
+              tableHost.replaceChildren(viewport, footer);
+              table.tHead.style.cssText = 'position:sticky;top:0;z-index:1;background:var(--panel)';
+              columnTools(table, footer, columns, shown, saved.weights, { menuHost: tableHost });
+              var target = index >= start && index < start + shown.length ? index - start : 0;
+              choose(shown[target], body.children[target]);
+              if (target > 0) {
+                viewport.scrollTop = body.children[target].getBoundingClientRect().top
+                  - viewport.getBoundingClientRect().top - table.tHead.offsetHeight - 1;
+              }
+            }
+            draw(true);
+          }).catch(function (error) {
+            if (current()) setError(tabHost, error, renderHistory);
+          });
+      }
+
       function renderSimilar() {
         if (!(report.similar || []).length) {
           tabHost.appendChild(empty('暂无相似达人。'));
@@ -12577,7 +13076,7 @@
         tabHost.appendChild(tableOf(head, body));
       }
 
-      loadReport();
+      loadSelectedReport();
     }).catch(function (error) {
       if (state.route !== 'douyin_index' || state.douyin.view !== view) return;
       setError(root, error, function () { renderDouyinIndex(root); });
@@ -14484,7 +14983,10 @@ function renderMusicTag(root) {
       var automaticFileView = true;
       var fileColumns = [{ key: 'name', label: '文件名' }, { key: 'title', label: '标题' },
         { key: 'artist', label: '艺术家' }, { key: 'album', label: '专辑' },
-        { key: 'year', label: '年份' }, { key: 'genre', label: '流派' }];
+        { key: 'year', label: '发行日期' }, { key: 'genre', label: '流派' }];
+      function tagFieldLabel(field) {
+        return field.name === 'year' ? Object.assign({}, field, { label: '发行日期' }) : field;
+      }
       var fileChecks = [];
       var allCheck = null;
       var draftEditorBusy = false;
@@ -14694,7 +15196,7 @@ function renderMusicTag(root) {
         });
         var body = h('tbody');
         var records = files.map(function (row) {
-          return Object.assign({}, row, { source: row, year: /^\d+$/.test(String(row.year || '')) ? Number(row.year) : row.year });
+          return Object.assign({}, row, { source: row, year: String(row.year || '') });
         });
         sortRows(records, columns, fileSort).forEach(function (record) {
           var row = record.source;
@@ -14784,7 +15286,7 @@ function renderMusicTag(root) {
             if (!activeEditor()) return;
             var fields = detail.fields || {};
             var formFields = Object.assign({}, fields, musicTagDrafts[draftKey(row.rel)] || {});
-            var fieldSchema = detail.field_schema || [];
+            var fieldSchema = (detail.field_schema || []).map(tagFieldLabel);
             var inputs = {};
             var grid = h('div', { class: 'form-grid' });
             fieldSchema.filter(function (field) {
@@ -14794,6 +15296,7 @@ function renderMusicTag(root) {
               var input = h('input', {
                 class: 'input', type: 'text', value: formFields[key] || ''
               });
+              if (key === 'year') input.placeholder = 'YYYY、YYYY-MM 或 YYYY-MM-DD';
               inputs[key] = input;
               grid.appendChild(h('label', null,
                 h('span', { class: 'muted small' }, field.label || key), input));
@@ -15120,7 +15623,7 @@ function renderMusicTag(root) {
               var preview = h('div', { class: 'card', style: 'margin-top:8px' });
               preview.appendChild(h('div', { class: 'muted small' }, '选择「预览」查看快照内容。'));
               var list = h('div', { style: 'display:grid;gap:8px' });
-              var historyFields = data.field_schema || fieldSchema;
+              var historyFields = (data.field_schema || fieldSchema).map(tagFieldLabel);
               function renderSnapshot(item) {
                 preview.replaceChildren(h('div', { class: 'row-title', style: 'margin-bottom:8px' },
                   '快照内容 · ' + (item.time || '-')));
@@ -15592,7 +16095,7 @@ function renderMusicTag(root) {
           relInput, addFileBtn, addFolderBtn,
           h('span', { style: 'flex:1' }),
           h('span', { class: 'muted small ellipsis', title: data.root,
-            style: 'max-width:100%' }, '音乐目录：' + (data.root || '-'))),
+            style: 'max-width:100%;overflow-wrap:anywhere' }, '音乐目录：' + (data.root || '-'))),
         h('div', { class: 'muted small', style: 'margin-top:6px' },
           '点表格行打开编辑器；路径只能是音乐目录内的相对路径。')));
       root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },

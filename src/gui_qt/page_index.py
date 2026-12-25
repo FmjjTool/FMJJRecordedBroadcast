@@ -193,6 +193,10 @@ PAGE_INDEX = {
     "quiz": PageMeta(
         "刷题工具", "本地工具", module="gui_qt.pages.quiz", cls="QuizPage",
         aliases="智能刷题 题库 练习 考试 错题本 背题"),
+    "day_counter": PageMeta(
+        "倒数日", "本地工具", module="gui_qt.pages.day_counter",
+        cls="DayCounterPage", aliases="纪念日 重要日期 Days Matter",
+        card_note="重要日期倒数与置顶"),
 
     # ---- 全局 ----
     "tasks": PageMeta(
@@ -235,6 +239,7 @@ NAV_LAYOUT = [
     ("本地工具", [
         "localwiki", "livestream_summary", "chat_export", "image_crop", "cover_maker",
         "certificate_maker", "image_sorter", "rename_batch", "quiz",
+        "day_counter",
     ]),
     ("网络", ["proxy"]),
     ("全局", ["tasks", "global_settings", "performance"]),

@@ -1469,7 +1469,7 @@ class _ProbeSession:
             while True:
                 checkpoint()
                 try:
-                    response = self._responses.get_nowait()
+                    response = self._responses.get(timeout=min(.005, max(0, deadline - time.monotonic())))
                     break
                 except queue.Empty:
                     pass
@@ -1481,7 +1481,6 @@ class _ProbeSession:
                     except queue.Empty:
                         raise ImageProbeError(
                             "decode" if process.poll() is not None else "protocol") from None
-                time.sleep(.005)
             writer.join(max(0, min(.2, deadline - time.monotonic())))
             if response is None:
                 raise ImageProbeError("protocol")

@@ -28,6 +28,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import chat_export_store as _store
+from .chat_export_douyin_source import SOURCE as DOUYIN_SOURCE, display_message
 
 SCHEMA_VERSION = 1
 DB_NAME = _store.DB_NAME
@@ -549,6 +550,14 @@ def render_viewer_html(template_path: Path, payload: dict) -> str:
         raise ChatExportError("storage", detail="离线查看模板不可用") from None
     if "__DATA__" not in source:
         raise ChatExportError("storage", detail="离线查看模板格式不正确")
+    # Keep local sources out of HTML, search and TXT even if an old payload
+    # has no platform label. Do not mutate the SQLite baseline on a rebuild.
+    douyin = payload.get("platform") == "douyin"
+    payload = {**payload, "convs": [
+        {**conv, "messages": [display_message(m) if douyin or DOUYIN_SOURCE in m else m
+                             for m in conv.get("messages", [])]}
+        for conv in payload.get("convs", [])
+    ]}
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     return source.replace("__DATA__", encoded, 1)
 

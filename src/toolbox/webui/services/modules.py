@@ -55,11 +55,21 @@ class ModuleService:
     def _run_task(self, job, task_id, mode="full"):
         from toolbox import task_center
         job.update("正在执行快速测试" if mode == "quick" else "正在执行定时任务", None)
-        if mode == "quick":
-            result = task_center.run_task_quick(task_id)
-        else:
-            result = task_center.run_task(task_id)
+
+        def progress(label, done, total):
+            if job.cancel_requested:
+                return
+            if total:
+                job.update(f"{label} {done}/{total}", done / total)
+            else:
+                job.progress = None
+                job.update(label)
+
+        run = task_center.run_task_quick if mode == "quick" else task_center.run_task
+        result = run(task_id, on_progress=progress, is_cancelled=lambda: bool(job.cancel_requested))
         job.result = result
+        if result.get("status") == "cancelled":
+            raise JobCancelled("任务已取消，已保存的结果保留")
         return result
 
     def plan_task_deletion(self, payload) -> dict:

@@ -1,8 +1,8 @@
 """L3 形状判定与透明化层。
 
 handler 签名：``(context, pieces) -> LayerResult | list``。
-外部 handler 可在此检查或替换 piece 的 ``shape`` 与透明 ``work``；
-对应 ``read_working_image`` 回放需要同步认识新 shape，否则回放校验会拒绝。
+内建 ``builtin.shape_alpha`` 选择形状、聚焦并收紧透明边。扩展可更新
+``shape`` 与透明 ``work``；形状必须满足与 L6 共用的静态注册表契约。
 """
 from __future__ import annotations
 

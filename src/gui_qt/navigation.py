@@ -22,7 +22,7 @@ def tool_icon_name(key):
     if key in ("toolbox_subtitle", "tcdoc", "localwiki", "wechat_article", "rename_batch",
                "certificate_maker"):
         return "document"
-    if key in ("tasks", "toolbox_calendar"):
+    if key in ("tasks", "toolbox_calendar", "day_counter"):
         return "calendar"
     if key in ("image_crop", "image_sorter", "cover_maker", "bili_resource"):
         return "image"

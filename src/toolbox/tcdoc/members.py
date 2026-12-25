@@ -83,10 +83,7 @@ def _role_label(role_id: int, kind: str = "") -> str:
 @http_api._response_boundary
 def collect(doc: dict, on_status=None) -> dict:
     """拉取文档全部成员（自动翻完游标），按 uid 去重。"""
-    jar = http_api._cookie_jar()
-    xsrf = http_api._xsrf(jar)
-    if not xsrf:
-        raise http_api.IdentityChanged("需要登录")
+    jar, xsrf = http_api._login_fields()
     name = doc.get("name") or doc.get("key")
     key = str(doc.get("key") or t.doc_key_of(doc.get("url")) or "")
     kind = str(doc.get("kind") or "")

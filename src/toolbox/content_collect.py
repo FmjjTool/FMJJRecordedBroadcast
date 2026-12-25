@@ -230,10 +230,9 @@ def _task_payload(outcome: dict) -> dict:
         status = "failed"
     failures = []
     for item in outcome.get("results") or []:
-        if not isinstance(item, dict) or item.get("ok"):
+        if not isinstance(item, dict) or item.get("ok") or item.get("cancelled"):
             continue
-        reason = item.get("error") or ("已取消" if item.get("cancelled")
-                                       else "采集或保存失败")
+        reason = item.get("error") or "采集或保存失败"
         failures.append({"name": str(item.get("id") or ""), "reason": reason})
     return {"status": status, "ok": bool(outcome.get("ok")), "summary": outcome.get("summary"),
             "total": outcome.get("total"), "succeeded": outcome.get("succeeded"),
@@ -241,12 +240,11 @@ def _task_payload(outcome: dict) -> dict:
             "failures": failures}
 
 
-def run(kind: str, on_log=None, is_cancelled=None) -> dict:
+def run(kind: str, on_log=None, is_cancelled=None, *, feedback=None) -> dict:
     """单类任务防重入；目标顺序执行，单目标异常不阻断其余目标。"""
     _kind(kind)
     outcome = _result(kind)
-    output_rejected = False
-    started_at = task_run_store.begin(kind)
+    started_at = None
 
     def say(message):
         try:
@@ -257,23 +255,25 @@ def run(kind: str, on_log=None, is_cancelled=None) -> dict:
         if on_log:
             on_log(message)
 
-    def _finalize():
-        nonlocal output_rejected
-        if output_rejected:
-            raise _OutputRejected() from None
-        try:
-            return json.loads(json_bytes(public_payload(outcome)))
-        except Exception:  # noqa: BLE001 - even fixed failure text may be a secret
-            output_rejected = True
-            raise _OutputRejected() from None
-
     def _finish_run():
-        final = _finalize()
-        task_run_store.finish(kind, _task_payload(final), started_at=started_at)
-        return final
+        try:
+            final = json.loads(json_bytes(public_payload(outcome)))
+        except Exception:  # noqa: BLE001 - even fixed failure text may be a secret
+            raise _OutputRejected() from None
+        if started_at is None:
+            # 未拿到运行锁，只把拒绝结果交给本次调用者，保留正在执行的那一轮。
+            if feedback:
+                return task_run_store.rejected(kind, final["summary"], busy=final["status"] == "busy")
+            return final
+        record = task_run_store.finish(kind, _task_payload(final), started_at=started_at)
+        # 任务页和「上次采集」共用成功 / 部分成功口径，命令行维持原有返回结构。
+        return record if feedback else final
 
-    try:
-        with store.exclusive_lock("run-" + kind):
+    def _collect_locked():
+        try:
+            if feedback:
+                feedback.report("读取订阅列表")
+                _check_cancel(is_cancelled)
             settings = validate_settings(kind, store.load()["collectors"].get(kind, {}), False)
             targets = settings["targets"]
             outcome["total"] = len(targets)
@@ -287,6 +287,10 @@ def run(kind: str, on_log=None, is_cancelled=None) -> dict:
                 collect = _collect_index
             else:
                 collect = _collect_fans
+            stage = {"chaohua": "已处理超话", "douyin_index": "已处理达人",
+                     "netease_fans": "已处理歌手"}[kind]
+            if feedback:
+                feedback.report(stage, 0, len(targets))
             say(f"{LABELS[kind]}开始：{len(targets)} 个订阅对象")
             for index, identity in enumerate(targets, 1):
                 _check_cancel(is_cancelled)
@@ -309,26 +313,38 @@ def run(kind: str, on_log=None, is_cancelled=None) -> dict:
                     outcome["results"].append({"id": identity, "ok": False,
                                                "error": "采集或保存失败，请检查网络、登录状态与写入权限"})
                     say(f"对象 {index}/{len(targets)}采集或保存失败，继续其余对象")
+                if feedback:
+                    feedback.report(stage, index, len(targets))
             outcome.update(ok=outcome["failed"] == 0,
                            status="done" if outcome["failed"] == 0 else "failed")
+        except CollectCancelled:
+            outcome.update(status="cancelled", cancelled=True)
+        except _OutputRejected:
+            raise
+        except Exception:
+            outcome.update(status="failed", failed=max(1, outcome["failed"]),
+                           summary="采集任务无法开始，请检查订阅设置与写入权限")
+        outcome["skipped"] = max(outcome["skipped"], outcome["total"] -
+                                 outcome["succeeded"] - outcome["failed"])
+        outcome.setdefault("summary", f"{LABELS[kind]}：成功 {outcome['succeeded']} / "
+                           f"失败 {outcome['failed']} / 未完成 {outcome['skipped']}"
+                           + (" · 已取消" if outcome["cancelled"] else ""))
+        say(outcome["summary"])
+        return _finish_run()
+
+    try:
+        with store.exclusive_lock("run-" + kind):
+            started_at = task_run_store.begin(kind)
+            try:
+                return _collect_locked()
+            except _OutputRejected:
+                task_run_store.fail(kind, "执行结果无法安全展示，请查看任务日志",
+                                    started_at=started_at)
+                raise
     except store.LockBusy:
         outcome.update(status="busy", skipped=1, summary="同类采集任务正在运行，本次未重复执行")
-    except CollectCancelled:
-        outcome.update(status="cancelled", cancelled=True)
-    except _OutputRejected:
-        task_run_store.fail(kind, "执行结果无法安全展示，请查看任务日志",
-                            started_at=started_at)
-        raise
-    except Exception:
-        if output_rejected:
-            raise _OutputRejected() from None
-        outcome.update(status="failed", failed=max(1, outcome["failed"]),
-                       summary="采集任务无法开始，请检查订阅设置与写入权限")
-    outcome["skipped"] = max(outcome["skipped"], outcome["total"] -
-                             outcome["succeeded"] - outcome["failed"])
-    outcome.setdefault("summary", f"{LABELS[kind]}：成功 {outcome['succeeded']} / "
-                       f"失败 {outcome['failed']} / 未完成 {outcome['skipped']}"
-                       + (" · 已取消" if outcome["cancelled"] else ""))
+    except store.SettingsError:
+        outcome.update(status="failed", failed=1, summary="采集任务无法开始，请检查订阅设置与写入权限")
     say(outcome["summary"])
     return _finish_run()
 

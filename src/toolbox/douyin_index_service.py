@@ -8,6 +8,8 @@ collected_projection / increment_db 维护既有派生归档，exporters.writer
 
 from __future__ import annotations
 
+import re
+from collections import Counter
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -23,6 +25,11 @@ _COUNT_KEYS = {
     "share_count": ("share_cnt",),
     "favorite_count": ("follow_cnt", "collect_cnt", "favorite_cnt", "collect_count"),
 }
+_HISTORY_LIMIT = 1000
+_HISTORY_SCAN_LIMIT = 5000
+_HISTORY_FILE_BYTES = 16 * 1024 * 1024
+_HISTORY_TOTAL_BYTES = 64 * 1024 * 1024
+_MAX_COUNT = 2**53 - 1  # WebUI JSON 数字必须能精确表示。
 
 
 def _count(value):
@@ -219,3 +226,184 @@ def fmt_pct(value):
 def index_dir():
     from platforms import douyin_index as dxi
     return dxi.index_dir()
+
+
+def history_dir():
+    """Resolve the existing snapshot category without creating or migrating it."""
+    from toolbox.config_manager import get_export_subdir_path
+    return get_export_subdir_path("douyin_index")
+
+
+def list_history_accounts() -> list[str]:
+    """列出已有抖音指数快照目录；不创建目录或读取快照内容。"""
+    from toolbox import douyin_index_history_store
+    return douyin_index_history_store.list_accounts(
+        history_dir(), scan_limit=_HISTORY_SCAN_LIMIT)
+
+
+def iter_history_reports():
+    """为 WebUI 名单附上可用的最新报表信息。缺少 latest 时保留历史入口。"""
+    from toolbox import douyin_index_history_store
+    for name, data, status in douyin_index_history_store.iter_latest(
+            history_dir(), file_limit=_HISTORY_FILE_BYTES,
+            total_limit=_HISTORY_TOTAL_BYTES, scan_limit=_HISTORY_SCAN_LIMIT):
+        meta = data.get("meta") if data else None
+        author = data.get("author") if data else None
+        if type(meta) is dict and type(author) is dict:
+            yield name, meta, author, False
+        else:
+            # 名单总预算耗尽时，仍允许按单个达人重新读取完整报表。
+            yield name, {}, {}, status != "limit"
+
+
+def load_latest_report(name: str) -> dict:
+    from toolbox import douyin_index_history_store
+    try:
+        data = douyin_index_history_store.read_latest(
+            history_dir(), name, file_limit=_HISTORY_FILE_BYTES)
+        if (data and type(data.get("meta")) is dict
+                and type(data.get("author")) is dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    raise ValueError("未找到可读取的最新报表，请查看本地历史")
+
+
+def _history_timestamp(value):
+    if type(value) is not str or len(value) != 19:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _history_number(value):
+    if type(value) is int:
+        return value if -_MAX_COUNT <= value <= _MAX_COUNT else None
+    if type(value) is float and value.is_integer():
+        return int(value) if -_MAX_COUNT <= value <= _MAX_COUNT else None
+    if type(value) is str:
+        text = value.strip().replace(",", "")
+        if len(text) <= 20 and re.fullmatch(r"-?[0-9]+", text):
+            try:
+                number = int(text)
+                return number if -_MAX_COUNT <= number <= _MAX_COUNT else None
+            except ValueError:
+                return None
+    return None
+
+
+def _history_id(value):
+    if type(value) in (str, int):
+        text = str(value).strip()
+        if len(text) <= 128:
+            return text
+    return ""
+
+
+def _same_author(left, right):
+    """优先比较平台 UID。兼容只有抖音号的旧文件，不混用两个标识。"""
+    for key in ("_uid", "_aweme_id"):
+        if left[key] and right[key]:
+            return left[key] == right[key]
+    return None
+
+
+def _history_row(data):
+    if type(data) is not dict:
+        return None
+    meta = data.get("meta")
+    author = data.get("author")
+    core = data.get("core_metrics")
+    if type(meta) is not dict or (author is not None and type(author) is not dict):
+        return None
+    author = author or {}
+    fetched_at = meta.get("fetched_at")
+    stamp = _history_timestamp(fetched_at)
+    if stamp is None:
+        return None
+    core = core if type(core) is dict else {}
+
+    def core_value(section, key):
+        values = core.get(section)
+        return _history_number(values.get(key)) if type(values) is dict else None
+
+    values = {
+        "fans": _history_number(author.get("fans_count")),
+        "likes": _history_number(author.get("like_count")),
+        "items": _history_number(author.get("item_count")),
+        "week_likes": core_value("like_info", "new_like_count_by_week"),
+        "week_fans": core_value("fans_info", "new_fans_count_by_week"),
+        "week_shares": core_value("share_info", "new_share_count_by_week"),
+        "week_comments": core_value("comment_info", "new_comment_count_by_week"),
+        "week_items": core_value("item_info", "new_item_count_by_week"),
+    }
+    if all(value is None for value in values.values()):
+        return None
+    days = meta.get("days")
+    if type(days) is not int or not 1 <= days <= 365:
+        days = None
+    return {"fetched_at": fetched_at, "_stamp": stamp, "days": days,
+            "values": values, "_uid": _history_id(meta.get("uid")),
+            "_aweme_id": _history_id(author.get("aweme_id"))}
+
+
+def load_history(name: str, *, limit: int = _HISTORY_LIMIT) -> dict:
+    """Read bounded local snapshots and compare each with its prior capture.
+
+    Same-second captures remain visible but receive no delta because their order
+    cannot be established from the snapshot metadata.
+    """
+    if type(limit) is not int or not 1 <= limit <= _HISTORY_LIMIT:
+        raise ValueError("抖音指数历史查询参数无效")
+    try:
+        from toolbox import douyin_index_history_store
+        source = douyin_index_history_store.read_history(
+            history_dir(), name, project=_history_row, file_limit=_HISTORY_FILE_BYTES,
+            total_limit=_HISTORY_TOTAL_BYTES, scan_limit=_HISTORY_SCAN_LIMIT)
+        rows = source["snapshots"]
+        latest = source["latest"]
+        if latest is not None and not source["latest_seen"]:
+            rows.append(latest)
+        rows.sort(key=lambda row: row["_stamp"], reverse=True)
+        identity = latest
+        if not identity or not (identity["_uid"] or identity["_aweme_id"]):
+            identity = next((row for row in rows if row["_uid"] or row["_aweme_id"]), None)
+        if identity:
+            rows = [row for row in rows if _same_author(identity, row) is not False]
+        truncated = source["truncated"] or len(rows) > limit
+        timestamp_counts = Counter(row["fetched_at"] for row in rows)
+        occurrences = Counter()
+        records = []
+        for index, row in enumerate(rows[:limit]):
+            previous = rows[index + 1] if index + 1 < len(rows) else None
+            comparable = (previous is not None
+                          and _same_author(row, previous) is True
+                          and timestamp_counts[row["fetched_at"]] == 1
+                          and timestamp_counts[previous["fetched_at"]] == 1
+                          and row["_stamp"] > previous["_stamp"])
+            changes = {}
+            if comparable:
+                for key, current in row["values"].items():
+                    older = previous["values"].get(key)
+                    changes[key] = (current - older
+                                    if type(current) is int and type(older) is int else None)
+            else:
+                changes = {key: None for key in row["values"]}
+            record = {"fetched_at": row["fetched_at"], "days": row["days"],
+                      "values": row["values"], "changes": changes,
+                      "previous_at": previous["fetched_at"] if comparable else ""}
+            if timestamp_counts[row["fetched_at"]] > 1:
+                # 同秒的展示序号只用来区分选中行，不用于推断采集先后。
+                occurrences[row["fetched_at"]] += 1
+                record["occurrence"] = occurrences[row["fetched_at"]]
+            records.append(record)
+        return {"name": name, "records": records, "total": len(records),
+                "truncated": truncated, "skipped": source["skipped"]}
+    except ValueError as exc:
+        if str(exc) in ("抖音指数历史查询参数无效", "未找到该达人的本地历史"):
+            raise
+        raise ValueError("无法安全读取抖音指数历史，请稍后刷新重试") from None
+    except Exception:
+        raise ValueError("无法安全读取抖音指数历史，请稍后刷新重试") from None

@@ -12,7 +12,7 @@ import os
 from PySide6.QtCore import QSize, Qt, QUrl
 from PySide6.QtGui import QBrush, QColor, QDesktopServices, QPalette
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QHeaderView, QLabel,
+    QComboBox, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QMessageBox, QProgressBar, QPushButton, QStackedWidget, QTableWidget, QTableWidgetItem,
     QTabWidget, QVBoxLayout, QWidget,
 )
@@ -21,6 +21,7 @@ from gui_qt import table_sort, theme
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
+from gui_qt.table_columns import configure_table_columns
 from toolbox import douyin_index_service as dxi
 
 # 核心指标行：(显示名, 数据段, 计数字段前缀)
@@ -45,6 +46,13 @@ _AVG_ROWS = [
     ("稿均分享量", "share_info", "share_average_count_by_"),
     ("稿均评论量", "comment_info", "comment_average_count_by_"),
 ]
+_HISTORY_METRICS = (
+    ("fans", "粉丝"), ("likes", "总获赞"), ("items", "作品"),
+    ("week_likes", "7日新增点赞"), ("week_fans", "7日净增粉丝"),
+    ("week_shares", "7日新增分享"), ("week_comments", "7日新增评论"),
+    ("week_items", "7日新增作品"),
+)
+_HISTORY_PAGE_SIZE = 200
 _WRITEBACK_HINT = (
     "将保存完整指数快照，并按视频 ID 更新本次结果中已有抖音条目的点赞、评论、分享、收藏与指数来源信息。\n"
     "不改标题、文件和人工信息；未匹配的作品不新建，旧快照不覆盖较新数据。")
@@ -187,6 +195,13 @@ class DouyinIndexPage(BasePage):
         self._busy = False
         self._cancel_requested = False
         self._icons = []          # (按钮, 图标名, 颜色角色)：切主题时按主题色重绘
+        self._history_account_request = 0
+        self._history_load_request = 0
+        self._history_initial = True
+        self._history_name = ""
+        self._history_records = []
+        self._history_selected = None
+        self._history_page = 1
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -201,6 +216,9 @@ class DouyinIndexPage(BasePage):
         self.tabs.addTab(self._build_videos_tab(), "达人视频")
         self.tabs.addTab(self._build_fans_tab(), "粉丝分析")
         self.tabs.addTab(self._build_similar_tab(), "相似达人")
+        self.history_tab = self._build_history_tab()
+        self.tabs.addTab(self.history_tab, "历史")
+        self.tabs.currentChanged.connect(self._history_tab_changed)
         layout.addWidget(self.tabs, 1)
 
         self.status_label = QLabel("输入达人名称或抖音号，搜索并确认后抓取回写")
@@ -218,6 +236,7 @@ class DouyinIndexPage(BasePage):
         self.cancel_btn.hide()
         progress_row.addWidget(self.cancel_btn)
         layout.addLayout(progress_row)
+        self._refresh_history_accounts()
 
     # ---------- 顶部工具栏 ----------
     def _build_toolbar(self) -> QFrame:
@@ -265,7 +284,7 @@ class DouyinIndexPage(BasePage):
 
         v.addWidget(_separator())
 
-        self.account_label = QLabel("当前账号：<b>未选择</b>（先搜索并确认达人）")
+        self.account_label = QLabel("抓取目标：<b>未选择</b>（先搜索并确认达人）")
         self.account_label.setWordWrap(True)
         v.addWidget(self.account_label)
 
@@ -298,6 +317,7 @@ class DouyinIndexPage(BasePage):
         for btn, name, role in self._icons:
             btn.setIcon(line_icon(name, self._icon_color(role), 16))
         self._paint_exchange_colors()
+        self._paint_history_colors()
 
     # ---------- UI 构建 ----------
     def _build_core_tab(self):
@@ -429,6 +449,106 @@ class DouyinIndexPage(BasePage):
         v.addWidget(self.similar_body)
         return w
 
+    def _build_history_tab(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(4, 8, 4, 4)
+        toolbar = QHBoxLayout()
+        toolbar.addWidget(QLabel("历史达人"))
+        self.history_account_combo = QComboBox(page)
+        self.history_account_combo.setMinimumWidth(140)
+        self.history_account_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.history_account_combo.setMinimumContentsLength(12)
+        self.history_account_combo.setAccessibleName("抖音指数历史达人")
+        self.history_account_combo.setToolTip("仅切换本地历史，不改变上方抓取目标")
+        self.history_account_combo.currentIndexChanged.connect(self._load_history)
+        toolbar.addWidget(self.history_account_combo, 1)
+        self.history_refresh_btn = QPushButton("刷新", page)
+        self.history_refresh_btn.setToolTip("重新读取本地历史")
+        self.history_refresh_btn.clicked.connect(self._refresh_history_accounts)
+        toolbar.addWidget(self.history_refresh_btn)
+        layout.addLayout(toolbar)
+        self.history_status = QLabel("", page)
+        self.history_status.setProperty("role", "caption")
+        self.history_status.setWordWrap(True)
+        layout.addWidget(self.history_status)
+        self.history_empty = QLabel(
+            "还没有已保存的抖音指数历史。完成一次抓取后，采集记录会显示在这里。", page)
+        self.history_empty.setAlignment(Qt.AlignCenter)
+        self.history_empty.setWordWrap(True)
+        self.history_empty.setProperty("role", "caption")
+        layout.addWidget(self.history_empty, 1)
+        self.history_content = QWidget(page)
+        content = QVBoxLayout(self.history_content)
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(8)
+        summary = QFrame()
+        summary.setProperty("variant", "card")
+        grid = QGridLayout(summary)
+        grid.setContentsMargins(12, 10, 12, 10)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
+        self.history_title = self._section_label("")
+        self.history_title.setTextFormat(Qt.PlainText)
+        self.history_title.setWordWrap(True)
+        grid.addWidget(self.history_title, 0, 0, 1, 8)
+        self.history_values = {}
+        for index, (key, title) in enumerate(_HISTORY_METRICS):
+            row, column = divmod(index, 4)
+            caption = QLabel(title)
+            caption.setProperty("role", "caption")
+            value = QLabel("-")
+            value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            value.setWordWrap(True)
+            grid.addWidget(caption, row + 1, column * 2)
+            grid.addWidget(value, row + 1, column * 2 + 1)
+            grid.setColumnStretch(column * 2 + 1, 1)
+            self.history_values[key] = value
+        content.addWidget(summary)
+        card = QFrame()
+        card.setProperty("variant", "card")
+        box = QVBoxLayout(card)
+        box.setContentsMargins(12, 10, 12, 10)
+        self.history_table = QTableWidget(0, 1 + len(_HISTORY_METRICS), card)
+        self.history_table.setHorizontalHeaderLabels(
+            ["采集时间"] + [title for _, title in _HISTORY_METRICS])
+        self._style_table(self.history_table, first_col_w=146)
+        self.history_table.setWordWrap(True)
+        # 窄窗可将差值换到第二行，避免批量填充时反复测量整页每个单元格。
+        rows = self.history_table.verticalHeader()
+        rows.setSectionResizeMode(QHeaderView.Fixed)
+        rows.setDefaultSectionSize(2 * self.history_table.fontMetrics().lineSpacing() + 8)
+        self.history_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.history_table.setAccessibleName("本地抖音指数历史记录")
+        self.history_table.itemSelectionChanged.connect(self._show_history_selection)
+        configure_table_columns(
+            self.history_table,
+            minimums={0: 146, 1: 114, 2: 118, 3: 60, 4: 90, 5: 90, 6: 90, 7: 90, 8: 90},
+            stretch=(0, 1, 2), auto_fit=True)
+        self._history_sorter = table_sort.install_callback(
+            self.history_table, self._sort_history, skip_columns=(), tri_state=True)
+        box.addWidget(self.history_table, 1)
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        self.history_first = QPushButton("首页")
+        self.history_prev = QPushButton("上一页")
+        self.history_page_label = QLabel()
+        self.history_page_label.setProperty("role", "caption")
+        self.history_next = QPushButton("下一页")
+        self.history_last = QPushButton("末页")
+        self.history_first.clicked.connect(lambda: self._change_history_page(1))
+        self.history_prev.clicked.connect(lambda: self._change_history_page(self._history_page - 1))
+        self.history_next.clicked.connect(lambda: self._change_history_page(self._history_page + 1))
+        self.history_last.clicked.connect(lambda: self._change_history_page(self._history_pages()))
+        for widget in (self.history_first, self.history_prev, self.history_page_label,
+                       self.history_next, self.history_last):
+            footer.addWidget(widget)
+        box.addLayout(footer)
+        content.addWidget(card, 1)
+        self.history_content.hide()
+        layout.addWidget(self.history_content, 1)
+        return page
+
     @staticmethod
     def _section_label(text):
         lb = QLabel(text)
@@ -485,7 +605,7 @@ class DouyinIndexPage(BasePage):
                 self._uid = u.get("user_id", "")
                 self._name = u.get("user_name", "")
                 self.account_label.setText(
-                    f"当前账号：<b>{self._name}</b>（抖音号: {u.get('aweme_id') or '-'}）"
+                    f"抓取目标：<b>{self._name}</b>（抖音号: {u.get('aweme_id') or '-'}）"
                     f" · 粉丝 {dxi.fmt_count(u.get('follow_count'))}"
                     f" · 总获赞 {dxi.fmt_count(u.get('like_count'))}"
                     f" · 作品 {u.get('item_count')}")
@@ -536,6 +656,7 @@ class DouyinIndexPage(BasePage):
                 text += " " + "；".join(dict.fromkeys(outcome["errors"]))
             self.status_label.setText(text)
             self.status_label.setToolTip(f"快照：{os.path.basename(path)}")
+            self._refresh_history_accounts(preferred=os.path.basename(os.path.dirname(path)))
 
         run_bg(work, done)
 
@@ -582,7 +703,7 @@ class DouyinIndexPage(BasePage):
                          (30, "first_30w_fans_date"), (100, "first_100w_fans_date"))
             if ms.get(k))
         self.account_label.setText(
-            f"当前账号：<b>{author.get('user_name') or self._name}</b>"
+            f"抓取目标：<b>{author.get('user_name') or self._name}</b>"
             f"（抖音号: {author.get('aweme_id') or '-'}）"
             f" · {author.get('first_tag_name') or ''}/{author.get('second_tag_name') or ''}"
             f" · 粉丝 {dxi.fmt_count(author.get('fans_count'))}"
@@ -755,6 +876,208 @@ class DouyinIndexPage(BasePage):
                 else:
                     self.similar_table.setItem(r, col, _center(v))
         self._similar_sorter.apply()
+
+    # ---------- 只读历史，不改变搜索确认的抓取目标 ----------
+    def _history_tab_changed(self, _index):
+        self._history_initial = False
+
+    def on_show(self):
+        if self._ever_shown and not self._busy and self.history_refresh_btn.isEnabled():
+            self._refresh_history_accounts()
+
+    def _history_message(self, message):
+        self.history_content.hide()
+        self.history_empty.setText(message)
+        self.history_empty.show()
+
+    def _refresh_history_accounts(self, *_args, preferred: str = ""):
+        self._history_account_request += 1
+        self._history_load_request += 1
+        request = self._history_account_request
+        self.history_refresh_btn.setEnabled(False)
+        self.history_account_combo.setEnabled(False)
+        self.history_status.setText("正在读取本地历史目录…")
+
+        def done(names, error):
+            if request != self._history_account_request:
+                return
+            self.history_refresh_btn.setEnabled(True)
+            self.history_status.clear()
+            if error:
+                self._history_message("无法读取抖音指数历史目录，请刷新重试。")
+                return
+            current = self.history_account_combo.currentData()
+            target = preferred if preferred in names else current
+            self.history_account_combo.blockSignals(True)
+            self.history_account_combo.clear()
+            for name in names:
+                self.history_account_combo.addItem(name, name)
+            if target in names:
+                self.history_account_combo.setCurrentIndex(names.index(target))
+            self.history_account_combo.blockSignals(False)
+            self.history_account_combo.setEnabled(bool(names))
+            if not names:
+                self._history_records = []
+                self._history_selected = None
+                self._history_message("还没有已保存的抖音指数历史。搜索达人并完成抓取后，记录会显示在这里。")
+                return
+            self._load_history(select_newest=bool(preferred))
+
+        try:
+            run_bg(dxi.list_history_accounts, done, owner=self)
+        except Exception:
+            done(None, True)
+
+    def _load_history(self, *_args, select_newest=False):
+        name = self.history_account_combo.currentData()
+        self._history_load_request += 1
+        request = self._history_load_request
+        if not name:
+            return
+        if name != self._history_name or select_newest:
+            self._history_selected = None
+            self._history_page = 1
+        self._history_name = name
+        self.history_refresh_btn.setEnabled(False)
+        self.history_status.setText("正在读取本地历史…")
+        self.history_content.hide()
+        self.history_empty.hide()
+
+        def done(result, error):
+            if request != self._history_load_request:
+                return
+            self.history_refresh_btn.setEnabled(True)
+            if error:
+                self.history_status.clear()
+                self._history_message("抖音指数历史读取失败，请检查本地文件后刷新重试。")
+                return
+            self._history_records = result["records"]
+            count = len(self._history_records)
+            scope = f"共 {count} 次记录"
+            if result["truncated"]:
+                scope = f"已载入 {count} 次记录，部分记录超出读取范围"
+            if result["skipped"]:
+                scope += f" · 已跳过 {result['skipped']} 份无法读取的快照"
+            if count:
+                scope += " · ↑↓ 表示与前次采集相比的变化，同秒记录不比较"
+            self.history_status.setText(scope)
+            if self._history_initial and not self._uid and not self._busy:
+                self.tabs.setCurrentWidget(self.history_tab)
+            if not count:
+                self._history_message("该达人没有可读取的历史快照，请检查文件或完成抓取后刷新。")
+                return
+            if select_newest:
+                self._history_selected = self._history_records[0]
+            self.history_content.show()
+            self._render_history(locate=True)
+
+        try:
+            run_bg(lambda: dxi.load_history(name), done, owner=self)
+        except Exception:
+            done(None, True)
+
+    def _history_pages(self):
+        return max(1, (len(self._history_records) + _HISTORY_PAGE_SIZE - 1) // _HISTORY_PAGE_SIZE)
+
+    def _change_history_page(self, page):
+        self._history_page = max(1, min(page, self._history_pages()))
+        self._render_history()
+
+    def _sort_history(self, _column, _ascending):
+        self._change_history_page(1)
+
+    @staticmethod
+    def _history_time(record):
+        suffix = f" · #{record['occurrence']}" if "occurrence" in record else ""
+        return record["fetched_at"] + suffix
+
+    def _render_history(self, *, locate=False):
+        records = self._history_records
+        order = list(range(len(records)))
+        column = self._history_sorter.col
+        if column >= 0:
+            def sort_key(index):
+                record = records[index]
+                if column == 0:
+                    return record["fetched_at"]
+                return table_sort.sort_key(record["values"][_HISTORY_METRICS[column - 1][0]])
+            order = table_sort.sort_records(order, sort_key, self._history_sorter.ascending)
+        selected = self._history_selected
+        # 变化值会随旧快照补入而变化，选行只按采集时间和原始指标定位。
+        position = None
+        if selected:
+            for i, index in enumerate(order):
+                record = records[index]
+                if (record["fetched_at"] == selected["fetched_at"]
+                        and record.get("occurrence") == selected.get("occurrence")
+                        and record["values"] == selected["values"]):
+                    position = i
+                    break
+        if locate:
+            self._history_page = (position or 0) // _HISTORY_PAGE_SIZE + 1
+        start = (self._history_page - 1) * _HISTORY_PAGE_SIZE
+        indices = order[start:start + _HISTORY_PAGE_SIZE]
+        table = self.history_table
+        table.blockSignals(True)
+        table.setUpdatesEnabled(False)
+        try:
+            table.setRowCount(len(indices))
+            for row, index in enumerate(indices):
+                record = records[index]
+                timestamp = _center(self._history_time(record))
+                timestamp.setData(Qt.UserRole, index)
+                timestamp.setToolTip(timestamp.text())
+                table.setItem(row, 0, timestamp)
+                for col, (key, _title) in enumerate(_HISTORY_METRICS, 1):
+                    value = record["values"][key]
+                    change = record["changes"][key]
+                    text = "-" if value is None else f"{value:,}"
+                    if change:
+                        text += f" {'↑' if change > 0 else '↓'}{abs(change):,}"
+                    cell = _center(text)
+                    cell.setData(Qt.UserRole, change)
+                    cell.setToolTip(f"{text}\n前次采集：{record['previous_at']}"
+                                    if change is not None else text)
+                    table.setItem(row, col, cell)
+            target = position - start if position is not None else 0
+            table.selectRow(target if 0 <= target < len(indices) else 0)
+            self._paint_history_colors()
+        finally:
+            table.setUpdatesEnabled(True)
+            table.blockSignals(False)
+        self._show_history_selection()
+        page, pages = self._history_page, self._history_pages()
+        self.history_page_label.setText(f"第 {page} / {pages} 页 · 共 {len(records):,} 条")
+        self.history_first.setEnabled(page > 1)
+        self.history_prev.setEnabled(page > 1)
+        self.history_next.setEnabled(page < pages)
+        self.history_last.setEnabled(page < pages)
+
+    def _show_history_selection(self):
+        item = self.history_table.item(self.history_table.currentRow(), 0)
+        if item is None:
+            return
+        record = self._history_records[item.data(Qt.UserRole)]
+        self._history_selected = record
+        self.history_title.setText(f"{self._history_name} · {self._history_time(record)}")
+        for key, label in self.history_values.items():
+            value = record["values"][key]
+            label.setText("-" if value is None else f"{value:,}")
+
+    def _paint_history_colors(self):
+        table = getattr(self, "history_table", None)
+        if table is None:
+            return
+        for row in range(table.rowCount()):
+            for column in range(1, table.columnCount()):
+                item = table.item(row, column)
+                if item is None:
+                    continue
+                change = item.data(Qt.UserRole)
+                if type(change) is int and change:
+                    item.setForeground(QColor(theme.color("success" if change > 0 else "danger")))
+                else:
+                    item.setForeground(QColor(theme.color("text")))
 
     # ---------- 交互 ----------
     def _open_video(self, row, _col):

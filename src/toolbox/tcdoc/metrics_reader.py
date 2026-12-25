@@ -848,9 +848,9 @@ def _writeback_log(message: str) -> None:
         pass
 
 
-def _capture_local(docs, on_status=None, cancel=None, include_history=False):
-    """本机库采集：抓取指标后直接写旧布局库，不要求账号主体。可逐篇取消。"""
-    """本机库采集：抓取指标后直接写旧布局库，不要求账号主体。"""
+def _capture_local(docs, on_status=None, cancel=None, include_history=False, *,
+                   on_stored=None, defer_schedule=False):
+    """本机库采集。每篇落库后通知定时任务，后续失败也可保留准确的计数。"""
     from . import config, http_api as api, storage, storage_guard
     ts, day = storage.now_str(), storage.today_str()
     db_path = config.db_path()
@@ -881,21 +881,29 @@ def _capture_local(docs, on_status=None, cancel=None, include_history=False):
             "storage_mode": "legacy-unbound", "generation": "", "sequence": 0,
             "db": str(db_path), "json": "", "report": "", "report_error": "",
         })
+        if on_stored is not None:
+            on_stored({"doc_key": doc["key"], "name": doc["name"], "ok": sample["ok"],
+                       "error": "" if sample["ok"] else "历史指标采集失败，已记录失败状态"})
         try:
             from . import dashboard_metrics
             dashboard_metrics.sync_after_metrics_capture(
                 doc["key"], doc.get("name") or doc["key"],
                 sample["ok"], sample["views"], sample["members"],
                 log=_writeback_log)
+        except api.SessionStopped:
+            raise
         except Exception:
-            pass  # 写回不改采集回执结构，也不阻断后续历史采集
-        try:
-            from . import dashboard_metrics
-            dashboard_metrics.sync_schedule_after_metrics_capture(
-                doc["key"], doc.get("name") or doc["key"], sample["ok"],
-                log=_writeback_log)
-        except Exception:
-            pass
+            _writeback_log("管理后台指标写回未完成，未自动重试")
+        if not defer_schedule:
+            try:
+                from . import dashboard_metrics
+                dashboard_metrics.sync_schedule_after_metrics_capture(
+                    doc["key"], doc.get("name") or doc["key"], sample["ok"],
+                    log=_writeback_log)
+            except api.SessionStopped:
+                raise
+            except Exception:
+                _writeback_log("近期日程同步未完成，未自动重试")
         if include_history and cancel is not None and cancel():
             break
         if include_history and sample["ok"]:
@@ -905,8 +913,10 @@ def _capture_local(docs, on_status=None, cancel=None, include_history=False):
                     break
                 try:
                     history.capture_current(source, dict(doc), incremental=True)
-                except Exception as exc:  # noqa: BLE001 - 单项失败不影响指标结果
-                    history_notes.append("%s/%s：%s" % (doc["name"], label, str(exc)[:60]))
+                except api.SessionStopped:
+                    raise
+                except Exception:  # noqa: BLE001 - 单项失败不影响指标结果
+                    history_notes.append("%s/%s：采集或存档未完成" % (doc["name"], label))
                 else:
                     history_notes.append("%s/%s：已更新" % (doc["name"], label))
         if include_history and on_status is not None:

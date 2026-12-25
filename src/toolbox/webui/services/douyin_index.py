@@ -15,6 +15,9 @@ class DouyinIndexService:
     def report(self, name: str) -> dict:
         return webui_douyin_index.load_report(name)
 
+    def history(self, name: str) -> dict:
+        return webui_douyin_index.load_history(name)
+
     def search(self, payload: dict) -> dict:
         return webui_douyin_index.search(dict(payload))
 

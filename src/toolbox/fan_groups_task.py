@@ -15,6 +15,7 @@ import json
 from pathlib import Path
 
 from toolbox import task_run_store
+from toolbox.task_progress import cancelled_result
 from toolbox import task_scheduler as _scheduler
 from toolbox.task_file_log import append_line, clean_message
 
@@ -234,7 +235,7 @@ def log(message: str) -> None:
 
 # ==================== 采集 ====================
 
-def snapshot_all(progress=None, failures=None) -> tuple[int, int]:
+def snapshot_all(progress=None, failures=None, *, feedback=None) -> tuple[int, int]:
     """逐个订阅账号重新查询并写快照，返回 (成功, 总数)。"""
     from platforms import fan_groups as fg
     from toolbox import qq_groups_store as store
@@ -269,13 +270,17 @@ def snapshot_all(progress=None, failures=None) -> tuple[int, int]:
             elif re.fullmatch(r'[A-Za-z0-9_-]{20,256}' if platform == "douyin"
                               else r'[0-9]{1,20}', value) is None:
                 raise ValueError("粉丝群订阅须为完整官方链接或有效账号标识")
-        return _snapshot_targets(targets, fg, store, progress, failures)
+        return _snapshot_targets(targets, fg, store, progress, failures, feedback=feedback)
 
 
-def _snapshot_targets(targets, fg, store, progress, failures=None):
+def _snapshot_targets(targets, fg, store, progress, failures=None, *, feedback=None):
     """Run only the prevalidated, natively pinned scheduled target list."""
     ok = 0
+    if feedback and targets:
+        feedback.report("已处理订阅", 0, len(targets))
     for index, target in enumerate(targets, 1):
+        if feedback and feedback.is_set():
+            break
         platform, value = target["platform"], target["input"]
         label = fg.PLATFORM_LABELS.get(platform, platform)
         safe = fg.safe_target_text(platform, value)
@@ -311,18 +316,27 @@ def _snapshot_targets(targets, fg, store, progress, failures=None):
             if failures is not None:
                 failures.append({"name": f"{label} {safe}",
                                  "reason": f"{type(exc).__name__}: {exc}"})
+        finally:
+            if feedback:
+                feedback.report("已处理订阅", index, len(targets))
     return ok, len(targets)
 
 
-def run_once() -> dict:
+def run_once(*, feedback=None) -> dict:
     """定时任务真实执行一次并记录结果（与 Windows 计划任务同一采集链路）。"""
     def work():
         log("===== 粉丝群快照定时任务开始 =====")
         failures = []
         try:
+            if feedback:
+                feedback.report("读取订阅列表")
+                if feedback.is_set():
+                    return cancelled_result()
             from toolbox.config_manager import init_all_configs
             init_all_configs()
-            ok, total = snapshot_all(progress=log, failures=failures)
+            ok, total = snapshot_all(progress=log, failures=failures, feedback=feedback)
+            if feedback and feedback.is_set() and ok + len(failures) < total:
+                return cancelled_result(total, ok, failures)
             if total == 0:
                 log("尚未订阅任何粉丝群账号或 QQ 群，跳过")
                 return {"status": "skipped", "ok": False,

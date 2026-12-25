@@ -22,6 +22,7 @@ from .l5_model import register_model_handler
 from .l6_replay import (ReplayHandler, ReplayRegistrationError, replay_working_image,
                         register_builtin_replay_provider, register_replay_provider)
 from .orchestrator import run_auto_crop
+from .shape_registry import ShapeRegistry
 
 __all__ = [
     "CropLayer", "LAYER_ORDER", "LAYER_SPECS", "LayerHandler", "LayerResult",
@@ -33,5 +34,5 @@ __all__ = [
     "register_orientation_handler", "register_model_handler",
     "ReplayHandler", "ReplayRegistrationError", "replay_working_image",
     "register_builtin_replay_provider", "register_replay_provider",
-    "run_auto_crop",
+    "run_auto_crop", "ShapeRegistry",
 ]

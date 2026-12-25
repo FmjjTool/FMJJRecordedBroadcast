@@ -34,6 +34,7 @@ from pathlib import Path
 
 from . import config as cfg_mod
 from . import storage_guard as guard
+from .task_progress import Steps
 
 API_BASE = ("https://docs.qq.com/dop-api/opendoc?u=&noEscape=1&enableSmartsheetSplit=1"
             "&supportOptimizedVer=4&chunkCellSize=15000&enableChunkRank=1"
@@ -1142,7 +1143,7 @@ def clear_doc(doc_key: str, path=None) -> int:
 # ==================== 导出 ====================
 
 @guard.serialized(db_path, 2)
-def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
+def export_excel(doc_key: str, doc_name: str, path=None, target=None, *, on_status=None) -> Path:
     """把该文档全部工作表导出成一个 Excel（每表一个 sheet）。"""
     from openpyxl import Workbook
     from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
@@ -1185,6 +1186,8 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
     head_fill = PatternFill("solid", fgColor="1F2937")
     head_font = Font(color="FFFFFF", bold=True)
     used = set()
+    count = sum(len(rows_by_tab.get(sheet["tab_id"], ())) for sheet in sheets)
+    progress = Steps(on_status if count <= 1_000_000 else None, "导出表格", count)
     for sheet in sheets:
         base_title = re.sub(r"[\\/*?:\[\]]", "_",
                             sheet["tab_name"] or sheet["tab_id"])[:31] or "Sheet"
@@ -1207,9 +1210,8 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
             cell.alignment = Alignment(vertical="center")
         link_columns = {c["name"] for c in sheet["columns"]
                         if int(c.get("type") or 0) == 8}
-        for values in rows_by_tab.get(sheet["tab_id"], []):
-            ws.append([None] * len(names))
-            excel_row = ws.max_row
+        # 表头占第一行。逐行读取 max_row 会反复扫描之前写入的全部单元格。
+        for excel_row, values in enumerate(rows_by_tab.get(sheet["tab_id"], ()), start=2):
             for column, name in enumerate(names, start=1):
                 raw = values.get(name, "")
                 cell = ws.cell(row=excel_row, column=column)
@@ -1226,6 +1228,7 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
                     cell.value = safe(raw)
                 if isinstance(cell.value, str):
                     cell.data_type = "s"
+            progress.advance()
         for col in ws.columns:
             width = max((len(str(c.value or "")) for c in col), default=8)
             ws.column_dimensions[col[0].column_letter].width = min(max(width + 2, 10), 42)

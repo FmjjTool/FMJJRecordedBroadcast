@@ -6,6 +6,21 @@ from enum import Enum
 from typing import Any, Callable, Optional
 
 
+# 原图单边上限 20000，给旋转后的画布和图外参照点留出余量。
+MAX_GEOMETRY_COORD = 40000
+
+
+def valid_print_transform(value) -> bool:
+    """纸稿 L2 预旋转、逆时针微调与纸色，均在裁切和 L4 之前应用。"""
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        return False
+    turn, tilt, fill = value
+    return (type(turn) is int and turn in (0, 90, 180, 270)
+            and type(tilt) in (float, int) and -4 <= tilt <= 4
+            and isinstance(fill, (tuple, list)) and len(fill) == 3
+            and all(type(c) is int and 0 <= c <= 255 for c in fill))
+
+
 class CropLayer(str, Enum):
     L0_ENTRY = "L0"
     L1_PAGE_CLASSIFY = "L1"
@@ -32,8 +47,8 @@ LAYER_SPECS: tuple[LayerSpec, ...] = (
     ),
     LayerSpec(
         CropLayer.L1_PAGE_CLASSIFY, "页级分类 / 拆件",
-        "整页判断、区域拆分、分支路由，输出统一 piece 列表。",
-        "不做模型推理，不处理存储回放。",
+        "整页判断、区域拆分、分支路由，输出有序候选区域。",
+        "不做单件定框、透明化或模型推理。",
     ),
     LayerSpec(
         CropLayer.L2_GEOMETRY, "单件几何定框",

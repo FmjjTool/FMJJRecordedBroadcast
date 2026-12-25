@@ -16,11 +16,12 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
+from toolbox.task_progress import cancelled_result  # noqa: E402
 from toolbox import task_run_store  # noqa: E402  (依赖上面的 sys.path 注入)
 from toolbox.webwiki import analytics  # noqa: E402  (依赖上面的 sys.path 注入)
 
 
-def run_once() -> dict:
+def run_once(*, feedback=None) -> dict:
     """定时任务真实执行一次并记录结果（与 Windows 计划任务同一采集链路）。"""
     def work():
         def log(text):
@@ -28,10 +29,16 @@ def run_once() -> dict:
 
         try:
             log("定时采集开始")
-            row = analytics.collect(log=log)
+            if feedback:
+                feedback.report("查询站点访问统计")
+                if feedback.is_set():
+                    return cancelled_result(1)
+            row = analytics.collect(log=log, is_cancelled=feedback.is_set if feedback else None)
             log(f"采集完成：{row['date']} 访客 {row['visitors']}"
                 f" · 打开 {row['sessions']} · 浏览量 {row['pageviews']}")
-        except analytics.AnalyticsError:
+        except analytics.AnalyticsError as error:
+            if error.code == "cancelled":
+                return cancelled_result(1)
             log("采集失败，请检查站点连接与配置")
             return {"status": "failed", "ok": False,
                     "summary": "采集失败，请检查站点连接与配置"}

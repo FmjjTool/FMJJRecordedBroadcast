@@ -28,6 +28,10 @@ from toolbox.chat_export_common import (
     normalize_only_ids,
     platform_meta,
 )
+from toolbox.chat_export_douyin_source import (
+    SOURCE, contains_private_text, decode_body, display_message, is_recalled, is_visible,
+    message_source, recalled_message,
+)
 from .chat_export_http import SafeHTTP, cookie_pairs
 from .chat_export_douyin_http import DouyinChatHTTP, MEDIA_SUFFIXES
 
@@ -299,34 +303,71 @@ def _download_voice(context, out_dir: Path, url: str, msg_id: str, cache: dict,
     return value
 
 
-_TEMPLATE_PLACEHOLDER_RE = re.compile(r"\{\{\w+\}\}")
+_TEMPLATE_PLACEHOLDER_RE = re.compile(r"\{\{\s*([\w.-]+)\s*\}\}")
+_PLACEHOLDER_RE = re.compile(r"\[(?:非文本消息|系统消息|消息内容缺失|消息类型\s*\d+)\]")
+
+
+def _placeholder(text: str) -> bool:
+    if text.startswith("[引用] "):
+        quoted, _, text = text.partition("\n")
+        if _PLACEHOLDER_RE.fullmatch(quoted.removeprefix("[引用] ").rpartition("：")[2].strip()):
+            return True
+    return not text.strip() or bool(_PLACEHOLDER_RE.fullmatch(text.strip()))
 
 
 def _render_template_tips(obj: dict) -> str:
     """Render Douyin system tips templates such as ``{{1}}`` placeholders."""
-    tips = obj.get("tips") or obj.get("hint") or obj.get("title")
-    if not tips:
+    tips = _caption(obj, "tips", "hint", "title")
+    if not tips or tips.startswith(("{\"", "[{")):
         return ""
     names: dict[str, str] = {}
-    for item in obj.get("template") or []:
-        if isinstance(item, dict) and item.get("key") is not None:
-            names[str(item["key"])] = str(item.get("name") or "").strip()
-    rendered = str(tips)
-    for key, name in names.items():
-        rendered = rendered.replace("{{" + key + "}}", name)
-    return _TEMPLATE_PLACEHOLDER_RE.sub("", rendered).strip()
+    template = decode_body(obj.get("template"))
+    if isinstance(template, list):
+        template = {str(item["key"]): item for item in template
+                    if isinstance(item, dict) and item.get("key") is not None}
+    if isinstance(template, dict):
+        for key, item in template.items():
+            if isinstance(item, dict):
+                item = _caption(item, "name", "nickname", "text", "value")
+            if isinstance(item, str):
+                names[str(key)] = _caption({"name": item}, "name")[:256]
+    # Bound the expansion even if a malformed template repeats the same key.
+    if tips.count("{{") > 256:
+        return ""
+    return _TEMPLATE_PLACEHOLDER_RE.sub(lambda m: names.get(m[1], ""), tips).strip()
 
 
 def _nested_object(value) -> dict:
-    if isinstance(value, dict):
+    value = decode_body(value)
+    return value if isinstance(value, dict) else {}
+
+
+def _readable_text(value, depth: int = 0) -> str:
+    """Read known body/fragment fields only, never stringify an unknown object."""
+    if depth > 8 or not value:
+        return ""
+    value = decode_body(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith(("{", "[{", '["')) or _placeholder(text) or _TEMPLATE_PLACEHOLDER_RE.fullmatch(text):
+            return ""
         return value
-    if isinstance(value, str) and value.strip():
-        try:
-            parsed = json.loads(value)
-        except (ValueError, TypeError):
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
-    return {}
+    if isinstance(value, list):
+        return "".join(_readable_text(segment, depth + 1) for segment in value[:512])
+    if isinstance(value, dict):
+        if value.get("tips") or value.get("template"):
+            rendered = _render_template_tips(value)
+            if rendered and not _placeholder(rendered):
+                return rendered
+        for key in ("text", "description", "content", "msg_content", "message_content", "message",
+                    "body", "rich_text", "segments", "elements", "content_list", "notice", "tips",
+                    "im_dynamic_patch", "raw_data", "content_top", "push_detail", "display_name",
+                    "content_title", "title", "hint", "aweme_title", "desc", "summary"):
+            if key in value:
+                text = _readable_text(value[key], depth + 1)
+                if text:
+                    return text
+    return ""
 
 
 def _product_share_text(cj: dict) -> str:
@@ -336,41 +377,75 @@ def _product_share_text(cj: dict) -> str:
         return ""
     top = raw.get("content_top") if isinstance(raw.get("content_top"), dict) else {}
     content = top.get("content")
-    title = ""
-    if isinstance(content, list) and content and isinstance(content[0], dict):
-        title = str(content[0].get("content") or content[0].get("text") or "").strip()
-    elif isinstance(content, str):
-        title = content.strip()
-    title = title or "商品"
+    title = _readable_text(content) or "商品"
     if patch.get("card_type") == "commodity_msg_shop_store":
         return "分享[店铺]:" + title
     actions = (raw.get("whole_card") or {}).get("action_info") if isinstance(raw.get("whole_card"), dict) else []
     schema = ""
     if isinstance(actions, list) and actions and isinstance(actions[0], dict):
-        schema = str((actions[0].get("params") or {}).get("schema") or "")
+        schema = _caption(_nested_object(actions[0].get("params")), "schema")
     match = re.search(r"commodity_id=(\d+)", schema)
     link = f" | https://www.douyin.com/product/{match[1]}" if match else ""
     return "[分享商品] " + title + link
 
 
-def _parse_content(message: dict) -> dict:
-    """Map Douyin content_json to viewer fields (text/pics/audio/recall)."""
-    cj_str = message.get("content_json", "") or ""
-    fallback_content = str(message.get("content") or "")
-    text = ""
+def _caption(obj: dict, *keys: str) -> str:
+    for key in keys:
+        value = obj.get(key)
+        if isinstance(value, str) and value.strip():
+            text = decode_body(value.strip())
+            if isinstance(text, str) and not text.startswith(('{"', '[{', '["')):
+                return text
+    return ""
+
+
+def _media_url(resource, *keys: str) -> str:
+    if not isinstance(resource, dict) or not is_visible(resource) or is_recalled(resource):
+        return ""
+    for key in (*keys, "url_list", "urlList"):
+        urls = resource.get(key)
+        if not isinstance(urls, list):
+            continue
+        for url in urls[:8]:
+            if (not isinstance(url, str) or len(url) > 4096 or "\\" in url
+                    or contains_private_text(url)):
+                continue
+            url = _https(url)
+            try:
+                check_host(url, suffixes=MEDIA_SUFFIXES)
+            except ChatExportError:
+                continue
+            return url
+    return ""
+
+
+def _parse_content(message: dict, media_message: dict | None = None) -> dict:
+    """Both IM transports supply content_json and a separate type_code."""
+    raw = message.get("content_json") or message.get("content") or ""
+    text = audio = ""
     pics: list[str] = []
-    audio = ""
     media_kind = "text"
+    awe_type = -1
     try:
-        cj = json.loads(cj_str) if cj_str else {}
-        if not isinstance(cj, dict):
-            cj = {}
-        awe_type = cj.get("aweType", -1)
+        body = decode_body(raw)
+        cj = body if isinstance(body, dict) else {}
+        # Keep the existing media host checks and playable URLs. Only the
+        # sanitized copy is used for captions, templates and local replay.
+        media = cj
+        if media_message and cj:
+            media = _nested_object(media_message.get("content_json") or media_message.get("content"))
+        for code in (cj.get("aweType"), cj.get("awe_type"), message.get("type_code")):
+            if type(code) in (int, str) and re.fullmatch(r"[0-9]{1,10}", str(code)) and int(code):
+                awe_type = int(code)
+                break
+        if not cj:
+            text = _readable_text(body)
         user_id = cj.get("secUID") or cj.get("sec_uid") or cj.get("uid")
-        if cj.get("name") and user_id:
-            parts = ["[用户名片] " + str(cj.get("name"))]
-            if cj.get("desc"):
-                parts.append(str(cj.get("desc")))
+        name = _caption(cj, "name")
+        if name and user_id and re.fullmatch(r"[\w.-]{1,256}", str(user_id)):
+            parts = ["[用户名片] " + name]
+            if desc := _caption(cj, "desc"):
+                parts.append(desc)
             parts.append("https://www.douyin.com/user/" + quote(str(user_id), safe=""))
             return {"text": " | ".join(parts), "pics": [], "audio": ""}
         if str(awe_type) == "11029":
@@ -378,7 +453,7 @@ def _parse_content(message: dict) -> dict:
             if product_text:
                 return {"text": product_text, "pics": [], "audio": ""}
         if str(awe_type) == "9000":
-            title = str(cj.get("title") or "").strip()
+            title = _caption(cj, "title")
             return {"text": f"[一起看视频] {title}".strip() if title else "[一起看视频]", "pics": [], "audio": ""}
         plain_system = (
             cj.get("tips")
@@ -396,105 +471,124 @@ def _parse_content(message: dict) -> dict:
             if "看视频" in title or "通话邀请" in hint or "通话邀请" in title:
                 return {"text": "[视频通话邀请]", "pics": [], "audio": ""}
             rendered = _render_template_tips(cj)
-            if rendered:
+            if rendered and not _placeholder(rendered):
                 return {"text": f"[系统] {rendered}", "pics": [], "audio": ""}
-            return {"text": "[系统消息]", "pics": [], "audio": ""}
-        text = str(cj.get("text") or cj.get("description") or "")
+        text = text or _readable_text(cj.get("text")) or _readable_text(cj.get("description"))
         patch = _nested_object(cj.get("im_dynamic_patch"))
         if patch.get("card_type") == "commodity_msg_shop_store" and not text:
             text = _product_share_text(cj) or "分享[店铺]"
-        voice_resource = cj.get("resource_url")
+        voice_resource = media.get("resource_url")
         voice_duration = cj.get("duration")
         if isinstance(voice_resource, dict) and voice_duration in (None, ""):
             voice_duration = voice_resource.get("duration")
         is_video = isinstance(cj.get("video"), dict) and cj.get("video", {}).get("vid")
-        if (isinstance(voice_resource, dict) and voice_duration not in (None, "")
-                and not is_video and awe_type not in (2702, 2703, 2704, "2702", "2703", "2704")):
+        sticker = _nested_object(media.get("sticker") or media.get("emoji"))
+        if sticker and (not is_visible(sticker) or is_recalled(sticker)):
+            sticker = {}
+        image = _nested_object(media.get("image"))
+        file_name = _caption(cj, "file_name", "fileName") or _caption(_nested_object(cj.get("file")), "name", "file_name")
+        if sticker or awe_type in (500, 501, 507, 508, 510, 514, 516):
+            media_kind = "emoji"
+            caption = _nested_object(cj.get("sticker") or cj.get("emoji"))
+            text = text or _caption(cj, "display_name") or _caption(caption, "display_name", "name") or "[表情]"
+            url = (_media_url(media.get("url")) or _media_url(sticker.get("url"))
+                   or _media_url(sticker) or _media_url(voice_resource))
+            if url:
+                pics.append(url)
+        elif image or awe_type in (2702, 2703, 2704) or (not is_video and isinstance(voice_resource, dict)
+                and any(k in voice_resource for k in ("large_url_list", "origin_url_list", "thumb_url_list"))):
+            media_kind = "image"
+            text = text or "[图片]"
+            for resource in (voice_resource, image, media.get("url")):
+                url = _media_url(resource, "large_url_list", "medium_url_list", "origin_url_list", "thumb_url_list")
+                if url:
+                    pics.append(url)
+                    break
+        elif file_name:
+            text = text or f"[文件] {file_name}"
+        elif isinstance(voice_resource, dict) and voice_duration not in (None, "") and not is_video:
             media_kind = "voice"
             try:
                 dur_sec = round(float(voice_duration) / 1000)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 dur_sec = 0
-            text = text or (f"[语音 {dur_sec}秒]" if dur_sec else "[语音]")
-            urls = voice_resource.get("url_list") if isinstance(voice_resource, dict) else []
-            if isinstance(urls, list) and urls and isinstance(urls[0], str):
-                audio = urls[0]
-        elif awe_type in (500, 501, 507, 508, 510, 514, 516):
-            media_kind = "emoji"
-            text = text or cj.get("display_name") or "[表情]"
-            url_obj = cj.get("url")
-            if isinstance(url_obj, dict):
-                urls = url_obj.get("url_list") or []
-                if urls and isinstance(urls[0], str):
-                    pics.append(urls[0])
-        elif awe_type in (2702, 2703, 2704):
-            media_kind = "image"
-            text = text or "[图片]"
-            ru = cj.get("resource_url") or {}
-            for key in ("large_url_list", "medium_url_list", "origin_url_list", "thumb_url_list"):
-                urls = ru.get(key) if isinstance(ru, dict) else None
-                if urls and isinstance(urls[0], str):
-                    pics.append(urls[0])
-                    break
+            text = text or (f"[语音 {dur_sec}秒]" if dur_sec > 0 else "[语音]")
+            audio = _media_url(voice_resource)
         elif awe_type in (11054, 11055, 11063, 11066, 11067, 11069, 11070):
             media_kind = "share"
-            text = text or cj.get("push_detail") or "[分享]"
-            cover = cj.get("cover_url")
-            if isinstance(cover, dict):
-                urls = cover.get("url_list") or []
-                if urls and isinstance(urls[0], str):
-                    pics.append(urls[0])
+            text = text or _caption(cj, "push_detail", "title") or "[分享]"
+            cover = _media_url(media.get("cover_url"))
+            if cover:
+                pics.append(cover)
         elif awe_type in (11029, 10500, 10401):
-            comment = cj.get("comment", "")
-            text = comment or text or cj.get("push_detail") or cj.get("aweme_title") or "[分享]"
+            text = _readable_text(cj.get("comment")) or text or _readable_text(cj) or "[分享]"
         elif awe_type in (800, 801, 803):
             media_kind = "share"
-            text = text or "[分享]"
-        elif awe_type >= 100000:
-            text = text or cj.get("push_detail") or "[系统消息]"
-        elif is_video and isinstance(cj.get("poster"), dict) and cj.get("poster", {}).get("origin_url_list"):
+            text = text or _caption(cj, "title", "push_detail") or "[分享]"
+        elif awe_type >= 100000 and not is_video:
+            text = text or _readable_text(cj)
+        elif is_video:
             media_kind = "video"
             try:
                 dur_sec = round(float(cj.get("duration") or 0))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 dur_sec = 0
-            text = f"[视频 {dur_sec}秒]" if dur_sec else "[视频]"
-            urls = cj.get("poster", {}).get("origin_url_list") or []
-            if urls and isinstance(urls[0], str):
-                pics.append(urls[0])
-        elif text:
-            pass
-        else:
-            text = cj.get("push_detail") or cj.get("display_name") or cj_str[:200]
+            text = text or (f"[视频 {dur_sec}秒]" if dur_sec > 0 else "[视频]")
+            poster = _media_url(media.get("poster"), "origin_url_list")
+            if poster:
+                pics.append(poster)
+        elif not text:
+            text = _readable_text(cj)
         item_id = str(cj.get("itemId") or "").strip()
-        if item_id and media_kind not in ("voice", "image", "emoji", "video"):
+        if re.fullmatch(r"[0-9]{1,30}", item_id) and media_kind not in ("voice", "image", "emoji", "video"):
             parts = []
-            title = str(cj.get("content_title") or "").strip()
-            author = str(cj.get("content_name") or "").strip()
+            title = _caption(cj, "content_title")
+            author = _caption(cj, "content_name")
             if title:
                 parts.append(title)
             if author:
                 parts.append("@" + author)
             parts.append("https://www.douyin.com/video/" + item_id)
             text = "[分享视频] " + " | ".join(parts)
-            if cj.get("comment"):
-                text += "\n" + str(cj.get("comment_user_name") or "") + ": " + str(cj["comment"])
+            if comment := _readable_text(cj.get("comment")):
+                text += "\n" + _caption(cj, "comment_user_name") + ": " + comment
         related = cj.get("related_share_video")
-        if isinstance(related, dict) and related.get("itemId"):
+        if isinstance(related, dict) and re.fullmatch(r"[0-9]{1,30}", str(related.get("itemId"))):
             related_link = "https://www.douyin.com/video/" + str(related["itemId"])
             if related_link not in text:
-                base = str(cj.get("text") or cj.get("description") or text).strip()
+                base = (_readable_text(cj.get("text")) or _readable_text(cj.get("description")) or text).strip()
                 text = (base + "\n" if base else "") + "[引用视频] " + related_link
-        if not text and fallback_content and not fallback_content.lstrip().startswith("{"):
-            text = fallback_content
-    except (ValueError, TypeError, AttributeError):
-        text = cj_str or fallback_content
+        if not isinstance(text, str) or not text.strip():
+            text = _readable_text(message.get("content"))
+        if not text and (plain_system or awe_type >= 100000):
+            text = "[系统消息]"
+    except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
+        text = ""
+    if not text:
+        text = f"[消息类型 {awe_type}]" if awe_type > 0 else "[消息内容缺失]"
     return {"text": text, "pics": pics, "audio": audio}
+
+
+def _viewer_content(source: dict, media_message: dict | None = None) -> dict:
+    parsed = _parse_content(source, media_message)
+    ref = source.get("_ref_msg")
+    if isinstance(ref, dict):
+        for field in ("refmsg_content", "content"):
+            if not ref.get(field):
+                continue
+            quoted = _parse_content({"content_json": ref[field], "type_code": ref.get("type_code")})["text"]
+            if _placeholder(quoted):
+                continue
+            author = _caption(ref, "nickname")[:80]
+            prefix = f"{author}：" if author else ""
+            reply = parsed["text"] if parsed["text"] != "[消息内容缺失]" else ""
+            parsed["text"] = f"[引用] {prefix}{quoted[:500]}\n{reply}".rstrip()
+            break
+    return parsed
 
 
 def _to_viewer(message: dict, conv: dict, me: dict, users: dict) -> dict:
     sender = str(message.get("sender_uid") or "")
-    parsed = _parse_content(message)
     try:
         ts = (int(str(message.get("server_id") or "0")) >> 32) * 1000
     except (TypeError, ValueError):
@@ -505,23 +599,123 @@ def _to_viewer(message: dict, conv: dict, me: dict, users: dict) -> dict:
             ("" if conv.get("isGroup") else conv.get("name")) or ""))
     if not name:
         name = f"成员 {sender}" if conv.get("isGroup") and sender else (conv.get("name") or "")
-    recall_raw = message.get("is_recalled") or 0
-    try:
-        recall = 1 if int(recall_raw) else 0
-    except (TypeError, ValueError):
-        recall = 1 if str(recall_raw).lower() in ("true", "yes") else 0
-    return {
+    result = {
         "id": str(message.get("server_id") or ""),
-        "text": parsed["text"],
         "ts": ts,
         "from": sender,
         "fromName": name,
         "direction": message_direction(sender, me.get("uid") or ""),
         "avatar": info.get("avatar_url") or (me.get("avatar") if is_self else ""),
-        "pics": parsed["pics"],
-        "audio": parsed["audio"],
-        "recall": recall,
     }
+    source = message_source(message)
+    if not source:
+        return recalled_message(result)
+    if any(key in message and key not in source for key in ("content_json", "content")):
+        raise ChatExportError("limit", detail="抖音消息原文超出安全处理范围，已保留原有记录")
+    return {**result, **_viewer_content(source, message), "recall": 0, SOURCE: source}
+
+
+def _needs_content(message: dict) -> bool:
+    if is_recalled(message):
+        return False
+    text = str(message.get("text") or "")
+    if not text.strip() and any(message.get(k) for k in ("pics", "audio", "video")):
+        return False
+    return _placeholder(text) or text == "[消息不可见]"
+
+
+def _has_body(source) -> bool:
+    return isinstance(source, dict) and any(decode_body(source.get(k)) for k in ("content_json", "content"))
+
+
+def _fill_content(original: dict, parsed: dict) -> dict:
+    """Upgrade a placeholder without replacing a good text or local media."""
+    result = dict(original)
+    if _needs_content(original) and not _placeholder(parsed["text"]):
+        result["text"] = parsed["text"]
+    for key in ("pics", "audio"):
+        if not original.get(key) and parsed.get(key):
+            result[key] = parsed[key]
+    return result
+
+
+def _replay(message: dict) -> dict:
+    source = message.get(SOURCE)
+    if is_recalled(message):
+        return recalled_message(message)
+    if not isinstance(source, dict) or source.get("version", 1) != 1 or not _needs_content(message):
+        return message
+    source = message_source(source)
+    if not source:
+        return recalled_message(message)
+    return _fill_content(message, _viewer_content(source))
+
+
+def local_message(message: dict) -> dict:
+    """Reparse a page from the local database without network or disk writes."""
+    return display_message(_replay(message))
+
+
+def _hidden_reference(raw: dict) -> bool:
+    ref = raw.get("_ref_msg")
+    return isinstance(ref, dict) and (not is_visible(ref) or is_recalled(ref))
+
+
+def _update_existing(original: dict, current: dict, raw: dict) -> dict:
+    if is_recalled(original) or current["recall"]:
+        return recalled_message(original)
+    merged = _fill_content(original, current)
+    previous = original.get(SOURCE)
+    source = current[SOURCE]
+    if isinstance(previous, dict):
+        # A partial response must not discard an earlier body or the ID
+        # needed to remove a quote if its original is later withdrawn.
+        if not _has_body(source) or (_needs_content(current) and not _needs_content(original)):
+            source = dict(previous)
+        if "_ref_msg" not in raw and previous.get("_ref_msg"):
+            source = {**source, "_ref_msg": previous["_ref_msg"]}
+    if _hidden_reference(raw):
+        source = {k: v for k, v in source.items() if k != "_ref_msg"}
+        if str(merged.get("text") or "").startswith("[引用] "):
+            merged["text"] = _parse_content(source)["text"]
+    merged[SOURCE] = source
+    return merged
+
+
+def _merge_history(old: list[dict], fetched: dict[str, dict], hidden: set[str],
+                   conv: dict, me: dict, users: dict) -> tuple[list[dict], int, int]:
+    by_id = {str(m.get("id")): _replay(m) for m in old if isinstance(m, dict)}
+    gaps = {str(m["id"]) for m in old if m.get("id") and _needs_content(m)}
+    changed = []
+    for msg_id, raw in fetched.items():
+        original = by_id.get(msg_id)
+        current = _to_viewer(raw, conv, me, users)
+        changed.append(_update_existing(original, current, raw) if original else current)
+    # Keep an existing ID and its date when content is explicitly hidden.
+    # Do not infer a recall or create a new row from an invisible event.
+    for msg_id in hidden & by_id.keys():
+        if not is_recalled(by_id[msg_id]):
+            changed.append({**recalled_message(by_id[msg_id]), "recall": 0, "text": "[消息不可见]"})
+    # Resolve backwards and forwards references after all pages are merged.
+    messages = merge_messages_by_id(changed, list(by_id.values()))
+    if len(messages) > MAX_MESSAGES_PER_CONV:
+        raise ChatExportError("limit", detail="会话超过本地消息数量上限，已保留原有记录")
+    unavailable = hidden | {str(m["id"]) for m in messages if m.get("id") and (
+        is_recalled(m) or m.get("text") == "[消息不可见]")}
+    repaired = unresolved = 0
+    for message in messages:
+        source = message.get(SOURCE)
+        ref = source.get("_ref_msg") if isinstance(source, dict) else None
+        if isinstance(ref, dict) and str(ref.get("server_id")) in unavailable:
+            message[SOURCE] = {k: v for k, v in source.items() if k != "_ref_msg"}
+            message["text"] = _parse_content(message[SOURCE])["text"]
+        msg_id = str(message.get("id"))
+        if msg_id not in unavailable:
+            if _needs_content(message):
+                unresolved += 1
+            elif msg_id in gaps:
+                repaired += 1
+    return messages, repaired, unresolved
 
 
 _CONV_LIST_JS = r"""() => {
@@ -1657,6 +1851,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
     use_previous = mode != "full" and bool(previous)
     conversations: dict[str, dict] = {}
     exported = 0
+    repaired_total = unresolved_total = 0
     last_error: ChatExportError | None = None
 
     def check_identity():
@@ -1776,24 +1971,35 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                                  or display == str(conv.get("id") or "")
                                  or display.isdigit()):
                     display = old_name
-                known = {str(m.get("id")) for m in old if isinstance(m, dict)}
-                fetched: list[dict] = []
+                # Try stored bodies first. Only a targeted incremental export
+                # pages past known IDs, and only for gaps without a local body.
+                known = {str(m.get("id")) for m in old}
+                pending = {
+                    str(m["id"]) for m in old if m.get("id") and _needs_content(m)
+                    and m.get("text") != "[消息不可见]" and not _has_body(m.get(SOURCE))
+                } if selected_ids else set()
+                scanning_history = bool(pending)
+                scanned = 0
+                fetched: dict[str, dict] = {}
+                hidden: set[str] = set()
                 cursor_ts, has_more, hit_known = "9999999999999999", True, False
                 raw_msgs_seen = False
                 for _batch in range(200):
                     if should_stop and should_stop():
                         raise ChatExportError("cancelled")
                     check_identity()
-                    if len(fetched) >= max_messages:
+                    if scanned >= max_messages:
                         break
                     pages = 1 if use_previous and isinstance(page, DouyinChatHTTP) else 5
                     result = _fetch_message_batch(page, conv_id, short_id, cursor_ts, pages,
                         2 if is_group else 1, conv.get("inboxType", 1) if direct else 1)
+                    if should_stop and should_stop():
+                        raise ChatExportError("cancelled")
                     msgs = result.get("msgs") if isinstance(result, dict) else None
                     if not msgs:
                         break
                     raw_msgs_seen = True
-                    new_count = 0
+                    before_scan = scanned
                     for message in msgs:
                         if not isinstance(message, dict):
                             continue
@@ -1803,21 +2009,32 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                         msg_id = str(message.get("server_id") or "")
                         if not msg_id:
                             continue
+                        if msg_id in hidden:
+                            continue
+                        if msg_id not in fetched and (scanning_history or msg_id not in known):
+                            if scanned >= max_messages:
+                                continue
+                            scanned += 1
+                        pending.discard(msg_id)
                         if msg_id in known:
                             hit_known = True
+                        if not is_visible(message) and not is_recalled(message):
+                            hidden.add(msg_id)
+                            fetched.pop(msg_id, None)
+                            continue
+                        if msg_id in fetched and not is_recalled(message):
+                            if is_recalled(fetched[msg_id]) or not _hidden_reference(message):
+                                continue
+                        fetched[msg_id] = message
+                        if msg_id in known:
                             continue
                         sec_uid = str(message.get("sender_sec_uid") or "")
                         sender_uid = str(message.get("sender_uid") or "")
                         if sec_uid and sender_uid:
                             sender_sec_by_uid.setdefault(sender_uid, sec_uid)
-                        fetched.append(message)
-                        known.add(msg_id)
-                        new_count += 1
-                        if len(fetched) >= max_messages:
-                            break
                     next_ts = str(result.get("nextTs") or cursor_ts)
                     has_more = result.get("hasMore", 0) == 1
-                    if hit_known or not has_more or next_ts == cursor_ts or new_count == 0:
+                    if (hit_known and not pending) or not has_more or next_ts == cursor_ts or scanned == before_scan:
                         break
                     cursor_ts = next_ts
                 if conv.get("localFallback") and not raw_msgs_seen:
@@ -1829,11 +2046,17 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                     "avatar": _https(conv.get("avatar") or state.get("avatar") or ""),
                     "messages": [],
                 }
-                normalized = [_to_viewer(m, conv_item, me, users) for m in fetched]
-                conv_item["messages"] = merge_messages_by_id(normalized, old)
+                messages, repaired, unresolved = _merge_history(old, fetched, hidden, conv_item, me, users)
+                conv_item["messages"] = messages
+                repaired_total += repaired
+                unresolved_total += unresolved
+                if repaired:
+                    log(f"已补全 {repaired} 条历史消息")
+                if unresolved:
+                    log(f"仍有 {unresolved} 条消息仅显示占位，暂未取得可解析的正文")
                 conversations[conv_id] = conv_item
                 exported += 1
-                log(f"[{index}/{len(convs)}] {display} -> +{len(fetched)} 条（共 {len(conv_item['messages'])}）")
+                log(f"[{index}/{len(convs)}] {display} -> +{len(fetched.keys() - known)} 条（共 {len(messages)}）")
             except ChatExportError as exc:
                 # HTTP exports must finish every selected conversation before
                 # replacing the baseline; even a later parse/network failure
@@ -1901,10 +2124,12 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                         message["fromName"] = me.get("name") or "我"
                         message["avatar"] = me.get("avatar") or ""
                     else:
-                        message["fromName"] = info_user.get("nickname") or f"成员 {sender}" if sender else "系统"
+                        message["fromName"] = (info_user.get("nickname") or message.get("fromName")
+                                               or (f"成员 {sender}" if sender else "系统"))
                         avatar_url = info_user.get("avatar_url") or ""
-                        message["avatar"] = (_downscale_avatar(context, out_dir, avatar_url, avatar_cache,
-                                                               should_stop, log) if avatar_url else "")
+                        if avatar_url:
+                            message["avatar"] = _downscale_avatar(context, out_dir, avatar_url, avatar_cache,
+                                                                  should_stop, log)
                 else:
                     if sender == me.get("uid"):
                         message["fromName"] = me.get("name") or "我"
@@ -1913,11 +2138,6 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                         message["fromName"] = conv_item.get("name") or ""
                         message["avatar"] = conv_item.get("avatar") or ""
                 report_avatar()
-        # For completeness, include previous conversations not touched in this run.
-        if use_previous or only_names or selected_ids:
-            for uid, item in previous.items():
-                if uid not in conversations:
-                    conversations[uid] = item
         begin_stage(log, progress, "下载消息语音")
         voice_jobs = [
             message for conv_item in conversations.values()
@@ -1936,11 +2156,19 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                 progress(index, len(voice_jobs), "下载消息语音")
         if voice_jobs:
             log(f"消息语音：{len(voice_jobs)} 条")
+        # Untouched conversations do not participate in this run's media jobs.
+        for uid, item in previous.items():
+            conversations.setdefault(uid, item)
         if isinstance(page, DouyinChatHTTP) and page.self_info()["uid"] != me["uid"]:
             raise ChatExportError("identity")
         check_identity()
     if not conversations:
         raise ChatExportError("parse", detail="本次没有成功导出任何会话，原有导出文件未更改")
     begin_stage(log, progress, "写入导出文件")
-    return finish_export(out_dir, template_path, "douyin", me,
-                         list(conversations.values()), remark=remark)
+    if should_stop and should_stop():
+        raise ChatExportError("cancelled")
+    payload = finish_export(out_dir, template_path, "douyin", me,
+                            list(conversations.values()), remark=remark)
+    payload["repaired"] = repaired_total
+    payload["unresolved"] = unresolved_total
+    return payload

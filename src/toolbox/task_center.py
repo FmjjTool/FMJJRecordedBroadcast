@@ -24,6 +24,7 @@ from functools import wraps
 
 from toolbox import content_collect_task as _content
 from toolbox import task_run_store
+from toolbox.task_progress import TaskProgress
 from toolbox import task_scheduler as _scheduler
 from toolbox.config_manager import load_convert_config, load_convert_config_readonly, save_convert_config
 
@@ -408,7 +409,7 @@ def install(task_id: str, mode: str, time_text: str, interval: int,
     return True, registration[1]
 
 
-def run_task(task_id: str) -> dict:
+def run_task(task_id: str, *, on_progress=None, is_cancelled=None) -> dict:
     """真实执行一次定时任务的同一业务入口，并返回结构化结果。
 
     不调用 schtasks /Run，也不修改 Windows 计划任务；与计划任务进程执行同一
@@ -416,45 +417,45 @@ def run_task(task_id: str) -> dict:
     """
     if type(task_id) is not str or task_id not in TASK_IDS:
         raise ValueError("未知的定时任务")
-    if task_id in _content.TASK_NAMES:
-        from toolbox.content_collect import run
-        try:
-            return run(task_id)
-        except Exception:
-            return task_run_store.fail(task_id, "任务执行异常，请查看任务日志")
     try:
         if task_id == "tcdoc":
             from toolbox.tcdoc import job
-            return job.run_once()
+            return job.run_once(on_progress=on_progress, is_cancelled=is_cancelled)
+        feedback = TaskProgress(on_progress, is_cancelled) if (
+            on_progress is not None or is_cancelled is not None) else None
+        if task_id in _content.TASK_NAMES:
+            from toolbox import content_collect
+            return content_collect.run(task_id, feedback=feedback,
+                                       is_cancelled=feedback.is_set if feedback else None)
         if task_id in ("tracker", "music"):
             from toolbox import account_tracker_job
-            return account_tracker_job.run_once(task_id)
+            return account_tracker_job.run_once(task_id, feedback=feedback)
         if task_id == "quark":
             from toolbox.quark import job
-            return job.run_once()
+            return job.run_once(feedback=feedback)
         if task_id == "webwiki":
             from toolbox.webwiki import analytics_job
-            return analytics_job.run_once()
+            return analytics_job.run_once(feedback=feedback)
         if task_id == "fangroups":
             from toolbox import fan_groups_task
-            return fan_groups_task.run_once()
+            return fan_groups_task.run_once(feedback=feedback)
         if task_id == "info":
             from toolbox import info_collect_task
-            return info_collect_task.run_once()
+            return info_collect_task.run_once(feedback=feedback)
     except Exception:
-        return task_run_store.fail(task_id, "任务执行异常，请查看任务日志")
+        return task_run_store.rejected(task_id, "任务执行异常，请查看任务日志")
     raise ValueError("未知的定时任务")
 
 
-def run_task_quick(task_id: str) -> dict:
+def run_task_quick(task_id: str, *, on_progress=None, is_cancelled=None) -> dict:
     """腾讯文档专用快速测试：只同步表格，不补图片、不生成采集版本。"""
     if task_id != "tcdoc":
         raise ValueError("该任务不支持快速测试")
     try:
         from toolbox.tcdoc import job
-        return job.run_quick_once()
+        return job.run_quick_once(on_progress=on_progress, is_cancelled=is_cancelled)
     except Exception:
-        return task_run_store.fail("tcdoc", "腾讯文档快速测试失败，请查看任务日志")
+        return task_run_store.rejected("tcdoc", "腾讯文档快速测试失败，请查看任务日志")
 
 
 def last_result(task_id: str) -> dict | None:

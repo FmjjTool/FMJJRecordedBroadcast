@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from contextlib import ExitStack
 from datetime import date, datetime, timedelta, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -414,6 +415,9 @@ class DashboardMetricsClient:
                               separators=(",", ":")).encode("utf-8")
         else:
             raise DashboardWriteError("数据防护已阻止请求：不支持的官方请求方法")
+        from . import http_api, storage_guard
+        scope = http_api._JOB_IDENTITY.get()
+        storage_guard.check_active()
         try:
             headers = self.auth.headers()
         except ImportErrorDetail as exc:
@@ -429,7 +433,16 @@ class DashboardMetricsClient:
         suffix = "；未自动重试" if write else ""
         stage = self._stage_label(path)
         try:
-            with self.opener.open(request, timeout=_TIMEOUT) as response:
+            with ExitStack() as responses:
+                # 采集期间每次发送都复验本轮登录状态，包含分批写入和读回。
+                # 收到响应头即释放租约，不在读取响应正文期间占用管理器锁。
+                with storage_guard.effect():
+                    timeout = _TIMEOUT
+                    if scope is not None:
+                        scope.reserve_request()
+                        timeout = min(timeout, scope.remaining())
+                    response = responses.enter_context(self.opener.open(request, timeout=timeout))
+                storage_guard.check_active()
                 status = getattr(response, "status", None)
                 if status is None:
                     status = response.getcode()
@@ -447,6 +460,8 @@ class DashboardMetricsClient:
                 raw = response.read(_MAX_RESPONSE_BYTES + 1)
                 if not isinstance(raw, (bytes, bytearray)) or len(raw) > _MAX_RESPONSE_BYTES:
                     raise error_type(f"{stage}官方接口响应超过限制{suffix}")
+                if scope is not None:
+                    scope.consume_bytes(len(raw))
                 parsed = json.loads(bytes(raw).decode("utf-8"),
                                     object_pairs_hook=_unique_object,
                                     parse_constant=_reject_constant)
@@ -791,9 +806,12 @@ def write_latest_metrics(doc_key: str, views, members, *,
     if views_value is None or members_value is None:
         return {"status": "skipped_incomplete",
                 "message": "浏览量或成员数缺失 / 无效，未写回管理后台"}
+    from . import http_api
     try:
         client = DashboardMetricsClient(auth or _default_auth(), opener=opener)
         return client.sync(views_value, members_value)
+    except http_api.SessionStopped:
+        raise
     except DashboardUnknownResult as exc:
         return {"status": "unknown", "message": str(exc)}
     except (DashboardWriteError, ImportErrorDetail) as exc:
@@ -863,7 +881,13 @@ def _parse_event_date(raw) -> date | None:
 def upcoming_schedule_events(today: date | None = None, *, loader=None) -> list:
     """读取本地「线下活动」快照，返回今天及以后按日期升序的前 9 场。"""
     base = today or _schedule_today()
-    if loader is None:
+    from . import http_api, job_runtime
+    in_worker = (loader is None and job_runtime.is_worker()
+                 and http_api._JOB_IDENTITY.get() is not None)
+    if in_worker:
+        from .offline_events_reader import read_schedule_snapshot
+        events = read_schedule_snapshot()
+    elif loader is None:
         from toolbox import offline_events
         events = offline_events.load_events()
     else:
@@ -872,9 +896,11 @@ def upcoming_schedule_events(today: date | None = None, *, loader=None) -> list:
     for event in events or []:
         name = str(_event_value(event, "name") or "").strip()
         day = _parse_event_date(_event_value(event, "date"))
-        if not name or day is None or day < base:
+        if day is None or not _valid_schedule_name(name):
+            if in_worker:
+                raise DashboardWriteError("线下活动快照的日期或名称无效")
             continue
-        if not _valid_schedule_name(name):
+        if day < base:
             continue
         upcoming.append((day, name))
     upcoming.sort(key=lambda item: (item[0], item[1]))
@@ -901,20 +927,29 @@ def sync_schedule_from_snapshot(*, today: date | None = None, loader=None,
                                 log=None, label: str = "",
                                 auth=None, opener=None) -> dict:
     """从本地线下活动快照刷新管理后台「近期日程」9 个槽位。"""
+    from . import http_api
     base = today or _schedule_today()
     try:
         events = upcoming_schedule_events(base, loader=loader)
+    except http_api.SessionStopped:
+        raise
     except Exception as exc:  # noqa: BLE001
-        try:
-            from toolbox.offline_events import OfflineEventsUnavailable
-            unavailable = isinstance(exc, OfflineEventsUnavailable)
-        except Exception:
-            unavailable = False
-        receipt = {
-            "status": "unavailable" if unavailable else "failed",
-            "message": (str(exc) if unavailable
-                        else f"读取线下活动快照失败（{type(exc).__name__}）"),
-        }
+        # SQLite 的进度回调异常可能转成 OperationalError，再核对一次原身份。
+        scope = http_api._JOB_IDENTITY.get()
+        if scope is not None:
+            scope.check()
+        from . import local_access
+        from toolbox.offline_events import OfflineEventsUnavailable
+        if isinstance(exc, FileNotFoundError):
+            message = "本地缺少线下活动快照，未更新日程"
+        elif isinstance(exc, (OfflineEventsUnavailable, DashboardWriteError)):
+            message = str(exc)
+        elif isinstance(exc, local_access.LocalAccessError):
+            message = "线下活动快照不完整或暂不可用，未更新日程"
+        else:
+            message = "读取线下活动快照失败，未更新日程"
+        unavailable = isinstance(exc, (FileNotFoundError, OfflineEventsUnavailable))
+        receipt = {"status": "unavailable" if unavailable else "failed", "message": message}
         if callable(log):
             try:
                 log(_schedule_log_text(label, receipt))
@@ -924,6 +959,8 @@ def sync_schedule_from_snapshot(*, today: date | None = None, loader=None,
     try:
         client = DashboardMetricsClient(auth or _default_auth(), opener=opener)
         receipt = client.sync_schedule(events, base)
+    except http_api.SessionStopped:
+        raise
     except DashboardUnknownResult as exc:
         receipt = {"status": "unknown", "message": str(exc)}
     except (DashboardWriteError, ImportErrorDetail) as exc:

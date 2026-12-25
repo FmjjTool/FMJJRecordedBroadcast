@@ -30,6 +30,7 @@
 - [直播总结](webui/livestream-summary.md)
 - [媒体筛选](webui/media-sorter.md)
 - [批量改名](webui/batch-rename.md)
+- [倒数日](webui/day-counter.md)
 - [票务解析](webui/tickets.md)
 - [购物解析](webui/shopping.md)
 - [歌单制作](webui/music-playlist.md)

@@ -1,13 +1,14 @@
 """Read-only song ranking use cases shared by desktop and thin WebUI callers.
 
 Native chart details prefer the enabled concept-account snapshot, with the
-main-account snapshot used only when no concept session exists. No account
+standard account used when absent or once after explicit expiry. No account
 changes, database or media operations are used. Kugou responses become
 bounded display DTOs here; the adapter owns the HTTPS protocol. Search identities
 are MixSongID/album_audio_id, never audio file IDs.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date
 import html
 import copy
@@ -109,6 +110,7 @@ class _Budget:
     def __init__(self, cancel):
         self.cancel = cancel
         self.deadline = time.monotonic() + MAX_SECONDS
+        self.pages_left = MAX_DETAIL_PAGES
 
     def check(self):
         try:
@@ -135,53 +137,80 @@ def _adapter(value):
     return RankingAdapter()
 
 
+def _standard_credentials(value):
+    """Read only chart fields from one managed snapshot, including web KuGoo IDs."""
+    if (type(value) is not str or len(value) > 16384
+            or any(ord(char) < 32 or ord(char) > 126 for char in value)):
+        raise ValueError
+    parts = value.split(';')
+    if len(parts) > 65:
+        raise ValueError
+    fields = {}
+    for part in parts:
+        if not part.strip():
+            continue
+        name, sep, item = part.strip().partition('=')
+        if (not sep or not re.fullmatch(r"[!#$%&'*+.^_|~0-9A-Za-z-]{1,128}", name)
+                or name in fields or len(item) > 8192):
+            raise ValueError
+        fields[name] = item
+
+    # A nickname or an ID alone is not an authenticated chart identity.
+    ids = {fields[k] for k in ('userid', 'KugooID', 'KugouID') if fields.get(k)}
+    for part in fields.get('KuGoo', '').split('&'):
+        name, sep, item = part.partition('=')
+        if name in ('KugooID', 'KugouID'):
+            if not sep or not item:
+                raise ValueError
+            ids.add(item)
+    token = fields.get('token') or fields.get('t')
+    if not token and not ids:
+        return None
+    if not token or len(ids) != 1:
+        raise ValueError
+    credentials = {'token': token, 'userid': ids.pop()}
+    for key, aliases in (('mid', ('KUGOU_API_MID', 'mid', 'kg_mid')),
+                         ('dfid', ('dfid', 'kg_dfid'))):
+        item = next((fields[name] for name in aliases if fields.get(name)), '')
+        if item:
+            credentials[key] = item
+    return credentials
+
+
+def _standard_adapter(*, expired_lite=None):
+    """Only the initial selection can be anonymous. A retry pins both snapshots."""
+    from music.ranking_adapter import RankingAdapter
+    try:
+        from auth import cookie_identity_snapshot
+        if expired_lite is not None and not expired_lite.is_current():
+            raise ValueError
+        snapshot = cookie_identity_snapshot('kugou')
+        credentials = _standard_credentials(snapshot.value) if snapshot.enabled else None
+        if expired_lite is not None and not credentials:
+            return None
+
+        def check_identity():
+            current = cookie_identity_snapshot('kugou')
+            return (current.enabled == snapshot.enabled and current.token == snapshot.token
+                    and current.value == snapshot.value
+                    and (expired_lite is None or expired_lite.is_current()))
+
+        return RankingAdapter(auth=credentials, identity_check=check_identity)
+    except Exception:
+        raise MusicRankingError('auth_required') from None
+
+
 def _detail_adapter():
-    """Use the enabled Kugou identity without login/refresh/cache side effects."""
     from music.ranking_adapter import RankingAdapter
     try:
         from music.scrapers.kugou_lite import session_identity_snapshot
         lite = session_identity_snapshot()
         if lite is not None:
             return RankingAdapter(auth=lite.credentials, identity_check=lite.is_current,
-                                  profile="lite")
-        from auth import cookie_identity_snapshot
-        snapshot = cookie_identity_snapshot('kugou')
-        value = snapshot.value
-        if (type(value) is not str or len(value) > 16384
-                or any(ord(char) < 32 or ord(char) > 126 for char in value)):
-            raise ValueError
-        parts = value.split(';')
-        if len(parts) > 65:
-            raise ValueError
-        fields = {}
-        for part in parts:
-            if not part.strip():
-                continue
-            name, sep, item = part.strip().partition('=')
-            if (not sep or not re.fullmatch(r"[!#$%&'*+.^_|~0-9A-Za-z-]{1,128}", name)
-                    or name in fields or len(item) > 8192):
-                raise ValueError
-            fields[name] = item
-        token = fields.get('token') or fields.get('t') or ''
-        userid = fields.get('userid') or fields.get('KugooID') or ''
-        credentials = None
-        if token or userid:
-            if not token or not userid:
-                raise ValueError
-            credentials = {'token': token, 'userid': userid}
-            for key, aliases in (('mid', ('KUGOU_API_MID', 'mid')),
-                                 ('dfid', ('dfid', 'kg_dfid'))):
-                item = next((fields[name] for name in aliases if fields.get(name)), '')
-                if item:
-                    credentials[key] = item
-
-        def check_identity():
-            current = cookie_identity_snapshot('kugou')
-            return current.token == snapshot.token and current.value == snapshot.value
-
-        return RankingAdapter(auth=credentials, identity_check=check_identity)
+                                  profile="lite"), lite
     except Exception:
         raise MusicRankingError('auth_required') from None
+    return _standard_adapter(), None
 
 
 def _call(budget, function, *args, **kwargs):
@@ -293,56 +322,44 @@ def _platform(row):
     return identity, name
 
 
-def query_rankings(album_audio_id, *, cancel=None, adapter=None):
-    """Read summaries and at most 300 unique chart records in one 60s budget.
+def _group(groups, platform, name):
+    if platform:
+        matched = [g for g in groups if g["platform"] == platform]
+        if not matched and name:
+            matched = [g for g in groups if not g["platform"] and g["name"] == name]
+            if len(matched) == 1:
+                matched[0]["platform"] = platform
+    else:
+        matched = [g for g in groups if g["name"] == name]
+    if len(matched) == 1:
+        return matched[0]
+    if len(groups) >= MAX_PLATFORMS:
+        raise MusicRankingError("resource_limit")
+    result = {"platform": platform, "name": name or f"平台 {platform}",
+              "times": 0, "last_date": "", "charts": []}
+    groups.append(result)
+    return result
 
-    Platform identities take precedence over names. No single-platform fallback
-    attaches unrelated details, and ranking_num is never interpreted as a rank.
-    """
-    identity = _id(album_audio_id)
-    budget = _Budget(cancel)
-    provider = _adapter(adapter)
-    info = _call(budget, provider.ranking_info, identity)
-    summary = _text(info.get("title2"), 2000)
-    groups = []
 
-    def group(platform, name):
-        budget.check()
-        if platform:
-            matched = [g for g in groups if g["platform"] == platform]
-            if not matched and name:
-                matched = [g for g in groups if not g["platform"] and g["name"] == name]
-                if len(matched) == 1:
-                    matched[0]["platform"] = platform
-        else:
-            matched = [g for g in groups if g["name"] == name]
-        if len(matched) == 1:
-            return matched[0]
-        if len(groups) >= MAX_PLATFORMS:
-            raise MusicRankingError("resource_limit")
-        result = {"platform": platform, "name": name or f"平台 {platform}",
-                  "times": 0, "last_date": "", "charts": []}
-        groups.append(result)
-        return result
+@dataclass
+class _Details:
+    groups: list
+    count: int = 0
+    truncated: bool = False
+    error: str | None = None
 
-    for value in _list(info.get("info"), MAX_PLATFORMS):
-        row = _record(value)
-        item = group(*_platform(row))
-        item["times"] = max(item["times"], _number(row.get("ranking_times"), optional=True))
-        date = _text(row.get("last_time"), 80)
-        if date > item["last_date"]:
-            item["last_date"] = date
 
+def _read_details(identity, budget, provider, overview):
+    """Start at page one with fresh groups, counts and deduplication for this identity."""
+    groups = copy.deepcopy(overview)
     seen, count, received, truncated = set(), 0, 0, False
     details_error = None
     expected_total = None
-    for page in range(1, MAX_DETAIL_PAGES + 1):
+    for page in range(1, budget.pages_left + 1):
         # Commit one fully validated page at a time. A malformed later row
         # must not publish a half-validated page or overwrite earlier metrics.
         previous_groups, previous_count = copy.deepcopy(groups), count
         try:
-            if page == 1 and adapter is None:
-                provider = _detail_adapter()
             data = _call(budget, provider.ranking_filter, identity, page=page, page_size=DETAIL_PAGE_SIZE)
             rows = _list(data.get("list"), DETAIL_PAGE_SIZE)
             if "total" in data:
@@ -359,7 +376,7 @@ def query_rankings(album_audio_id, *, cancel=None, adapter=None):
                          "count": _number(row.get("count"), optional=True),
                          "best_rank": _number(_first(row, "top_ranking", "topRanking"), optional=True),
                          "area": _number(row.get("area"), maximum=10**6, optional=True)}
-                target = group(platform, name)
+                target = _group(groups, platform, name)
                 # A chart's identity excludes cumulative metrics, which can
                 # change while paging. Repeated pages remain deduplicated.
                 key = (id(target), chart["name"], chart["area"])
@@ -378,9 +395,10 @@ def query_rankings(album_audio_id, *, cancel=None, adapter=None):
             if error.code == "cancelled":
                 raise
             groups, count = previous_groups, previous_count
-            details_error = {"code": error.code, "message": str(error)}
+            details_error = error.code
             truncated = True
             break
+        budget.pages_left -= 1
         received += len(rows)
         if expected_total is not None and received >= expected_total:
             truncated = count < expected_total
@@ -388,19 +406,71 @@ def query_rankings(album_audio_id, *, cancel=None, adapter=None):
         if not rows or len(rows) < DETAIL_PAGE_SIZE:
             truncated = expected_total is not None and received < expected_total
             break
-        if not new or page == MAX_DETAIL_PAGES:
+        if not new or not budget.pages_left:
             truncated = True
             break
-    # Cancellation still cancels the operation; an exhausted detail budget
-    # instead returns the already validated overview with an explicit warning.
+    return _Details(groups, count, truncated, details_error)
+
+
+def query_rankings(album_audio_id, *, cancel=None, adapter=None):
+    """Read summaries and at most 300 unique chart records in one 60s budget.
+
+    Platform identities take precedence over names. No single-platform fallback
+    attaches unrelated details, and ranking_num is never interpreted as a rank.
+    """
+    identity = _id(album_audio_id)
+    budget = _Budget(cancel)
+    provider = _adapter(adapter)
+    info = _call(budget, provider.ranking_info, identity)
+    summary = _text(info.get("title2"), 2000)
+    overview = []
+
+    for value in _list(info.get("info"), MAX_PLATFORMS):
+        budget.check()
+        row = _record(value)
+        item = _group(overview, *_platform(row))
+        item["times"] = max(item["times"], _number(row.get("ranking_times"), optional=True))
+        date = _text(row.get("last_time"), 80)
+        if date > item["last_date"]:
+            item["last_date"] = date
+
+    result = _Details(overview)
+    used_standard_fallback = False
     try:
+        budget.check()
+        # A caller-supplied adapter owns its identity. Never add a managed one.
+        provider, lite = _detail_adapter() if adapter is None else (adapter, None)
+        result = _read_details(identity, budget, provider, overview)
+        if lite is not None and result.error == "auth_expired":
+            budget.check()
+            standard = _standard_adapter(expired_lite=lite)
+            if standard is not None:
+                budget.check()
+                used_standard_fallback = True
+                retry = _read_details(identity, budget, standard, overview)
+                # Keep the fuller verified partial result if the retry also fails.
+                # Pages from different accounts must never be stitched together.
+                if retry.truncated and retry.count < result.count:
+                    result.error = retry.error or ("resource_limit" if not budget.pages_left else "parse_changed")
+                else:
+                    result = retry
         budget.check()
     except MusicRankingError as error:
         if error.code == "cancelled":
             raise
-        details_error = details_error or {"code": error.code, "message": str(error)}
-        truncated = True
-    return {"album_audio_id": identity, "summary": summary, "platforms": groups,
-            "truncated": truncated, "detail_count": count,
-            "details_status": "complete" if details_error is None else ("partial" if count else "unavailable"),
-            "details_error": details_error}
+        result.error = result.error or error.code
+        result.truncated = True
+
+    details_error = None
+    if result.error:
+        message = _MESSAGES[result.error]
+        if used_standard_fallback:
+            if result.error == "auth_expired":
+                message = "酷狗概念版和主版登录均已失效，榜单明细暂不可用"
+            else:
+                message = f"酷狗概念版登录已失效，主版查询未完成。{message}"
+        details_error = {"code": result.error, "message": message}
+    return {"album_audio_id": identity, "summary": summary, "platforms": result.groups,
+            "truncated": result.truncated, "detail_count": result.count,
+            "details_status": "complete" if not details_error else ("partial" if result.count else "unavailable"),
+            "details_error": details_error, "used_standard_fallback": used_standard_fallback}

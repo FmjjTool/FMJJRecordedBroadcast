@@ -19,10 +19,12 @@ import string
 import io
 import warnings
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 from music import tag_transport as _tag_transport
+from music.tags_io import release_date
 
 try:
     from Crypto.Cipher import AES
@@ -79,6 +81,10 @@ class TagCandidate:
     # 歌词
     lyric: str = ""
     lyric_trans: str = ""
+    albumartist: str = ""
+    composer: str = ""
+    lyricist: str = ""
+    lyric_source: str = ""
 
     @property
     def source_name(self) -> str:
@@ -222,12 +228,75 @@ def _urlencode(value: str) -> str:
     return quote(str(value), safe="")
 
 
+def _people(connector: str, *variants) -> str:
+    """Accept only explicit names, never stringify an ID or a response object."""
+    for value in variants:
+        if value is None or value == "":
+            continue
+        people = value if isinstance(value, list) else [value]
+        if len(people) > 64:
+            raise _tag_transport.TagHTTPError("音乐署名人数超过安全上限")
+        names = []
+        for person in people:
+            name = person.get("name") if isinstance(person, dict) else person
+            if type(name) is not str:
+                continue
+            if len(name) > 512 or re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", name):
+                raise _tag_transport.TagHTTPError("音乐署名格式无法核实")
+            name = _catalog_text(name)
+            if (name.strip(" -—_./？?") and not name.isdecimal() and name not in names
+                    and name.casefold() not in {"null", "none", "未知", "暂无", "无", "unknown", "n/a"}
+                    and not re.search(r"https?://|[<>]", name, re.I)):
+                names.append(name)
+        if names:
+            result = connector.join(names)
+            if len(result) > 512:
+                raise _tag_transport.TagHTTPError("音乐署名超过安全上限")
+            return result
+    return ""
+
+
+def _credits(item: dict, connector: str, album=None) -> dict:
+    album = album or {}
+    return {
+        "albumartist": _people(connector, album.get("artists"), album.get("artist"),
+                               album.get("singer"), album.get("ar"), item.get("albumArtist"),
+                               item.get("albumArtists"), item.get("albumArtistName"),
+                               item.get("album_artist"), item.get("albumartist"),
+                               item.get("AlbumSingerName"), item.get("ALBUMARTIST")),
+        "composer": _people(connector, item.get("composer"), item.get("composers"),
+                            item.get("Composer"), item.get("COMPOSER")),
+        "lyricist": _people(connector, item.get("lyricist"), item.get("lyricists"),
+                            item.get("Lyricist"), item.get("LYRICIST")),
+    }
+
+
+def _published(*values) -> str:
+    """Chinese catalogue timestamps represent Beijing dates, even on a US host."""
+    result = ""
+    for raw in values:
+        if not ((type(raw) is str and len(raw) <= 64) or
+                (type(raw) is int and 0 < raw <= 9999999999999)):
+            continue
+        text = str(raw).strip()
+        if re.fullmatch(r"[1-9](?:[0-9]{8,9}|[0-9]{11,12})", text):
+            seconds = int(text) // (1000 if len(text) >= 12 else 1)
+            parsed = datetime.fromtimestamp(seconds, timezone(timedelta(hours=8))).date().isoformat()
+        else:
+            parsed = release_date(text)
+        if parsed and (not result or parsed.startswith(result + "-")):
+            result = parsed
+            if len(result) == 10:
+                break
+    return result
+
+
 def _netease_candidate(item: dict, connector: str) -> TagCandidate:
     album = item.get("al") or item.get("album") or {}
     artists = item.get("ar") or item.get("artists") or []
     names = [a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")]
     aliases = item.get("alia") or item.get("alias") or []
-    year = _year_from_ts(album.get("publishTime") or item.get("publishTime") or 0)
+    year = _published(album.get("publishTime"), item.get("publishTime"))
     track = _to_int(item.get("no") or item.get("position") or 0)
     disc = _to_int(str(item.get("cd") or item.get("disc") or "").split("/")[0])
     cover = (album.get("picUrl") or "").replace("http://", "https://")
@@ -240,6 +309,7 @@ def _netease_candidate(item: dict, connector: str) -> TagCandidate:
         comment="\n".join(str(a) for a in aliases if a),
         cover_url=cover, duration=_to_int(item.get("dt") or item.get("duration") or 0),
         netease_album_id=str(album.get("id") or ""),
+        **_credits(item, connector, album),
     )
 
 
@@ -312,7 +382,8 @@ def _qq_candidate(item: dict, connector: str) -> TagCandidate:
         original_title=_decode_html(item.get("name") or ""),
         artist=connector.join(names),
         album=_decode_html(album.get("name") or ""),
-        year=_year_of_text(item.get("time_public") or ""),
+        year=_published(item.get("time_public"), album.get("time_public"), item.get("pubtime")),
+        **_credits(item, connector, album),
         track=_to_int(item.get("index_album") or 0),
         disc=_to_int(item.get("index_cd") or 0),
         genre=_QQ_GENRES.get(genre_id, ""),
@@ -354,7 +425,7 @@ def _kugou_search_raw(query: str, limit: int) -> list[dict]:
     return _list_result(data["data"].get("lists"))
 
 
-def _kugou_text(value) -> str:
+def _catalog_text(value) -> str:
     return _decode_html(re.sub(r"</?em>", "", str(value or ""))).strip()
 
 
@@ -372,9 +443,12 @@ def _kugou_candidate(item: dict, connector: str) -> TagCandidate:
         source="kugou",
         source_id=str(item.get("Audioid") or item.get("FileHash") or ""),
         kugou_hash=str(item.get("FileHash") or ""),
-        title=_kugou_text(item.get("SongName")),
-        artist=_kugou_text(item.get("SingerName")),
-        album=_kugou_text(item.get("AlbumName")),
+        title=_catalog_text(item.get("SongName")),
+        artist=_catalog_text(item.get("SingerName")),
+        album=_catalog_text(item.get("AlbumName")),
+        year=_published(item.get("PublishTime"), item.get("ReleaseDate"), item.get("release_date"),
+                        item.get("publish_time"), item.get("publishtime")),
+        **_credits(item, connector),
         cover_url=_kugou_cover(item.get("Image")),
         duration=_to_int(item.get("Duration") or 0) * 1000,
     )
@@ -448,6 +522,8 @@ def _kuwo_candidate(item: dict, connector: str) -> TagCandidate:
         original_title=_decode_html(item.get("NAME") or ""),
         artist=_decode_html(item.get("ARTIST") or ""),
         album=_decode_html(item.get("ALBUM") or ""),
+        year=_published(item.get("RELEASEDATE"), item.get("releaseDate"), item.get("pub")),
+        **_credits(item, connector),
         duration=_to_int(item.get("DURATION") or 0) * 1000,
         cover_url=_kuwo_cover(item.get("web_albumpic_short") or ""),
     )
@@ -937,6 +1013,8 @@ def search_tracks(title: str, artist: str = "", album: str = "",
                   progress=None) -> list[TagCandidate]:
     """多源多趟搜索并排序（对齐 musictag SearchCurrentContextTracks）。"""
     if (type(title) is not str or type(artist) is not str or type(album) is not str
+            or type(connector) is not str or not 1 <= len(connector) <= 8
+            or re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", connector)
             or any(len(value) > 512 or any(ord(c) < 32 for c in value) for value in (title, artist, album))
             or (sources is not None and (type(sources) is not list or not sources
                 or any(type(source) is not str or source not in _SOURCE_FUNCS for source in sources)))):
@@ -1024,7 +1102,7 @@ def auto_match(title: str, artist: str = "", album: str = "",
     result = MatchResult(ranked=ranked, errors=errors)
     if not ranked:
         return result
-    best = ranked[0]
+    best = _complete_credits(ranked)
     result.candidate = best
 
     if need_lyric:
@@ -1038,12 +1116,13 @@ def auto_match(title: str, artist: str = "", album: str = "",
                 break
             if progress:
                 progress(f"获取歌词：{cand.title}")
-            cand.lyric, cand.lyric_trans = load_lyric(cand)
-            if cand.lyric and cand.lyric_trans:
-                cand.lyric = merge_lyrics(cand.lyric, cand.lyric_trans)
-            if cand.lyric:
-                result.candidate = cand
-                best = cand
+            lyric, translated = load_lyric(cand)
+            if lyric:
+                # A lyric fallback can be a reissue. Its album, track number,
+                # artwork and date must not replace the winning recording.
+                best.lyric = merge_lyrics(lyric, translated)
+                best.lyric_trans = translated
+                best.lyric_source = cand.source
                 break
 
     if need_cover:
@@ -1059,6 +1138,31 @@ def auto_match(title: str, artist: str = "", album: str = "",
                 result.cover, result.cover_mime = data, mime
                 break
     return result
+
+
+def _complete_credits(ranked: list[TagCandidate]) -> TagCandidate:
+    """Only use unambiguous fields from an exact, duration-checked recording."""
+    best = replace(ranked[0])
+    if not (best.title and best.artist and best.album and best.duration > 0):
+        return best
+    same = [c for c in ranked[1:] if c.source != best.source and _same_track(c, best)
+            and c.duration > 0 and abs(c.duration - best.duration) <= 2000
+            and not (best.track and c.track and best.track != c.track)
+            and not (best.disc and c.disc and best.disc != c.disc)
+            and (c.year.startswith(best.year) or best.year.startswith(c.year))]
+    dates = {c.year for c in same if c.year}
+    if dates:
+        full = max(dates, key=len)
+        if not all(full.startswith(value) for value in dates):
+            return best
+        if len(full) > len(best.year):
+            best.year = full
+    for key in ("albumartist", "composer", "lyricist"):
+        if not getattr(best, key):
+            names = {getattr(c, key) for c in same if getattr(c, key)}
+            if len(names) == 1:
+                setattr(best, key, names.pop())
+    return best
 
 
 def _same_track(a: TagCandidate, b: TagCandidate) -> bool:
@@ -1079,25 +1183,6 @@ def _to_int(value) -> int:
         return int(float(str(value).strip()))
     except (TypeError, ValueError):
         return 0
-
-
-def _year_of_text(value: str) -> str:
-    m = re.search(r"(\d{4})", str(value or ""))
-    return m.group(1) if m else ""
-
-
-def _year_from_ts(value) -> str:
-    try:
-        ms = int(value or 0)
-    except (TypeError, ValueError):
-        return ""
-    if ms <= 0:
-        return ""
-    import datetime
-    try:
-        return datetime.datetime.fromtimestamp(ms / 1000).strftime("%Y")
-    except (OSError, ValueError):
-        return ""
 
 
 def format_duration(ms: int) -> str:

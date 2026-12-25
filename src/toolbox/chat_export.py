@@ -356,11 +356,15 @@ def load_conversation_messages(platform: str, conv_uid: str, *, limit: int = 120
     try:
         if not ensure_store(out_dir, platform):
             raise ChatExportError("empty")
-        return _store.load_messages(
+        page = _store.load_messages(
             out_dir, platform, conv_uid, limit=limit,
             search=search.strip(), max_results=max_results,
             before_seq=before_seq,
         )
+        if platform == "douyin":
+            from platforms.chat_export_douyin import local_message
+            page["messages"] = [local_message(m) for m in page["messages"]]
+        return page
     except _store.StoreNotFound as exc:
         raise ChatExportError("input", detail=str(exc)) from None
     except _store.StoreError as exc:
@@ -535,7 +539,11 @@ def run_export(platform: str, *, mode: str = "incremental", only_uid: str = "",
     finally:
         cookie = ""
         lock.release()
-    return safe_summary(payload, platform)
+    result = safe_summary(payload, platform)
+    if platform == "douyin":
+        result["repaired"] = int(payload.get("repaired") or 0)
+        result["unresolved"] = int(payload.get("unresolved") or 0)
+    return result
 
 
 def update_conversation(platform: str, conv_uid: str, *,

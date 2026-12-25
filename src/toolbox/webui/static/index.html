@@ -9,6 +9,50 @@
 <link rel="stylesheet" href="/music_complete.css">
 <link rel="stylesheet" href="/account_config.css">
 <link rel="stylesheet" href="/tracker_history.css">
+<style>
+.day-counter-toolbar { align-items: center; }
+.day-counter-search { flex: 1 1 240px; min-width: 180px; max-width: 480px; }
+.day-counter-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.day-counter-filter[aria-pressed="true"] { background: var(--panel-3); border-color: var(--accent); color: var(--link); }
+.day-counter-summary { margin-left: auto; white-space: nowrap; }
+.day-counter-list { display: grid; gap: 8px; }
+.day-counter-item { display: grid; grid-template-columns: minmax(0, 1fr) minmax(144px, auto) auto; align-items: center; gap: 12px; padding: 12px; border-radius: 8px; }
+.day-counter-details { min-width: 0; }
+.day-counter-title { overflow-wrap: anywhere; font-size: 15px; font-weight: 600; }
+.day-counter-date { margin-top: 4px; }
+.day-counter-note { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.day-counter-count { min-width: 144px; padding: 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-2); color: var(--link); font-size: 22px; font-weight: 600; text-align: center; overflow-wrap: anywhere; }
+.day-counter-actions { display: flex; flex-direction: column; gap: 6px; }
+.day-counter-action { min-width: 76px; padding: 5px 8px; }
+.day-counter-empty { max-width: 560px; }
+.day-counter-clear { margin-top: 12px; }
+.day-counter-dialog { width: min(720px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto; padding: 18px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text); }
+.day-counter-dialog::backdrop { background: rgba(7, 15, 28, .55); }
+.day-counter-dialog-title { margin-bottom: 14px; font-size: 15px; font-weight: 600; }
+.day-counter-form { display: grid; gap: 12px; }
+.day-counter-field { display: grid; gap: 5px; min-width: 0; }
+.day-counter-field .input { width: 100%; min-width: 0; }
+.day-counter-field textarea { resize: vertical; }
+.day-counter-field-error { color: var(--danger); font-size: 11px; }
+.day-counter-field-error[hidden] { display: none; }
+.day-counter-field .input[aria-invalid="true"] { border-color: var(--danger); }
+.day-counter-form-status { min-height: 18px; margin-top: 8px; color: var(--danger); font-size: 11px; }
+.day-counter-dialog-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+@media (max-width: 760px) {
+  .day-counter-toolbar { align-items: stretch; }
+  .day-counter-search { flex-basis: 100%; max-width: none; }
+  .day-counter-summary { margin-left: 0; }
+  .day-counter-item { grid-template-columns: minmax(0, 1fr) auto; }
+  .day-counter-count { grid-column: 1; justify-self: start; min-width: 0; }
+  .day-counter-actions { grid-column: 2; grid-row: 1 / span 2; }
+}
+@media (max-width: 480px) {
+  .day-counter-item { gap: 8px; padding: 10px; }
+  .day-counter-count { max-width: 100%; font-size: 18px; }
+  .day-counter-action { min-width: 68px; }
+  .day-counter-summary { flex-basis: 100%; }
+}
+</style>
 </head>
 <body>
 <div id="app">
@@ -63,6 +107,7 @@
       <button class="nav-item" data-route="image_sorter">媒体筛选</button>
       <button class="nav-item" data-route="rename_batch">批量改名</button>
       <button class="nav-item" data-route="quiz">刷题工具</button>
+      <button class="nav-item" data-route="day_counter">倒数日</button>
       <div class="nav-group-title">网络</div>
       <button class="nav-item" data-route="proxy">网络代理</button>
       <div class="nav-group-title">全局</div>

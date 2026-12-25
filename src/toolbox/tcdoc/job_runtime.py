@@ -55,6 +55,8 @@ _IMAGE_ERROR_RE = re.compile(
     r"|图片下载失败：图床响应内容不完整"
     r"|图片下载失败：图床响应超过大小限制"
     r"|图片下载失败，请稍后重试"
+    r"|本地图片校验失败，已保留原文件"
+    r"|图片保存位置已有其他文件，未覆盖"
     r"|图片保存失败，请稍后重试)"
     r"（[^\x00-\x1f\x7f]{1,120}）\Z")
 _BODY_OPERATIONS = frozenset(("body_preview",))
@@ -64,16 +66,21 @@ _METRICS_WRITE_OPERATIONS = frozenset(("metrics_rebuild",))
 _OPERATIONS = (_JOB_OPERATIONS | _HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS
                | _PROBE_OPERATIONS | _IMAGE_OPERATIONS | _READ_OPERATIONS
                | _METRICS_READ_OPERATIONS | _METRICS_WRITE_OPERATIONS | _BODY_OPERATIONS)
-_REASONS = frozenset(("input", "resources", "start", "timeout", "protocol",
-                      "identity", "principal", "session", "quota",
-                      "operation", "cleanup", "busy"))
 _MESSAGES = {
     "input": "采集任务输入无效，未执行",
+    "schedule_actions": "请在任务设置中至少勾选一项有效的采集内容",
+    "no_documents": "尚未配置任何腾讯文档",
     "resources": "采集任务进程安全限制失败；已提交的本地结果可能保留",
     "start": "采集任务工作进程无法启动，未执行",
     "timeout": "采集任务已达到整轮时间上限；已提交的本地结果可能保留",
     "protocol": "采集任务工作进程返回无效；已提交的本地结果可能保留",
-    "identity": "采集任务身份已失效；已提交的本地结果可能保留",
+    "identity": "腾讯文档登录状态已变化或不可用，采集已停止",
+    "login_required": "采集需要登录腾讯文档",
+    "login_incomplete": "腾讯文档登录信息不完整，采集已停止",
+    "login_rejected": "腾讯文档返回未登录，采集已停止",
+    "guest": "腾讯文档返回游客身份，采集已停止",
+    "access_denied": "腾讯文档拒绝访问，请检查文档权限",
+    "preflight": "腾讯文档登录验证请求失败，请检查网络或稍后重试",
     "principal": "采集任务服务器账号身份不可核实；已提交的本地结果可能保留",
     "session": "采集任务安全校验失败，已停止；已提交的本地结果可能保留",
     "quota": "采集任务数据限额已达到；已提交的本地结果可能保留",
@@ -81,6 +88,7 @@ _MESSAGES = {
     "cleanup": "采集任务进程回收尚未确认；已提交的本地结果可能保留",
     "busy": "采集任务工作进程繁忙，请稍后重试",
 }
+_REASONS = frozenset(_MESSAGES)
 _SLOTS = threading.BoundedSemaphore(2)
 _STATUS_SLOTS = threading.BoundedSemaphore(2)
 _STATUS_QUEUE_SIZE = 64
@@ -92,6 +100,12 @@ _BODY_CANCEL = ContextVar("tcdoc_runtime_body_cancel", default=None)
 _BODY_ROOT = ContextVar("tcdoc_runtime_body_root", default=None)
 
 
+def _task_collection(request):
+    """只有定时采集和全清单轻量测试接收阶段进度和协作停止。"""
+    return (request["operation"] in {"run_scheduled", "sync_tables"}
+            and request["kwargs"].get("task_feedback") is True)
+
+
 class _BodyCancelDeadline(Exception):
     """Private supervisor control flow, never a worker protocol reason."""
 
@@ -100,12 +114,20 @@ class JobCancelled(RuntimeError):
     """调用方主动取消：不是失败，不锁存任务范围、不写失败回执。"""
 
 
+def failure_message(reason: str) -> str:
+    """只显示本地定义的原因，不把子进程文本或未知原因传给任务页。"""
+    if type(reason) is not str or reason not in _REASONS:
+        return _MESSAGES["operation"]
+    return _MESSAGES[reason]
+
+
 class JobRuntimeError(RuntimeError):
     """Fixed safe error; child exception text is never forwarded."""
 
     def __init__(self, reason):
-        self.reason = reason if reason in _REASONS else "operation"
-        super().__init__(_MESSAGES[self.reason])
+        self.reason = reason if type(reason) is str and reason in _REASONS else "operation"
+        self.task_status = None
+        super().__init__(failure_message(self.reason))
 
 
 DIAG_MAX_BYTES = 256 * 1024
@@ -265,7 +287,13 @@ def _request(value):
             or not 0 < value["timeout"] <= MAX_SECONDS):
         raise JobRuntimeError("input")
     operation, options = value["operation"], value["kwargs"]
-    if operation == "sync_tables":
+    if "task_feedback" in options:
+        # 旧版父进程关闭 stdin 且只接受原计数。新协议须由任务入口显式选择。
+        if (options["task_feedback"] is not True or not _task_collection(value)
+                or (operation == "sync_tables" and options != {"light": True, "task_feedback": True})):
+            raise JobRuntimeError("input")
+        allowed = {"task_feedback", "light"} if operation == "sync_tables" else {"task_feedback"}
+    elif operation == "sync_tables":
         allowed = {"docs", "tab_ids", "light"}
     elif operation in {"collect_all", "metrics_rebuild"}:
         allowed = {"docs"}
@@ -476,6 +504,36 @@ def _validate_sync_tables_result(result):
     return result
 
 
+def _validate_scheduled_result(result, *, with_images=True):
+    """定时采集只回传四类计数、补图统计和已脱敏的有限失败明细。"""
+    from toolbox import task_run_store
+    _validate(result)
+    fields = {"counts", "failures", "images"} if with_images else {"counts", "failures"}
+    if (type(result) is not dict or set(result) != fields
+            or type(result["counts"]) is not dict
+            or set(result["counts"]) != {"history", "tables", "revisions", "members"}):
+        raise JobRuntimeError("protocol")
+    failed = 0
+    for pair in result["counts"].values():
+        if (type(pair) is not list or len(pair) != 2
+                or any(type(n) is not int for n in pair) or not 0 <= pair[0] <= pair[1] <= 1_000_000):
+            raise JobRuntimeError("protocol")
+        failed += pair[1] - pair[0]
+    if with_images:
+        images = result["images"]
+        if (type(images) is not dict or set(images) != {"existing", "downloaded", "failed"}
+                or any(type(n) is not int or n < 0 for n in images.values())
+                or sum(images.values()) > min(10_000_000, result["counts"]["tables"][1] * 10_000)):
+            raise JobRuntimeError("protocol")
+    details = result["failures"]
+    if (type(details) is not list or len(details) > min(failed, task_run_store.MAX_FAILURES)
+            or any(type(item) is not dict or set(item) != {"name", "reason"}
+                   or not _text(item["name"], 200)
+                   or not _text(item["reason"], task_run_store.MAX_TEXT_CHARS) for item in details)):
+        raise JobRuntimeError("protocol")
+    return result
+
+
 def _archive_result(request, result):
     """Validate the fixed owner DTOs on both sides of IPC.
 
@@ -483,6 +541,8 @@ def _archive_result(request, result):
     Web artifacts remain relative. No scope, ticket or callable crosses IPC.
     """
     operation = request["operation"]
+    if operation == "run_scheduled":
+        return _validate_scheduled_result(result, with_images=_task_collection(request))
     if operation == "sync_tables":
         return _validate_sync_tables_result(result)
     if operation in _BODY_OPERATIONS:
@@ -787,10 +847,7 @@ def supervised(operation):
                     # an enclosing parent scope. Preserving the fixed runtime
                     # reason does not permit catching it and reusing that scope.
                     if worker_claimed or exc.reason not in {"input", "busy", "start"}:
-                        error = {"identity": http_api.IdentityChanged,
-                                 "principal": http_api.PrincipalUnavailable}.get(
-                                     exc.reason, http_api.SessionStopped)
-                        stop_scope(error)
+                        stop_scope(http_api.session_error(exc.reason))
                     raise
         return guarded
     return decorate
@@ -1064,6 +1121,9 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
     timeout = request["timeout"]
     encoded = _encode(request)
     body = request["operation"] in _BODY_OPERATIONS
+    collection = request["schema"] == 1 and _task_collection(request)
+    last_task_status = None
+    stopped = False
     if body and len(encoded) > 16384:
         raise JobRuntimeError("input")
     deadline = time.monotonic() + timeout
@@ -1078,8 +1138,10 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
         if type(value) is not bool:
             raise JobRuntimeError("input")
         if value:
-            from toolbox.tcdoc.body_preview import CANCEL_SECONDS
-            cancel_deadline[0] = min(deadline, time.monotonic() + CANCEL_SECONDS)
+            # 任务测试等待当前写入、读回和清理结束，不用正文预览的短时强制停止。
+            if not collection:
+                from toolbox.tcdoc.body_preview import CANCEL_SECONDS
+                cancel_deadline[0] = min(deadline, time.monotonic() + CANCEL_SECONDS)
             cancel_requested.set()
             watchdog_wakeup.set()
     def checkpoint():
@@ -1096,6 +1158,8 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
             raise JobCancelled() from None
     checkpoint()
     if cancel_requested.is_set():
+        if not body:
+            raise JobCancelled()
         from toolbox.tcdoc.body_preview import cancelled_result
         check()
         return cancelled_result(request["kwargs"]["doc"], known=True)
@@ -1144,7 +1208,7 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
                 if not count:
                     raise OSError()
                 view = view[count:]
-            if body:
+            if body or collection:
                 while not finish_input.is_set():
                     if cancel_requested.wait(.01):
                         if not finish_input.is_set():
@@ -1197,6 +1261,9 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
         seen_result = False
         while True:
             checkpoint()
+            # 先确认管道是否读完，再解析本轮数据。若末帧在解析期间才到达，
+            # 下一轮必须先处理它，不能因子进程已退出就判定结果缺失。
+            output_complete = done.is_set()
             if timed_out.is_set():
                 raise JobRuntimeError("timeout")
             if fault.is_set() or overflow.is_set():
@@ -1239,8 +1306,19 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
                         if (len(frame["text"]) > 1024 or len(frame["text"].encode("utf-8")) > 1024
                                 or statuses > 512 or status_bytes > body_preview.MAX_STATUS_ENCODED):
                             raise JobRuntimeError("protocol")
+                    if collection:
+                        from toolbox.tcdoc.task_progress import decode
+                        try:
+                            decode(frame["text"])
+                        except ValueError:
+                            raise JobRuntimeError("protocol") from None
+                        last_task_status = frame["text"]
                     delivery.send(frame["text"])
                     checkpoint()
+                elif (collection and cancel_requested.is_set()
+                      and frame == {"type": "cancelled"}):
+                    seen_result = stopped = True
+                    finish_input.set()
                 elif frame.get("type") == "result":
                     seen_result = True
                     if type(frame.get("ok")) is not bool:
@@ -1253,7 +1331,7 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
                         except JobRuntimeError as exc:
                             _diagnose(request, "result rejected reason=%s" % exc.reason)
                             raise
-                        if body:
+                        if body or collection:
                             finish_input.set()
                     else:
                         if request["schema"] == 2:
@@ -1271,7 +1349,7 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
                 else:
                     raise _fail(request, "protocol", "unknown frame type")
             checkpoint()
-            if process.poll() is not None and done.is_set():
+            if output_complete and process.poll() is not None:
                 if not seen_result or consumed != len(output) or process.returncode != 0:
                     raise _fail(request, "protocol",
                                 "worker ended result=%d consumed=%d output=%d code=%s"
@@ -1280,7 +1358,14 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
                 break
             time.sleep(.01)
         delivery.finish(checkpoint)
+    except JobRuntimeError as exc:
+        # 即使没有界面回调，超时也能保留本轮最后一条已校验的任务进度。
+        if collection and exc.reason == "timeout":
+            exc.task_status = last_task_status
+        raise
     except _BodyCancelDeadline:
+        if not body:
+            raise JobCancelled() from None
         from toolbox.tcdoc.body_preview import cancelled_result
         result = cancelled_result(request["kwargs"]["doc"], known=not resumed)
     finally:
@@ -1315,6 +1400,8 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
             _QUARANTINED.append((process, job, threads, watchdog))
             raise JobRuntimeError("cleanup") from None
     check()
+    if stopped:
+        raise JobCancelled()
     if body and cancel_requested.is_set():
         from toolbox.tcdoc.body_preview import as_cancelled
         result = as_cancelled(request["kwargs"]["doc"], result)
@@ -1381,23 +1468,25 @@ def _private_pipes():
                 os.close(descriptor)
 
 
-def _silence_output():
-    """Keep native libraries and their children off the protocol channel."""
+def _isolate_standard_streams():
+    """只让私有副本读写协议。原生库初始化不能再碰正在等取消指令的输入管道。"""
     import msvcrt
+    with open(os.devnull, "rb") as empty:
+        os.dup2(empty.fileno(), 0)
     with open(os.devnull, "w", encoding="utf-8") as sink:
         os.dup2(sink.fileno(), 1)
         os.dup2(sink.fileno(), 2)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
     kernel.SetStdHandle.restype = wintypes.BOOL
-    for number, descriptor in ((-11, 1), (-12, 2)):
+    for number, descriptor in ((-10, 0), (-11, 1), (-12, 2)):
         if not kernel.SetStdHandle(number & 0xffffffff, msvcrt.get_osfhandle(descriptor)):
             raise JobRuntimeError("protocol")
     sys.stdout = open(os.devnull, "w", encoding="utf-8")
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 
-def _dispatch(request, on_status):
+def _dispatch(request, on_status, *, cancel=None):
     operation = request["operation"]
     principal_operations = (_HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS | _READ_OPERATIONS
                             | _METRICS_READ_OPERATIONS | _METRICS_WRITE_OPERATIONS | {"collect_all"})
@@ -1449,7 +1538,9 @@ def _dispatch(request, on_status):
         kwargs["source"] = "revisions" if operation == "read_revisions" else "members"
     if operation in _IMAGE_OPERATIONS and kwargs["tab_ids"] is not None:
         kwargs["tab_ids"] = set(kwargs["tab_ids"])
-    if operation != "run_scheduled":
+    if _task_collection(request):
+        kwargs["cancel"] = cancel
+    if operation != "run_scheduled" or _task_collection(request):
         kwargs["on_status"] = on_status
     result = function(*request["args"], **kwargs)
     if operation == "collect_all":
@@ -1524,7 +1615,7 @@ def worker_main() -> int:
     _WORKER_MODE = "starting"
     try:
         source, destination = _private_pipes()
-        _silence_output()
+        _isolate_standard_streams()
     except BaseException:
         return 1
     # File execution under -I never imports from cwd or user site. The only
@@ -1594,8 +1685,10 @@ def worker_main() -> int:
         else:
             request = _request(value)
         body_mode = not local_mode and request["operation"] in _BODY_OPERATIONS
-        if body_mode:
-            if length + 4 > 16384:
+        collection = not local_mode and _task_collection(request)
+        cancelled = None
+        if body_mode or collection:
+            if body_mode and length + 4 > 16384:
                 raise JobRuntimeError("input")
             body_cancelled = threading.Event()
             def control():
@@ -1615,9 +1708,10 @@ def worker_main() -> int:
                 if body_control_failed.is_set():
                     raise JobRuntimeError("protocol")
                 return body_cancelled.is_set()
-            _BODY_CANCEL.set(cancelled)
-            _BODY_ROOT.set(request["data_root"])
-            threading.Thread(target=control, daemon=True, name="tcdoc-body-control").start()
+            if body_mode:
+                _BODY_CANCEL.set(cancelled)
+                _BODY_ROOT.set(request["data_root"])
+            threading.Thread(target=control, daemon=True, name="tcdoc-control").start()
         elif source.read(1):
             raise JobRuntimeError("protocol")
         with open(os.devnull, "w", encoding="utf-8") as quiet, redirect_stdout(quiet):
@@ -1634,14 +1728,20 @@ def worker_main() -> int:
             with http_api.job_identity_scope() as scope:
                 scope.verify_token(request["expected_token"])
                 with _configured_root(_data_root(request["data_root"])):
-                    result = _dispatch(request, status)
+                    try:
+                        result = _dispatch(request, status, cancel=cancelled if collection else None)
+                        frame = {"type": "result", "ok": True, "result": result}
+                    except JobCancelled:
+                        if not collection or not cancelled():
+                            raise JobRuntimeError("protocol") from None
+                        frame = {"type": "cancelled"}
                     if status_failed or body_control_failed.is_set():
                         raise JobRuntimeError("protocol")
                     scope.check()
                 scope.verify_token(request["expected_token"])
                 body_control_done.set()
-                send({"type":"result", "ok":True, "result":result})
-                if body_mode:
+                send(frame)
+                if body_mode or collection:
                     # Parent closes stdin after seeing this result. Confirm
                     # EOF and every trailing control byte before exit code 0;
                     # a delayed reader cannot publish an unchecked success.
@@ -1671,12 +1771,8 @@ def worker_main() -> int:
             # Deliberately avoid importing application modules just to classify
             # malformed input, and never serialize arbitrary exception text.
             from toolbox.tcdoc import http_api, resource_guard
-            if isinstance(exc, http_api.IdentityChanged):
-                reason = "identity"
-            elif isinstance(exc, http_api.PrincipalUnavailable):
-                reason = "principal"
-            elif isinstance(exc, http_api.SessionStopped):
-                reason = "session"
+            if isinstance(exc, http_api.SessionStopped):
+                reason = http_api.session_reason(exc)
             elif isinstance(exc, resource_guard.ResourceLimitError):
                 reason = "quota"
         try:

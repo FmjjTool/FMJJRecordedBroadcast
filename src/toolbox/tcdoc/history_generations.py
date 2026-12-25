@@ -200,9 +200,8 @@ def _validate_view(view, source, doc_key):
 def reader(source, doc_key, *, view=None, path=None, legacy_unbound=False):
     """One fixed read snapshot. No init/migrate/create or principal fallback.
 
-    Legacy immutable reads require an explicit opt-in and a closed standalone
-    database: active WAL/journal sidecars are refused instead of ignored. This
-    does not establish protection against hostile path replacement.
+    Explicit local reads use a read-only transaction so committed WAL changes
+    are visible. A rollback journal still blocks the read.
     """
     storage_guard.validate_capture_key(doc_key)
     owner = _owner(source)
@@ -215,16 +214,18 @@ def reader(source, doc_key, *, view=None, path=None, legacy_unbound=False):
         uri = view.sqlite_uri(FILES[0])
         check = view._context.check
     elif legacy_unbound:
-        target = owner._output_path(path if path is not None else owner.db_path())
+        # 修订和成员共用路径校验，显式路径也只能指向本机库所在目录。
+        from .revision import _output_path
+        default = owner.db_path()
+        target = _output_path(path if path is not None else default)
+        if target.parent != default.parent:
+            raise _error()
         target = storage_guard.checked_sqlite_path(target)
-        # 采集写入期间 WAL 会有内容；本机只读必须能读到写入中的一致快照，
-        # 因此不再因非空 -wal/-journal 直接拒绝，改用普通只读连接（能读 WAL）。
         if target.with_name(target.name + "-journal").exists():
             raise _error()
         if not target.exists():
             yield None
             return
-        uri = target.as_uri() + "?mode=ro"
         check = storage_guard.check_active
     else:
         raise _error()
@@ -237,7 +238,10 @@ def reader(source, doc_key, *, view=None, path=None, legacy_unbound=False):
         return 0
     try:
         checkpoint()
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        if legacy_unbound:
+            conn = storage_guard.connect(target, readonly=True, timeout=5.0)
+        else:
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
         conn.set_progress_handler(checkpoint, 1000)
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")

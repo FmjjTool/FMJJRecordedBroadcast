@@ -25,7 +25,7 @@ def render_rename_pattern(pattern: str, tags: dict) -> str:
         "@3": str(tags.get("album") or ""),
         "@4": disc,
         "@5": track,
-        "@6": str(tags.get("year") or ""),
+        "@6": str(tags.get("year") or "")[:4],  # @6 仍表示年份，不扩展为完整发行日期
         "@7": str(tags.get("comment") or ""),
         "@8": str(tags.get("albumartist") or ""),
     }

@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from toolbox import task_run_store
+from toolbox.task_progress import cancelled_result
 from toolbox.task_file_log import append_line, clean_message
 
 LOG_MAX_BYTES = 2 * 1024 * 1024
@@ -146,25 +147,37 @@ def _collect_music_one(acc: dict) -> tuple[bool, str]:
 
 # ==================== 入口 ====================
 
-def collect_tracker_all(on_message=None, failures=None) -> tuple[int, int]:
+def collect_tracker_all(on_message=None, failures=None, *, feedback=None) -> tuple[int, int]:
     """采集全部网媒账号（指标 + 抖音直播历史），返回 (成功数, 账号总数)。
 
     GUI「同步前刷新」与定时任务共用同一条采集链路，避免两套实现漂移。
     failures 可选收集失败账号与原因，供定时任务结果页展示。
     """
     with _account_session("tracker") as accounts:
-        return _collect_all(accounts, _collect_tracker_one, on_message, failures)
+        return _collect_all(accounts, _collect_tracker_one, on_message, failures, feedback=feedback)
 
 
-def _collect_all(accounts, worker, on_message=None, failures=None):
+def _collect_all(accounts, worker, on_message=None, failures=None, *, feedback=None):
     if not accounts:
         return 0, 0
-    ok = 0
+    if feedback:
+        feedback.report("已处理账号", 0, len(accounts))
+
+    def collect_one(account):
+        # 已在途的请求正常收尾，排队的账号在开始前检查取消。
+        if feedback and feedback.is_set():
+            return None
+        return worker(account)
+
+    ok = done = 0
     with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as pool:
-        futures = [pool.submit(worker, acc) for acc in accounts]
+        futures = [pool.submit(collect_one, acc) for acc in accounts]
         for fut in as_completed(futures):
             try:
-                good, msg = fut.result()
+                result = fut.result()
+                if result is None:
+                    continue
+                good, msg = result
             except Exception as exc:  # noqa: BLE001 - 正常已在 worker 内捕获
                 good, msg = False, f"采集异常：{exc}"
             ok += 1 if good else 0
@@ -172,6 +185,9 @@ def _collect_all(accounts, worker, on_message=None, failures=None):
             log(msg)
             if not good and failures is not None:
                 failures.append({"name": "账号", "reason": msg})
+            done += 1
+            if feedback:
+                feedback.report("已处理账号", done, len(accounts))
             if on_message is not None:
                 try:
                     on_message(msg)
@@ -180,7 +196,7 @@ def _collect_all(accounts, worker, on_message=None, failures=None):
     return ok, len(accounts)
 
 
-def run_once(kind: str) -> dict:
+def run_once(kind: str, *, feedback=None) -> dict:
     """定时任务真实执行一次并记录结果（与 Windows 计划任务同一采集链路）。"""
     if type(kind) is not str or kind not in ("tracker", "music"):
         log("未知账号追踪任务类型")
@@ -191,14 +207,20 @@ def run_once(kind: str) -> dict:
         log(f"===== {kind_name}定时任务开始 =====")
         failures = []
         try:
+            if feedback:
+                feedback.report("读取账号列表")
+                if feedback.is_set():
+                    return cancelled_result()
             from toolbox.config_manager import init_all_configs
             init_all_configs()
             if kind == "tracker":
-                ok, total = collect_tracker_all(failures=failures)
+                ok, total = collect_tracker_all(failures=failures, feedback=feedback)
             else:
                 with _account_session("music") as accounts:
                     ok, total = _collect_all(accounts, _collect_music_one,
-                                             failures=failures)
+                                             failures=failures, feedback=feedback)
+            if feedback and feedback.is_set() and ok + len(failures) < total:
+                return cancelled_result(total, ok, failures)
             if total == 0:
                 log(f"[{kind_name}] 尚未配置任何账号，跳过")
                 return {"status": "skipped", "ok": False,

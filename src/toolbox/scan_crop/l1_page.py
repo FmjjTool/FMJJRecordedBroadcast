@@ -1,9 +1,8 @@
 """L1 页级分类 / 拆件层。
 
 handler 签名：``(context: PipelineContext, pieces: list) -> LayerResult | list``。
-输入 pieces 通常为空；返回整页拆出的 piece 列表；``LayerResult(handled=True)``
-表示接管本层后续 handler。内建 ``builtin.page_script`` 当前作为 L1–L4 复合实现
-注册在本层，迁移算法时再逐层拆出。
+内建 ``builtin.page_classify`` 输出原图和按优先级排列的候选区域，不生成透明图。
+扩展可补充元数据；``LayerResult(handled=True)`` 只接管本层剩余的处理器。
 """
 from __future__ import annotations
 

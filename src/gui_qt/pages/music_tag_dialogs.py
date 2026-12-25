@@ -15,7 +15,7 @@ from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
+    QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
     QVBoxLayout,
 )
@@ -27,7 +27,7 @@ from gui_qt.safe_image import ImageSafetyError, image_qpixmap
 from music import tag_history, tag_search, tags_io
 from music.picture_import import PictureImportError, import_picture_files
 from music.tag_match_rules import (
-    NUMBER_FIELDS, TEXT_MATCH_FIELDS, build_query, build_update_plan,
+    CREDIT_FIELDS, TEXT_MATCH_FIELDS, build_query, build_update_plan, candidate_fields,
 )
 from music.tag_rename_rules import render_rename_pattern
 
@@ -178,12 +178,17 @@ class AutoMatchDialog(QDialog):
         table = QTableWidget(0, 3)
         table.setHorizontalHeaderLabels(["字段", "写入方式", "覆盖已有值"])
         table.verticalHeader().setVisible(False)
-        table.horizontalHeader().setStretchLastSection(True)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        table.setColumnWidth(0, 150)
+        table.setColumnWidth(2, 145)
         table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        # 第 2/3 列是下拉框/勾选框，跳过不排序
-        table_sort.install(table, skip_columns=(1, 2))
+        # Native sorting moves the persistent editors with their items. Taking
+        # cell widgets out of the table would schedule them for deletion.
+        table_sort.install_callback(
+            table, lambda col, asc: table.sortItems(col, Qt.AscendingOrder if asc else Qt.DescendingOrder),
+            skip_columns=(1, 2))
         self.field_modes: dict[str, QComboBox] = {}
-        self.field_overwrite: dict[str, QCheckBox] = {}
+        self.field_overwrite: dict[str, QTableWidgetItem] = {}
         modes = {
             "cover": ["写入标签", "保存同名图片", "两者都写", "不处理"],
             "lyrics": ["写入标签", "保存同名 .lrc", "两者都写", "不处理"],
@@ -193,12 +198,16 @@ class AutoMatchDialog(QDialog):
             table.insertRow(i)
             table.setItem(i, 0, QTableWidgetItem(label))
             combo = QComboBox()
+            combo.setAccessibleName(f"{label}写入方式")
             combo.addItems(modes.get(key, ["写入标签", "不写入"]))
             combo.setCurrentIndex(settings.get("modes", {}).get(key, 0))
             table.setCellWidget(i, 1, combo)
-            cb = QCheckBox()
-            cb.setChecked(settings.get("overwrite", {}).get(key, False))
-            table.setCellWidget(i, 2, cb)
+            table.setRowHeight(i, max(table.rowHeight(i), combo.sizeHint().height() + 2))
+            cb = QTableWidgetItem()
+            cb.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+            cb.setData(Qt.AccessibleTextRole, f"覆盖已有{label}")
+            cb.setCheckState(Qt.Checked if settings.get("overwrite", {}).get(key) else Qt.Unchecked)
+            table.setItem(i, 2, cb)
             self.field_modes[key] = combo
             self.field_overwrite[key] = cb
         table.setFixedHeight(360)
@@ -234,7 +243,7 @@ class AutoMatchDialog(QDialog):
             "use_album": self.use_album.isChecked(),
             "threads": self.threads.value(),
             "sources": [k for k, cb in self.source_checks.items() if cb.isChecked()],
-            "overwrite": {k: cb.isChecked() for k, cb in self.field_overwrite.items()},
+            "overwrite": {k: item.checkState() == Qt.Checked for k, item in self.field_overwrite.items()},
             "modes": {k: combo.currentIndex() for k, combo in self.field_modes.items()},
         }
 
@@ -264,8 +273,7 @@ class AutoMatchDialog(QDialog):
         self.cancel_btn.setEnabled(True)
         self.log.clear()
         settings = self.current_settings()
-        # 后台线程不能读 Qt 控件：先把写入方式/覆盖勾选快照下来
-        settings["modes"] = {k: self.field_modes[k].currentIndex() for k in self.field_modes}
+        connector = self.settings.get("connector") or tags_io.DEFAULT_CONNECTOR
         rows = self.rows
 
         def job():
@@ -287,7 +295,7 @@ class AutoMatchDialog(QDialog):
                         used_filename=used_filename,
                         need_lyric=settings["modes"].get("lyrics", 3) != 3,
                         need_cover=settings["modes"].get("cover", 3) != 3,
-                        connector=tags_io.DEFAULT_CONNECTOR,
+                        connector=connector,
                     )
                 except Exception as exc:  # noqa: BLE001
                     return index, ("error", f"{type(exc).__name__}: {exc}")
@@ -392,8 +400,8 @@ class CombinedSearchDialog(QDialog):
         self.candidates: list[tag_search.TagCandidate] = []
         self._closed = False
         tags = row.get("tags") or {}
-        self._cover = b""
-        self._cover_mime = ""
+        self._lyric_preview = None
+        self.connector = getattr(parent, "_settings", {}).get("connector") or tags_io.DEFAULT_CONNECTOR
 
         v = QVBoxLayout(self)
         cond = QHBoxLayout()
@@ -422,7 +430,8 @@ class CombinedSearchDialog(QDialog):
         src.addStretch(1)
         v.addLayout(src)
 
-        self.table = _table(["来源", "标题", "艺术家", "专辑", "年份", "音轨", "碟号", "流派"])
+        self.table = _table(["来源", "标题", "艺术家", "专辑", "发行日期", "音轨", "碟号", "流派"])
+        self.table.setColumnWidth(4, 112)
         self.table.horizontalHeader().setStretchLastSection(False)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
@@ -433,24 +442,22 @@ class CombinedSearchDialog(QDialog):
 
         bottom = QHBoxLayout()
         self.preview = QLabel("选择候选后点「预览歌词」/「预览封面」")
-        self.preview.setStyleSheet("color:#888;")
+        self.preview.setTextFormat(Qt.PlainText)
+        self.preview.setWordWrap(True)
         bottom.addWidget(self.preview, 1)
         bottom.addWidget(_plain("预览歌词", self._preview_lyric))
         bottom.addWidget(_plain("预览封面", self._preview_cover))
         v.addLayout(bottom)
 
         fields = QGroupBox("应用字段")
-        fg = QHBoxLayout(fields)
+        fg = QGridLayout(fields)
         self.field_checks: dict[str, QCheckBox] = {}
-        for key, label in [("title", "标题"), ("artist", "艺术家"), ("album", "专辑"),
-                           ("year", "年份"), ("track", "音轨"), ("disc", "碟号"),
-                           ("genre", "风格"), ("comment", "注释"), ("lyrics", "歌词"),
-                           ("cover", "封面")]:
+        choices = TEXT_MATCH_FIELDS + [("lyrics", "歌词"), ("cover", "封面")]
+        for index, (key, label) in enumerate(choices):
             cb = QCheckBox(label)
-            cb.setChecked(key not in ("comment",))
+            cb.setChecked(key != "comment" and not (key in CREDIT_FIELDS and tags.get(key)))
             self.field_checks[key] = cb
-            fg.addWidget(cb)
-        fg.addStretch(1)
+            fg.addWidget(cb, index // 7, index % 7)
         v.addWidget(fields)
 
         bar = QHBoxLayout()
@@ -471,12 +478,17 @@ class CombinedSearchDialog(QDialog):
             return
         self.search_btn.setEnabled(False)
         self.info.setText("搜索中……")
+        self._lyric_preview = None
+        self.preview.setText("选择候选后可预览歌词和封面")
+        self.table.setRowCount(0)
+        self.candidates = []
+        artist, album = self.artist_edit.text().strip(), self.album_edit.text().strip()
+        sources = self._sources()
+        used_filename = not bool((self.row.get("tags") or {}).get("title"))
 
         def job():
-            return tag_search.search_tracks(
-                title, self.artist_edit.text().strip(), self.album_edit.text().strip(),
-                self._sources(),
-                used_filename=not bool((self.row.get("tags") or {}).get("title")))
+            return tag_search.search_tracks(title, artist, album, sources, used_filename=used_filename,
+                                            connector=self.connector)
 
         def done(result, err):
             self.search_btn.setEnabled(True)
@@ -506,7 +518,16 @@ class CombinedSearchDialog(QDialog):
         cand = self._selected()
         if not cand:
             return
-        self.preview.setText(f"{cand.source_name} · {cand.title} · {cand.artist} · {cand.album}")
+        summary = f"{cand.source_name} · {cand.title} · {cand.artist} · {cand.album}"
+        values = candidate_fields(cand, self._preview_text(cand), self.row.get("tags") or {})
+        people = [f"{label} {values[key]}" for key, label in TEXT_MATCH_FIELDS
+                  if key in CREDIT_FIELDS and values.get(key)]
+        self.preview.setText(" · ".join([summary, *people]))
+
+    def _preview_text(self, cand):
+        if self._lyric_preview and self._lyric_preview[0] is cand:
+            return self._lyric_preview[1]
+        return ""
 
     def _preview_lyric(self):
         cand = self._selected()
@@ -515,6 +536,8 @@ class CombinedSearchDialog(QDialog):
         self.preview.setText("加载歌词……")
 
         def done(res, err):
+            if self._closed or self._selected() is not cand:
+                return
             if err:
                 self.preview.setText(f"歌词加载失败：{err}")
                 return
@@ -522,6 +545,8 @@ class CombinedSearchDialog(QDialog):
             if not lyric:
                 self.preview.setText("该候选没有歌词")
                 return
+            self._lyric_preview = (cand, lyric)
+            self._on_select()
             text = lyric + (("\n\n[翻译]\n" + trans) if trans else "")
             dlg = QDialog(self)
             dlg.setWindowTitle(f"歌词预览 — {cand.title}")
@@ -540,7 +565,6 @@ class CombinedSearchDialog(QDialog):
         if not cand or not cand.cover_url:
             self.preview.setText("该候选没有封面")
             return
-        self._cover, self._cover_mime = b"", ""
         self.preview.setText("下载封面……")
 
         def done(res, err):
@@ -557,10 +581,8 @@ class CombinedSearchDialog(QDialog):
             except ImageSafetyError:
                 pm = QPixmap()
             if pm.isNull():
-                self._cover, self._cover_mime = b"", ""
                 self.preview.setText("封面无法安全显示")
                 return
-            self._cover, self._cover_mime = data, mime
             lbl.setPixmap(pm.scaled(480, 480, Qt.KeepAspectRatio, Qt.SmoothTransformation))
             lbl.setAlignment(Qt.AlignCenter)
             lv.addWidget(lbl)
@@ -575,14 +597,17 @@ class CombinedSearchDialog(QDialog):
         if not cand:
             self.info.setText("请先选择一个候选")
             return
-        want_lyric = self.field_checks["lyrics"].isChecked()
-        want_cover = self.field_checks["cover"].isChecked()
+        selected = {key for key, cb in self.field_checks.items() if cb.isChecked()}
+        want_lyric = "lyrics" in selected
+        want_cover = "cover" in selected
+        previewed = self._preview_text(cand)
+        current = dict(self.row.get("tags") or {})
         self.setEnabled(False)
         self.info.setText("获取歌词/封面……")
 
         def job():
-            lyric = ""
-            if want_lyric:
+            lyric = previewed
+            if want_lyric and not lyric:
                 lyric, _trans = tag_search.load_lyric(cand)
             cover = b""
             mime = ""
@@ -596,27 +621,14 @@ class CombinedSearchDialog(QDialog):
                 self.info.setText(f"获取失败：{err}")
                 return
             lyric, cover, mime = res
-            tags_update = {}
-            for key, cb in self.field_checks.items():
-                if not cb.isChecked():
-                    continue
-                if key == "lyrics":
-                    if lyric:
-                        tags_update["lyrics"] = lyric
-                elif key == "cover":
-                    if cover:
-                        self._cover, self._cover_mime = cover, mime
-                else:
-                    value = getattr(cand, key, "")
-                    if key in NUMBER_FIELDS:
-                        value = str(value) if value else ""
-                    value = str(value or "").strip()
-                    if value:
-                        tags_update[key] = value
+            tags_update = {key: value for key, value in candidate_fields(cand, lyric, current).items()
+                           if key in selected}
+            if want_lyric and lyric:
+                tags_update["lyrics"] = lyric
             self.result_data = {
                 "tags": tags_update,
-                "cover": self._cover if self.field_checks["cover"].isChecked() else b"",
-                "cover_mime": self._cover_mime,
+                "cover": cover,
+                "cover_mime": mime,
                 "title": cand.title,
             }
             self.accept()
@@ -1505,7 +1517,8 @@ class HistoryDialog(QDialog):
         self.records = tag_history.history(path)
 
         v = QVBoxLayout(self)
-        self.table = _table(["时间", "标题", "艺术家", "专辑", "年份", "音轨", "碟号"])
+        self.table = _table(["时间", "标题", "艺术家", "专辑", "发行日期", "音轨", "碟号"])
+        self.table.setColumnWidth(4, 112)
         self.table.itemSelectionChanged.connect(self._detail)
         v.addWidget(self.table, 1)
         self.detail = QPlainTextEdit()

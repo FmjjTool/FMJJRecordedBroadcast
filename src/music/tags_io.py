@@ -23,14 +23,15 @@ import base64
 import os
 import re
 import struct
+from datetime import date, datetime
 
 import mutagen
 import mutagen.asf
 from mutagen.apev2 import APEBinaryValue, APEv2
 from mutagen.flac import Picture
 from mutagen.id3 import (
-    APIC, COMM, ID3, TALB, TCOM, TCON, TDRC, TEXT, TIT2, TPE1, TPE2, TPOS,
-    TBPM, TRCK, USLT,
+    APIC, COMM, ID3, TALB, TCOM, TCON, TDRC, TDRL, TEXT, TIT2, TPE1, TPE2, TPOS,
+    TBPM, TRCK, TXXX, USLT,
 )
 from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
 
@@ -106,12 +107,21 @@ _ID3_FRAME = {
     "composer": "TCOM", "lyricist": "TEXT",
 }
 
+_ID3_CREDIT_ALIASES = {
+    "albumartist": ("TXXX:ALBUMARTIST", "TXXX:ALBUM ARTIST", "TXXX:Album Artist"),
+    "composer": ("TXXX:COMPOSER", "TXXX:Composer"),
+    "lyricist": ("TXXX:LYRICIST", "TXXX:Lyricist"),
+}
+
 _VORBIS_KEY = {
     "title": ("TITLE",), "artist": ("ARTIST",), "album": ("ALBUM",),
-    "albumartist": ("ALBUMARTIST", "ALBUM ARTIST", "ALBUM_ARTIST"),
-    "year": ("DATE", "YEAR"), "genre": ("GENRE",), "bpm": ("BPM",),
-    "composer": ("COMPOSER",),
-    "lyricist": ("LYRICIST", "AUTHOR"), "comment": ("COMMENT",),
+    "albumartist": ("ALBUMARTIST", "ALBUM ARTIST", "ALBUM_ARTIST",
+                    "ALBUMARTISTS", "ALBUM ARTISTS", "ALBUM_ARTISTS"),
+    "year": ("DATE", "RELEASEDATE", "RELEASE DATE", "RELEASE_DATE", "YEAR"),
+    "genre": ("GENRE",), "bpm": ("BPM",),
+    "composer": ("COMPOSER", "COMPOSERS"),
+    "lyricist": ("LYRICIST", "LYRICISTS", "LYRICS BY", "LYRICSBY", "LYRICS_BY", "AUTHOR"),
+    "comment": ("COMMENT",),
     "lyrics": ("LYRICS", "UNSYNCEDLYRICS"),
 }
 
@@ -121,6 +131,8 @@ _APE_KEY = {
     "composer": "Composer", "lyricist": "Lyricist", "comment": "Comment",
     "lyrics": "Lyrics",
 }
+
+_APE_ALIASES = {"albumartist": ("AlbumArtist",), "year": ("Date", "ReleaseDate")}
 
 _MP4_KEY = {
     "title": "\xa9nam", "artist": "\xa9ART", "album": "\xa9alb",
@@ -180,11 +192,40 @@ def parse_number_count(value) -> tuple[int, int]:
     return number, count
 
 
+def release_date(value) -> str:
+    """Keep the precision supplied by the tag. The public key remains 'year'."""
+    if type(value) is int and 0 < value <= 99999999:
+        value = str(value)
+    if type(value) is not str or len(value) > 64:
+        return ""
+    text = value.strip()
+    try:
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9:.+Z-]+", text):
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).date().isoformat()
+        if re.fullmatch(r"[0-9]{8}", text):
+            text = f"{text[:4]}-{text[4:6]}-{text[6:]}"
+        if re.fullmatch(r"[0-9]{4}年(?:[0-9]{1,2}月(?:[0-9]{1,2}日)?)?", text):
+            text = text.replace("年", "-").replace("月", "-").removesuffix("日").removesuffix("-")
+        match = re.fullmatch(r"([0-9]{4})(?:([-./])([0-9]{1,2})(?:\2([0-9]{1,2}))?)?", text)
+        if match:
+            year, _, month, day = match.groups()
+            iso = date(int(year), int(month or 1), int(day or 1)).isoformat()
+            return iso if day else iso[:7] if month else iso[:4]
+    except ValueError:
+        pass
+    return ""
 
 
-def _year_of(text: str) -> str:
-    m = re.search(r"(\d{4})", str(text or ""))
-    return m.group(1) if m else ""
+def _tag_date(values) -> str:
+    """An alias can refine a year, but cannot change an established date."""
+    result = ""
+    for value in values:
+        parsed = release_date(value)
+        if parsed and (not result or parsed.startswith(result + "-")):
+            result = parsed
+            if len(result) == 10:
+                break
+    return result
 
 
 def genre_name(index: int) -> str:
@@ -314,15 +355,11 @@ def _read_id3(tags: ID3) -> dict:
     out["title"] = _id3_text(tags, "TIT2")
     out["artist"] = _id3_text(tags, "TPE1")
     out["album"] = _id3_text(tags, "TALB")
-    out["albumartist"] = _id3_text(tags, "TPE2")
-    out["composer"] = _id3_text(tags, "TCOM")
-    out["lyricist"] = _id3_text(tags, "TEXT")
+    for field, aliases in _ID3_CREDIT_ALIASES.items():
+        out[field] = _id3_text(tags, _ID3_FRAME[field], *aliases)
     out["bpm"] = _id3_text(tags, "TBPM")
 
-    year = _id3_text(tags, "TDRC")
-    if not year:
-        year = _id3_text(tags, "TYER")
-    out["year"] = _year_of(year)
+    out["year"] = _id3_date(tags)
 
     track, track_count = parse_number_count(_id3_text(tags, "TRCK"))
     disc, disc_count = parse_number_count(_id3_text(tags, "TPOS"))
@@ -338,6 +375,33 @@ def _read_id3(tags: ID3) -> dict:
     out["comment"] = _id3_pick_comment(tags)
     out["lyrics"] = _id3_pick_lyrics(tags)
     return out
+
+
+def _id3_date(tags: ID3) -> str:
+    # TDRL is release time, TDRC is often just the recording date.
+    return _tag_date(_id3_text(tags, key) for key in
+                     ("TDRL", "TXXX:RELEASEDATE", "TDRC", "TYER"))
+
+
+def _id3_save_date(tag: ID3, tags: dict, version: int, enc: int):
+    # v2.3 drops TDRL and cannot represent a month without a day in TDAT.
+    # Keep a separate release date through conversion, including other edits.
+    if "year" in tags:
+        value = tags["year"]
+        recorded = _id3_text(tag, "TDRC")
+        legacy = _id3_text(tag, "TXXX:RELEASEDATE")
+        month_alias = len(legacy) == 7 and legacy[:4] == recorded
+        separate = recorded and ("TDRL" in tag or (legacy and not month_alias))
+        tag.delall("TDRL")
+        tag.delall("TXXX:RELEASEDATE")
+        if value and separate:
+            tag.add(TDRL(encoding=enc, text=value))
+        else:
+            _id3_set_text(tag, "TDRC", value, enc)
+    if version == 3:
+        value = _id3_date(tag)
+        if value and ("TDRL" in tag or len(value) == 7):
+            tag.add(TXXX(encoding=enc, desc="RELEASEDATE", text=[value]))
 
 
 def _id3_encoding(id3_version: int) -> int:
@@ -368,10 +432,10 @@ def _save_id3(audio, tags: dict, pictures, id3_version: int):
         if field in tags:
             val = str(tags.get(field) or "").strip()
             _id3_set_text(tag, _ID3_FRAME[field], val, enc)
+            for alias in _ID3_CREDIT_ALIASES.get(field, ()):
+                tag.delall(alias)
 
-    if "year" in tags:
-        year = _year_of(tags.get("year") or "")
-        _id3_set_text(tag, "TDRC", year, enc)
+    _id3_save_date(tag, tags, int(id3_version), enc)
 
     if "track" in tags or "track_count" in tags:
         number, _old = parse_number_count(tags.get("track"))
@@ -440,8 +504,16 @@ def _vorbis_get(audio, keys) -> list:
 def _read_vorbis(audio) -> dict:
     out = _empty()
     for field, keys in _VORBIS_KEY.items():
-        out[field] = _join(_vorbis_get(audio, keys), DEFAULT_CONNECTOR)
-    out["year"] = _year_of(out["year"])
+        if field == "year":
+            out[field] = _tag_date(_vorbis_get(audio, keys))
+            continue
+        # Only join multiple values of the first populated spelling. Two
+        # spellings may repeat the artist or even contain different lyrics.
+        for key in keys:
+            value = _join(_vorbis_get(audio, (key,)), DEFAULT_CONNECTOR)
+            if value:
+                out[field] = value
+                break
 
     track, track_count = parse_number_count(_join(_vorbis_get(audio, ("TRACKNUMBER",)), "/"))
     if not track_count:
@@ -481,9 +553,6 @@ def _save_vorbis(audio, tags: dict, pictures, is_flac: bool):
             _vorbis_set(audio, keys[0], val)
             for alt in keys[1:]:
                 _vorbis_del(audio, alt)
-
-    if "year" in tags:
-        _vorbis_set(audio, "DATE", _year_of(tags.get("year") or ""))
 
     if "track" in tags or "track_count" in tags:
         num = parse_number_count(tags.get("track"))[0]
@@ -537,7 +606,7 @@ def _read_mp4(audio: MP4) -> dict:
     if freeform:
         out["lyricist"] = _join(
             [bytes(x).decode("utf-8", "replace") for x in freeform], DEFAULT_CONNECTOR)
-    out["year"] = _year_of(out["year"])
+    out["year"] = _tag_date(t.get(_MP4_KEY["year"]) or ())
     trkn = t.get("trkn")
     disk = t.get("disk")
     if trkn:
@@ -587,12 +656,6 @@ def _save_mp4(audio: MP4, tags: dict, pictures, _id3_version: int):
         val = str(tags.get("lyricist") or "").strip()
         if val:
             t[key] = [MP4FreeForm(val.encode("utf-8"))]
-    if "year" in tags:
-        y = _year_of(tags.get("year") or "")
-        if "\xa9day" in t:
-            del t["\xa9day"]
-        if y:
-            t["\xa9day"] = [y]
     if "track" in tags or "track_count" in tags:
         num = parse_number_count(tags.get("track"))[0]
         total = parse_number_count(tags.get("track_count"))[0]
@@ -638,7 +701,7 @@ def _read_asf(audio) -> dict:
     out = _empty()
     for field, key in _ASF_KEY.items():
         out[field] = _asf_text(audio, key)
-    out["year"] = _year_of(out["year"])
+    out["year"] = release_date(out["year"])
     track, track_count = parse_number_count(_asf_text(audio, "WM/TrackNumber"))
     disc, disc_count = parse_number_count(_asf_text(audio, "WM/PartOfSet"))
     out["track"] = str(track) if track else ""
@@ -660,12 +723,6 @@ def _save_asf(audio, tags: dict, pictures, _id3_version: int):
                 del audio[key]
             if val:
                 audio[key] = val
-    if "year" in tags:
-        val = _year_of(tags.get("year") or "")
-        if "WM/Year" in audio:
-            del audio["WM/Year"]
-        if val:
-            audio["WM/Year"] = val
     if "track" in tags or "track_count" in tags:
         num = parse_number_count(tags.get("track"))[0]
         total = parse_number_count(tags.get("track_count"))[0]
@@ -738,11 +795,11 @@ def _read_ape(path: str) -> dict:
     if t is None:
         return out
     for field, key in _APE_KEY.items():
-        try:
-            out[field] = str(t[key]).strip()
-        except (KeyError, Exception):
-            out[field] = ""
-    out["year"] = _year_of(out["year"])
+        keys = (key, *_APE_ALIASES.get(field, ()))
+        if field == "year":
+            out[field] = _tag_date(_ape_get(t, k) for k in keys)
+        else:
+            out[field] = _ape_get(t, *keys)
     track, track_count = parse_number_count(_ape_get(t, "Track", "TrackNumber"))
     disc, disc_count = parse_number_count(_ape_get(t, "Disc", "DiscNumber"))
     out["track"] = str(track) if track else ""
@@ -770,16 +827,11 @@ def _save_ape(path: str, tags: dict, pictures, _id3_version: int):
             val = str(tags.get(field) or "")
             if field != "lyrics":
                 val = val.strip()
-            if key in t:
-                del t[key]
+            for name in (key, *_APE_ALIASES.get(field, ())):
+                if name in t:
+                    del t[name]
             if val:
                 t[key] = val
-    if "year" in tags:
-        val = _year_of(tags.get("year") or "")
-        if "Year" in t:
-            del t["Year"]
-        if val:
-            t["Year"] = val
     if "track" in tags or "track_count" in tags:
         num = parse_number_count(tags.get("track"))[0]
         total = parse_number_count(tags.get("track_count"))[0]
@@ -1156,7 +1208,7 @@ def _load_tags_all(path: str, connector: str) -> dict:
     except Exception:
         return _empty()
     if connector and connector != DEFAULT_CONNECTOR:
-        for field in ("artist", "genre", "composer", "albumartist"):
+        for field in ("artist", "genre", "composer", "lyricist", "albumartist"):
             if out.get(field):
                 parts = [p for p in str(out[field]).split(DEFAULT_CONNECTOR) if p]
                 out[field] = connector.join(parts)
@@ -1166,6 +1218,12 @@ def _load_tags_all(path: str, connector: str) -> dict:
 def save_tags(path: str, tags: dict, *, id3_version: int = DEFAULT_ID3_VERSION,
               pictures: list[Pic] | None = None):
     """写入标签（只处理 tags 中出现的字段；空串 = 删除该字段）。"""
+    if "year" in tags:
+        raw = tags["year"]
+        parsed = release_date(raw)
+        if not parsed and not (type(raw) is str and len(raw) <= 64 and not raw.strip()):
+            raise ValueError("发行日期无效，请填写 YYYY、YYYY-MM 或 YYYY-MM-DD，或留空清除")
+        tags = dict(tags, year=parsed)
     if "bpm" in tags:
         tags = dict(tags)
         tags["bpm"] = normalize_bpm(tags["bpm"])

@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   var labels = { title: '标题', artist: '艺术家', album: '专辑', albumartist: '专辑艺术家',
-    year: '年份', track: '音轨', track_count: '总音轨', disc: '碟号', disc_count: '总碟数',
+    year: '发行日期', track: '音轨', track_count: '总音轨', disc: '碟号', disc_count: '总碟数',
     genre: '风格', composer: '作曲家', lyricist: '作词家', comment: '注释', lyrics: '歌词', cover: '封面' };
   var sources = { netease: '网易云音乐', qq: 'QQ音乐', kugou: '酷狗音乐', kuwo: '酷我音乐' };
   var textKeys = ['title', 'artist', 'album', 'albumartist', 'year', 'track', 'track_count',
@@ -262,6 +262,9 @@
       var load = button('载入表单草稿', function () {
         if (running || o.isBusy() || !snapshot || snapshot.signature !== signature() || snapshot.fields !== fieldsSignature()
             || snapshot.query !== querySignature() || snapshot.selected !== selected) { invalidate(); notice.textContent = '内容或候选已变化，请重新预览。'; return; }
+        var previous = o.getForm().year || '', next = snapshot.result.fields.year;
+        if (next && next.length < previous.length && !window.confirm('当前发行日期为 ' + previous
+            + '，候选只提供 ' + next + '。仍要用较短的日期替换草稿吗？')) return;
         try { o.stageCurrent(snapshot.result.fields, snapshot.result.picture, snapshot.pictureIdentity); }
         catch (error) { notice.textContent = '载入失败：' + error.message; return; }
         invalidate(); notice.textContent = '已载入表单草稿；封面只替换前封面，其他图片保留。请核对后写入标签。';
@@ -350,7 +353,7 @@
         var sourceHost = h('div', { class: 'toolbar' }); Object.keys(sources).forEach(function (key) {
           var choice = checkbox(sources[key], state.sources.indexOf(key) >= 0); controls[key] = choice.control; sourceHost.appendChild(choice.node);
         }); content.appendChild(sourceHost);
-        manualKeys.concat(['cover', 'lyrics']).forEach(function (key) {
+        Object.keys(state.modes).forEach(function (key) {
           var media = key === 'lyrics' || key === 'cover', select = h('select', { class: 'select', 'aria-label': labels[key] + '自动匹配方式' });
           (media ? ['内嵌', '同名文件', '内嵌与同名文件', '不处理'] : ['匹配', '不处理']).forEach(function (label, index) { select.appendChild(h('option', { value: index }, label)); });
           select.value = String(state.modes[key] || 0); modes[key] = select; var replace = checkbox('覆盖已有值', state.overwrite[key]); overwrite[key] = replace.control;

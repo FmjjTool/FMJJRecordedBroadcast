@@ -78,9 +78,15 @@
       state.expanded = result.platforms.length ? 0 : -1;
       task.incomplete = result.details_status !== 'complete';
       state.warning = task.incomplete;
-      state.message = task.incomplete
-        ? result.details_error.message + '。已保留上榜概览和已读明细。'
-        : (result.platforms.length ? '榜单查询已完成。' : '平台暂未返回这首歌的榜单记录。');
+      if (task.incomplete) {
+        var retained = result.detail_count > 0 ? '上榜概览和 ' + result.detail_count + ' 条明细' : '上榜概览';
+        state.message = result.details_error.message + '。已保留' + retained + '。';
+      } else {
+        state.message = result.platforms.length ? '榜单查询已完成。' : '平台暂未返回这首歌的榜单记录。';
+        if (result.used_standard_fallback === true) {
+          state.message = '酷狗概念版登录已失效，已改用酷狗主版查询。' + state.message;
+        }
+      }
     }
     task.succeeded = true;
   }

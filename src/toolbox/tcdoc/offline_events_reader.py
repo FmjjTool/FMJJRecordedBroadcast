@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import time
 
 DOC_KEY = 'DRnd3bkhkQUR1aEJr'
 TAB_NAME = '线下活动'
@@ -257,6 +258,113 @@ def local_view(options):
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, UnicodeError, OverflowError, RecursionError):
         operation.check()
         _reject('operation')
+
+
+def _schedule_stamp(path):
+    from . import storage_guard as guard
+    guard.checked_sqlite_path(path)
+    def stamp(part):
+        info = part.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+    main = stamp(path)
+    if not main[2]:
+        _reject()
+    try:
+        if path.with_name(path.name + '-journal').stat().st_size:
+            _reject('busy')
+    except FileNotFoundError:
+        pass
+    try:
+        wal = stamp(path.with_name(path.name + '-wal'))
+    except FileNotFoundError:
+        wal = None
+    return main, wal
+
+
+def read_schedule_snapshot():
+    """采集进程内只读固定表的日期和名称，沿用本轮身份与时限，不启动离线任务。"""
+    from toolbox import config_manager
+    from . import http_api, job_runtime, storage_guard as guard, table_cache
+    scope = http_api._JOB_IDENTITY.get()
+    if scope is None or not job_runtime.is_worker():
+        _reject('input')
+    deadline = time.monotonic() + min(10.0, scope.remaining())
+    base = config_manager.get_export_dir_readonly()
+    path = base / config_manager.EXPORT_CATEGORIES['tcdoc'] / 'tables.db'
+    before = _schedule_stamp(path)
+    nodes = [0]
+    total = 0
+
+    def check():
+        scope.check()
+        if time.monotonic() >= deadline:
+            _reject('timeout')
+
+    def decode(text):
+        nonlocal total
+        if type(text) is not str:
+            _reject()
+        size = _access()._utf8_size(text, MAX_JSON_BYTES)
+        total += size
+        if total > MAX_RAW_BYTES:
+            _reject('resources')
+        scope.consume_decoded_bytes(size)
+        value = table_cache._decode_json(text, nodes, check)
+        return _access().bounded_tree(value, max_nodes=MAX_NODES)
+
+    target = (DOC_KEY, TAB_FALLBACK)
+    events = []
+    with closing(guard.connect(path, readonly=True, timeout=.1)) as conn:
+        conn.set_progress_handler(lambda: (check(), 0)[1], 1000)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_JSON_BYTES + 65536)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 65536)
+        for pragma in ('query_only=ON', 'trusted_schema=OFF', 'temp_store=MEMORY'):
+            conn.execute('PRAGMA ' + pragma)
+        conn.execute('BEGIN')
+        if not table_cache._schema(conn)[0]:
+            _reject()
+        meta = conn.execute('SELECT n_rows,skipped,cols_json FROM sheets '
+                            'WHERE doc_key=? AND tab_id=?', target).fetchone()
+        if (meta is None or type(meta[0]) is not int or not 0 <= meta[0] <= MAX_ROWS
+                or type(meta[1]) is not int or meta[1] != 0):
+            _reject()
+        columns = decode(meta[2])
+        if type(columns) is not list or len(columns) > 2048:
+            _reject()
+        names = set()
+        for column in columns:
+            if (type(column) is not dict or not _string(column.get('name'), 2048, empty=False)
+                    or column['name'] in names):
+                _reject()
+            names.add(column['name'])
+        if not {'活动日期', '活动名称'} <= names:
+            _reject()
+        count = 0
+        rows = conn.execute('SELECT row_no,data_json FROM rows WHERE doc_key=? AND tab_id=? '
+                            'ORDER BY row_no LIMIT ?', (*target, meta[0] + 1))
+        for row_no, encoded in rows:
+            count += 1
+            if count > meta[0] or type(row_no) is not int or row_no < 0:
+                _reject()
+            values = decode(encoded)
+            if (type(values) is not dict or len(values) > 2048
+                    or not _string(values.get('活动日期'), 256)
+                    or not _string(values.get('活动名称'), 1024)):
+                _reject()
+            day, name = values['活动日期'].strip(), values['活动名称'].strip()
+            if not day and not name:
+                continue
+            if not day or not name or len(events) >= MAX_EVENTS:
+                _reject()
+            events.append({'date': day, 'name': name})
+        if count != meta[0]:
+            _reject('changed')
+        check()
+    if before != _schedule_stamp(path):
+        _reject('changed')
+    check()
+    return events
 
 
 def read_events(years, *, check=None, timeout=60.0):

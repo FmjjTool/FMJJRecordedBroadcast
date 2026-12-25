@@ -4,6 +4,7 @@
 依次询问 provider，返回非 None 结果即采用；外部 provider 抛错或返回非法值时
 跳过并继续后续 provider。内置 ``builtin.legacy_replay`` 为最终兜底，异常保持
 原样抛出（例如 ``read_working_image`` 的尺寸不一致 RuntimeError）。
+多源海报和附加手动转向只走内置回放，以逐张核对身份和像素并正确转向。
 
 ImageSlot 字段契约与导出函数 ``save_cropped`` 当前仍在页面模块中；后续迁移
 导出适配器时可沿用同一注册表模式扩展，不在本阶段扩大改动范围。
@@ -107,7 +108,10 @@ def replay_working_image(
     on_error: Optional[Callable[[str, Exception], None]] = None,
     trace: Optional[list] = None,
 ):
+    built_in_only = getattr(slot, "poster", None) is not None or getattr(slot, "manual_turn", 0) != 0
     for handler in _REPLAY_REGISTRY.handlers():
+        if built_in_only and not handler.builtin:
+            continue
         started = time.perf_counter()
         if handler.builtin:
             result = handler.run(slot)

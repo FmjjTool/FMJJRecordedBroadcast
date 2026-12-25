@@ -13,6 +13,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+from .chat_export_douyin_source import storage_message
+
 DB_NAME = "chat_export.db"
 SCHEMA_VERSION = 1
 MAX_DB_BYTES = 512 * 1024 * 1024
@@ -78,13 +80,16 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
-def _int_value(value) -> int:
+def _timestamp_ms(value) -> int:
     try:
         if isinstance(value, bool):
             return 0
         if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
             return 0
-        return int(value or 0)
+        ts = int(value or 0)
+        # Unknown timestamps sort before dated messages and must not become
+        # the conversation's latest date. The ISO year has four digits.
+        return ts if 0 < ts < 253402300800000 else 0
     except (TypeError, ValueError, OverflowError):
         return 0
 
@@ -176,7 +181,7 @@ def write_payload(out_dir: Path, payload: dict) -> None:
                 continue
             seen_uids.add(uid)
             raw_messages = [m for m in (conv.get("messages") or []) if isinstance(m, dict)]
-            raw_messages.sort(key=lambda m: (_int_value(m.get("ts")), str(m.get("id") or "")))
+            raw_messages.sort(key=lambda m: (_timestamp_ms(m.get("ts")), str(m.get("id") or "")))
             name = str(conv.get("name") or uid)
             base = {k: v for k, v in conv.items() if k != "messages"}
             base["uid"] = uid
@@ -184,7 +189,7 @@ def write_payload(out_dir: Path, payload: dict) -> None:
             base["isGroup"] = bool(conv.get("isGroup"))
             base["avatar"] = str(conv.get("avatar") or "")
             base["count"] = len(raw_messages)
-            last_ts = _int_value(raw_messages[-1].get("ts")) if raw_messages else 0
+            last_ts = _timestamp_ms(raw_messages[-1].get("ts")) if raw_messages else 0
             conn.execute(
                 "INSERT INTO conversations(position, uid, name, is_group, avatar, count, last_ts, data_json)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -195,6 +200,8 @@ def write_payload(out_dir: Path, payload: dict) -> None:
                 ),
             )
             for seq, message in enumerate(raw_messages):
+                if platform == "douyin":
+                    message = storage_message(message)
                 text = str(message.get("text") or "")
                 from_name = str(message.get("fromName") or "")
                 conn.execute(
@@ -202,10 +209,15 @@ def write_payload(out_dir: Path, payload: dict) -> None:
                     " VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (
                         uid, seq, str(message.get("id") or ""),
-                        _int_value(message.get("ts")), text.lower(), from_name.lower(),
+                        _timestamp_ms(message.get("ts")), text.lower(), from_name.lower(),
                         _json_text(message),
                     ),
                 )
+        # Include uncheckpointed WAL pages. Do not replace a readable baseline
+        # with one that exceeds the reader's size limit after adding sources.
+        pages = conn.execute("PRAGMA page_count").fetchone()[0]
+        if pages * conn.execute("PRAGMA page_size").fetchone()[0] > MAX_DB_BYTES:
+            raise StoreError("本地聊天记录超过数据库大小限制")
         conn.execute("COMMIT")
         conn.close()
         conn = None

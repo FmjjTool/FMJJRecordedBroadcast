@@ -302,30 +302,35 @@ def exclusive_run(task_id: str, *, wait: float = 0):
         yield
 
 
-def run_guarded(task_id: str, worker) -> dict:
-    """统一执行包装：运行锁、异常归类、开始 / 完成结果记录。
+def rejected(task_id: str, summary: str, *, busy=False) -> dict:
+    """调用方未持有运行锁时，只返回本次拒绝原因，不改写其他执行的记录。"""
+    return _record(task_id, {"status": "busy" if busy else "failed", "ok": False,
+                             "summary": summary, "skipped": int(busy)})
 
-    worker 返回结果字典；若 worker 内部已经写入本次完成结果（例如腾讯文档
-    采集在安全子进程中运行），则以已有结果为准，不重复覆盖。
-    """
+
+def run_guarded(task_id: str, worker) -> dict:
+    """运行锁覆盖开始到结果保存。兼容自行保存完成记录的 worker。"""
     task_id = _checked_task_id(task_id)
-    started_at = begin(task_id)
     try:
         with exclusive_run(task_id):
-            payload = worker()
+            # 只有持锁的本轮可以更新“上次采集”。重复点击不能抢走正在运行的记录。
+            started_at = begin(task_id)
+            # 开始记录若未能落盘，不能误认同一秒的上轮结果为 worker 的回执。
+            initial = last(task_id)
+            try:
+                payload = worker()
+            except RunFailure as exc:
+                return fail(task_id, _clean_text(str(exc)) or "任务未完成", started_at=started_at)
+            except Exception:
+                return fail(task_id, "任务执行异常，请查看任务日志", started_at=started_at)
+            if not isinstance(payload, dict):
+                payload = {"status": "failed", "ok": False, "summary": "任务返回结果格式不正确"}
+            current = last(task_id)
+            if (current and current != initial and current.get("status") != "running"
+                    and current.get("started_at") == started_at):
+                return current
+            return finish(task_id, payload, started_at=started_at)
     except RunBusy:
-        return finish(task_id, {"status": "busy", "ok": False,
-                                "summary": "同类任务正在运行，本次未重复执行"},
-                      started_at=started_at)
-    except RunFailure as exc:
-        return fail(task_id, _clean_text(str(exc)) or "任务未完成", started_at=started_at)
-    except Exception:
-        return fail(task_id, "任务执行异常，请查看任务日志", started_at=started_at)
-    if not isinstance(payload, dict):
-        payload = {"status": "failed", "ok": False, "summary": "任务返回结果格式不正确"}
-    current = last(task_id)
-    if (current and current.get("status") != "running"
-            and current.get("started_at") == started_at):
-        return current
-    payload.setdefault("started_at", started_at)
-    return finish(task_id, payload, started_at=started_at)
+        return rejected(task_id, "同类任务正在运行，本次未重复执行", busy=True)
+    except ResultStoreError:
+        return rejected(task_id, "任务运行锁不可用，请检查配置目录")

@@ -74,41 +74,6 @@
                 ]);
             }
 
-            // 通用 protobuf 递归解析器（返回所有字段）
-            function parseProto(buf, depth) {
-                if (!depth) depth = 0;
-                const fields = {}; let pos = 0;
-                while (pos < buf.length) {
-                    let tag; [tag, pos] = decodeVarint(buf, pos);
-                    const fn = tag >> 3, wt = tag & 7;
-                    if (fn === 0 || fn > 200) break;
-                    if (wt === 0) {
-                        let v; [v, pos] = decodeVarintBig(buf, pos);
-                        fields['f'+fn] = v.toString();
-                    } else if (wt === 2) {
-                        let len; [len, pos] = decodeVarint(buf, pos);
-                        if (pos + len > buf.length) break;
-                        const slice = buf.slice(pos, pos+len);
-                        // 尝试解码为 UTF-8 文本
-                        let text = null;
-                        try { text = new TextDecoder('utf-8', {fatal:true}).decode(slice); } catch {}
-                        if (text !== null && text.length < 5000) {
-                            fields['f'+fn] = text;
-                        } else if (depth < 3 && len > 4) {
-                            // 尝试递归解析为嵌套 protobuf
-                            try {
-                                const sub = parseProto(slice, depth + 1);
-                                if (Object.keys(sub).length > 0) fields['f'+fn] = sub;
-                            } catch {}
-                        }
-                        pos += len;
-                    } else if (wt === 1) { pos += 8; }
-                    else if (wt === 5) { pos += 4; }
-                    else break;
-                }
-                return fields;
-            }
-
             function parseMessage(buf) {
                 const r = {}; let pos = 0;
                 while (pos < buf.length) {
@@ -121,26 +86,29 @@
                         else if (fn===6) r.type_code=Number(v); else if (fn===11) r.is_recalled=Number(v);
                         else if (fn===12) r.visible=Number(v);
                     } else if (wt === 2) { let len; [len, pos] = decodeVarint(buf, pos);
+                        if (len < 0 || pos + len > buf.length) throw new Error('Invalid message length');
                         const slice = buf.slice(pos, pos+len);
                         if (fn===1) r.conv_id=new TextDecoder().decode(slice);
                         else if (fn===8) { try { r.content_json=new TextDecoder().decode(slice); } catch {} }
                         // Field 14: 发送者 sec_uid。群聊补全昵称/头像的唯一线索——
                         // IM 用户信息接口只认 sec_uid，不认 f7 的数字 uid。
                         else if (fn===14) { try { r.sender_sec_uid=new TextDecoder().decode(slice); } catch {} }
-                        else if (fn===18) {
-                            // Field 18: 引用/回复消息
-                            // 结构: f1=被引用消息server_id, f2=JSON(content, nickname, refmsg_sec_uid, refmsg_content)
+                        else if (fn===18 && len <= 2 * 1024 * 1024) {
+                            // 引用 f1 为消息 ID，f2 为 JSON。与 HTTP 路径传递相同的可见性及撤回标记。
                             try {
-                                const refProto = parseProto(slice, 0);
-                                if (refProto.f1 && refProto.f2) {
-                                    const refJson = JSON.parse(refProto.f2);
-                                    r._ref_msg = {
-                                        server_id: refProto.f1,
-                                        content: refJson.content || '',
-                                        nickname: refJson.nickname || '',
-                                        sec_uid: refJson.refmsg_sec_uid || '',
-                                        refmsg_content: refJson.refmsg_content || '',
-                                    };
+                                const entries = readEntries(slice);
+                                const id = entries.find(e => e.fn === 1 && (e.wt === 0 || e.wt === 2));
+                                const raw = entries.find(e => e.fn === 2 && e.wt === 2);
+                                if (id && raw) {
+                                    const obj = JSON.parse(decodeText(raw.val));
+                                    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                                        const ref = {server_id: id.wt === 0 ? id.val.toString() : decodeText(id.val)};
+                                        for (const key of ['content', 'nickname', 'refmsg_content', 'type_code', 'visible',
+                                                'is_recalled', 'recall', 'isRecalled', 'refmsg_is_recalled']) {
+                                            if (Object.prototype.hasOwnProperty.call(obj, key)) ref[key] = obj[key];
+                                        }
+                                        r._ref_msg = ref;
+                                    }
                                 }
                             } catch {}
                         }

@@ -8,15 +8,17 @@
 每天可配置多个时间点（可增删），并可与按间隔循环同时启用；时间使用 24 小时制原生时间输入。
 """
 
+from collections import deque
 from copy import deepcopy
+from threading import Event
 import time
 
-from PySide6.QtCore import QTime, Qt, QTimer
+from PySide6.QtCore import QEvent, QTime, Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-    QFrame, QHBoxLayout, QHeaderView, QLabel, QListWidget, QListWidgetItem,
-    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+    QFrame, QHBoxLayout, QHeaderView, QLabel, QLayout, QListWidget, QListWidgetItem,
+    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
     QTableWidget, QTableWidgetItem, QTimeEdit, QVBoxLayout, QWidget)
 
 from gui_qt import table_columns, table_sort, theme
@@ -443,6 +445,81 @@ class _ScheduleDialog(QDialog):
         super().reject()
 
 
+class _TaskProgress(QFrame):
+    """在表格外展示本次测试，刷新或排序不会替换进度控件。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setProperty("variant", "subtle")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 10)
+        layout.setSpacing(6)
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        self.mode = QLabel()
+        self.mode.setTextFormat(Qt.PlainText)
+        self.mode.setProperty("role", "sectionTitle")
+        self.stage = QLabel()
+        self.stage.setTextFormat(Qt.PlainText)
+        self.stage.setWordWrap(True)
+        self.elapsed = QLabel()
+        self.cancel_button = QPushButton("取消采集")
+        self.cancel_button.setToolTip("当前操作结束后停止，保留已保存的结果")
+        self.cancel_button.clicked.connect(self._cancel)
+        row.addWidget(self.mode)
+        row.addWidget(self.stage, 1)
+        row.addWidget(self.elapsed)
+        row.addWidget(self.cancel_button)
+        layout.addLayout(row)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(10)
+        layout.addWidget(self.bar)
+        self.timer = QTimer(self)
+        self.timer.setInterval(200)
+        self.timer.timeout.connect(self._tick)
+        self.hide()
+
+    def start(self, task, quick):
+        name = task["label"]
+        if task["id"] == "tcdoc":
+            name = "腾讯文档 · 快速测试" if quick else "腾讯文档 · 完整测试"
+        self.mode.setText(name)
+        self.bar.setAccessibleName(f"{name}当前阶段进度")
+        self.started = time.monotonic()
+        self.cancelled = Event()
+        backup = task["id"] == "quark"
+        self.cancel_button.setText("取消备份" if backup else "取消采集")
+        # 每轮独立保存最新一帧，后台线程不接触界面，结束后的迟到进度不会串到下轮。
+        initial = "正在准备备份" if backup else "正在准备采集"
+        pending = self.pending = deque([(initial, 0, 0)], maxlen=1)
+        self._tick()
+        self.show()
+        self.timer.start()
+        return lambda label, done, total: pending.append((label, done, total)), self.cancelled.is_set
+
+    def _tick(self):
+        minutes, seconds = divmod(int(time.monotonic() - self.started), 60)
+        self.elapsed.setText(f"已用 {minutes:02d}:{seconds:02d}")
+        if self.pending and not self.cancelled.is_set():
+            label, done, total = self.pending.pop()
+            self.stage.setText(f"{label} {done}/{total}" if total else label)
+            self.bar.setRange(0, total)
+            if total:
+                self.bar.setValue(done)
+
+    def _cancel(self):
+        self.cancelled.set()
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.setText("取消中…")
+        self.stage.setText("正在等待当前操作结束，已保存的结果将保留")
+
+    def finish(self):
+        self.timer.stop()
+        self.hide()
+
+
 class TasksPage(BasePage):
     def __init__(self, app):
         super().__init__(app)
@@ -473,6 +550,20 @@ class TasksPage(BasePage):
         hint.setProperty("role", "caption")
         hint.setWordWrap(True)
         cv.addWidget(hint)
+        self._testing: dict[str, _TaskProgress] = {}
+        self._progress_area = QScrollArea()
+        self._progress_area.setFrameShape(QFrame.NoFrame)
+        self._progress_area.setWidgetResizable(True)
+        self._progress_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        rows = QWidget()
+        self._progress_list = QVBoxLayout(rows)
+        self._progress_list.setContentsMargins(0, 0, 0, 0)
+        self._progress_list.setSpacing(6)
+        self._progress_list.setSizeConstraint(QLayout.SetMinAndMaxSize)
+        self._progress_area.setWidget(rows)
+        rows.installEventFilter(self)
+        self._progress_area.hide()
+        cv.addWidget(self._progress_area)
 
         self.table = QTableWidget(0, len(_COLS))
         self.table.setHorizontalHeaderLabels(_COLS)
@@ -490,14 +581,14 @@ class TasksPage(BasePage):
             fixed={6: 280},
             auto_fit=True,
             allow_horizontal_scroll=False)
-        # 表头排序：数据只在单元格 / 按钮闭包里，最后一列是操作控件 → 跳过
-        self._sorter = table_sort.install(self.table, skip_columns=(6,))
+        # 排序后按任务 ID 重建按钮，避免复用已被 Qt 安排销毁的单元格控件。
+        self._sorter = table_sort.install_callback(
+            self.table, lambda *_: self._render(), skip_columns=(6,), tri_state=True)
         self.table.cellClicked.connect(self._on_cell_clicked)
         cv.addWidget(self.table)
         v.addWidget(card, 1)
 
         self._tasks: list[dict] = []
-        self._testing: set[str] = set()
         self._test_buttons: dict[str, QPushButton] = {}
         self._quick_buttons: dict[str, QPushButton] = {}
         self._refreshed_at = 0.0
@@ -508,6 +599,9 @@ class TasksPage(BasePage):
             self._render()
         if not cached or time.monotonic() - self._refreshed_at > 8:
             self.refresh()
+
+    def has_active_tasks(self):
+        return bool(self._testing)
 
     def on_show(self):
         if time.monotonic() - getattr(self, "_refreshed_at", 0) > 8:
@@ -527,6 +621,10 @@ class TasksPage(BasePage):
 
         def done(tasks, err):
             self._refreshing = False
+            if getattr(self, "_refresh_after_test", False):
+                self._refresh_after_test = False
+                self.refresh()
+                return
             if err:
                 self.app.toast(f"读取定时任务失败：{err}", "error")
                 return
@@ -539,8 +637,20 @@ class TasksPage(BasePage):
         run_bg(work, done)
 
     def _render(self):
-        self.table.setRowCount(len(self._tasks))
-        for i, t in enumerate(self._tasks):
+        rows = self._tasks
+        col = self._sorter.col
+        if col >= 0:
+            def key(task):
+                installed = task.get("installed")
+                status = "已安装" if installed is True else "未安装" if installed is False else "未知"
+                cells = (task["label"], task["usage"], task["schedule"], status,
+                         task["next_run"], _result_text(task.get("last_result")))
+                return table_sort.sort_key(cells[col])
+            rows = table_sort.sort_records(rows, key, self._sorter.ascending)
+        self._test_buttons.clear()
+        self._quick_buttons.clear()
+        self.table.setRowCount(len(rows))
+        for i, t in enumerate(rows):
             name_item = QTableWidgetItem(t["label"])
             name_item.setData(Qt.UserRole, t["id"])
             name_item.setToolTip(f"Windows 任务名：{t['task_name']}")
@@ -584,13 +694,13 @@ class TasksPage(BasePage):
         task_id = t["id"]
         testing = task_id in self._testing
         if task_id == "tcdoc":
-            quick_btn = QPushButton("采集中…" if testing else "快速测试")
-            quick_btn.setToolTip("只同步腾讯文档表格，不补图片、不生成采集版本；通常 1～2 分钟")
+            quick_btn = QPushButton("快速测试")
+            quick_btn.setToolTip("只同步腾讯文档表格，跳过图片和采集版本")
             quick_btn.setEnabled(not testing)
             quick_btn.clicked.connect(lambda _=False, task=t: self._test_task(task, quick=True))
             self._quick_buttons[task_id] = quick_btn
             h.addWidget(quick_btn)
-        test_btn = QPushButton("采集中…" if testing else "测试")
+        test_btn = QPushButton(self._test_text(task_id) if testing else "测试")
         test_btn.setToolTip("使用当前设置真实执行一次该定时任务；执行期间请勿重复点击")
         test_btn.setEnabled(not testing)
         test_btn.clicked.connect(lambda _=False, task=t: self._test_task(task))
@@ -625,13 +735,45 @@ class TasksPage(BasePage):
         if isinstance(result, dict):
             self._show_task_result(task, result)
 
+    @staticmethod
+    def _test_text(task_id):
+        if task_id == "tcdoc":
+            return "测试"
+        return "备份中…" if task_id == "quark" else "采集中…"
+
+    def eventFilter(self, obj, event):
+        if (event.type() in (QEvent.Resize, QEvent.LayoutRequest)
+                and obj is self._progress_area.widget() and self._testing):
+            self._fit_progress()
+        return super().eventFilter(obj, event)
+
+    def _fit_progress(self):
+        # 最新启动的任务在最上面。多于两项时只滚动进度区，列表仍可操作。
+        count = min(2, self._progress_list.count())
+        if not count:
+            self._progress_area.hide()
+            return
+        self._progress_area.show()
+        # 按实际可用宽度计算换行后的高度。进度文案、主题和窗口宽度都可能变化。
+        width = self._progress_area.viewport().width()
+        heights = []
+        for index in range(self._progress_list.count()):
+            panel = self._progress_list.itemAt(index).widget()
+            h = max(panel.minimumSizeHint().height(), panel.heightForWidth(width))
+            if panel.minimumHeight() != h or panel.maximumHeight() != h:
+                panel.setFixedHeight(h)
+            heights.append(h)
+        height = sum(heights[:count]) + (count - 1) * self._progress_list.spacing()
+        if self._progress_area.height() != height:
+            self._progress_area.setFixedHeight(height)
+
     def _test_task(self, task, quick=False):
         task_id = task["id"]
         if task_id in self._testing:
             return
         if quick:
             message = (f"将执行一次「{task['label']}」快速测试：只同步表格，"
-                       "不补图片、不生成采集版本，通常 1～2 分钟。\n\n"
+                       "跳过图片和采集版本。\n\n"
                        "不会改动已安装的 Windows 计划任务。是否继续？")
         else:
             message = (f"将使用当前设置真实执行一次「{task['label']}」，"
@@ -640,19 +782,32 @@ class TasksPage(BasePage):
         if QMessageBox.question(self, "快速测试定时任务" if quick else "测试定时任务",
                                 message) != QMessageBox.Yes:
             return
-        self._testing.add(task_id)
+        if task_id in self._testing:
+            return
+        panel = self._testing[task_id] = _TaskProgress()
+        self._progress_list.insertWidget(0, panel)
+        progress, cancelled = panel.start(task, quick)
+        self._fit_progress()
+        self._progress_area.verticalScrollBar().setValue(0)
         for button_map in (self._quick_buttons, self._test_buttons):
             button = button_map.get(task_id)
             if button is not None:
                 button.setEnabled(False)
-                button.setText("采集中…")
+                if task_id != "tcdoc":
+                    button.setText(self._test_text(task_id))
 
         def work():
             from toolbox.task_center import run_task, run_task_quick
-            return run_task_quick(task_id) if quick else run_task(task_id)
+            run = run_task_quick if quick else run_task
+            return run(task_id, on_progress=progress, is_cancelled=cancelled)
 
         def done(result, err):
-            self._testing.discard(task_id)
+            self._testing.pop(task_id)
+            panel.finish()
+            self._progress_list.removeWidget(panel)
+            panel.deleteLater()
+            self._fit_progress()
+            self._refresh_after_test = getattr(self, "_refreshing", False)
             quick_now = self._quick_buttons.get(task_id)
             if quick_now is not None:
                 quick_now.setEnabled(True)
@@ -671,7 +826,10 @@ class TasksPage(BasePage):
             else:
                 self.app.toast("测试已完成，但未取得执行结果", "warning")
 
-        run_bg(work, done)
+        try:
+            run_bg(work, done)
+        except RuntimeError:
+            done(None, "无法启动后台任务，请稍后重试")
 
     def _show_task_result(self, task, result):
         status = str(result.get("status") or "")
@@ -687,6 +845,7 @@ class TasksPage(BasePage):
             status_label.setStyleSheet(f"color: {theme.color(status_color)}; font-weight: 600;")
         layout.addWidget(status_label)
         summary = QLabel(str(result.get("summary") or "无摘要"))
+        summary.setTextFormat(Qt.PlainText)
         summary.setWordWrap(True)
         summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(summary)

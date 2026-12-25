@@ -34,6 +34,7 @@ from gui_qt.pages.music_tag_dialogs import (
     PicturesDialog, TagSettingsDialog, clean_lrc, adjust_lrc_offset,
 )
 from music import tag_history, tag_search, tags_io
+from music.tag_match_rules import CREDIT_FIELDS, changed_fields, suggested_credits
 from music.tag_settings import DEFAULTS as _TAG_DEFAULTS
 from music.picture_import import PictureImportError, import_picture_files
 from toolbox.music_tag_match import (
@@ -45,7 +46,7 @@ COLUMNS = [
     ("filename", "文件名", 170), ("filedir", "目录", 120),
     ("tagtypes", "标签类型", 90), ("title", "标题", 150),
     ("artist", "艺术家", 130), ("album", "专辑", 130),
-    ("albumartist", "专辑艺术家", 120), ("year", "年份", 60),
+    ("albumartist", "专辑艺术家", 120), ("year", "发行日期", 112),
     ("trackstr", "音轨", 60), ("discstr", "碟号", 50),
     ("genre", "风格", 90), ("composer", "作曲家", 90),
     ("lyricist", "作词家", 90), ("comment", "注释", 110),
@@ -68,6 +69,9 @@ def _numeric_sort_key(key: str, text: str):
     s = str(text or "").strip()
     if not s or s in {"-", "—"}:
         return None
+    if key == "year":
+        date = tags_io.release_date(s)
+        return int(date.replace("-", "").ljust(8, "0")) if date else None
     m = re.fullmatch(r"(\d+):(\d{2})(?::(\d{2}))?", s)
     if m:
         a, b, c = m.groups()
@@ -80,12 +84,19 @@ DEFAULT_SETTINGS = copy.deepcopy(_TAG_DEFAULTS)
 
 EDIT_FIELDS = [
     ("title", "标题"), ("artist", "艺术家"), ("album", "专辑"),
-    ("albumartist", "专辑艺术家"), ("year", "年份"),
+    ("albumartist", "专辑艺术家"), ("year", "发行日期"),
 ]
 EDIT_FIELDS_TAIL = [
     ("genre", "风格"), ("composer", "作曲家"), ("lyricist", "作词家"),
     ("comment", "注释"),
 ]
+
+
+_CREDIT_INPUT_KEYS = ("title", "artist", "album", "track", "track_count", "lyrics")
+
+
+def _credit_inputs(tags):
+    return tuple(tags.get(key) for key in _CREDIT_INPUT_KEYS)
 
 
 # ==================== 配置 ====================
@@ -318,6 +329,7 @@ class MusicTagPage(BasePage):
     def __init__(self, app):
         super().__init__(app)
         self._rows: list[dict] = []
+        self._saving = False
         self._edit_targets: list[int] = []
         self._settings = _load_settings()
         self._clipboard: tuple[dict, list[tags_io.Pic]] | None = None
@@ -701,11 +713,29 @@ class MusicTagPage(BasePage):
         form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         form.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.edits: dict[str, QLineEdit] = {}
-        for key, label in EDIT_FIELDS:
+        self.suggestion_buttons: dict[str, QPushButton] = {}
+
+        def add_field(key, label):
             e = QLineEdit()
+            if key == "year":
+                e.setPlaceholderText("YYYY、YYYY-MM 或 YYYY-MM-DD")
             e.textEdited.connect(lambda _t, k=key: self._on_edited(k))
             self.edits[key] = e
-            form.addRow(label, e)
+            if key not in CREDIT_FIELDS:
+                form.addRow(label, e)
+                return
+            row = QHBoxLayout()
+            row.addWidget(e, 1)
+            button = QPushButton()
+            button.setAccessibleName(f"采纳{label}建议")
+            button.setToolTip("将所选文件各自的建议填入草稿，保存后写入文件")
+            button.clicked.connect(lambda _checked=False, k=key: self._accept_credit(k))
+            row.addWidget(button)
+            self.suggestion_buttons[key] = button
+            form.addRow(label, row)
+
+        for key, label in EDIT_FIELDS:
+            add_field(key, label)
 
         self.track_edit = QLineEdit()
         self.track_edit.setMaximumWidth(60)
@@ -732,10 +762,7 @@ class MusicTagPage(BasePage):
         form.addRow("音轨", row_td)
 
         for key, label in EDIT_FIELDS_TAIL:
-            e = QLineEdit()
-            e.textEdited.connect(lambda _t, k=key: self._on_edited(k))
-            self.edits[key] = e
-            form.addRow(label, e)
+            add_field(key, label)
 
         self.bpm_edit = QSpinBox()
         self.bpm_edit.setRange(0, 65535)
@@ -860,6 +887,7 @@ class MusicTagPage(BasePage):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
         self.status = QLabel("添加音频文件开始编辑（FLAC/MP3/M4A/OGG/OPUS/WAV/APE/WV/WMA/AIFF/DSF 等）")
+        self.status.setTextFormat(Qt.PlainText)
         self.status.setStyleSheet("color: palette(placeholder-text);")
         self.status.setWordWrap(True)
         self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -938,6 +966,18 @@ class MusicTagPage(BasePage):
         if not audio and not encrypted:
             self.app.toast("没有可处理的音频或加密音乐文件", "warning")
 
+    @staticmethod
+    def _read_tag_row(path, connector):
+        tags = tags_io.load_tags(path, connector, include_bpm=True)
+        return {
+            "path": path, "info": tags_io.probe(path), "tags": tags,
+            "pictures": tags_io.load_pictures_bounded(path),
+            "pictures_dirty": False, "dirty": False, "clear_all": False,
+            "bpm_original": tags.get("bpm", ""),
+            "history_snapshot": tag_history.snapshot(tags),
+            "suggestions": suggested_credits(tags, connector), "credit_inputs": _credit_inputs(tags),
+        }
+
     def _load_files(self, files: list[str]):
         existing = {r["path"] for r in self._rows}
         files = [f for f in files if f not in existing]
@@ -947,18 +987,7 @@ class MusicTagPage(BasePage):
         connector = self._settings.get("connector") or "/"
 
         def job():
-            out = []
-            for p in files:
-                info = tags_io.probe(p)
-                tags = tags_io.load_tags(p, connector, include_bpm=True)
-                out.append({
-                    "path": p, "info": info, "tags": tags,
-                    "pictures": tags_io.load_pictures_bounded(p),
-                    "pictures_dirty": False, "dirty": False,
-                    "bpm_original": tags.get("bpm", ""),
-                    "history_snapshot": tag_history.snapshot(tags),
-                })
-            return out
+            return [self._read_tag_row(path, connector) for path in files]
 
         def done(rows, err):
             if err:
@@ -1032,6 +1061,8 @@ class MusicTagPage(BasePage):
                     "%Y-%m-%d %H:%M", __import__("time").localtime(os.path.getmtime(r["path"])))
             except OSError:
                 return ""
+        if key in r.get("suggestions", {}):
+            return f"{r['suggestions'][key]}（建议）"
         return str(tags.get(key) or "")
 
     def _insert_table_row(self, i: int):
@@ -1051,6 +1082,14 @@ class MusicTagPage(BasePage):
     def _refresh_row_cells(self, i: int):
         if i < 0 or i >= len(self._rows):
             return
+        r = self._rows[i]
+        inputs = _credit_inputs(r["tags"])
+        if inputs != r.get("credit_inputs"):
+            r["suggestions"] = suggested_credits(r["tags"], self._settings.get("connector") or "/")
+            r["credit_inputs"] = inputs
+        for key in CREDIT_FIELDS:
+            if r["tags"].get(key):
+                r.get("suggestions", {}).pop(key, None)
         for c, (key, _label, _width) in enumerate(COLUMNS):
             text = self._cell_value(self._rows[i], key)
             if key == "filename" and self._rows[i].get("dirty"):
@@ -1100,12 +1139,39 @@ class MusicTagPage(BasePage):
         for widget in self._form_controls():
             widget.setEnabled(enabled)
 
+    def _fill_credits(self, row):
+        for key, button in self.suggestion_buttons.items():
+            suggestion = row.get("suggestions", {}).get(key, "") if row else ""
+            value = row["tags"].get(key) if row else ""
+            edit = self.edits[key]
+            edit.setText(value or suggestion)
+            source = "根据同名专辑和单一歌手推测" if key == "albumartist" else "来自歌词中的明确署名"
+            edit.setToolTip(f"{source}，采纳后才会随标签保存" if suggestion else "")
+            count = sum(key in self._rows[i].get("suggestions", {}) for i in self._edit_targets) if row else 0
+            caption = "采纳推测" if key == "albumartist" else "采纳署名"
+            button.setText(f"{caption}（{count}）" if len(self._edit_targets) > 1 else caption)
+            button.setVisible(count > 0)
+
+    def _accept_credit(self, key):
+        for index in self._edit_targets:
+            row = self._rows[index]
+            value = row.get("suggestions", {}).get(key)
+            if value and not row["tags"].get(key):
+                row["tags"][key] = value
+                row["dirty"] = True
+                self._mark_row(index)
+        if self._edit_targets:
+            self._fill_credits(self._rows[self._edit_targets[0]])
+        self._update_status()
+
     def _fill_form(self, r: dict | None):
         self._set_form_enabled(r is not None)
+        self._fill_credits(r)
         if r is None:
             self.form_title.setText("（未选择文件，请先添加音频）")
             for e in self.edits.values():
                 e.clear()
+                e.setToolTip("")
             self.track_edit.clear()
             self.track_count_edit.clear()
             self.disc_edit.clear()
@@ -1122,7 +1188,8 @@ class MusicTagPage(BasePage):
         self.form_title.setText(f"{os.path.basename(r['path'])}（{r['info'].get('fmt', '')}）")
         tags = r["tags"]
         for key, e in self.edits.items():
-            e.setText(tags.get(key, ""))
+            if key not in CREDIT_FIELDS:
+                e.setText(tags.get(key, ""))
         self.track_edit.setText(str(tags.get("track") or ""))
         self.track_count_edit.setText(str(tags.get("track_count") or ""))
         self.disc_edit.setText(str(tags.get("disc") or ""))
@@ -1187,60 +1254,99 @@ class MusicTagPage(BasePage):
             value = str(self.bpm_edit.value()) if self.bpm_edit.value() else ""
         else:
             return
+        if key in CREDIT_FIELDS:
+            self.edits[key].setToolTip("")
+            self.suggestion_buttons[key].hide()
         for i in self._edit_targets:
             self._rows[i]["tags"][key] = value
+            if key in CREDIT_FIELDS:
+                self._rows[i].get("suggestions", {}).pop(key, None)
             self._rows[i]["dirty"] = True
             self._mark_row(i)
+        if key in _CREDIT_INPUT_KEYS:
+            self._fill_credits(self._rows[self._edit_targets[0]])
         self._update_status()
 
-    def _save_rows(self, idxs: list[int], note: str = ""):
+    def _save_rows(self, idxs: list[int], note: str = "", *, lyrics_only=False):
         if self._local_batch_active():
             self.app.toast("请先完成或关闭本地批量窗口，再保存标签", "warning")
             return
-        rows = [(i, self._rows[i]) for i in idxs if self._rows[i].get("dirty")]
+        if self._saving:
+            self.app.toast("正在保存标签，请稍后再试", "info")
+            return
+        rows = []
+        for i in idxs:
+            row = self._rows[i]
+            if not row.get("dirty"):
+                continue
+            before = dict(row["history_snapshot"], bpm=row.get("bpm_original", ""))
+            if lyrics_only:
+                # The 获取 button writes lyrics immediately. Other drafts are
+                # still waiting for a separate save, even on the same file.
+                tags = dict(before, lyrics=row["tags"]["lyrics"])
+                payload = changed_fields(before, tags)
+                pictures = None
+            else:
+                tags = dict(row["tags"])
+                payload = dict(tags) if row.get("clear_all") else changed_fields(before, tags)
+                pictures = list(row["pictures"]) if row.get("pictures_dirty") else None
+            rows.append((row, row["path"], before, tags, payload, pictures))
         if not rows:
             self.app.toast("没有已修改的文件", "info")
             return
+        self._saving = True
         id3_version = int(self._settings.get("id3_version", 3) or 3)
 
         def job():
-            ok, failed = 0, []
-            for i, r in rows:
+            saved, failed = [], []
+            for row, path, before, tags, payload, pictures in rows:
                 try:
-                    pictures = r["pictures"] if r.get("pictures_dirty") else None
-                    payload = dict(r["tags"])
-                    # Preserve legacy decimal/multi-value BPM exactly when the
-                    # user only changes another field. Omission preserves the
-                    # original container value in every tags_io adapter.
-                    if payload.get("bpm", "") == r.get("bpm_original", ""):
-                        payload.pop("bpm", None)
-                    tags_io.save_tags(r["path"], payload, id3_version=id3_version,
-                                      pictures=pictures)
-                    r["bpm_original"] = r["tags"].get("bpm", "")
-                    tag_history.record(r["path"], r.get("history_snapshot") or {}, r["tags"])
-                    r["history_snapshot"] = tag_history.snapshot(r["tags"])
-                    r["pictures_dirty"] = False
-                    r["dirty"] = False
-                    r["info"] = tags_io.probe(r["path"])
-                    ok += 1
+                    tags_io.save_tags(path, payload, id3_version=id3_version, pictures=pictures)
+                    after = dict(tags)
+                    if "year" in payload:
+                        after["year"] = tags_io.release_date(payload["year"])
+                    if payload or pictures is not None:
+                        tag_history.record(path, before, after)
+                    saved.append((row, path, tags, after, pictures, tags_io.probe(path)))
                 except Exception as exc:  # noqa: BLE001
-                    failed.append(f"{os.path.basename(r['path'])}: {exc}")
-            return ok, failed, idxs
+                    invalid_date = payload.get("year") and not tags_io.release_date(payload["year"])
+                    reason = "发行日期无效，请填写 YYYY、YYYY-MM 或 YYYY-MM-DD" if invalid_date else "无法写入标签"
+                    failed.append(f"{os.path.basename(path)}: {reason}（{type(exc).__name__}）")
+            return saved, failed
 
         def done(result, err):
+            self._saving = False
             if err:
                 self.app.toast(f"保存失败：{err}", "error")
                 return
-            ok, failed, saved_idx = result
-            for i in saved_idx:
+            saved, failed = result
+            indices = {id(row): i for i, row in enumerate(self._rows)}
+            for row, path, submitted, after, pictures, info in saved:
+                i = indices.get(id(row))
+                if i is None or row["path"] != path:
+                    continue
+                # A sort or another edit can happen while the file is being saved.
+                row["history_snapshot"] = tag_history.snapshot(after)
+                row["bpm_original"] = after.get("bpm", "")
+                row["info"] = info
+                if pictures is not None and row["pictures"] == pictures:
+                    row["pictures_dirty"] = False
+                if row["tags"].get("year") == submitted.get("year"):
+                    row["tags"]["year"] = after["year"]
+                    if self._current_row() == i and after["year"] != submitted["year"]:
+                        self.edits["year"].setText(after["year"])
+                row["dirty"] = row["tags"] != after or row["pictures_dirty"]
+                if not row["dirty"]:
+                    row.pop("clear_all", None)
                 self._refresh_row_cells(i)
+            ok = len(saved)
             if failed:
                 self.status.setText(f"保存完成 {ok} 个，失败 {len(failed)} 个：" + "；".join(failed[:3]))
                 self.app.toast(f"{ok} 成功 / {len(failed)} 失败", "warning")
             else:
-                self.status.setText(f"已保存 {ok} 个文件" + (f" · {note}" if note else ""))
-                self.app.toast(f"已保存 {ok} 个文件" + (f" · {note}" if note else ""), "success")
-            self._update_status()
+                message = f"已保存 {ok} 个文件" + (f" · {note}" if note else "")
+                self.status.setText(message)
+                self.app.toast(message, "success")
 
         run_bg(job, done)
 
@@ -1257,6 +1363,9 @@ class MusicTagPage(BasePage):
     def _reload_selected(self):
         if self._sidecar_mutation_blocked():
             return
+        if self._saving:
+            self.app.toast("请等待标签保存完成后再重新读取", "info")
+            return
         rows = sorted({i.row() for i in self.table.selectionModel().selectedRows()})
         if not rows:
             self.app.toast("请先选中要重新读取的文件行", "warning")
@@ -1268,29 +1377,33 @@ class MusicTagPage(BasePage):
                     ) != QMessageBox.StandardButton.Yes:
                 return
         connector = self._settings.get("connector") or "/"
+        targets = [self._rows[i] for i in rows]
+        snapshots = [(row, row["path"], dict(row["tags"]), list(row["pictures"])) for row in targets]
 
         def job():
-            out = []
-            for i in rows:
-                p = self._rows[i]["path"]
-                tags = tags_io.load_tags(p, connector, include_bpm=True)
-                out.append((i, tags_io.probe(p), tags, tags_io.load_pictures_bounded(p), tags))
-            return out
+            return [self._read_tag_row(path, connector) for _, path, _, _ in snapshots]
 
         def done(result, err):
             if err:
                 self.app.toast(f"重新读取失败：{err}", "error")
                 return
-            for i, info, tags, pics, snap in result:
-                r = self._rows[i]
-                r.update({"info": info, "tags": tags, "pictures": pics,
-                          "pictures_dirty": False, "dirty": False,
-                          "bpm_original": tags.get("bpm", ""),
-                          "history_snapshot": tag_history.snapshot(snap)})
+            indices = {id(row): i for i, row in enumerate(self._rows)}
+            refreshed = set()
+            for (row, path, tags, pics), fresh in zip(snapshots, result):
+                i = indices.get(id(row))
+                if (i is None or self._saving or row["path"] != path or row["tags"] != tags
+                        or row["pictures"] != pics):
+                    continue
+                row.update(fresh)
+                refreshed.add(i)
                 self._refresh_row_cells(i)
-            if self._edit_targets:
+            if self._current_row() in refreshed:
                 self._fill_form(self._rows[self._edit_targets[0]])
-            self.app.toast(f"已重新读取 {len(result)} 个文件", "success")
+            self._update_status()
+            if len(refreshed) < len(result):
+                self.app.toast(f"已重新读取 {len(refreshed)} 个文件，跳过已变化的文件", "warning")
+            else:
+                self.app.toast(f"已重新读取 {len(refreshed)} 个文件", "success")
 
         run_bg(job, done)
 
@@ -1328,6 +1441,8 @@ class MusicTagPage(BasePage):
             return
         for i in rows:
             r = self._rows[i]
+            r.pop("suggestions", None)
+            r["clear_all"] = True
             for key in tags_io.FIELDS:
                 r["tags"][key] = ""
             r["pictures"] = []
@@ -1636,7 +1751,8 @@ class MusicTagPage(BasePage):
                 return
             cand = getattr(result, "candidate", None)
             lyric = (cand.lyric if cand else "") or ""
-            label = f"{cand.source_name} · {cand.title} - {cand.artist}" if lyric else ""
+            source = tag_search.SOURCE_NAMES.get(cand.lyric_source, cand.source_name) if cand else ""
+            label = f"{source} · {cand.title} - {cand.artist}" if lyric else ""
             on_result(lyric, label, "")
 
         run_bg(job, done)
@@ -1645,6 +1761,9 @@ class MusicTagPage(BasePage):
         self.status.setText(f"{text}……")
 
     def _fetch_lyric(self):
+        if self._saving:
+            self.app.toast("请等待标签保存完成后再获取歌词", "info")
+            return
         if self._local_batch_active():
             self.app.toast("请先完成或关闭本地批量窗口，再获取歌词", "warning")
             return
@@ -1668,19 +1787,29 @@ class MusicTagPage(BasePage):
 
         # 2) 联网匹配后落盘
         self.status.setText("正在获取歌词……")
+        pending = [(self._rows[j], self._rows[j]["path"], _credit_inputs(self._rows[j]["tags"]))
+                   for j in targets]
 
         def done(lyric, label, err):
             if err:
                 self.status.setText("")
                 self.app.toast(f"获取歌词失败：{err}", "error")
                 return
+            indices = {id(row): index for index, row in enumerate(self._rows)}
+            if (self._saving or self._local_batch_active()
+                    or any(id(row) not in indices or row["path"] != path or _credit_inputs(row["tags"]) != inputs
+                           for row, path, inputs in pending)):
+                self.status.setText("文件或标签已变化，本次歌词未写入，请重新获取")
+                return
+            current = [indices[id(row)] for row, _, _ in pending]
             if not lyric:
                 self.status.setText("没有匹配到歌词，请手动选择来源")
                 self.app.toast("没有匹配到歌词，请手动选择来源", "warning")
-                self._lyric_search()
+                if current == self._edit_targets:
+                    self._lyric_search()
                 return
-            saved = sum(1 for j in targets if self._write_lyric_sidecar(self._rows[j]["path"], lyric))
-            self._apply_fetched_lyric(lyric, targets, label, saved)
+            saved = sum(1 for _, path, _ in pending if self._write_lyric_sidecar(path, lyric))
+            self._apply_fetched_lyric(lyric, current, label, saved)
 
         self._request_lyric(self._rows[i], done)
 
@@ -1712,14 +1841,13 @@ class MusicTagPage(BasePage):
             self._rows[j]["tags"]["lyrics"] = text
             self._rows[j]["dirty"] = True
             self._mark_row(j)
-        self.lyr_edit.blockSignals(True)
-        self.lyr_edit.setPlainText(text)
-        self.lyr_edit.blockSignals(False)
+        if self._current_row() in targets:
+            self._fill_form(self._rows[self._current_row()])
         self._update_status()
         extra = f"，同名 .lrc {sidecar} 个" if sidecar else ""
         note = f"歌词来自 {label}{extra}"
         self.status.setText(note + "，正在写入文件……")
-        self._save_rows(targets, note=note)
+        self._save_rows(targets, note=note, lyrics_only=True)
 
     def _lyric_search(self):
         if self._sidecar_mutation_blocked():
@@ -1734,9 +1862,7 @@ class MusicTagPage(BasePage):
                 self._rows[j]["tags"]["lyrics"] = dlg.lyric
                 self._rows[j]["dirty"] = True
                 self._mark_row(j)
-            self.lyr_edit.blockSignals(True)
-            self.lyr_edit.setPlainText(dlg.lyric)
-            self.lyr_edit.blockSignals(False)
+            self._fill_form(self._rows[i])
             self._update_status()
             self.app.toast("歌词已套用（记得保存）", "success")
 
@@ -1801,9 +1927,7 @@ class MusicTagPage(BasePage):
             self._rows[j]["tags"]["lyrics"] = text
             self._rows[j]["dirty"] = True
             self._mark_row(j)
-        self.lyr_edit.blockSignals(True)
-        self.lyr_edit.setPlainText(text)
-        self.lyr_edit.blockSignals(False)
+        self._fill_form(self._rows[i])
         self._update_status()
         self.app.toast(f"歌词已写回 {len(self._edit_targets)} 个文件（记得保存）", "success")
 
@@ -2190,6 +2314,9 @@ class MusicTagPage(BasePage):
                 except OSError:
                     pass
             tail = f"｜选中 {len(rows)}：{dur} · {size / 1048576:.1f} MB"
+            count = sum(len(r.get("suggestions", {})) for r in rows)
+            if count:
+                tail += f"｜{count} 项建议，采纳后再保存"
         else:
             tail = ""
         self.status.setText(f"共 {n} 个文件，{dirty} 个已修改（●）{tail}")
