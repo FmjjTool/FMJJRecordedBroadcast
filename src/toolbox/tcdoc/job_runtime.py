@@ -98,6 +98,23 @@ _WORKER_MODE = None
 _CALLER_CHECKPOINT = ContextVar("tcdoc_runtime_caller_checkpoint", default=None)
 _BODY_CANCEL = ContextVar("tcdoc_runtime_body_cancel", default=None)
 _BODY_ROOT = ContextVar("tcdoc_runtime_body_root", default=None)
+_TASK_LOG_ID = ContextVar("tcdoc_task_log_id", default="")
+_TASK_LOG_ENV = "FMJJ_TCDOC_RUN_ID"
+
+
+@contextmanager
+def bind_task_log(run_id):
+    """仅关联当前任务的日志。编号不参与身份校验、请求选项或路径选择。"""
+    valid = type(run_id) is str and re.fullmatch(r"[0-9a-f]{12}", run_id)
+    token = _TASK_LOG_ID.set(run_id if valid else "")
+    try:
+        yield
+    finally:
+        _TASK_LOG_ID.reset(token)
+
+
+def task_log_id() -> str:
+    return _TASK_LOG_ID.get()
 
 
 def _task_collection(request):
@@ -151,8 +168,10 @@ def _diagnose(request, detail):
         # Fixed supervisor codes stay separate from worker business/protocol output.
         if type(detail) is not str:
             return
+        run_id = task_log_id()
+        prefix = f"[运行记录 {run_id}] " if run_id else ""
         append_line(get_log_path(DIAG_NAME, "tcdoc"),
-                    operation + " " + detail, max_bytes=DIAG_MAX_BYTES)
+                    prefix + operation + " " + detail, max_bytes=DIAG_MAX_BYTES)
     except Exception:  # noqa: BLE001 - diagnostics must never change the outcome
         pass
 
@@ -1225,9 +1244,13 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
         job = _WindowsJob()
         checkpoint()
         try:
+            env = _environment()
+            if collection and task_log_id():
+                # 只传本轮生成的短编号，不继承宿主同名变量，不改变全局环境。
+                env[_TASK_LOG_ENV] = task_log_id()
             process = subprocess.Popen(_command(), shell=False, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
-                cwd=str(_worker_cwd()), env=_environment(),
+                cwd=str(_worker_cwd()), env=env,
                 creationflags=subprocess.CREATE_NO_WINDOW | 0x00000004)
         except (OSError, ValueError):
             raise JobRuntimeError("start") from None
@@ -1311,7 +1334,7 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
                         try:
                             decode(frame["text"])
                         except ValueError:
-                            raise JobRuntimeError("protocol") from None
+                            raise _fail(request, "protocol", "invalid task progress count=%d" % statuses) from None
                         last_task_status = frame["text"]
                     delivery.send(frame["text"])
                     checkpoint()
@@ -1729,7 +1752,9 @@ def worker_main() -> int:
                 scope.verify_token(request["expected_token"])
                 with _configured_root(_data_root(request["data_root"])):
                     try:
-                        result = _dispatch(request, status, cancel=cancelled if collection else None)
+                        run_id = os.environ.get(_TASK_LOG_ENV, "") if collection else ""
+                        with bind_task_log(run_id):
+                            result = _dispatch(request, status, cancel=cancelled if collection else None)
                         frame = {"type": "result", "ok": True, "result": result}
                     except JobCancelled:
                         if not collection or not cancelled():

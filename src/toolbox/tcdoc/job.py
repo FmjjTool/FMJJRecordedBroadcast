@@ -12,8 +12,10 @@ from __future__ import annotations
 import re
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from uuid import uuid4
 
 from toolbox import task_file_log, task_run_store
 
@@ -34,72 +36,105 @@ ARCHIVE_INTERVAL_SECONDS = 0.2  # 修订/成员按文档低频串行，不与指
 def log(message: str) -> None:
     """Best-effort append through the shared bounded final-line sink."""
     try:
+        run_id = job_runtime.task_log_id()
+        if run_id and type(message) is str:
+            message = f"[运行记录 {run_id}] {message}"
         task_file_log.append_line(cfg_mod.log_path(), message, max_bytes=LOG_MAX_BYTES)
     except Exception:  # noqa: BLE001 - logging must not interrupt collection
         pass
 
 
 class _RunTrace:
-    """父进程侧的低频运行记录，避免长阶段没有任何可追溯线索。"""
+    """任务回调只更新已校验的进度。限量暂存阶段变化，独立线程写日志。"""
+
+    _PROGRESS_SECONDS = 15
+    _HEARTBEAT_SECONDS = 30
 
     def __init__(self, label: str):
+        self.run_id = uuid4().hex[:12]
+        self.marker = f"[运行记录 {self.run_id}]"
         self._label = label
-        self._tag = str(time.time_ns())[-10:]
-        self._lock = threading.Lock()
-        self._stop = threading.Event()
+        self._wake = threading.Condition()
+        self._pending = deque(maxlen=64)
+        self._closed = False
         self._thread = None
         self._stage = "尚未收到阶段进度"
         self._done = self._total = 0
-        self._changed = self._written = time.monotonic()
+        self._started = self._since = self._changed = self._reported = time.monotonic()
 
     def _write(self, text: str) -> None:
-        log(f"[运行记录 {self._tag}] {self._label} · {text}")
+        log(f"{self.marker} {self._label} · {text}")
 
     def start(self) -> None:
         self._write("开始")
-        self._thread = threading.Thread(target=self._heartbeat, name="tcdoc-trace", daemon=True)
-        self._thread.start()
+        try:
+            thread = threading.Thread(target=self._watch, name="tcdoc-trace", daemon=True)
+            thread.start()
+            self._thread = thread
+        except RuntimeError:
+            # 无法启动心跳时仍采集，结束记录里保留最后收到的进度。
+            pass
+
+    def _progress(self) -> str:
+        return f"{self._stage} {self._done}/{self._total}" if self._total else self._stage
 
     def update(self, stage: str, done: int, total: int) -> None:
-        now = time.monotonic()
-        with self._lock:
-            changed = (stage, done, total) != (self._stage, self._done, self._total)
+        with self._wake:
+            if self._closed or (stage, done, total) == (self._stage, self._done, self._total):
+                return
+            now = self._changed = time.monotonic()
             stage_changed = stage != self._stage
             self._stage, self._done, self._total = stage, done, total
-            if changed:
-                self._changed = now
-            if stage_changed or (changed and now - self._written >= 15):
-                self._written = now
-                count = f" {done}/{total}" if total else ""
-                text = f"进入阶段：{stage}{count}" if stage_changed else f"进度：{stage}{count}"
+            if stage_changed:
+                text = f"进入阶段：{self._progress()} · 上一步用时 {now - self._since:.1f} 秒"
+                self._since = now
+            elif now - self._reported >= self._PROGRESS_SECONDS:
+                text = f"进度：{self._progress()} · 本阶段用时 {now - self._since:.1f} 秒"
             else:
-                text = None
-        if text:
+                return
+            self._reported = now
+            self._pending.append(text)
+            self._wake.notify()
+
+    def _watch(self) -> None:
+        heartbeat = self._started + self._HEARTBEAT_SECONDS
+        while True:
+            with self._wake:
+                now = time.monotonic()
+                if self._pending:
+                    text = self._pending.popleft()
+                elif self._closed:
+                    return
+                elif now < heartbeat:
+                    self._wake.wait(heartbeat - now)
+                    continue
+                else:
+                    text = (f"仍在执行：{self._progress()} · 本阶段用时 {now - self._since:.1f} 秒"
+                            f" · 距进度变化 {now - self._changed:.1f} 秒")
+                    heartbeat = now + self._HEARTBEAT_SECONDS
             self._write(text)
 
-    def _heartbeat(self) -> None:
-        while not self._stop.wait(30):
-            with self._lock:
-                idle = time.monotonic() - self._changed
-                elapsed = time.monotonic() - self._written
-                stage, done, total = self._stage, self._done, self._total
-            count = f" {done}/{total}" if total else ""
-            self._write(f"仍在执行：{stage}{count} · 距进度变化 {idle:.1f} 秒 · 心跳间隔 {elapsed:.1f} 秒")
-
     def finish(self, result: dict | None) -> None:
-        status = result.get("status") if isinstance(result, dict) else "failed"
         labels = {"success": "成功", "partial": "部分成功", "failed": "失败",
                   "cancelled": "已取消", "skipped": "跳过", "busy": "未重复执行"}
-        with self._lock:
-            elapsed = time.monotonic() - self._changed
-            stage, done, total = self._stage, self._done, self._total
-        count = f" {done}/{total}" if total else ""
-        self._write(f"结束：{labels.get(status, '未完成')} · 最后阶段 {stage}{count} · "
-                    f"距最后进度变化 {elapsed:.1f} 秒")
-
-    def close(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
+        record = result if type(result) is dict else {}
+        status = labels.get(record.get("status"), "未完成")
+        succeeded, total = record.get("succeeded"), record.get("total")
+        if type(succeeded) is int and type(total) is int and 0 <= succeeded <= total <= 10_000_000:
+            status += f" · 成功 {succeeded}/{total}"
+        with self._wake:
+            self._closed = True
+            now = time.monotonic()
+            text = (f"结束：{status} · 总用时 {now - self._started:.1f} 秒"
+                    f" · 最后阶段 {self._progress()} · 本阶段用时 {now - self._since:.1f} 秒"
+                    f" · 距最后进度变化 {now - self._changed:.1f} 秒")
+            if self._thread is not None:
+                self._pending.append(text)
+                self._wake.notify()
+        if self._thread is None:
+            self._write(text)
+        else:
+            # 同一线程按序写完，慢盘不拖住任务回执。
             self._thread.join(timeout=0.5)
 
 
@@ -589,7 +624,7 @@ def _collect_scheduled_archive(action: str, doc: dict, *, position: int, failure
                 if type(result.get("users")) is not list:
                     rejected = "名单格式无效，未覆盖原有名单"
                 elif not result["users"]:
-                    rejected = ("接口未返回成员，请核对成员管理权限，已保留原有名单"
+                    rejected = ("接口未返回成员，已保留旧名单。请核对管理权限"
                                 if result.get("total_records") == 0 else
                                 "没有可用的成员记录，已保留原有名单")
             if rejected:
@@ -673,26 +708,32 @@ def _task_failure(label: str, exc: Exception) -> dict:
 
 def _run_task(label, collect, on_progress, is_cancelled):
     trace = _RunTrace(label)
-    trace.start()
+
     def traced_progress(stage, done=0, total=0):
         trace.update(stage, done, total)
         if on_progress is not None:
             on_progress(stage, done, total)
+
     def work():
         try:
-            return collect(traced_progress, is_cancelled)
+            payload = collect(traced_progress, is_cancelled)
         except job_runtime.JobCancelled:
             summary = "腾讯文档采集已取消，已保存的结果保留"
             log(summary)
-            return {"status": "cancelled", "ok": False, "summary": summary}
+            payload = {"status": "cancelled", "ok": False, "summary": summary}
         except Exception as exc:  # noqa: BLE001 - 只向任务页返回固定的安全原因
-            return _task_failure(label, exc)
+            payload = _task_failure(label, exc)
+        # 由结果存储统一过滤。弹窗和「上次采集」能定位同一轮，忙时不改原记录。
+        return {**payload, "summary": f"{payload['summary']} {trace.marker}"}
+
+    result = None
+    trace.start()
     try:
-        result = task_run_store.run_guarded("tcdoc", work)
-        trace.finish(result)
+        with job_runtime.bind_task_log(trace.run_id):
+            result = task_run_store.run_guarded("tcdoc", work)
         return result
     finally:
-        trace.close()
+        trace.finish(result)
 
 
 def run_quick_once(*, on_progress=None, is_cancelled=None) -> dict:
