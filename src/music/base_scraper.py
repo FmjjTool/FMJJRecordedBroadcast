@@ -7,10 +7,13 @@
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Optional
 
 from .models import SongInfo, AlbumInfo, PlaylistInfo
+from . import metadata
 
 
 class BaseScraper(ABC):
@@ -22,11 +25,44 @@ class BaseScraper(ABC):
         """仅搜索（不含详情），返回基础 SongInfo 列表"""
         ...
 
+    @staticmethod
+    def _search_rows(rows, parse_item: Callable[[dict], SongInfo], *, id_pattern: str) -> list[SongInfo]:
+        """逐条解析搜索摘要。非空列表没有可用歌曲时报告格式异常。"""
+        from .complete_transport import MetadataHTTPError
+
+        if not isinstance(rows, list):
+            raise MetadataHTTPError("parse_changed")
+        songs = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                song = parse_item(row)
+            except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError):
+                continue
+            if (not re.fullmatch(id_pattern, song.song_id) or not song.song_id.strip("0")
+                    or not song.song_name.strip()):
+                continue
+            songs.append(song)
+        if rows and not songs:
+            raise MetadataHTTPError("parse_changed")
+        return songs
+
     @abstractmethod
     def get_song_detail(self, song_id: str) -> Optional[SongInfo]:
         """获取歌曲详情（歌词 + 所有平台字段）"""
         ...
 
+    def _lyrics_only(self, song_id, reader, error):
+        """仅在游客补资料时，单曲临时不可用仍可独立查询原 ID 的公开歌词。"""
+        from .metadata_http import active, temporarily_unavailable
+        if not active() or not temporarily_unavailable(error):
+            raise error
+        lyrics = reader(song_id)
+        if lyrics:
+            return SongInfo(song_id=song_id, platform=self.platform, platform_name=self.platform_name,
+                            lyrics=lyrics, fetch_warnings=["单曲详情未返回，已保留同一歌曲的歌词"])
+        return None
 
     def get_album(self, album_id: str) -> Optional[AlbumInfo]:
         return None
@@ -114,7 +150,7 @@ class BaseScraper(ABC):
         detail.platform_name = self.platform_name
 
         # 将搜索结果的字段作为基础，详情字段填充空白
-        _merge(song, detail)
+        merge_song_details(song, detail)
 
         # 获取专辑
         album_id = song.album_id or detail.album_id
@@ -140,26 +176,41 @@ class BaseScraper(ABC):
 # ------------------------------------------------------------------
 # 合并：target (搜索结果) 有值则不覆盖，source (详情) 填充空白
 _MERGE_FIELDS = (
+    "song_name", "singer", "url", "mode", "platform", "platform_name",
     "album_id", "album_name", "lyrics", "duration", "interval",
     "release_date", "cover_url", "language", "play_url",
     "track_no", "disc_no", "bpm", "genre", "publish_time",
     "title", "subtitle", "singer_id", "singer_mid",
-    "popularity", "size128", "size320", "sizeflac",
+    "popularity", "size128", "size320", "sizeflac", "preview_begin", "preview_end",
 )
 
-def _merge(target: SongInfo, source: SongInfo):
+def merge_song_details(target: SongInfo, source: SongInfo):
+    """合并同一平台同一首的已取资料；该步骤不申请播放地址。"""
+    if (target.platform and source.platform and target.platform != source.platform
+            or target.song_id and source.song_id and target.song_id != source.song_id):
+        raise ValueError("歌曲详情与检索结果不一致")
     for field in _MERGE_FIELDS:
         src = getattr(source, field, None)
         tgt = getattr(target, field, None)
-        if not tgt and src:
+        missing = not tgt or isinstance(tgt, str) and not metadata.text(tgt)
+        if field in {"singer_id", "album_id", "disc_no"} and tgt == "0":
+            missing = True
+        if field == "lyrics" and src and not metadata.plain_lyrics(tgt):
+            missing = True
+        if missing and src:
             setattr(target, field, src)
-    if source.files and not target.files:
-        target.files = source.files
+    for field in ("pay", "mv"):
+        old, new = getattr(target, field), getattr(source, field)
+        for name in type(new).model_fields:
+            if getattr(old, name) in (0, "", "0") and getattr(new, name):
+                setattr(old, name, getattr(new, name))
+    qualities = {file.quality for file in target.files}
+    target.files.extend(file for file in source.files if file.quality not in qualities)
     if source.alias and not target.alias:
         target.alias = source.alias
-    if source.mv and source.mv.id and (not target.mv or not target.mv.id):
-        target.mv = source.mv
+    target.fetch_warnings = list(dict.fromkeys([*target.fetch_warnings, *source.fetch_warnings]))
     if source.extra:
         for k, v in source.extra.items():
-            if k not in target.extra:
+            old = target.extra.get(k)
+            if old in (None, "", [], {}) or isinstance(old, str) and not metadata.text(old):
                 target.extra[k] = v

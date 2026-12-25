@@ -16,7 +16,8 @@ import httpx
 
 from ..base_scraper import BaseScraper
 from ..models import SongInfo, AlbumInfo, FileInfo, MVInfo, PayInfo
-from ..utils import get_client, make_headers, safe_json, parse_duration
+from ..metadata import duration_fields, fields
+from ..utils import get_client, make_headers, safe_json
 
 _API_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _API_STATIC_ROUTES = frozenset({
@@ -43,8 +44,8 @@ def _request_bounded(client, method: str, url: str, **kwargs):
     method = str(method or "").upper()
     path = parsed.path
     route_ok = (method, path) in _API_STATIC_ROUTES
-    if (not route_ok and method == "GET" and path.startswith("/api/album/")):
-        route_ok = path[len("/api/album/"):].isascii() and path[len("/api/album/"):].isdecimal()
+    if method == "GET" and re.fullmatch(r"/api/v1/album/[1-9][0-9]{0,19}", path):
+        route_ok = not parsed.query and not kwargs.get("params")
     if (method not in {"GET", "POST"} or parsed.scheme.lower() != "https"
             or (parsed.hostname or "").lower() != "music.163.com"
             or port not in (None, 443) or parsed.username is not None
@@ -75,7 +76,11 @@ def _request_bounded(client, method: str, url: str, **kwargs):
         return response
     except NeteaseRequestError:
         raise
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
+        from ..metadata_http import active, error_code
+        if active():
+            from ..complete_transport import MetadataHTTPError
+            raise MetadataHTTPError(error_code(exc)) from None
         raise NeteaseRequestError("网易云网络请求失败") from None
 
 
@@ -87,7 +92,7 @@ class NeteaseScraper(BaseScraper):
     SEARCH_URL = f"{BASE}/api/cloudsearch/pc"
     SONG_URL   = f"{BASE}/api/song/detail"
     LYRIC_URL  = f"{BASE}/api/song/lyric"
-    ALBUM_URL  = f"{BASE}/api/album"
+    ALBUM_URL  = f"{BASE}/api/v1/album"
 
     # ------------------------------------------------------------------
     def _init_cookies(self, client) -> None:
@@ -98,7 +103,7 @@ class NeteaseScraper(BaseScraper):
 
     # ------------------------------------------------------------------
     def search_song(self, keyword: str, page: int = 1, limit: int = 10) -> list[SongInfo]:
-        """使用 /api/cloudsearch/pc 获取更丰富的搜索数据"""
+        """网易云搜索的 duration 与 dt 均为毫秒，包括不足十秒的曲目。"""
         offset = (page - 1) * limit
         params = {"s": keyword, "type": 1, "offset": offset, "limit": limit}
         headers = make_headers(referer=f"{self.BASE}/search/", extra={"X-Requested-With": "XMLHttpRequest"})
@@ -110,38 +115,40 @@ class NeteaseScraper(BaseScraper):
         if not data or data.get("code") != 200:
             return []
 
-        songs = []
-        for item in data.get("result", {}).get("songs", []):
-            al = item.get("album", {}) or item.get("al", {}) or {}
-            ar = item.get("artists", []) or item.get("ar", [])
-            ar0 = ar[0] if ar else {}
-            song_name = item.get("name", "")
-
-            songs.append(SongInfo(
-                song_id=str(item.get("id", "")),
-                song_name=song_name,
-                title=song_name,
-                alias=item.get("alias", []),
-                singer=_join_ar(ar),
-                singer_id=str(ar0.get("id", "")),
-                album_name=al.get("name", ""),
-                album_id=str(al.get("id", "")),
-                duration=parse_duration(item.get("duration", 0)),
-                interval=item.get("duration", 0),
-                language=_detect_lang(song_name),
-                cover_url=al.get("picUrl", "") or _cover_url(al.get("id")),
-                mv=MVInfo(id=str(item.get("mvid", ""))),
-                pay=PayInfo(fee=item.get("fee", 0)),
-                popularity=float(item.get("pop", item.get("popularity", 0))),
-                publish_time=al.get("publishTime", 0),
-                release_date=_ts2date(al.get("publishTime", 0)),
-                platform=self.platform,
-                platform_name=self.platform_name,
-                url=f"https://music.163.com/song?id={item.get('id', '')}",
-                extra=_remainder(item, "id name alias duration artists album mvid fee pop"),
-            ))
+        songs = self._search_rows(data.get("result", {}).get("songs") or [], self._parse_search_item,
+                                  id_pattern=r"[1-9][0-9]{0,19}")
         self._fill_covers(songs)
         return songs
+
+    def _parse_search_item(self, row: dict) -> SongInfo:
+        item = fields(row)
+        al = fields(item.get("album") or item.get("al"))
+        ar = item.get("artists", []) or item.get("ar", [])
+        ar0 = fields(ar[0]) if ar else {}
+        song_name = item.get("name", "")
+
+        return SongInfo(
+            song_id=str(item.get("id", "")),
+            song_name=song_name,
+            title=song_name,
+            alias=item.get("alias") or item.get("alia") or [],
+            singer=_join_ar(ar),
+            singer_id=str(ar0.get("id", "")),
+            album_name=al.get("name", ""),
+            album_id=str(al.get("id", "")),
+            **duration_fields(item.get("duration") or item.get("dt"), in_ms=True),
+            language=_detect_lang(song_name),
+            cover_url=al.get("picUrl", "") or _cover_url(al.get("id")),
+            mv=MVInfo(id=str(item.get("mvid", ""))),
+            pay=PayInfo(fee=item.get("fee", 0)),
+            popularity=float(item.get("pop", item.get("popularity", 0))),
+            publish_time=al.get("publishTime", 0),
+            release_date=_ts2date(al.get("publishTime", 0)),
+            platform=self.platform,
+            platform_name=self.platform_name,
+            url=f"https://music.163.com/song?id={item.get('id', '')}",
+            extra=_remainder(item, "id name alias artists album mvid fee pop"),
+        )
 
     def _fill_covers(self, songs) -> None:
         """搜索接口不带封面：按 ID 批量补一次 song/detail 的 al.picUrl。"""
@@ -171,10 +178,13 @@ class NeteaseScraper(BaseScraper):
     def get_song_detail(self, song_id: str) -> Optional[SongInfo]:
         params = {"ids": f"[{song_id}]"}
         headers = make_headers(referer=f"{self.BASE}/", extra={"X-Requested-With": "XMLHttpRequest"})
-        with get_client() as client:
-            self._init_cookies(client)
-            resp = _request_bounded(client, "GET", self.SONG_URL,
-                                    params=params, headers=headers)
+        try:
+            with get_client() as client:
+                self._init_cookies(client)
+                resp = _request_bounded(client, "GET", self.SONG_URL,
+                                        params=params, headers=headers)
+        except Exception as exc:
+            return self._lyrics_only(song_id, self._get_lyrics, exc)
         data = safe_json(resp.text)
         if not data or data.get("code") != 200:
             return None
@@ -182,18 +192,28 @@ class NeteaseScraper(BaseScraper):
         songs = data.get("songs", [])
         if not songs:
             return None
-        item = songs[0]
+        item = next((s for s in songs if isinstance(s, dict)
+                     and str(s.get("id")) == str(song_id)), None)
+        if not item:
+            return None
 
-        al = item.get("al", {}) or item.get("album", {}) or {}
+        item = fields(item)
+        al = fields(item.get("al") or item.get("album"))
         ar = item.get("ar", []) or item.get("artists", [])
-        ar0 = ar[0] if ar else {}
+        ar0 = fields(ar[0]) if ar else {}
         song_name = item.get("name", "")
-        lyrics = self._get_lyrics(song_id)
+        warnings = []
+        try:
+            lyrics = self._get_lyrics(song_id)
+        except Exception:
+            # 歌词请求独立于详情，失败时保留已核对的歌曲元数据。
+            lyrics = ""
+            warnings.append("歌词获取失败，歌曲详情仍可用")
 
         # 各音质文件
         files = []
         for qkey, qlabel in [("lMusic","128kbps"),("mMusic","192kbps"),("hMusic","320kbps"),("sqMusic","FLAC"),("hrMusic","Hi-Res")]:
-            mobj = item.get(qkey)
+            mobj = fields(item.get(qkey))
             if mobj and mobj.get("size"):
                 files.append(FileInfo(
                     quality=qlabel, size=mobj.get("size", 0),
@@ -206,16 +226,16 @@ class NeteaseScraper(BaseScraper):
             song_id=str(item.get("id", song_id)),
             song_name=song_name,
             title=song_name,
-            alias=item.get("alias", []),
+            alias=item.get("alias") or item.get("alia") or [],
             singer=_join_ar(ar),
             singer_id=str(ar0.get("id", "")),
             album_name=al.get("name", ""),
             album_id=str(al.get("id", "")),
             track_no=item.get("no", item.get("position", 0)),
             disc_no=str(item.get("disc", item.get("cd", ""))),
-            duration=parse_duration(item.get("dt", item.get("duration", 0))),
-            interval=item.get("dt", item.get("duration", 0)),
+            **duration_fields(item.get("dt") or item.get("duration"), in_ms=True),
             lyrics=lyrics,
+            fetch_warnings=warnings,
             cover_url=al.get("picUrl", "") or _cover_url(al.get("id")),
             mv=MVInfo(id=str(item.get("mvid", "")), vid=item.get("mv", {}).get("vid", "") if isinstance(item.get("mv"), dict) else ""),
             files=files,
@@ -226,7 +246,7 @@ class NeteaseScraper(BaseScraper):
             platform=self.platform,
             platform_name=self.platform_name,
             url=f"https://music.163.com/song?id={item.get('id', '')}",
-            extra=_remainder(item, "id name alias dt duration no position disc cd ar artists al album fee mvid mv pop popularity hMusic mMusic lMusic sqMusic hrMusic bMusic publishTime"),
+            extra=_remainder(item, "id name alias no position disc cd ar artists al album fee mvid mv pop popularity hMusic mMusic lMusic sqMusic hrMusic bMusic publishTime"),
         )
 
     # ------------------------------------------------------------------
@@ -238,29 +258,42 @@ class NeteaseScraper(BaseScraper):
             resp = _request_bounded(client, "GET", self.LYRIC_URL,
                                     params=params, headers=headers)
         data = safe_json(resp.text)
-        if not data or data.get("code") != 200:
-            return ""
-        return (data.get("lrc") or {}).get("lyric", "")
+        if not isinstance(data, dict) or data.get("code") != 200:
+            raise NeteaseRequestError("歌词接口未返回有效数据")
+        lrc = data.get("lrc") or ""
+        lyrics = lrc.get("lyric") or "" if isinstance(lrc, dict) else lrc
+        if not isinstance(lyrics, str):
+            raise NeteaseRequestError("歌词格式无法识别")
+        return lyrics
 
     # ------------------------------------------------------------------
-    def get_album(self, album_id: str) -> Optional[AlbumInfo]:
+    def get_album(self, album_id: str, *, max_songs: int | None = None) -> Optional[AlbumInfo]:
+        album_id = str(album_id)
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", album_id):
+            raise NeteaseRequestError("网易云专辑 ID 无效")
         headers = make_headers(referer=f"{self.BASE}/", extra={"X-Requested-With": "XMLHttpRequest"})
         with get_client() as client:
-            self._init_cookies(client)
             resp = _request_bounded(client, "GET", f"{self.ALBUM_URL}/{album_id}",
                                     headers=headers)
         data = safe_json(resp.text)
         if not data or data.get("code") != 200:
             return None
 
-        ad = data.get("album", {})
-        songs_data = ad.get("songs", [])
+        ad = fields(data.get("album"))
+        if str(ad.get("id")) != album_id:
+            return None
+        songs_data = data.get("songs") or ad.get("songs") or []
+        if not isinstance(songs_data, list):
+            raise NeteaseRequestError("网易云专辑曲目格式无效")
         ar = ad.get("artists", []) or ad.get("ar", [])
-        ar0 = ar[0] if ar else {}
+        ar0 = fields(ar[0]) if ar else {}
         album_name = ad.get("name", "")
 
         album_songs = []
-        for item in songs_data:
+        for row in songs_data[:max_songs]:
+            item = fields(row)
+            if not item.get("id"):
+                continue
             item_ar = item.get("ar", []) or item.get("artists", [])
             album_songs.append(SongInfo(
                 song_id=str(item.get("id", "")),
@@ -268,12 +301,13 @@ class NeteaseScraper(BaseScraper):
                 singer=_join_ar(item_ar),
                 album_name=album_name,
                 album_id=album_id,
-                duration=parse_duration(item.get("dt", 0)),
+                **duration_fields(item.get("dt") or item.get("duration"), in_ms=True),
                 track_no=item.get("no", item.get("position", 0)),
                 platform=self.platform,
                 platform_name=self.platform_name,
-                cover_url=_cover_url(album_id),
-                extra=_remainder(item, "id name dt no position ar artists"),
+                cover_url=ad.get("picUrl", ""),
+                url=f"https://music.163.com/song?id={item['id']}",
+                extra=_remainder(item, "id name no position ar artists"),
             ))
 
         pub_time = ad.get("publishTime", 0)
@@ -289,12 +323,12 @@ class NeteaseScraper(BaseScraper):
             singer_id=str(ar0.get("id", "")),
             release_date=_ts2date(pub_time),
             publish_time=pub_time,
-            description=ad.get("description", ad.get("desc", "")),
+            description=ad.get("description") or ad.get("desc") or ad.get("briefDesc") or "",
             album_type=album_type,
             language=_detect_lang(album_name),
             company=ad.get("company") or "",
             cover_url=ad.get("picUrl", "") or _cover_url(album_id),
-            song_count=ad.get("size", len(album_songs)),
+            song_count=ad.get("size", len(songs_data)),
             songs=album_songs,
             platform=self.platform,
             platform_name=self.platform_name,

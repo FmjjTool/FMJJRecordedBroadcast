@@ -12,8 +12,9 @@ from typing import Optional
 from datetime import datetime
 
 from ..base_scraper import BaseScraper
+from ..metadata import duration_fields, fields
 from ..models import SongInfo, AlbumInfo, PlaylistInfo, FileInfo, MVInfo, PayInfo
-from ..utils import get_client, make_headers, safe_json, parse_duration
+from ..utils import get_client, make_headers, safe_json
 
 
 def _match_text(text: str, kw: str) -> bool:
@@ -47,19 +48,21 @@ class QQMusicScraper(BaseScraper):
         if not data:
             return []
 
-        songs = []
-        for item in data.get("data", {}).get("song", {}).get("list", []):
-            songs.append(self._parse_song_item(item))
-        return songs
+        return self._search_rows(data.get("data", {}).get("song", {}).get("list", []),
+                                 self._parse_song_item, id_pattern=r"[A-Za-z0-9]{1,64}")
 
     def _parse_song_item(self, item: dict) -> SongInfo:
         """搜索/歌单通用的歌曲条目解析"""
-        albummid = item.get("albummid", "")
+        item = fields(item)
+        album = fields(item.get("album"))
+        albummid = item.get("albummid") or album.get("mid") or ""
+        song_id = str(item.get("songmid") or item.get("mid") or item.get("songid") or "")
         singer_list = item.get("singer", [])
-        singer0 = singer_list[0] if singer_list else {}
-        song_name = item.get("songname", "")
+        singer0 = fields(singer_list[0]) if singer_list else {}
+        song_name = item.get("songname") or item.get("name") or ""
+        pay = fields(item.get("pay"))
         return SongInfo(
-            song_id=item.get("songmid", str(item.get("songid", ""))),
+            song_id=song_id,
             song_name=song_name,
             title=song_name,
             subtitle="",
@@ -67,12 +70,11 @@ class QQMusicScraper(BaseScraper):
             singer=_join(singer_list),
             singer_id=str(singer0.get("id", "")),
             singer_mid=singer0.get("mid", ""),
-            album_name=item.get("albumname", ""),
+            album_name=item.get("albumname") or album.get("name") or "",
             album_id=albummid,
             track_no=item.get("cdIdx", 0),
             disc_no=str(item.get("belongCD", "")),
-            duration=parse_duration(item.get("interval", 0)),
-            interval=item.get("interval", 0),
+            **duration_fields(item.get("interval")),
             language=_detect_lang(song_name),
             cover_url=_cover_url(albummid) if albummid else "",
             files=_parse_files(item),
@@ -81,38 +83,49 @@ class QQMusicScraper(BaseScraper):
             sizeflac=item.get("sizeflac", 0),
             mv=MVInfo(vid=item.get("vid", "")),
             pay=PayInfo(
-                fee=item.get("pay", {}).get("payplay", 0),
-                pay_play=item.get("pay", {}).get("payplay", 0),
-                pay_down=item.get("pay", {}).get("paydownload", 0),
-                price_track=item.get("pay", {}).get("paytrackprice", 0),
-                price_album=item.get("pay", {}).get("payalbumprice", 0),
+                fee=pay.get("payplay", 0),
+                pay_play=pay.get("payplay", 0),
+                pay_down=pay.get("paydownload", 0),
+                price_track=pay.get("paytrackprice", 0),
+                price_album=pay.get("payalbumprice", 0),
             ),
             publish_time=item.get("pubtime", 0),
             release_date=_ts_to_date(item.get("pubtime", 0)),
             platform=self.platform,
             platform_name=self.platform_name,
-            url=f"https://y.qq.com/n/ryqq/songDetail/{item.get('songmid', '')}",
-            extra=_remainder(item, "songmid songid songname albumname albummid albumid singer interval cdIdx belongCD size128 size320 sizeflac vid pay pubtime"),
+            url=f"https://y.qq.com/n/ryqq/songDetail/{song_id}",
+            extra=_remainder(item, "songmid songid songname albumname albummid albumid singer cdIdx belongCD size128 size320 sizeflac vid pay pubtime"),
         )
 
     # ------------------------------------------------------------------
     def get_song_detail(self, song_id: str) -> Optional[SongInfo]:
         params = {"songmid": song_id, "format": "json"}
         headers = make_headers(referer="https://y.qq.com/")
-        with get_client() as client:
-            resp = client.get(self.SONG_URL, params=params, headers=headers)
+        try:
+            with get_client() as client:
+                resp = client.get(self.SONG_URL, params=params, headers=headers)
+        except Exception as exc:
+            return self._lyrics_only(song_id, self._get_lyrics, exc)
         data = safe_json(resp.text)
         if not data or data.get("code") != 0:
             return None
 
         info = data.get("data", {})
         if isinstance(info, list):
-            info = info[0] if info else {}
+            info = next((row for row in info if isinstance(row, dict)
+                         and (row.get("mid") or row.get("songmid")) == song_id),
+                        info[0] if len(info) == 1 else None)
+        if not isinstance(info, dict) or not info:
+            return None
+        returned_id = info.get("mid") or info.get("songmid")
+        if returned_id and str(returned_id) != str(song_id):
+            return None
 
-        album = info.get("album") or {}
-        albummid = album.get("mid", "")
+        info = fields(info)
+        album = fields(info.get("album"))
+        albummid = album.get("mid") or info.get("albummid") or ""
         singer_list = info.get("singer", [])
-        singer0 = singer_list[0] if singer_list else {}
+        singer0 = fields(singer_list[0]) if singer_list else {}
         song_name = info.get("name", "") or info.get("songname", "")
         fetch_warnings = []
         try:
@@ -123,14 +136,15 @@ class QQMusicScraper(BaseScraper):
             fetch_warnings.append("歌词获取失败，歌曲详情仍可用")
 
         # 文件信息
-        fobj = info.get("file") or {}
+        fobj = fields(info.get("file"))
         files = []
         for qkey, qlabel in [("size_128mp3","128kbps"),("size_192aac","192kbps"),("size_320mp3","320kbps"),("size_flac","FLAC"),("size_ape","APE"),("size_ogg","OGG")]:
             sz = fobj.get(qkey, 0)
             if sz:
                 files.append(FileInfo(quality=qlabel, size=sz, extension=qkey.split("_")[-1]))
 
-        mv_info = info.get("mv") or {}
+        mv_info = fields(info.get("mv"))
+        pay = fields(info.get("pay"))
 
         return SongInfo(
             song_id=song_id,
@@ -141,15 +155,14 @@ class QQMusicScraper(BaseScraper):
             singer=_join(singer_list),
             singer_id=str(singer0.get("id", "")),
             singer_mid=singer0.get("mid", ""),
-            album_name=album.get("name", ""),
+            album_name=album.get("name") or info.get("albumname") or "",
             album_id=albummid,
             track_no=info.get("index_album", 0),
             disc_no=str(info.get("index_cd", info.get("cdIdx", ""))),
-            duration=parse_duration(info.get("interval", 0)),
-            interval=info.get("interval", 0),
+            **duration_fields(info.get("interval")),
             bpm=info.get("bpm", 0),
-            genre=_genre_name(info.get("genre", 0)),
-            language=_lang_name(info.get("language", 0)) or _detect_lang(song_name),
+            genre=_genre_name(info["genre"]) if info.get("genre") is not None else "",
+            language=_lang_name(info.get("language")) or _detect_lang(song_name),
             lyrics=lyrics,
             fetch_warnings=fetch_warnings,
             cover_url=_cover_url(albummid) if albummid else "",
@@ -161,18 +174,18 @@ class QQMusicScraper(BaseScraper):
             ),
             files=files,
             pay=PayInfo(
-                fee=info.get("pay", {}).get("pay_play", 0),
-                pay_play=info.get("pay", {}).get("pay_play", 0),
-                pay_down=info.get("pay", {}).get("pay_down", 0),
-                price_track=info.get("pay", {}).get("price_track", 0),
-                price_album=info.get("pay", {}).get("price_album", 0),
+                fee=pay.get("pay_play", 0),
+                pay_play=pay.get("pay_play", 0),
+                pay_down=pay.get("pay_down", 0),
+                price_track=pay.get("price_track", 0),
+                price_album=pay.get("price_album", 0),
             ),
             release_date=info.get("time_public", album.get("time_public", "")),
             publish_time=_date_to_ts(info.get("time_public", "")),
             platform=self.platform,
             platform_name=self.platform_name,
             url=f"https://y.qq.com/n/ryqq/songDetail/{song_id}",
-            extra={**_remainder(info, "name title subtitle singer album interval index_album index_cd bpm genre language mv file pay time_public"),
+            extra={**_remainder(info, "name title subtitle singer album index_album index_cd bpm genre language mv file pay time_public"),
                    "media_mid": fobj.get("media_mid") or info.get("strMediaMid") or ""},
         )
 
@@ -184,8 +197,11 @@ class QQMusicScraper(BaseScraper):
             resp = client.get(self.LYRIC_URL, params=params, headers=headers)
         data = safe_json(resp.text)
         if not data or data.get("code") != 0:
-            return ""
-        return data.get("lyric", "") or ""
+            raise ValueError("歌词接口未返回有效数据")
+        lyrics = data.get("lyric") or ""
+        if not isinstance(lyrics, str):
+            raise ValueError("歌词格式无法识别")
+        return lyrics
 
     # ------------------------------------------------------------------
     def get_album(self, album_id: str, *, max_songs: int | None = None) -> Optional[AlbumInfo]:
@@ -197,45 +213,63 @@ class QQMusicScraper(BaseScraper):
         if not data or data.get("code") != 0:
             return None
 
-        dd = data.get("data", {})
-        ainfo = dd.get("getAlbumInfo", {}) or dd
+        dd = fields(data.get("data"))
+        ainfo = fields(dd.get("getAlbumInfo")) or dd
+        returned_id = ainfo.get("Falbum_mid") or ainfo.get("mid") or ainfo.get("albummid")
+        if not ainfo or returned_id and str(returned_id) != str(album_id):
+            return None
         adesc = dd.get("getAlbumDesc", {}) or {}
-        sinfo = dd.get("getSingerInfo", {}) or dd.get("singerInfo", [{}])[0] if dd.get("singerInfo") else {}
+        sinfo = dd.get("getSingerInfo") or dd.get("singerInfo") or {}
+        if isinstance(sinfo, list):
+            sinfo = sinfo[0] if sinfo else {}
+        if not isinstance(sinfo, dict):
+            sinfo = {}
 
         album_songs = []
-        raw_songs = dd.get("getSongInfo", dd.get("list", dd.get("songlist", [])))
+        raw_songs = dd.get("getSongInfo") or dd.get("list") or dd.get("songlist") or []
+        if not isinstance(raw_songs, list):
+            raw_songs = []
         if max_songs is not None:
             raw_songs = raw_songs[:max(1, min(int(max_songs), len(raw_songs)))]
         for item in raw_songs:
+            if not isinstance(item, dict):
+                continue
+            item = fields(item)
+            song_id = item.get("songmid") or item.get("mid") or ""
             album_songs.append(SongInfo(
-                song_id=item.get("songmid", ""),
-                song_name=item.get("songname", ""),
+                song_id=song_id,
+                song_name=item.get("songname") or item.get("name") or "",
                 singer=_join(item.get("singer", [])),
                 album_name=ainfo.get("Falbum_name", ainfo.get("name", "")),
                 album_id=album_id,
-                duration=parse_duration(item.get("interval", 0)),
+                **duration_fields(item.get("interval")),
+                track_no=item.get("index_album") or item.get("cdIdx") or 0,
+                url=f"https://y.qq.com/n/ryqq/songDetail/{song_id}" if song_id else "",
                 platform=self.platform,
                 platform_name=self.platform_name,
                 cover_url=_cover_url(album_id),
-                extra=_remainder(item, "songmid songname singer interval"),
+                extra=_remainder(item, "songmid songname singer"),
             ))
 
         album_name = ainfo.get("Falbum_name", ainfo.get("name", ""))
-        company_info = dd.get("company", {}) or dd.get("getCompanyInfo", {})
+        company_info = dd.get("company") or dd.get("getCompanyInfo") or {}
+        company = (company_info.get("name") or company_info.get("Fcompany_name")
+                   if isinstance(company_info, dict) else company_info)
+        intro = adesc.get("Falbum_desc") if isinstance(adesc, dict) else adesc
 
         return AlbumInfo(
             album_id=album_id,
             album_name=album_name,
             title=album_name,
             subtitle=ainfo.get("Falbum_subtitle", ""),
-            singer=sinfo.get("Fsinger_name", ainfo.get("Fsingername", "")),
+            singer=sinfo.get("Fsinger_name") or ainfo.get("Fsingername") or dd.get("singername") or "",
             singer_id=str(sinfo.get("Fsinger_id", "")),
             release_date=ainfo.get("Fpublic_time", dd.get("aDate", "")),
-            description=adesc.get("Falbum_desc", dd.get("desc", "")),
+            description=intro or dd.get("desc") or dd.get("description") or "",
             album_type=dd.get("albumtype", ainfo.get("Falbum_type", "")),
             language=dd.get("language", _detect_lang(album_name)),
             genre=dd.get("genre", ""),
-            company=company_info.get("name") or company_info.get("Fcompany_name") or "",
+            company=company if isinstance(company, str) else "",
             cover_url=_cover_url(album_id),
             song_count=ainfo.get("Fsongcount", len(album_songs)),
             songs=album_songs,

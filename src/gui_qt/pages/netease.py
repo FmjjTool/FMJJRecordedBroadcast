@@ -326,13 +326,14 @@ def _songinfo_detail_fields(song):
 
 def _song_to_row(s):
     """SongInfo(pydc) → 页面统一行 dict（duration 统一为 ms）。"""
+    from toolbox.music_complete_songs import song_duration_ms
     return {
         "id": s.song_id,
         "name": s.song_name or s.title,
         "artists": s.singer or "",
         "album": s.album_name or "",
         "picUrl": s.cover_url or "",
-        "duration": (s.duration or 0) * 1000,
+        "duration": song_duration_ms(s),
         "_platform": s.platform,
         "_mode": getattr(s, "mode", "") or "",
         "_song": s,
@@ -468,6 +469,49 @@ def _match_score(title, keyword) -> int:
     return 3
 
 
+_SEARCH_ERRORS = {
+    "certificate": "证书校验失败",
+    "timeout": "请求超时",
+    "network_error": "网络连接失败",
+    "rate_limited": "请求过于频繁",
+    "denied": "平台拒绝访问",
+    "unavailable": "服务暂不可用",
+    "parse_changed": "返回格式异常",
+    "invalid_target": "请求未通过校验",
+    "limited": "请求已达上限",
+    "cancelled": "检索已取消",
+}
+
+
+def _merged_song_rows(results, title, singer, states, errors=None):
+    """保留所有候选，默认勾选明确链接或同名同歌手的匹配版本。"""
+    from toolbox.music_complete_songs import preferred_song
+
+    rows = []
+    failed = {key: label for key, label in MERGE_SOURCES if states.get(key) == "unavailable"}
+    for key, label in MERGE_SOURCES:
+        songs = results.get(key) or []
+        if not songs:
+            continue
+        preferred = preferred_song(songs, title, singer, linked=states.get(key) == "matched")
+        for song in songs:
+            row = _song_to_row(song)
+            row.update(_platform_key=key, _platform_name=label, _preferred=song is preferred)
+            rows.append(row)
+    if failed and not rows:
+        reasons = {}
+        for key, label in failed.items():
+            reason = _SEARCH_ERRORS.get((errors or {}).get(key), "检索失败")
+            reasons.setdefault(reason, []).append(label)
+        detail = "，".join(f"{'、'.join(names)}{reason}" for reason, names in reasons.items())
+        raise ValueError(f"检索失败（{detail}），请稍后重试")
+    rows.sort(key=lambda r: (not r["_preferred"], _match_score(r["name"], title)))
+    if failed:
+        rows[0]["_search_failed"] = list(failed.values())
+        rows[0]["_search_errors"] = {key: (errors or {}).get(key, "failed") for key in failed}
+    return rows
+
+
 def _row_cover_url(row) -> str:
     """结果行封面：优先 SongInfo.cover_url，其次各平台返回里的备用字段。"""
     song = row.get("_song")
@@ -576,6 +620,7 @@ class NeteasePage(BasePage):
         self.check_boxes = []
         self.single_song_id = None  # 单曲解析时的当前歌曲 ID
         self.single_song = None     # 单曲解析时的 SongInfo（四平台）
+        self._export_cancel = None
         self._cover_epoch = 0       # 结果换代计数：清空结果后旧封面任务作废
         self._artist_request_seq = 0  # 快速切换候选时，只接收最后一次请求
         self._cover_pending = []    # [(label 弱引用, url, size, epoch)] 等滚到可见再拉
@@ -729,7 +774,7 @@ class NeteasePage(BasePage):
         self.download_btn.clicked.connect(self._download_selected)
         # 导出歌曲信息数据：恢复为主界面直接可见的独立按钮（原「音乐信息获取」能力）
         self.export_btn = QPushButton("导出选中")
-        self.export_btn.setToolTip("导出勾选结果为 Excel / JSON / Markdown")
+        self.export_btn.setToolTip("补齐勾选歌曲的公开详情、歌词和专辑资料，导出 Excel、JSON 和 Markdown")
         self.export_btn.clicked.connect(self._export_selected)
         action_row = QHBoxLayout()
         # 将组间留白计入最小宽度，避免刚好放不下时挤压按钮。
@@ -765,9 +810,11 @@ class NeteasePage(BasePage):
                 action.setIcon(line_icon(name, theme.color("text"), 16))
 
     def has_active_tasks(self):
-        return self.music_player.has_active_tasks()
+        return self._export_cancel is not None or self.music_player.has_active_tasks()
 
     def shutdown(self):
+        if self._export_cancel is not None:
+            self._export_cancel.set()
         self.music_player.shutdown()
         super().shutdown()
 
@@ -916,7 +963,7 @@ class NeteasePage(BasePage):
         if platform == MERGE_PLATFORM:
             # 切到五平台对比就先把五个空框架摆出来，不等搜索
             self._result_kind = "multi"
-            self._render_merged([])
+            self._render_merged([], placeholder="—")
             self.detail_stack.setCurrentWidget(self.merged_page)
 
     # ===================== 模式切换 =====================
@@ -1104,7 +1151,7 @@ class NeteasePage(BasePage):
                 "singer": singer,
                 "kw": kw,
                 "checked": checked,
-                "status": self.status_label.text(),
+                "status": "" if self._export_cancel is not None else self.status_label.text(),
             }
         except Exception:
             pass
@@ -1148,13 +1195,15 @@ class NeteasePage(BasePage):
 
     # ===================== 搜索/解析入口 =====================
     def _search(self):
+        if not self.search_btn.isEnabled():
+            return
         kw = self.kw_entry.text().strip()
         if not kw:
             self.app.toast("请输入关键词或链接", "warning")
             return
         singer = self.singer_entry.text().strip() if getattr(self, "singer_entry", None) else ""
 
-        self.search_btn.setEnabled(False)
+        self._search_btn_busy(True)
         self.status_label.setText("获取中...")
         self._clear_detail()
         self.results = []
@@ -1164,6 +1213,7 @@ class NeteasePage(BasePage):
         mode = self.mode
         platform = self.platform
         epoch = self._cover_epoch
+        search_errors = {}
         if platform == MERGE_PLATFORM:
             # 搜索期间保留五个平台栏骨架，结果返回前不清空成空白页
             self._clear_merged_cache()
@@ -1171,17 +1221,18 @@ class NeteasePage(BasePage):
 
         def work():
             if platform == MERGE_PLATFORM:
-                return self._work_all(kw, singer)
+                return self._work_all(kw, singer, search_errors)
             return self._fetch_platform_result(platform, mode, kw, singer)
 
         def done(result, err):
             if (self.platform, self.mode, self._cover_epoch) != (platform, mode, epoch):
                 return
-            self.search_btn.setEnabled(True)
+            self._search_btn_busy(False)
             if err:
                 if self.platform == MERGE_PLATFORM:
                     self._clear_merged_cache()
-                    self._render_merged([])
+                    self._render_merged([], search_errors=search_errors,
+                                        placeholder="未找到歌曲" if search_errors else "—")
                     self.detail_stack.setCurrentWidget(self.merged_page)
                 else:
                     self._show_empty()
@@ -1190,14 +1241,15 @@ class NeteasePage(BasePage):
             self._result_snapshot = result
             self._render_result(result)
             if result and result[0] == "multi" and not result[1]:
-                self.status_label.setText("五平台都没有搜索结果，换个歌名或检查网络/登录态")
+                self.status_label.setText("五平台均未返回歌曲，请核对歌名和歌手后重试")
             if platform == MERGE_PLATFORM:
                 if result and result[0] == "multi" and result[1]:
                     self._save_merged_cache()
                 else:
                     self._clear_merged_cache()
 
-        run_bg(work, done)
+        if run_bg(work, done) is None:
+            done(None, "检索任务未启动，请重试")
 
     def _open_song_detail(self, song):
         """任一歌曲列表双击后，沿用对应平台的单曲解析入口。"""
@@ -1255,43 +1307,15 @@ class NeteasePage(BasePage):
         layout.addStretch(1)
 
     # ===================== 五平台对比：搜索与渲染 =====================
-    def _work_all(self, kw, singer):
-        """五平台并行搜索：结果合并成一张表（不按平台分列）。"""
-        from concurrent.futures import ThreadPoolExecutor
-        from music import ALL_PLATFORMS
+    def _work_all(self, kw, singer, search_errors=None):
+        """五平台先查列表，只给用户选择的歌曲补资料。"""
+        from toolbox.music_complete_songs import fetch_platform_songs
 
-        keyword = f"{singer} {kw}".strip() if singer else kw
-        targets = [(key, name, cls) for key, name, cls in ALL_PLATFORMS
-                   if key in dict(MERGE_SOURCES)]
-
-        def one(spec):
-            key, name, cls = spec
-            try:
-                scraper = cls()
-                if key == "5sing":
-                    songs = []
-                    for part in scraper.search_all_modes(keyword, limit=8).values():
-                        songs.extend(part)
-                else:
-                    songs = scraper.search(keyword, limit=8)
-            except Exception:
-                songs = []
-            rows = []
-            for s in songs or []:
-                row = _song_to_row(s)
-                row["_platform_key"] = key
-                row["_platform_name"] = dict(MERGE_SOURCES).get(key, name)
-                rows.append(row)
-            return rows
-
-        with ThreadPoolExecutor(max_workers=max(1, len(targets))) as ex:
-            groups = list(ex.map(one, targets))
-        rows = [row for group in groups for row in group]
-        if not rows:
-            return ("multi", [])
-        # 按与搜索词的匹配度排序（稳定排序，同分保留平台自己的相关度顺序）
-        rows.sort(key=lambda r: _match_score(r.get("name"), kw))
-        return ("multi", rows)
+        states = {}
+        errors = {} if search_errors is None else search_errors
+        results = fetch_platform_songs({"title": kw, "singer": singer}, status_out=states,
+                                       errors_out=errors, search_only=True)
+        return "multi", _merged_song_rows(results, kw, singer, states, errors)
 
     def _clear_merged(self):
         """清空五平台对比页（五个平台栏）。"""
@@ -1324,13 +1348,14 @@ class NeteasePage(BasePage):
         self.detail_stack.setCurrentWidget(self.merged_page)
 
     def _render_merged(self, rows, empty_hint="输入歌曲名后点「搜索五平台」",
-                       placeholder="—", update_status=True, checked_indices=None):
+                       placeholder="未找到歌曲", update_status=True, checked_indices=None, search_errors=None):
         """五平台各一栏独立框架并排：尚未搜索时也先把五个空框架显示出来。"""
         self._clear_merged()
         self._result_kind = "multi"
         self.results = []
         self.check_boxes = []
         rows = list(rows or [])
+        errors = rows[0].get("_search_errors", {}) if rows else search_errors or {}
         checked_set = set(checked_indices) if checked_indices is not None else None
 
         columns = QHBoxLayout()
@@ -1365,7 +1390,9 @@ class NeteasePage(BasePage):
             hv.setSpacing(4)
             hv.setAlignment(Qt.AlignTop)
             if not group_rows:
-                blank = QLabel(placeholder)
+                message = _SEARCH_ERRORS.get(errors[key], "检索失败") if key in errors else placeholder
+                blank = QLabel(message)
+                blank.setWordWrap(True)
                 blank.setAlignment(Qt.AlignCenter)
                 blank.setStyleSheet(
                     "color: palette(placeholder-text); background: transparent;"
@@ -1374,11 +1401,11 @@ class NeteasePage(BasePage):
             for index, s in enumerate(group_rows):
                 row_index = len(self.results)
                 self.results.append(s)
-                # 恢复缓存时按保存的勾选状态；新搜索默认每栏第一条（匹配度最高）勾选
+                # 手动选择优先于新搜索的默认匹配结果。
                 if checked_set is not None:
                     checked = row_index in checked_set
                 else:
-                    checked = (index == 0)
+                    checked = index == 0 and s.get("_preferred", True)
                 hv.addWidget(self._merged_row(s, checked=checked))
             scroll.setWidget(host)
             fv.addWidget(scroll, 1)
@@ -1394,8 +1421,10 @@ class NeteasePage(BasePage):
             n = sum(1 for r in self.results if r.get("_platform_key") == key)
             if n:
                 counts.append(f"{name} {n}")
+        failed = rows[0].get("_search_failed") or []
+        note = f"{'、'.join(failed)}检索失败，" if failed else ""
         self.status_label.setText(
-            f"共 {len(self.results)} 首（{' / '.join(counts)}），勾选后下载或导出")
+            f"{note}共 {len(self.results)} 首（{' / '.join(counts)}），请核对版本，勾选后下载或导出")
 
     def _merged_row(self, s, checked=False):
         """五平台栏内的一行：勾选 + 封面 + 歌名/歌手 + 时长。"""
@@ -1460,32 +1489,28 @@ class NeteasePage(BasePage):
         self.kw_entry.setText(picked.get("title") or "")
         self._search_btn_busy(True)
         self._clear_merged_cache()
+        self._clear_detail()
+        epoch = self._cover_epoch
         self.status_label.setText(f"正在按完整歌曲《{picked.get('title')}》匹配五平台...")
         self._show_merged_loading("正在匹配五平台…")
+        search_errors = {}
 
         def work():
             from toolbox.music_complete_songs import fetch_platform_songs
-            found = fetch_platform_songs(picked)
-            rows = []
-            names = dict(MERGE_SOURCES)
-            for key, items in found.items():
-                if key not in names:
-                    continue
-                for s in items or []:
-                    row = _song_to_row(s)
-                    row["_platform_key"] = key
-                    row["_platform_name"] = names[key]
-                    rows.append(row)
+            states = {}
+            found = fetch_platform_songs(picked, status_out=states, errors_out=search_errors)
+            rows = _merged_song_rows(found, picked.get("title"), picked.get("singer"), states, search_errors)
             if not rows:
                 raise ValueError("完整歌曲链接和歌名搜索都没有返回结果")
-            rows.sort(key=lambda r: _match_score(r.get("name"), picked.get("title")))
             return ("multi", rows)
 
         def done(result, err):
+            if self.platform != MERGE_PLATFORM or self._cover_epoch != epoch:
+                return
             self._search_btn_busy(False)
             if err:
                 self._clear_merged_cache()
-                self._render_merged([])
+                self._render_merged([], search_errors=search_errors)
                 self.status_label.setText(f"{err}")
                 return
             self._result_snapshot = result
@@ -1497,7 +1522,8 @@ class NeteasePage(BasePage):
             else:
                 self._clear_merged_cache()
 
-        run_bg(work, done)
+        if run_bg(work, done) is None:
+            done(None, "匹配任务未启动，请重试")
 
     def _search_btn_busy(self, busy):
         self.search_btn.setEnabled(not busy)
@@ -1509,8 +1535,9 @@ class NeteasePage(BasePage):
         if getattr(self, "_result_kind", "") not in ("songs", "multi"):
             self.app.toast("当前结果不是歌曲列表，先把歌单/专辑解析成歌曲再导出", "warning")
             return
-        selected = [self.results[i] for i, cb in enumerate(self.check_boxes)
-                    if cb.isChecked() and i < len(self.results)]
+        results = self.results
+        indices = [i for i, cb in enumerate(self.check_boxes) if cb.isChecked() and i < len(results)]
+        selected = [results[i] for i in indices]
         if not selected:
             self.app.toast("请先勾选要导出的歌曲", "warning")
             return
@@ -1519,51 +1546,38 @@ class NeteasePage(BasePage):
                                if getattr(self, "singer_entry", None) else ""),
                               self.kw_entry.text().strip())
             if part).strip()
+        from gui_qt.download_float import get_float
+        from toolbox.music_info_export import export_selected
+        platform = self.platform
+        durations = []
+        cancel = self._export_cancel = threading.Event()
+        card = get_float().add_batch("导出歌曲资料", total=len(selected), threads=min(5, len(selected)),
+                                     cancel_cb=cancel.set)
         self.export_btn.setEnabled(False)
-        self.status_label.setText(f"导出 {len(selected)} 首...")
+        self.status_label.setText(f"正在补充 {len(selected)} 首歌曲的歌词、时长和专辑资料…")
 
         def work():
-            from music import SearchResult, export_all_formats
-            from music.models import SongInfo
-            from toolbox.config_manager import get_export_subdir
+            return export_selected(selected, platform, keyword, cancelled=cancel.is_set,
+                                   event=card.handle_event, durations_out=durations)
 
-            songs, platforms = [], []
-            for item in selected:
-                name = item.get("_platform_name") or ""
-                if name and name not in platforms:
-                    platforms.append(name)
-                song = item.get("_song")
-                if not isinstance(song, SongInfo):
-                    song = SongInfo(
-                        song_id=str(item.get("id", "")),
-                        song_name=item.get("name", ""),
-                        singer=item.get("artists", ""),
-                        album_name=item.get("album", ""),
-                        duration=(item.get("duration") or 0) // 1000,
-                        cover_url=item.get("picUrl") or "",
-                        platform=(item.get("_platform_key") or item.get("_platform")
-                                  or self.platform))
-                songs.append(song)
-            result = SearchResult(
-                keyword=keyword or "音乐导出",
-                platforms_available=platforms,
-                total_songs=len(songs),
-                total_albums=0,
-                songs=songs,
-            )
-            return export_all_formats(result, str(get_export_subdir("music_info")))
-
-        def done(outputs, err):
+        def done(message, err):
+            self._export_cancel = None
             self.export_btn.setEnabled(True)
-            if err:
-                self.status_label.setText(f"{err}")
+            message = err or message or "导出未完成"
+            card.finish(message.split("目录 ", 1)[0])
+            if self.results is not results:
                 return
-            out_dir = (outputs or {}).get("输出目录") or ""
-            self.status_label.setText(
-                f"已导出 {len(selected)} 首" + (f"：{out_dir}" if out_dir else ""))
+            for index, ms in zip(indices, durations):
+                if not ms or results[index].get("duration"):
+                    continue
+                results[index]["duration"] = ms
+                label = self.check_boxes[index].parentWidget().findChild(QLabel, "rowDur")
+                if label is not None:
+                    label.setText(_fmt_duration(ms))
+            self.status_label.setText(message)
 
-        run_bg(work, done)
-
+        if run_bg(work, done) is None:
+            done(None, "导出任务未启动，请重试")
 
     def _fetch_platform_result(self, platform, mode, query, singer="", artist_name=""):
         """共享模块负责当前平台取数，页面仅适配歌曲行。"""

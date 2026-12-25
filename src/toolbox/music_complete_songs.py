@@ -18,7 +18,11 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from music import (
     FiveSingScraper, KugouScraper, KuwoScraper, NeteaseScraper, QQMusicScraper,
 )
-from music.models import SongInfo
+from music import metadata
+from music.base_scraper import merge_song_details
+from music.metadata_http import error_code, guest_metadata
+from music.models import AlbumInfo, SongInfo
+from music.unified import _validation
 
 DOC_KEY = "DRnd3bkhkQUR1aEJr"
 TAB_ID = "ss_ktwk0t"
@@ -106,6 +110,26 @@ def _checked_platform_reference(platform: str, mode: str, reference: str) -> str
         except (ValueError, UnicodeError):
             raise ValueError("请输入所选平台的官方链接或 ID") from None
     return value
+
+
+def public_song_url(platform, url) -> str:
+    """录入行仅保留对应平台的公开页面，拒绝跨站、认证信息或非标准端口。"""
+    from .output_privacy import clean_text
+    try:
+        if platform == "fivesing":
+            platform = "5sing"
+        if platform not in LINK_FIELDS or not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            return ""
+        original = _checked_platform_reference(platform, "song", url)
+        parts = urlsplit(original)
+        if platform == "kugou" and re.fullmatch(r"hash=[a-fA-F0-9]{32}", parts.fragment):
+            return f"https://www.kugou.com/song/#{parts.fragment}"
+        if platform == "netease" and parts.fragment.startswith("/song"):
+            return f"https://music.163.com/song?id={_netease_resource_id('song', original)}"
+        clean = clean_text(original)
+        return clean if clean.startswith(("http://", "https://")) else ""
+    except (ValueError, UnicodeError):
+        return ""
 
 
 def _platform_scraper(platform: str):
@@ -243,6 +267,18 @@ def _artist_match_score(name, query):
     return 2 if query in name else 3
 
 
+def song_duration_ms(song) -> int:
+    """桌面列表的时长契约为毫秒，领域对象仍按平台原有单位保存。"""
+    return metadata.milliseconds(song)
+
+
+def preferred_song(songs, title, singer, *, linked=False):
+    """完整歌曲链接指定的曲目优先，关键词检索只选匹配版本。"""
+    if linked:
+        return next(iter(songs), None)
+    return metadata.best_match(songs, title, singer)
+
+
 def current_song_metadata(song) -> list[tuple[str, str]]:
     """仅映射当前歌曲/同源专辑和歌词中明确返回的内容，不推断业务分类。"""
     if isinstance(song, dict):
@@ -251,23 +287,28 @@ def current_song_metadata(song) -> list[tuple[str, str]]:
         lyrics = song.get("_lyric") or ""
     else:
         extra = song.extra or {}
-        album = extra.get("_album") or {}
+        album = metadata.album_for(song)
         lyrics = song.lyrics or ""
     album = album if isinstance(album, dict) else {}
     fields = []
     for label, value in (
-            ("歌曲简介", extra.get("description") or extra.get("intro")),
+            ("歌曲简介", metadata.description(extra)),
             ("专辑简介", album.get("description")),
             ("发行公司", album.get("company")),
             ("专辑类型", album.get("album_type")),
             ("专辑语种", album.get("language")),
             ("专辑流派", album.get("genre"))):
         if isinstance(value, str) and value.strip():
-            fields.append((label, value.strip()[:1200]))
-    for key in ("作词", "作曲", "原唱"):
-        value = _credit_from_lyrics(lyrics, key)
+            fields.append((label, value.strip()))
+    single = metadata.single_album_credits(
+        metadata.value(song, "song_name") or metadata.value(song, "name"),
+        album.get("album_name") or album.get("name"), album.get("song_count") or album.get("size"),
+        metadata.description(album))
+    credits = metadata.credits(lyrics, metadata.description(extra), single)
+    for key, name in (("作词", "作词人"), ("作曲", "作曲人"), ("原唱", "原唱艺人"), ("出品方", "出品方")):
+        value = credits.get(name)
         if value:
-            fields.append((key, value[:240]))
+            fields.append((key, value))
     if extra.get("_album_unavailable"):
         fields.append(("专辑信息状态", "专辑补充信息获取失败，歌曲详情已保留"))
     return fields
@@ -401,44 +442,104 @@ def load_complete_songs(path=None) -> list[dict]:
     return songs
 
 
-def _search_keyword(song: dict) -> str:
-    return " ".join(part for part in (song.get("singer"), song.get("title")) if part).strip()
-
-
-_TITLE_CLEAN_RE = re.compile(r"[\s（）()【】\[\]《》〈〉·•\-_/&、,，.。!！?？:：'\"“”‘’]+")
-_LANGUAGE_ORDER = ("汉语（CN）", "日语（JP）", "韩语（KP）", "英语（EN）")
-
-
-def _norm_title(text) -> str:
-    return _TITLE_CLEAN_RE.sub("", str(text or "")).lower()
-
-
-def _title_matches(left, right) -> bool:
-    a, b = _norm_title(left), _norm_title(right)
-    return bool(a and b and (a in b or b in a))
-
-
-def _attach_album(scraper, item) -> bool:
-    album_id = str(getattr(item, "album_id", "") or "")
-    if not album_id or album_id == "0" or (item.extra or {}).get("_album"):
+def _attach_album(scraper, item, albums=None) -> bool:
+    """按平台和专辑 ID 复用，单曲里只留曲目索引，专辑列表保留详细曲目。"""
+    album_id = str(item.album_id or "")
+    if not album_id or album_id == "0":
         return True
-    pattern = r"[A-Za-z0-9]{1,64}" if scraper.platform == "qq" else r"[0-9]{1,20}"
-    if not re.fullmatch(pattern, album_id):
+    if scraper.platform not in LINK_FIELDS:
+        if item.extra.get("_album"):
+            return True
+        if not re.fullmatch(r"[0-9]{1,20}", album_id):
+            return False
+        try:
+            album = scraper.get_album(album_id)
+            if album:
+                item.extra["_album"] = album.model_dump()
+            return bool(album)
+        except Exception:
+            return False
+    key = (scraper.platform, album_id)
+    if albums is None:
+        albums = {}
+    if key not in albums:
+        album = None
+        try:
+            old = metadata.album_for(item)
+            if old and old.get("album_id") == album_id:
+                album = AlbumInfo.model_validate(old)
+            else:
+                # 5sing 的共享曲库使用酷狗的数字专辑 ID。
+                platform = "kugou" if scraper.platform == "5sing" else scraper.platform
+                _validation.album_id(platform, album_id)
+                album = scraper.get_album(album_id, max_songs=50)
+        except Exception:
+            album = None
+        if (not isinstance(album, AlbumInfo) or album.album_id != album_id
+                or album.platform and album.platform != scraper.platform):
+            album = None
+        albums[key] = album
+    album = albums[key]
+    if not album:
         return False
-    try:
-        album = scraper.get_album(album_id)
-    except Exception:
-        return False
-    if album:
-        item.extra["_album"] = album.model_dump()
-    return bool(album)
+    album.platform = scraper.platform
+    album.platform_name = scraper.platform_name
+    # 检索结果在内存中保留对应专辑的完整资料，导出时再压缩歌曲内的重复曲目。
+    item.extra["_album"] = album.model_dump()
+    item.album_name = item.album_name or album.album_name
+    item.cover_url = item.cover_url or album.cover_url
+    for track in album.songs:
+        if (item.song_id and track.song_id == item.song_id
+                and track.platform in ("", item.platform) and track.album_id in ("", album_id)):
+            item.track_no = item.track_no or track.track_no
+            if not metadata.seconds(item):
+                item.duration, item.interval = metadata.seconds(track), track.interval
+            break
+    return True
+
+
+def _detail(scraper, song_id):
+    song_id = _validation.song_id(scraper.platform, song_id)
+    detail = scraper.get_song_detail(song_id)
+    if (not isinstance(detail, SongInfo) or detail.platform != scraper.platform
+            or detail.song_id != song_id):
+        return None
+    return detail
+
+
+def enrich_song(scraper, item, *, albums=None, details=None, cancelled=None):
+    """导出入口始终用游客请求，不依赖调用方设置客户端。"""
+    with guest_metadata(item.platform, cancelled):
+        return _enrich_song(scraper, item, albums=albums, details=details)
+
+
+def _enrich_song(scraper, item, *, albums=None, details=None):
+    """在游客请求范围内补选定歌曲，失败仍保留检索摘要。缓存只活到这批结束。"""
+    if item.platform != scraper.platform or item.platform not in LINK_FIELDS:
+        raise ValueError("歌曲与平台不一致")
+    key = (item.platform, item.song_id)
+    if details is None:
+        details = {}
+    if key not in details:
+        try:
+            details[key] = _detail(scraper, item.song_id)
+        except Exception:
+            details[key] = None
+    detail = details[key]
+    if detail is not None:
+        merge_song_details(item, detail)
+    else:
+        item.fetch_warnings.append("歌曲详情获取失败，已保留检索资料")
+    if not _attach_album(scraper, item, albums):
+        item.fetch_warnings.append("专辑补充信息获取失败，歌曲详情已保留")
+    item.lyrics = metadata.lyrics_for(item)
+    item.duration = metadata.seconds(item)
+    return item
 
 
 def _add_accompaniment_probe(key: str, scraper, songs: list, title: str, limit: int) -> list:
-    """酷我链接只返回原曲时，补搜一次伴奏，避免「可用伴奏形式」永远为空。"""
-    if key != "kuwo" or not title:
-        return songs
-    if any("伴奏" in f"{item.song_name or ''} {item.album_name or ''}" for item in songs):
+    """酷我链接只返回原曲时，补搜一次伴奏。"""
+    if key != "kuwo" or not title or any(metadata.accompaniment(item) for item in songs):
         return songs
     try:
         extras = scraper.search(f"{title} 伴奏", limit=limit)
@@ -446,91 +547,73 @@ def _add_accompaniment_probe(key: str, scraper, songs: list, title: str, limit: 
         return songs
     seen = {item.song_id for item in songs if item.song_id}
     for item in extras:
-        text = f"{item.song_name or ''} {item.album_name or ''}"
-        if item.song_id in seen or not _title_matches(text, title):
-            continue
-        songs.append(item)
-        seen.add(item.song_id)
+        if (item.song_id not in seen and metadata.accompaniment(item)
+                and metadata.match_score(item, title, "", backing=True)):
+            songs.append(item)
+            seen.add(item.song_id)
     return songs
 
 
 def fetch_platform_songs(song: dict, platform_specs: Iterable = PLATFORM_SPECS,
-                         limit: int = 8, status_out: dict | None = None) -> dict[str, list[SongInfo]]:
-    """按完整歌曲条目取五平台结果：链接优先，失败回退歌名搜索。
-
-    ``status_out`` 是可选的内存态回执，不写入歌曲条目或本地快照：
-    ``matched`` 表示链接/ID直取成功，``available`` 表示搜索请求完成，
-    ``unavailable`` 表示平台请求或抓取器初始化失败。
-    """
+                         limit: int = 8, status_out: dict | None = None, *, cancelled=None,
+                         search_only=False, errors_out: dict | None = None) -> dict[str, list[SongInfo]]:
+    """链接优先，失败回退搜索。状态回执与录入页兼容，另按平台返回脱敏的错误码。"""
+    title = _validation.keyword(song.get("title"))
+    singer = _validation.text(song.get("singer") or "", limit=300, required=False)
     links = song.get("links") or {}
     specs = tuple(platform_specs)
+    _validation.search_limit(limit)
+    if not isinstance(links, dict) or len(specs) > len(PLATFORM_SPECS):
+        raise ValueError("平台参数无效")
+
+    def query(key, scraper, link_field):
+        url = links.get(key) or links.get(link_field)
+        if url and not search_only:
+            try:
+                url = _checked_platform_reference(key, "song", url)
+                resolver = getattr(scraper, "resolve_song_id", None) or scraper.extract_song_id
+                detail = _detail(scraper, resolver(url))
+            except Exception:
+                detail = None
+            if detail:
+                detail.song_name = detail.song_name or title
+                detail.singer = detail.singer or singer
+                if not _attach_album(scraper, detail):
+                    detail.fetch_warnings.append("专辑补充信息获取失败，歌曲详情已保留")
+                detail.duration = metadata.seconds(detail)
+                detail.lyrics = metadata.lyrics_for(detail)
+                return _add_accompaniment_probe(key, scraper, [detail], title, limit), "matched"
+        songs = scraper.search(f"{singer} {title}".strip(), limit=limit)
+        songs = [item for item in songs if isinstance(item, SongInfo) and item.platform == key]
+        if search_only:
+            return songs, "available"
+        target = preferred_song(songs, title, singer)
+        if target is not None:
+            _enrich_song(scraper, target)
+        return _add_accompaniment_probe(key, scraper, songs, title, limit), "available"
 
     def one(spec):
         key, _label, scraper_cls, link_field = spec
         try:
-            scraper = scraper_cls()
-        except Exception:
-            return key, [], "unavailable"
-        url = str(links.get(key) or links.get(link_field) or "").strip()
-        song_id = ""
-        if url:
-            try:
-                resolver = getattr(scraper, "resolve_song_id", None)
-                song_id = resolver(url) if resolver else scraper.extract_song_id(url)
-            except (NotImplementedError, ValueError, TypeError):
-                song_id = ""
-        if song_id:
-            try:
-                detail = _detail_with_album(scraper, song_id)
-                if detail:
-                    detail.song_name = detail.song_name or song.get("title", "")
-                    detail.singer = detail.singer or song.get("singer", "")
-                    detail.platform = getattr(scraper, "platform", "")
-                    detail.platform_name = getattr(scraper, "platform_name", "")
-                    details = _add_accompaniment_probe(
-                        key, scraper, [detail], song.get("title", ""), limit)
-                    return key, details, "matched"
-            except Exception:
-                pass
-        try:
-            songs = scraper.search(_search_keyword(song), limit=limit)
-        except Exception:
-            return key, [], "unavailable"
-        target = next((item for item in songs
-                       if _title_matches(item.song_name, song.get("title"))), None)
-        if target is not None:
-            try:
-                scraper.fetch_full_detail(target)
-            except Exception:
-                pass
-        songs = _add_accompaniment_probe(key, scraper, songs, song.get("title", ""), limit)
-        return key, songs, "available"
+            with guest_metadata(key, cancelled):
+                scraper = scraper_cls()
+                if scraper.platform != key:
+                    raise ValueError("平台不一致")
+                songs, status = query(key, scraper, link_field)
+            return key, songs, status, ""
+        except Exception as exc:
+            return key, [], "unavailable", error_code(exc)
 
     with ThreadPoolExecutor(max_workers=max(1, len(specs))) as pool:
         outcomes = list(pool.map(one, specs))
-    results = {key: songs for key, songs, _state in outcomes}
-    if status_out is not None:
-        status_out.update({key: state for key, _songs, state in outcomes})
+    results = {}
+    for key, songs, state, error in outcomes:
+        results[key] = songs
+        if status_out is not None:
+            status_out[key] = state
+        if errors_out is not None:
+            if error:
+                errors_out[key] = error
+            else:
+                errors_out.pop(key, None)
     return results
-
-
-
-
-
-
-
-
-
-
-
-
-_CREDIT_RE = re.compile(r"^(作词|作曲|出品|原唱)[^：:]{0,24}[：:]\s*(.+)$")
-
-
-def _credit_from_lyrics(lyrics: str, key: str) -> str:
-    for line in (lyrics or "").splitlines()[:40]:
-        clean = re.sub(r"^\s*\[\d{1,2}:\d{2}(?:[.:]\d+)?\]\s*", "", line).strip()
-        match = _CREDIT_RE.match(clean)
-        if match and match.group(1) == key:
-            return match.group(2).strip()
-    return ""

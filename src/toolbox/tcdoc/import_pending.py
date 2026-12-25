@@ -676,7 +676,8 @@ def song_records_from_rows(project: Path, rows: list[dict]) -> list[dict]:
     with ThreadPoolExecutor(max_workers=6) as pool:
         covers = list(pool.map(fetch, rows))
     records = []
-    song_columns = bridge.song_columns()
+    # 表头只决定展示顺序，字段重命名时仍要保留内部列供预检和映射。
+    song_columns = tuple(dict.fromkeys((*bridge.song_columns(), *field_maps.INTERNAL_FIELDS["songs"])))
     for row, cover in zip(rows, covers):
         batch.check()
         columns = {name: str(row.get(name) or "") for name in song_columns}
@@ -705,7 +706,7 @@ def song_records_from_rows(project: Path, rows: list[dict]) -> list[dict]:
     return records
 
 
-SONG_TEXT_FIELDS = ("歌曲名称", "演唱者", "完整歌词", "歌曲时长",
+SONG_TEXT_FIELDS = ("歌曲名称", "演唱者", "歌曲简介", "完整歌词", "歌曲时长",
                     "作词人", "作曲人", "出品方", "所属专辑")
 SONG_CHOICE_FIELDS = ("语言", "合唱形式")
 SONG_DATE_FIELDS = ("首发日期",)
@@ -761,6 +762,8 @@ def make_song_plan(record: dict, fields: list[dict], doc_key="", tab_id=""):
     「未写入」，不静默丢弃、也不冒充成功（见 SONG_BILI_WRITE_ENABLED）。
     字段映射（config tcdoc_field_maps）可把这些内部列改写到目标表别的列。
     """
+    if doc_key or tab_id:
+        _validate_song_target(doc_key, tab_id)
     columns = record["columns"]
     by_title: dict[str, list[dict]] = {}
     for field in fields:
@@ -770,6 +773,8 @@ def make_song_plan(record: dict, fields: list[dict], doc_key="", tab_id=""):
         target = field_maps.target(doc_key, tab_id, name)
         if not target:
             raise ImportErrorDetail(f"字段已按映射配置为不写：{name}")
+        if target == bridge.SONG_BILI_COLUMN:
+            raise ImportErrorDetail("B站链接列不能作为其他歌曲字段的目标")
         hits = by_title.get(target) or []
         if len(hits) != 1:
             raise ImportErrorDetail(f"字段无法唯一匹配：{name}→{target}")
@@ -783,6 +788,9 @@ def make_song_plan(record: dict, fields: list[dict], doc_key="", tab_id=""):
             continue
         if not field_maps.target(doc_key, tab_id, name):
             # 配置里明确「不写」：静默跳过，不算错误
+            continue
+        if name == "歌曲简介" and field_maps.target(doc_key, tab_id, name) not in by_title:
+            skipped[name] = "目标缺少歌曲简介字段"
             continue
         field = unique(name)
         kind = field.get("fieldType")
@@ -819,6 +827,11 @@ def make_song_plan(record: dict, fields: list[dict], doc_key="", tab_id=""):
         values[remark_title] = remark
         kinds[remark_title] = remark_kind
 
+    if bridge.SONG_BILI_COLUMN in values:
+        raise ImportErrorDetail("B站链接列不能作为其他歌曲字段的目标")
+    for column, _ in field_maps.raw_targets(doc_key, tab_id):
+        if len(by_title.get(column, [])) > 1 or column in values or column == bridge.SONG_BILI_COLUMN:
+            raise ImportErrorDetail("歌曲原始字段映射目标重复或受限")
     _apply_raw_sources(record, fields, values, kinds, skipped, doc_key, tab_id)
 
     bili = str(columns.get(bridge.SONG_BILI_COLUMN) or "").strip()
@@ -2004,6 +2017,12 @@ def append_candidates(records: list[dict], live: dict, doc_key="",
     return kept
 
 
+def _validate_song_target(doc_key, tab_id):
+    validate_target(doc_key, tab_id)
+    if (doc_key, tab_id) != (bridge.SONG_DOC_KEY, bridge.SONG_TAB_ID):
+        raise ImportErrorDetail("歌曲与上传目标不一致，请重新选择完整歌曲")
+
+
 @_serialized_write
 def run(client, records, *, apply=False, available_only=False, verify_each=True,
         emit=lambda event: None, profile="posts", allow_new_options=False,
@@ -2021,6 +2040,9 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
         if profile != "posts" or not apply or not verify_each or available_only:
             raise ImportErrorDetail("资产上传须逐条新增并读回核验")
         post_review.check_target(client, records)
+    if profile == "songs":
+        _validate_song_target(client.doc_key, client.tab_id)
+        verify_each = True
     if profile == "merch":
         verify_each = True
         validate_target(client.doc_key, client.tab_id)

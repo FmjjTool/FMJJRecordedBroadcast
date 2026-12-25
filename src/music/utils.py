@@ -48,6 +48,10 @@ def get_client(timeout: float = 15.0) -> httpx.Client:
     scoped = scoped_client(timeout)
     if scoped is not None:
         return scoped
+    from .metadata_http import scoped_client as metadata_client
+    metadata = metadata_client(timeout)
+    if metadata is not None:
+        return metadata
     return httpx.Client(
         timeout=timeout,
         follow_redirects=True,

@@ -488,13 +488,19 @@ class NeteaseAPI:
                 raise APIException(f"搜索失败: {result.get('message', '未知错误')}")
             
             songs = []
-            for item in result.get('result', {}).get('songs', []):
+            for item in result.get('result', {}).get('songs') or []:
+                if not isinstance(item, dict) or not item.get('id') or not item.get('name'):
+                    continue
+                artists = item.get('ar') or item.get('artists') or []
+                album = item.get('al') or item.get('album') or {}
                 song_info = {
                     'id': item['id'],
                     'name': item['name'],
-                    'artists': '/'.join(artist['name'] for artist in item['ar']),
-                    'album': item['al']['name'],
-                    'picUrl': item['al']['picUrl']
+                    'artists': '/'.join(a['name'] for a in artists if isinstance(a, dict) and a.get('name')),
+                    'album': album.get('name') or '',
+                    'album_id': str(album.get('id') or ''),
+                    'duration': item.get('dt') or item.get('duration') or 0,
+                    'picUrl': album.get('picUrl') or ''
                 }
                 songs.append(song_info)
             

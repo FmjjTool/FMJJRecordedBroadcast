@@ -101,13 +101,6 @@ _SONG_PLATFORM_CN = {"QQ音乐": "qq", "网易云音乐": "netease", "酷狗音�
                      "酷我音乐": "kuwo", "5sing": "fivesing", "汽水音乐": "soda"}
 _SONG_LANGUAGE = {"国语": "汉语（CN）", "普通话": "汉语（CN）", "粤语": "汉语（CN）",
                   "英语": "英语（EN）", "日语": "日语（JP）", "韩语": "韩语（KP）"}
-_ACCOMPANIMENT_RE = re.compile(r"伴奏|off\s*vocal|instrumental", re.I)
-_LYRIC_TIMESTAMP_RE = re.compile(r"^\s*\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]\s?", re.M)
-_SONG_CREDIT_RES = (
-    ("作词人", re.compile(r"作词[^：:\n]{0,12}[：:]\s*([^\n]+)")),
-    ("作曲人", re.compile(r"作曲[^：:\n]{0,12}[：:]\s*([^\n]+)")),
-)
-
 _ID_PATTERNS = (
     r"/video/(BV[0-9A-Za-z]+)",
     r"/video/av(\d+)",
@@ -384,46 +377,61 @@ def _song_singers(entries: list[dict]) -> list[str]:
     return names
 
 
-def _song_lyrics(entries: list[dict]) -> str:
-    best = ""
-    for entry in entries:
-        text = str(entry.get("歌词") or "")
-        if len(text) > len(best):
-            best = text
-    text = _LYRIC_TIMESTAMP_RE.sub("", best)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
-
-
-def _song_credits(lyrics: str) -> dict[str, str]:
-    credits = {}
-    head = "\n".join(lyrics.splitlines()[:40])
-    for name, pattern in _SONG_CREDIT_RES:
-        match = pattern.search(head)
-        if match:
-            value = match.group(1).strip().strip("：:;；,， ")
-            if value:
-                credits[name] = value[:60]
-    return credits
+def _song_ms(entry: dict) -> int:
+    from music import metadata
+    # 旧版 QQ / 酷我导出曾把原始的秒值写入「时长(毫秒)」。
+    return metadata.milliseconds({"duration": entry.get("时长(秒)"),
+                                  "interval": entry.get("时长(毫秒)"),
+                                  "platform": entry.get("平台标识"),
+                                  "extra": entry.get("API原始数据")})
 
 
 def _song_duration(entries: list[dict]) -> str:
-    counts = Counter()
+    return _mmss(_most_common_int(_song_ms(item) // 1000 for item in entries))
+
+
+def _song_material(entries):
+    """在线检索和本地导出共用正文、署名和原始字段的选择规则。"""
+    from music import metadata
+    lyrics, intros, album_intros, companies, singles = [], [], [], [], []
     for entry in entries:
-        try:
-            seconds = int(entry.get("时长(秒)") or 0)
-        except (TypeError, ValueError):
-            seconds = 0
-        if seconds > 0:
-            counts[seconds] += 1
-    if not counts:
-        return ""
-    seconds = counts.most_common(1)[0][0]
-    if seconds >= 3600:
-        hours, remain = divmod(seconds, 3600)
-        minutes, secs = divmod(remain, 60)
-        return f"{hours}:{minutes:02d}:{secs:02d}"
-    minutes, secs = divmod(seconds, 60)
-    return f"{minutes:02d}:{secs:02d}"
+        platform = entry.get("平台标识")
+        extra = entry.get("API原始数据") or {}
+        for raw in (metadata.lyrics_for({"lyrics": entry.get("歌词"), "extra": extra}), entry.get("完整歌词")):
+            if clean := metadata.plain_lyrics(raw):
+                lyrics.append((clean, raw, platform))
+                break
+        intro = metadata.text(entry.get("歌曲简介"), metadata.description(extra))
+        if intro and entry.get("简介来源") != "同平台专辑":
+            intros.append((intro, platform))
+        about = metadata.text(entry.get("专辑简介"), intro if entry.get("简介来源") == "同平台专辑" else "")
+        if about:
+            album_intros.append((about, platform))
+            singles.append(metadata.single_album_credits(
+                entry.get("歌曲名"), entry.get("专辑名"), entry.get("专辑曲目数"), about))
+        company = metadata.text(entry.get("发行公司"))
+        if company:
+            companies.append(company)
+
+    # 按清理后的正文长度选一份完整歌词，不拼接不同平台的版本。
+    lyrics.sort(key=lambda pair: len(pair[0]), reverse=True)
+    body, original, lyric_platform = lyrics[0] if lyrics else ("", "", "")
+    intro, intro_platform = max(intros or album_intros, key=lambda pair: len(pair[0]), default=("", ""))
+    credits = metadata.credits(*(pair[1] for pair in lyrics), *(pair[0] for pair in intros), *singles)
+    times = [_song_ms(e) for e in entries]
+    seconds = _most_common_int(t // 1000 for t in times)
+    fields = {"完整歌词": body, "歌曲简介": intro, "歌曲时长": _mmss(seconds),
+              "出品方": _most_common_text(companies), **credits}
+    track = _most_common_int(entry.get("曲目序号") for entry in entries)
+    fields["音轨号"] = str(track) if track else ""
+    raw = dict(entries[0]) if entries else {}
+    millis = next((t for t in times if t // 1000 == seconds and t % 1000), seconds * 1000)
+    raw.update({"歌词": original, "歌曲简介": intro,
+                "歌词来源平台": lyric_platform, "简介来源平台": intro_platform,
+                "简介来源": "歌曲" if intros else "同平台专辑" if intro else "",
+                "时长(秒)": seconds, "时长(毫秒)": millis})
+    fields["_raw"] = raw
+    return fields
 
 
 def _song_date(entries: list[dict]) -> str:
@@ -438,25 +446,6 @@ def _song_album(entries: list[dict]) -> str:
         return ""
     album = counts.most_common(1)[0][0]
     return album if album.startswith("《") and album.endswith("》") else f"《{album}》"
-
-
-def _song_company(albums: list[dict], album: str) -> str:
-    if not album:
-        return ""
-    key = _song_title_key(album.strip("《》"))
-    candidates = []
-    for item in albums:
-        if _song_title_key(item.get("专辑名")) != key:
-            continue
-        company = str(item.get("发行公司") or "").strip()
-        if company and company != "-":
-            candidates.append((company, str(item.get("平台标识") or "")))
-    if not candidates:
-        return ""
-    for company, platform in candidates:
-        if platform == "qq":
-            return company
-    return Counter(company for company, _ in candidates).most_common(1)[0][0]
 
 
 def _song_cover(entries: list[dict]) -> str:
@@ -480,13 +469,20 @@ def _song_language(entries: list[dict]) -> str:
 
 
 def _song_links(entries: list[dict]) -> dict[str, str]:
+    from toolbox.music_complete_songs import public_song_url
     links: dict[str, str] = {}
     for entry in entries:
         platform = str(entry.get("平台标识") or "").strip().lower()
         if platform not in _SONG_PLATFORM_COLUMNS:
             platform = _SONG_PLATFORM_CN.get(str(entry.get("平台") or "").strip(), "")
         url = str(entry.get("URL链接") or "").strip()
-        if not platform or not url.startswith(("https://", "http://")):
+        if platform == "soda":
+            # 旧导出的汽水音乐只读列不参与五平台联网查询。
+            if not url.startswith(("https://", "http://")):
+                continue
+        else:
+            url = public_song_url(platform, url)
+        if not url:
             continue
         column = _SONG_PLATFORM_COLUMNS[platform]
         links.setdefault(column, url)
@@ -535,13 +531,33 @@ def song_columns() -> tuple[str, ...]:
     return names
 
 
-def _row_from_song_group(entries: list[dict], albums: list[dict], columns) -> dict:
+def _album_index(albums):
+    return {(a.get("平台标识"), str(a.get("专辑ID"))): a for a in albums
+            if a.get("平台标识") and a.get("专辑ID") and str(a["专辑ID"]) != "0"}
+
+
+def _local_song_entry(entry, albums):
+    """兼容旧导出，只补相同平台和专辑 ID 的缺项，保留歌曲独有信息。"""
+    from music import metadata
+    item = dict(entry)
+    platform, album_id = item.get("平台标识"), str(item.get("专辑ID") or "")
+    album = albums.get((platform, album_id), {})
+    embedded = metadata.album_for({"extra": item.get("API原始数据"), "album_id": album_id, "platform": platform})
+    for key, source, name in (("专辑名", "专辑名", "album_name"), ("专辑简介", "专辑简介", "description"),
+                              ("发行公司", "发行公司", "company"), ("发行时间", "发行时间", "release_date"),
+                              ("语种", "语种", "language"), ("歌曲图片", "封面URL", "cover_url")):
+        item[key] = metadata.text(item.get(key), album.get(source), embedded.get(name))
+    item["专辑曲目数"] = album.get("曲目数") or embedded.get("song_count") or item.get("专辑曲目数")
+    return item
+
+
+def _row_from_song_group(entries: list[dict], albums, columns) -> dict:
+    index = albums if isinstance(albums, dict) else _album_index(albums)
+    entries = [_local_song_entry(entry, index) for entry in entries]
     title = Counter(str(entry.get("歌曲名") or "").strip()
                     for entry in entries if str(entry.get("歌曲名") or "").strip())
     title = title.most_common(1)[0][0] if title else ""
     singers = _song_singers(entries)
-    lyrics = _song_lyrics(entries)
-    credits = _song_credits(lyrics)
     album = _song_album(entries)
     links = _song_links(entries)
     cover = _song_cover(entries)
@@ -550,11 +566,7 @@ def _row_from_song_group(entries: list[dict], albums: list[dict], columns) -> di
     row.update({
         "歌曲名称": title,
         "演唱者": "、".join(singers),
-        "完整歌词": lyrics,
-        "歌曲时长": _song_duration(entries),
-        "作词人": credits.get("作词人", ""),
-        "作曲人": credits.get("作曲人", ""),
-        "出品方": _song_company(albums, album),
+        **_song_material(entries),
         "首发日期": _song_date(entries),
         "语言": _song_language(entries),
         "合唱形式": {1: "单人演唱", 2: "双人合唱"}.get(
@@ -564,32 +576,29 @@ def _row_from_song_group(entries: list[dict], albums: list[dict], columns) -> di
     row.update({column: links.get(column, "") for column in SONG_LINK_COLUMNS})
     row["_images"] = [cover] if cover else []
     row["_cover_url"] = cover
-    # 原始导出条目（中文键：歌曲名 / 歌手 …）：字段映射里可用 @歌曲名 等取值
-    row["_raw"] = dict(entries[0]) if entries else {}
     return row
 
 
 def collect_local_songs(root: Path | None = None) -> list[dict]:
-    """音乐信息页导出结果 → 本地歌曲行（按歌曲名去重，排除伴奏条目）。"""
+    """合并各次导出的同歌手同版本，排除伴奏。远端仍按原歌曲名规则去重。"""
+    from music import metadata
     columns = song_columns()
     exports = _load_song_exports(Path(root) if root else _music_info_root())
-    groups: dict[str, dict] = {}
+    groups = defaultdict(list)
     albums: list[dict] = []
     for data in exports:
         entries = [item for item in data.get("歌曲列表") or [] if isinstance(item, dict)]
         albums.extend(item for item in data.get("专辑列表") or [] if isinstance(item, dict))
-        buckets: dict[str, list[dict]] = defaultdict(list)
         for entry in entries:
             title = str(entry.get("歌曲名") or "")
             key = _song_title_key(title)
-            if not key or _ACCOMPANIMENT_RE.search(title):
+            if not key or metadata.accompaniment({"song_name": title, "album_name": entry.get("专辑名")}):
                 continue
-            buckets[key].append(entry)
-        for key, items in buckets.items():
-            groups.setdefault(key, {"entries": []})["entries"].extend(items)
+            groups[key, metadata.version_key(title, entry.get("歌手"))].append(entry)
     rows = []
+    index = _album_index(albums)
     for group in groups.values():
-        row = _row_from_song_group(group["entries"], albums, columns)
+        row = _row_from_song_group(group, index, columns)
         if row["歌曲名称"]:
             rows.append(row)
     return rows
@@ -1382,9 +1391,8 @@ def _item_value(item, name: str, default=""):
 
 
 def _item_album(item) -> dict:
-    extra = _item_value(item, "extra", {}) or {}
-    album = extra.get("_album") if isinstance(extra, dict) else None
-    return album if isinstance(album, dict) else {}
+    from music.metadata import album_for
+    return album_for(item)
 
 
 def _most_common_text(values) -> str:
@@ -1446,31 +1454,41 @@ def _mmss(seconds: int) -> str:
 
 
 def best_platform_songs(results: dict, title: str, singer: str) -> dict[str, object]:
-    """五平台搜索结果 → 每平台一首歌名匹配的最佳结果（伴奏默认排除）。"""
-    target = _song_title_key(title)
-    matches: dict[str, object] = {}
-    for key, _label in SONG_PLATFORM_ORDER:
-        items = list(results.get(key) or [])
-        if "伴奏" not in str(title):
-            items = [item for item in items
-                     if not _ACCOMPANIMENT_RE.search(
-                         str(_item_value(item, "song_name") or ""))]
-        ranked = []
-        for index, item in enumerate(items):
-            name = _song_title_key(_item_value(item, "song_name"))
-            score = 100 if name and name == target else (
-                60 if name and target and (target in name or name in target) else 0)
-            if score and singer and str(singer) in str(_item_value(item, "singer") or ""):
-                score += 30
-            ranked.append((score, -index, item))
-        ranked.sort(reverse=True, key=lambda part: (part[0], part[1]))
-        if ranked and ranked[0][0] >= 60:
-            matches[key] = ranked[0][2]
-    return matches
+    """与五平台补详情使用相同的选曲规则，避免用伴奏或其它歌手的资料填表。"""
+    from toolbox.music_complete_songs import preferred_song
+    return {key: item for key, _ in SONG_PLATFORM_ORDER
+            if (item := preferred_song(results.get(key) or [], title, singer)) is not None}
+
+
+def matched_duration(matches: dict) -> int:
+    """生成录入行和视频匹配使用相同的秒数。"""
+    from music import metadata
+    return _most_common_int(metadata.seconds(item) for item in matches.values())
+
+
+def song_time_and_date(item) -> tuple[int, str]:
+    from music import metadata
+    day = _date_key(_item_value(item, "release_date") or _item_album(item).get("release_date"))
+    return metadata.seconds(item), day
+
+
+def _matched_song_entry(item) -> dict:
+    """按中文导出键提供可映射的公开资料，不把整份接口响应交给录入行。"""
+    from music import metadata
+    album = metadata.album_for(item)
+    fields = {"歌曲ID": "song_id", "歌曲名": "song_name", "歌手": "singer", "专辑名": "album_name",
+              "专辑ID": "album_id", "曲目序号": "track_no", "语种": "language",
+              "平台标识": "platform", "平台": "platform_name", "URL链接": "url", "发行时间": "release_date"}
+    return {**{key: metadata.value(item, name) for key, name in fields.items()},
+            "歌词": metadata.lyrics_for(item), "专辑曲目数": album.get("song_count", 0),
+            "API数据来源平台": metadata.catalog_source(item),
+            "歌曲简介": metadata.description(metadata.value(item, "extra")),
+            "专辑简介": metadata.description(album), "发行公司": album.get("company", ""),
+            "时长(秒)": metadata.seconds(item), "时长(毫秒)": metadata.milliseconds(item)}
 
 
 def song_row_from_matches(matches: dict, title: str, singer: str,
-                          columns=None, bili: dict | None = None) -> dict:
+                          columns=None, bili: dict | None = None, *, candidates=None) -> dict:
     """多平台匹配结果 → 一行「完整歌曲」数据，键严格按表头列名。
 
     bili 是 song_bili.search_song_bili() 的结果：只有 state=matched 且 URL 合法时
@@ -1493,17 +1511,13 @@ def song_row_from_matches(matches: dict, title: str, singer: str,
     row["合唱形式"] = {1: "单人演唱", 2: "双人合唱"}.get(
         len(singers), "多人合唱" if len(singers) > 2 else "")
 
-    lyrics = max((str(_item_value(item, "lyrics") or "") for item in items),
-                 key=len, default="")
-    lyrics = _LYRIC_TIMESTAMP_RE.sub("", lyrics)
-    lyrics = re.sub(r"\n{3,}", "\n\n", lyrics).strip()
-    row["完整歌词"] = lyrics
-    credits = _song_credits(lyrics)
-    row["作词人"] = credits.get("作词人", "")
-    row["作曲人"] = credits.get("作曲人", "")
-
-    row["歌曲时长"] = _mmss(_most_common_int(
-        _item_value(item, "duration") for item in items))
+    row.update(_song_material([_matched_song_entry(item) for item in items]))
+    if candidates is not None:
+        from music import metadata
+        forms = {form for songs in candidates.values() for item in songs
+                 if (form := metadata.accompaniment(item))
+                 and metadata.match_score(item, title, singer, backing=True)}
+        row["可用伴奏形式"] = "、".join(sorted(forms))
     row["首发日期"] = _best_release_date(
         value for item in items
         for value in (_item_value(item, "release_date"),
@@ -1518,15 +1532,11 @@ def song_row_from_matches(matches: dict, title: str, singer: str,
         for item in items)
     row["所属专辑"] = "" if not album else (
         album if album.startswith("《") and album.endswith("》") else f"《{album}》")
-    company = _most_common_text(_item_album(item).get("company") for item in items)
-    row["出品方"] = "" if company == "-" else company
-    track = _most_common_int(_item_value(item, "track_no") for item in items)
-    row["音轨号"] = str(track) if track else ""
-
+    from toolbox.music_complete_songs import public_song_url
     for key, item in matches.items():
         column = _SONG_PLATFORM_COLUMNS.get(key)
-        url = str(_item_value(item, "url") or "").strip()
-        if column in row and url.startswith(("http://", "https://")):
+        url = public_song_url(key, _item_value(item, "url"))
+        if column in row and url:
             row[column] = url
 
     bili_url = str((bili or {}).get("url") or "").strip()
@@ -2703,6 +2713,20 @@ def to_tsv(rows: list[dict], columns=None, doc_key="", tab_id="",
     """
     from . import field_maps
 
+    def cell(value, source):
+        if (doc_key, tab_id) != (SONG_DOC_KEY, SONG_TAB_ID):
+            return _clean_cell(value)
+        # 表格按 TSV 的引号规则将正文保留在一格，避免换行被压平或拆成多条歌曲。
+        if source.lstrip("@") in {"完整歌词", "歌词", "歌曲简介", "专辑简介"}:
+            text = str(value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        else:
+            text = _clean_cell(value)
+        if text.startswith(("=", "+", "-", "@")):
+            text = "'" + text
+        if any(c in text for c in ('"', "\t", "\n")):
+            text = '"' + text.replace('"', '""') + '"'
+        return text
+
     columns = list(columns or COLUMNS)
     if table_columns:
         plan = []          # [(列名, 来源程序字段或 @JSON)]；空来源=该列留空
@@ -2720,7 +2744,7 @@ def to_tsv(rows: list[dict], columns=None, doc_key="", tab_id="",
                     value = field_maps.raw_value(row.get("_raw") or {}, source)
                 else:
                     value = row.get(source, "")
-                cells.append(_clean_cell(value))
+                cells.append(cell(value, source))
             lines.append("\t".join(cells))
         return "\r\n".join(lines)
     if doc_key or tab_id:
@@ -2730,7 +2754,7 @@ def to_tsv(rows: list[dict], columns=None, doc_key="", tab_id="",
         sources = columns
     lines = []
     for row in rows:
-        values = [_clean_cell(row.get(column, "")) for column in sources]
+        values = [cell(row.get(column, ""), column) for column in sources]
         lines.append("\t".join(values))
     return "\r\n".join(lines)
 

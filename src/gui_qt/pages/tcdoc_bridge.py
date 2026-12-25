@@ -41,7 +41,7 @@ _WIDTHS = {
     "作品标题": 240, "发布距今": 90, "作品内容": 240, "发布账号": 110,
     "封面图": 80, "动态类型": 90, "发布时间": 140, "发布平台": 90,
     "发布位置": 80, "作品时长": 90, "作品链接": 220, "动态链接(b站)": 220,
-    "歌曲名称": 240, "演唱者": 110, "完整歌词": 240, "歌曲时长": 90,
+    "歌曲名称": 240, "演唱者": 110, "歌曲简介": 240, "完整歌词": 240, "歌曲时长": 90,
     "作词人": 130, "作曲人": 130, "出品方": 130, "首发日期": 110,
     "语言": 110, "合唱形式": 90, "所属专辑": 160,
     "QQ音乐": 200, "网易云音乐": 200, "酷狗音乐": 200, "酷我音乐": 200,
@@ -734,6 +734,7 @@ class TcDocBridgePanel(QWidget):
         # 已自动勾过的合作方作者：只勾一次，用户后续取消不再强制勾回
         self._partner_seen: set[str] = set()
         self._songs_mode = False
+        self._song_cancel = None
         self._posts_days_index = None
         self._refreshing = False
         self._proofread_generation = 0
@@ -1276,6 +1277,10 @@ class TcDocBridgePanel(QWidget):
             pass
 
     def _on_target_changed(self, *_args) -> None:
+        if self._song_cancel is not None:
+            self._song_cancel.set()
+            self._song_cancel = None
+            self.song_search_btn.setEnabled(True)
         self.invalidate_proofread_upload()
         target = self.target_combo.currentData()
         dialog = getattr(self, "_field_map_dialog", None)
@@ -1438,7 +1443,9 @@ class TcDocBridgePanel(QWidget):
             self.song_title_edit.setFocus()
             return
         singer = self.song_singer_edit.text().strip() or "封茗囧菌"
+        cancel = self._song_cancel = threading.Event()
         self.song_search_btn.setEnabled(False)
+        self.upload_btn.setEnabled(False)
         self.copy_action.setEnabled(False)
         self.copy_row_btn.setEnabled(False)
         self._clear_bili_combo()
@@ -1449,32 +1456,50 @@ class TcDocBridgePanel(QWidget):
         def work():
             from toolbox.music_complete_songs import fetch_platform_songs
             from toolbox.tcdoc import song_bili
+            states = {}
             results = fetch_platform_songs(
-                {"title": title, "singer": singer, "links": {}}, limit=8)
+                {"title": title, "singer": singer, "links": {}}, limit=8, status_out=states,
+                cancelled=cancel.is_set)
+            if cancel.is_set():
+                return None
             matches = bridge.best_platform_songs(results, title, singer)
-            duration = bridge._most_common_int(
-                bridge._item_value(item, "duration") for item in matches.values())
-            bili = song_bili.search_song_bili(title, singer, duration)
-            row = bridge.song_row_from_matches(matches, title, singer, bili=bili)
-            return matches, row, bili
+            if not matches:
+                return matches, None, {}, states
+            duration = bridge.matched_duration(matches)
+            try:
+                bili = song_bili.search_song_bili(title, singer, duration)
+            except Exception:
+                bili = {"state": "error"}
+            row = bridge.song_row_from_matches(matches, title, singer, bili=bili, candidates=results)
+            return matches, row, bili, states
 
         def done(result, err):
-            if self._closed:
+            if self._closed or cancel.is_set() or not self._songs_mode or self._song_cancel is not cancel:
                 return
+            self._song_cancel = None
             self.song_search_btn.setEnabled(True)
             if err:
                 self._set_summary(f"检索失败：{err}")
                 self.status.setText("可稍后重试；不会读写腾讯表格。")
                 self.copy_action.setEnabled(bool(self._rows))
+                self.upload_btn.setEnabled(bool(self._rows) and self._upload_target_ok())
                 self._update_copy_row_btn()
                 return
-            matches, row, bili = result
-            self._show_song_row(row, matches, bili)
+            matches, row, bili, states = result
+            if not matches:
+                failed = [label for key, label in bridge.SONG_PLATFORM_ORDER if states.get(key) == "unavailable"]
+                self._set_summary("未匹配到同一歌手和版本，请核对歌名和演唱者。"
+                                  + ("下方保留上次检索结果。" if self._rows else ""))
+                self.status.setText((f"{'、'.join(failed)}检索失败。" if failed else "") + "本次未生成录入行。")
+                self.copy_action.setEnabled(bool(self._rows))
+                self.upload_btn.setEnabled(bool(self._rows) and self._upload_target_ok())
+                self._update_copy_row_btn()
+                return
+            self._show_song_row(row, matches, bili, states)
 
         thread = run_bg(work, done, owner=self._task_owner)
         if thread is None:
-            self.song_search_btn.setEnabled(True)
-            self._set_summary("检索任务未启动，请重试")
+            done(None, "任务未启动，请重试")
 
     def _clear_bili_combo(self) -> None:
         combo = getattr(self, "song_bili_combo", None)
@@ -1524,7 +1549,7 @@ class TcDocBridgePanel(QWidget):
         self.song_bili_combo.setVisible(True)
         self._bili_filling = False
 
-    def _show_song_row(self, row: dict, matches: dict, bili: dict | None = None) -> None:
+    def _show_song_row(self, row: dict, matches: dict, bili: dict | None = None, states=None) -> None:
         columns = list(bridge.song_columns())
         self._result = {"profile": "songs_row", "rows": [row], "columns": columns,
                         "link_columns": list(bridge.SONG_LINK_COLUMNS)}
@@ -1544,17 +1569,13 @@ class TcDocBridgePanel(QWidget):
                    if key in matches]
         missing = [label for key, label in bridge.SONG_PLATFORM_ORDER if key not in matches]
         links = sum(1 for column in bridge.SONG_LINK_COLUMNS if row.get(column))
-        durations, dates = set(), set()
-        for _label, item in present:
-            duration = int(bridge._item_value(item, "duration", 0) or 0)
-            if duration:
-                durations.add(duration)
-            day = bridge._date_key(bridge._item_value(item, "release_date")
-                                   or bridge._item_album(item).get("release_date"))
-            if day:
-                dates.add(day)
-        duration_note = "时长一致" if len(durations) == 1 else f"时长 {len(durations)} 种"
-        date_note = "日期一致" if len(dates) == 1 else f"日期 {len(dates)} 种"
+        times = {key: bridge.song_time_and_date(item) for key, item in matches.items()}
+        durations = {seconds for seconds, _ in times.values() if seconds}
+        dates = {day for _, day in times.values() if day}
+        duration_note = f"时长 {row['歌曲时长']}" if len(durations) == 1 else (
+            f"时长 {len(durations)} 种" if durations else "时长未返回")
+        date_note = f"首发 {row['首发日期']}" if len(dates) == 1 else (
+            f"日期 {len(dates)} 种" if dates else "日期未返回")
         bili_state = str((bili or {}).get("state") or "")
         bili_url = str(row.get(bridge.SONG_BILI_COLUMN) or "")
         bili_note = {"matched": "B站链接已填入", "ambiguous": "B站多条候选待确认",
@@ -1562,24 +1583,33 @@ class TcDocBridgePanel(QWidget):
                          bili_state, "B站未检索")
         self._set_summary(
             f"已生成 1 行，{len(columns)} 列与完整歌曲表头一致；"
-            f"链接 {links}/5 已填入对应列，"
+            f"已取得平台链接 {links}/5，"
             f"{bili_note}；平台匹配 {len(present)}/5，{duration_note}，{date_note}"
-            + (f"；缺 {'、'.join(missing)}" if missing else "；五平台链接齐全")
+            + (f"；缺 {'、'.join(missing)}" if missing else "")
             + "。可整行复制，也可用「选择记录并上传…」或右键单行上传。")
 
-        lines = []
+        raw = row.get("_raw") or {}
+        platforms = dict(bridge.SONG_PLATFORM_ORDER)
+        intro_source = raw.get("简介来源")
+        intro_platform = platforms.get(raw.get("简介来源平台"), "")
+        lyric_platform = platforms.get(raw.get("歌词来源平台"), "")
+        intro_note = f"简介来自{intro_platform}{'专辑' if intro_source == '同平台专辑' else '单曲'}" if intro_source else "简介未返回"
+        lyric_note = f"{lyric_platform}歌词 {len(row['完整歌词'])} 字" if row.get("完整歌词") else "歌词未返回"
+        lines = [f"{intro_note}，{lyric_note}，{duration_note}。"]
         for key, label in bridge.SONG_PLATFORM_ORDER:
             item = matches.get(key)
             if item is None:
-                lines.append(f"{label}：未匹配到同名歌曲（链接留空）")
+                reason = "检索失败" if (states or {}).get(key) == "unavailable" else "未匹配到同一歌手和版本"
+                lines.append(f"{label}：{reason}（链接留空）")
                 continue
-            duration = int(bridge._item_value(item, "duration", 0) or 0)
-            day = bridge._date_key(bridge._item_value(item, "release_date")
-                                   or bridge._item_album(item).get("release_date"))
+            duration, day = times[key]
+            link_note = "链接已填入" if row.get(bridge._SONG_PLATFORM_COLUMNS[key]) else "链接未返回"
+            warnings = "，".join(bridge._item_value(item, "fetch_warnings", []))
             lines.append(
                 f"{label}：{bridge._item_value(item, 'song_name')} · "
                 f"{bridge._item_value(item, 'singer')} · "
-                f"{bridge._mmss(duration) or '时长?'} · {day or '日期?'} · 链接已填入")
+                f"{bridge._mmss(duration) or '时长未返回'} · {day or '日期未返回'} · {link_note}"
+                + (f" · {warnings}" if warnings else ""))
         lines.append(f"B站：{bili_note}" + (f" {bili_url}" if bili_url else ""))
         if not bili_url:
             for index, item in enumerate(((bili or {}).get("candidates") or [])[:3], start=1):
@@ -3295,6 +3325,8 @@ class TcDocBridgePanel(QWidget):
     def shutdown(self):
         self.invalidate_proofread_upload()
         self._closed = True
+        if self._song_cancel is not None:
+            self._song_cancel.set()
         self._cancel_targets_load()
         if self._image_batch is not None:
             self._image_batch.cancel()

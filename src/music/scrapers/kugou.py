@@ -11,8 +11,15 @@ import re
 from typing import Optional
 
 from ..base_scraper import BaseScraper
+from ..metadata import duration_fields, fields
 from ..models import SongInfo, AlbumInfo, PlaylistInfo, FileInfo, MVInfo
 from ..utils import get_client, make_headers, safe_json, parse_duration
+
+
+def _track_count(value) -> int:
+    if type(value) in (int, str) and re.fullmatch(r"[0-9]{1,9}", str(value)):
+        return int(value)
+    return 0
 
 
 class KugouScraper(BaseScraper):
@@ -45,36 +52,44 @@ class KugouScraper(BaseScraper):
         if not data or data.get("status") != 1:
             return []
 
-        songs = []
-        for item in data.get("data", {}).get("info", []):
-            song_hash = item.get("hash", "")
-            song_name = item.get("songname", "").replace("<em>", "").replace("</em>", "")
-            album_id = str(item.get("album_id", ""))
-            duration_raw = item.get("duration", 0)
+        return self._search_rows(data.get("data", {}).get("info", []), self._parse_search_item,
+                                 id_pattern=r"[a-fA-F0-9]{32}")
 
-            songs.append(SongInfo(
-                song_id=song_hash,
-                song_name=song_name,
-                title=song_name,
-                singer=item.get("singername", ""),
-                album_name=item.get("album_name", "") or item.get("remark", ""),
-                album_id=album_id,
-                duration=parse_duration(duration_raw),
-                interval=duration_raw,
-                language=_detect_lang(song_name),
-                cover_url=(item.get("imgUrl", "") or item.get("imgurl", "")).replace("{size}", "480"),
-                size128=item.get("filesize", 0),
-                files=[FileInfo(quality="128kbps", size=item.get("filesize", 0), extension="mp3")] if item.get("filesize") else [],
-                platform=self.platform,
-                platform_name=self.platform_name,
-                url=f"https://www.kugou.com/song/#hash={song_hash}",
-                extra=_remainder(item, "hash songname singername album_name album_id remark duration imgUrl imgurl filesize"),
-            ))
-        return songs
+    def _parse_search_item(self, item: dict) -> SongInfo:
+        item = fields(item)
+        song_hash = item.get("hash", "")
+        song_name = item.get("songname", "").replace("<em>", "").replace("</em>", "")
+        album_id = str(item.get("album_id", ""))
+        return SongInfo(
+            song_id=song_hash,
+            song_name=song_name,
+            title=song_name,
+            singer=item.get("singername", ""),
+            album_name=item.get("album_name", "") or item.get("remark", ""),
+            album_id=album_id,
+            **duration_fields(item.get("duration")),
+            release_date=str(item.get("release_date") or ""),
+            language=_detect_lang(song_name),
+            cover_url=(item.get("imgUrl", "") or item.get("imgurl", "")).replace("{size}", "480"),
+            size128=item.get("filesize", 0),
+            files=[FileInfo(quality="128kbps", size=item.get("filesize", 0), extension="mp3")] if item.get("filesize") else [],
+            platform=self.platform,
+            platform_name=self.platform_name,
+            url=f"https://www.kugou.com/song/#hash={song_hash}",
+            extra=_remainder(item, "hash songname singername album_name album_id remark imgUrl imgurl filesize"),
+        )
 
     # ------------------------------------------------------------------
     def get_song_detail(self, song_id: str) -> Optional[SongInfo]:
-        info = self._get_song_info(song_id)
+        try:
+            info = fields(self._get_song_info(song_id))
+        except Exception as exc:
+            from ..metadata_http import active
+            if active():
+                return self._lyrics_only(song_id, self._get_lyrics, exc)
+            info = {}
+        if info.get("hash") and str(info["hash"]).lower() != str(song_id).lower():
+            return None
         fetch_warnings = []
         try:
             lyrics = self._get_lyrics(song_id)
@@ -103,8 +118,8 @@ class KugouScraper(BaseScraper):
             album = album[0] if album and isinstance(album[0], dict) else {}
         if not isinstance(album, dict):
             album = {}
-        album_name = album.get("albumname", "") or album.get("name", "")
-        album_id = str(album.get("album_id", "") or album.get("id", "") or "")
+        album_name = album.get("albumname") or album.get("name") or info.get("album_name") or ""
+        album_id = str(album.get("album_id") or album.get("id") or info.get("album_id") or "")
         audio_id = str(album.get("album_audio_id", "") or "")
         # imge.kugou.com 专辑封面优于歌手头像
         cover = f"http://imge.kugou.com/stdmusic/240/{audio_id}.jpg" if audio_id \
@@ -117,8 +132,8 @@ class KugouScraper(BaseScraper):
             singer_id=str(info.get("singerid", "")),
             album_name=album_name,
             album_id=album_id,
-            duration=parse_duration(info.get("duration", 0)),
-            interval=info.get("duration", 0),
+            **duration_fields(info.get("duration")),
+            release_date=str(info.get("publish_time") or info.get("publishtime") or info.get("release_date") or ""),
             language=_detect_lang(song_name),
             lyrics=lyrics,
             fetch_warnings=fetch_warnings,
@@ -128,7 +143,7 @@ class KugouScraper(BaseScraper):
             platform=self.platform,
             platform_name=self.platform_name,
             url=f"https://www.kugou.com/song/#hash={song_id}",
-            extra=_remainder(info, "filename songname singername singerid duration album imgurl filesize intro extra"),
+            extra=_remainder(info, "filename songname singername singerid album imgurl filesize extra"),
         )
 
     # ------------------------------------------------------------------
@@ -178,17 +193,23 @@ class KugouScraper(BaseScraper):
             content = data.get("content", "") or data.get("lyrics", "")
             if content:
                 import base64, zlib
+                if not isinstance(content, str):
+                    raise ValueError("歌词格式无法识别")
+                if content.lstrip().startswith("[") or "\n" in content:
+                    return content
                 try:
-                    decoded = base64.b64decode(content)
-                    try:
-                        decompressed = zlib.decompress(decoded).decode("utf-8", errors="replace")
-                    except zlib.error:
-                        decompressed = decoded.decode("utf-8", errors="replace")
-                    lines = re.findall(r'\[(\d+),(\d+)\](.*?)(?=\[\d+,\d+\]|$)', decompressed)
-                    return "\n".join(t.strip() for _, _, t in lines if t.strip())
-                except Exception:
-                    pass
-                return content
+                    decoded = base64.b64decode(content, validate=True)
+                except ValueError:
+                    return content
+                try:
+                    decoder = zlib.decompressobj()
+                    plain = decoder.decompress(decoded, 2 * 1024 * 1024 + 1)
+                    if not decoder.eof or len(plain) > 2 * 1024 * 1024:
+                        raise ValueError("歌词内容超过解析限制")
+                except zlib.error:
+                    plain = decoded
+                # 保留 LRC 和逐字歌词原文，时间清理只在录入正文时进行。
+                return plain.decode("utf-8-sig")
         return ""
 
     # ------------------------------------------------------------------
@@ -203,8 +224,15 @@ class KugouScraper(BaseScraper):
         if not data or data.get("status") != 1:
             return None
 
-        info = data.get("data", {})
+        info = fields(data.get("data"))
+        if not info or info.get("albumid") and str(info["albumid"]) != str(album_id):
+            return None
         album_name = info.get("albumname", "")
+        count = _track_count(info.get("songcount"))
+        try:
+            songs, count = self._album_tracks(album_id, count, max_songs=max_songs)
+        except Exception:
+            songs = []  # 专辑曲目列表失败不丢弃已取得的专辑介绍
         return AlbumInfo(
             album_id=album_id,
             album_name=album_name,
@@ -212,47 +240,48 @@ class KugouScraper(BaseScraper):
             singer=info.get("singername", ""),
             singer_id=str(info.get("singerid", "")),
             release_date=info.get("publishtime", ""),
-            description=info.get("intro", ""),
+            description=info.get("intro") or info.get("description") or "",
+            company=info.get("company") if isinstance(info.get("company"), str) else "",
             language=_detect_lang(album_name),
             cover_url=(info.get("imgurl", "") or "").replace("{size}", "480"),
-            song_count=info.get("songcount", 0),
-            songs=self._album_songs(album_id, max_songs=max_songs),
+            song_count=count,
+            songs=songs,
             platform=self.platform,
             platform_name=self.platform_name,
             url=f"https://www.kugou.com/album/{album_id}.html",
-            extra=_remainder(info, "albumname singername singerid publishtime intro imgurl songcount"),
+            extra=_remainder(info, "albumname singername singerid publishtime intro imgurl"),
         )
 
-    def _album_songs(self, album_id: str, *, max_songs: int | None = None) -> list[SongInfo]:
-        """酷狗专辑曲目（album/song 接口只给 filename，需要拆歌手/歌名）"""
-        params = {"albumid": album_id, "page": 1, "pagesize": 100, "format": "json"}
+    def _album_tracks(self, album_id: str, reported: int, *,
+                      max_songs: int | None = None) -> tuple[list[SongInfo], int]:
+        """简介的 songcount 可能为 0。优先读曲目表 total，避免把截取条数当成总数。"""
+        limit = 3000 if max_songs is None else max(1, min(int(max_songs), 3000))
+        page_size = min(100, limit)
+        params = {"albumid": album_id, "pagesize": page_size, "format": "json"}
         headers = make_headers(referer="http://m.kugou.com/")
         songs: list[SongInfo] = []
-        page = 1
-        if max_songs is not None:
-            max_songs = max(1, min(int(max_songs), 3000))
+        total = 0
+        complete = False
         with get_client() as client:
-            while page <= 30:  # 防御性上限 3000 首
-                page_size = min(100, max_songs - len(songs)) if max_songs is not None else 100
-                if page_size <= 0:
-                    break
+            for page in range(1, 31):
                 params["page"] = page
-                params["pagesize"] = page_size
                 resp = client.get(self.ALBUM_SONG_URL, params=params, headers=headers)
-                data = safe_json(resp.text)
-                batch = ((data or {}).get("data") or {}).get("info") or []
-                if not batch:
+                data = fields(safe_json(resp.text))
+                payload = fields(data.get("data"))
+                batch = payload.get("info")
+                if data.get("status") != 1 or not isinstance(batch, list):
                     break
-                songs.extend(self._parse_filename_song(item) for item in batch[:page_size])
-                if max_songs is not None and len(songs) >= max_songs:
+                total = _track_count(payload.get("total")) or total
+                take = min(page_size, limit - len(songs))
+                songs.extend(self._parse_filename_song(item) for item in batch[:take])
+                complete = len(batch) < page_size and len(batch) <= take
+                if complete or len(songs) >= limit or len(songs) == total:
                     break
-                if len(batch) < page_size:
-                    break
-                page += 1
-        return songs
+        count = next((n for n in (total, reported) if n and n >= len(songs)), 0)
+        return songs, count or (len(songs) if complete else 0)
 
     def _parse_filename_song(self, item: dict) -> SongInfo:
-        """album/song、singer/song 等只给 filename 的条目 → SongInfo"""
+        """优先使用结构化歌名和歌手，旧条目从 filename 拆分。"""
         filename = item.get("filename", "") or ""
         song_name = item.get("songname") or ""
         singer = item.get("singername") or ""
@@ -271,8 +300,7 @@ class KugouScraper(BaseScraper):
             singer=singer,
             album_name=item.get("album_name", "") or "",
             album_id=str(item.get("album_id", "") or ""),
-            duration=parse_duration(item.get("duration", 0)),
-            interval=item.get("duration", 0),
+            **duration_fields(item.get("duration")),
             language=_detect_lang(song_name),
             cover_url=f"http://imge.kugou.com/stdmusic/240/{audio_id}.jpg" if audio_id else "",
             size128=item.get("filesize", 0),
@@ -280,7 +308,7 @@ class KugouScraper(BaseScraper):
             platform=self.platform,
             platform_name=self.platform_name,
             url=f"https://www.kugou.com/song/#hash={song_hash}",
-            extra=_remainder(item, "hash filename songname singername album_id album_name album_audio_id duration filesize"),
+            extra=_remainder(item, "hash filename songname singername album_id album_name album_audio_id filesize"),
         )
 
     # ------------------------------------------------------------------

@@ -8,15 +8,22 @@
 from __future__ import annotations
 
 import re
+import time
 import uuid
 from typing import Optional
 
-from ..base_scraper import BaseScraper
+from ..base_scraper import BaseScraper, merge_song_details
+from ..metadata import duration_fields, fields, lyric_lines
 from ..models import SongInfo, AlbumInfo, PlaylistInfo, FileInfo, PayInfo
 from ..utils import (
     KUWO_COOKIE_KEY, get_client, kuwo_secret, kuwo_web_token,
     make_headers, parse_duration, safe_json,
 )
+
+
+def _same_song(info, song_id) -> bool:
+    identity = info.get("musicId") or info.get("rid") or info.get("id")
+    return not identity or str(identity).removeprefix("MUSIC_") == str(song_id)
 
 
 class KuwoScraper(BaseScraper):
@@ -49,7 +56,12 @@ class KuwoScraper(BaseScraper):
         if len(parts) >= 2 and len(songs) < limit:
             # 找最长的中文片段作为歌手名
             singer_kw = max(parts, key=len)
-            songs2 = self._do_search(singer_kw, 1, limit * 3)
+            try:
+                songs2 = self._do_search(singer_kw, 1, limit * 3)
+            except Exception:
+                if not songs:
+                    raise
+                return songs[:limit]
             # 按歌名匹配
             for s in songs2:
                 if s.song_id in seen:
@@ -70,66 +82,86 @@ class KuwoScraper(BaseScraper):
         data = safe_json(resp.text)
         if not data:
             return []
-        songs = []
-        for item in data.get("abslist", []):
-            rid = str(item.get("MUSICRID", "")).replace("MUSIC_", "")
-            song_name = (item.get("SONGNAME") or item.get("NAME", "")).replace("&nbsp;", " ").replace("\u0026", "&")
-            singer = (item.get("ARTIST") or item.get("SINGER", "")).replace("\u0026", "&")
-            # www 详情/专辑接口有反爬；封面用搜索自带 web_albumpic_short（120px）升级 700 大图
-            pic_short = item.get("web_albumpic_short", "") or ""
-            pic_short = re.sub(r"^\d+/", "", pic_short)
-            cover = item.get("PICPATH", "") or item.get("pic", "") or (
-                f"https://img1.kuwo.cn/star/albumcover/700/{pic_short}" if pic_short else "")
-            songs.append(SongInfo(
-                song_id=rid, song_name=song_name, title=song_name, singer=singer,
-                album_name=item.get("ALBUM", ""), album_id=str(item.get("ALBUMID", "")),
-                duration=parse_duration(item.get("DURATION", 0)),
-                interval=int(item.get("DURATION", 0)) if item.get("DURATION", 0) else 0,
-                language=_detect_lang(song_name),
-                cover_url=cover,
-                platform=self.platform, platform_name=self.platform_name,
-                url=f"http://www.kuwo.cn/play_detail/{rid}",
-                extra=_remainder(item, "MUSICRID SONGNAME NAME ARTIST SINGER ALBUM ALBUMID DURATION PICPATH pic web_albumpic_short"),
-            ))
-        return songs
+        return self._search_rows(data.get("abslist", []), self._parse_search_item,
+                                 id_pattern=r"[0-9]{1,20}")
+
+    def _parse_search_item(self, item: dict) -> SongInfo:
+        item = fields(item)
+        rid = str(item.get("MUSICRID", "")).removeprefix("MUSIC_")
+        song_name = (item.get("SONGNAME") or item.get("NAME", "")).replace("&nbsp;", " ").replace("\u0026", "&")
+        singer = (item.get("ARTIST") or item.get("SINGER", "")).replace("\u0026", "&")
+        # www 详情/专辑接口有反爬；封面用搜索自带 web_albumpic_short（120px）升级 700 大图
+        pic_short = item.get("web_albumpic_short", "") or ""
+        pic_short = re.sub(r"^\d+/", "", pic_short)
+        cover = item.get("PICPATH", "") or item.get("pic", "") or (
+            f"https://img1.kuwo.cn/star/albumcover/700/{pic_short}" if pic_short else "")
+        return SongInfo(
+            song_id=rid, song_name=song_name, title=song_name, singer=singer,
+            album_name=item.get("ALBUM", ""), album_id=str(item.get("ALBUMID", "")),
+            **duration_fields(item.get("DURATION")),
+            language=_detect_lang(song_name),
+            cover_url=cover,
+            platform=self.platform, platform_name=self.platform_name,
+            url=f"http://www.kuwo.cn/play_detail/{rid}",
+            extra=_remainder(item, "MUSICRID SONGNAME NAME ARTIST SINGER ALBUM ALBUMID PICPATH pic web_albumpic_short"),
+        )
 
     # ------------------------------------------------------------------
-    def get_song_detail(self, song_id: str) -> Optional[SongInfo]:
+    def _mobile_info(self, song_id: str) -> dict:
+        """游客补资料遇到超时或断网时，同一 ID 最多再试一次。两次共用原请求预算。"""
+        from ..metadata_http import active, error_code
+
         params = {"musicId": song_id, "httpsStatus": 1}
         headers = make_headers(referer="http://m.kuwo.cn/")
-        data = None
+        for attempt in range(2):
+            try:
+                with get_client(timeout=15) as client:
+                    resp = client.get(self.LYRIC_URL, params=params, headers=headers)
+                return fields(fields(safe_json(resp.text)).get("data"))
+            except Exception as exc:
+                if attempt or not active() or error_code(exc) not in {"timeout", "network_error"}:
+                    raise
+                time.sleep(0.25)
+
+    def get_song_detail(self, song_id: str) -> Optional[SongInfo]:
+        from ..metadata_http import error_code
+
+        if not re.fullmatch(r"[0-9]{1,20}", str(song_id)) or not int(song_id):
+            return None
+        reason = "未返回资料"
         try:
-            with get_client(timeout=15) as client:
-                resp = client.get(self.LYRIC_URL, params=params, headers=headers)
-            data = safe_json(resp.text)
-            wrapper0 = (data or {}).get("data") or {}
-            if not (isinstance(wrapper0.get("songinfo"), dict)
-                    and wrapper0.get("songinfo", {}).get("songName")):
-                data = None
-        except Exception:
-            data = None
-        if not data:
-            return self._web_song_detail(song_id)
+            wrapper = self._mobile_info(song_id)
+        except Exception as exc:
+            code = error_code(exc)
+            if code in {"cancelled", "limited", "invalid_target"}:
+                raise
+            reason = {
+                "timeout": "请求超时", "network_error": "连接失败", "certificate": "证书校验失败",
+                "rate_limited": "请求过于频繁", "denied": "拒绝访问", "parse_changed": "返回格式异常",
+                "unavailable": "暂不可用",
+            }.get(code, "请求失败")
+            wrapper = {}
+        info = fields(wrapper.get("songinfo")) or wrapper
+        if not _same_song(info, song_id) or not _same_song(wrapper, song_id):
+            return None
+        lrc_list = wrapper.get("lrclist") or info.get("lrclist") or []
+        if not isinstance(lrc_list, list):
+            reason = "返回格式异常"
+            lrc_list = []
+        lyrics = lyric_lines(lrc_list)
 
-        wrapper = data.get("data") or {}
-        # songinfo 可能是 dict / str / None，确保是 dict
-        raw_info = (wrapper or {}).get("songinfo", wrapper) if wrapper else {}
-        info = raw_info if isinstance(raw_info, dict) else {}
-        if not info:
-            info = wrapper if isinstance(wrapper, dict) else {}
-
-        lrc_list = wrapper.get("lrclist", []) if isinstance(wrapper, dict) else []
-        lyrics = "\n".join(item.get("lineLyric", "") for item in lrc_list if isinstance(item, dict) and item.get("lineLyric", "").strip()) if lrc_list else ""
-
-        song_name = info.get("songName", "")
-        if not song_name:
-            return self._web_song_detail(song_id)
+        song_name = info.get("songName") or info.get("name", "")
+        if not song_name and not lyrics:
+            fallback = self._web_song_detail(song_id)
+            if fallback:
+                fallback.fetch_warnings.append(f"歌曲与歌词接口{reason}，已保留网页详情")
+            return fallback
         singer = info.get("artist", "")
         album_name = info.get("album", "")
         cover = info.get("pic", info.get("htsPic", ""))
         cover = re.sub(r"/(\d+)/", "/700/", cover, count=1) if cover else ""
         # 接口偶发漏 artist/专辑，用搜索结果回填
-        if not singer or not album_name:
+        if song_name and (not singer or not album_name):
             try:
                 for cand in self._do_search(song_name, 1, 10):
                     if cand.song_id == str(song_id):
@@ -144,7 +176,7 @@ class KuwoScraper(BaseScraper):
         files = _parse_formats(info.get("formats"))
         album_id = info.get("albumId", info.get("albumid", ""))
         album_id = "" if album_id in (None, 0, "0") else str(album_id)
-        duration_raw = info.get("duration", info.get("songTime", 0))
+        duration_raw = info.get("duration") or info.get("songTime") or 0
         detail = SongInfo(
             song_id=song_id,
             song_name=song_name,
@@ -152,27 +184,30 @@ class KuwoScraper(BaseScraper):
             singer=singer,
             album_name=album_name,
             album_id=album_id,
-            duration=parse_duration(duration_raw),
-            interval=duration_raw,
+            **duration_fields(duration_raw),
             language=_detect_lang(song_name),
+            release_date=str(info.get("releaseDate") or ""),
             lyrics=lyrics,
             cover_url=cover,
             files=files,
             platform=self.platform,
             platform_name=self.platform_name,
             url=f"http://www.kuwo.cn/play_detail/{song_id}",
-            extra=_remainder(info, "songName artist album albumId duration songTime pic htsPic formats lrclist"),
+            extra=_remainder(info, "songName artist album albumId pic htsPic formats lrclist"),
         )
-        if not detail.duration or not detail.singer or not detail.album_name or not detail.cover_url:
+        if lyrics and any(isinstance(row, dict) and "time" in row for row in lrc_list):
+            # 酷我逐行分开给出时间和正文。展示仍用正文，导出保留原始时间精度。
+            detail.extra["lrclist"] = [
+                {key: row[key] for key in ("time", "lineLyric") if key in row}
+                for row in lrc_list if isinstance(row, dict) and isinstance(row.get("lineLyric"), str)]
+        elif not lyrics and reason == "返回格式异常":
+            detail.fetch_warnings.append("歌词返回格式异常，歌曲详情仍可用")
+        if not all((song_name, detail.duration, detail.singer, detail.album_name, detail.cover_url)):
             web = self._web_song_detail(song_id)
             if web is not None:
-                detail.singer = detail.singer or web.singer
-                detail.album_name = detail.album_name or web.album_name
-                detail.album_id = detail.album_id or web.album_id
-                detail.duration = detail.duration or web.duration
-                detail.interval = detail.interval or web.interval
-                detail.cover_url = detail.cover_url or web.cover_url
-                detail.release_date = detail.release_date or web.release_date
+                merge_song_details(detail, web)
+            elif not song_name:
+                detail.fetch_warnings.append("单曲详情未返回，已保留同一歌曲的歌词")
         return detail
 
     def _web_song_detail(self, song_id: str) -> Optional[SongInfo]:
@@ -213,14 +248,14 @@ class KuwoScraper(BaseScraper):
         if not isinstance(payload, dict) or payload.get("code") != 200:
             return None
         info = payload.get("data")
-        if not isinstance(info, dict):
+        if not isinstance(info, dict) or not _same_song(info, song_id):
             return None
         song_name = str(info.get("name") or info.get("songName") or "").strip()
         if not song_name:
             return None
         album_id = info.get("albumid", info.get("albumId", ""))
         album_id = "" if album_id in (None, 0, "0") else str(album_id)
-        duration_raw = info.get("duration", info.get("songTime", 0))
+        duration_raw = info.get("duration") or info.get("songTime") or 0
         return SongInfo(
             song_id=str(song_id),
             song_name=song_name,
@@ -228,22 +263,24 @@ class KuwoScraper(BaseScraper):
             singer=str(info.get("artist") or "").strip(),
             album_name=str(info.get("album") or "").strip(),
             album_id=album_id,
-            duration=parse_duration(duration_raw),
-            interval=int(duration_raw) if str(duration_raw).isdigit() else 0,
+            **duration_fields(duration_raw),
             language=_detect_lang(song_name),
             cover_url=str(info.get("pic") or info.get("albumpic") or info.get("pic120") or ""),
             release_date=str(info.get("releaseDate") or ""),
             platform=self.platform,
             platform_name=self.platform_name,
             url=f"http://www.kuwo.cn/play_detail/{song_id}",
-            extra=_remainder(info, "name artist album albumid duration songTime pic albumpic pic120 releaseDate online"),
+            extra=_remainder(info, "name artist album albumid pic albumpic pic120 releaseDate online"),
         )
 
     # ------------------------------------------------------------------
     def get_album(self, album_id: str, *, max_songs: int | None = None) -> Optional[AlbumInfo]:
         if not album_id or album_id == "0":
             return None
-        album = self._get_album_legacy(album_id, max_songs=max_songs)
+        try:
+            album = self._get_album_legacy(album_id, max_songs=max_songs)
+        except Exception:
+            album = None
         if album is not None:
             return album
         page_size = max(1, min(int(max_songs), 100)) if max_songs is not None else 100
@@ -259,7 +296,10 @@ class KuwoScraper(BaseScraper):
         if not data or data.get("code") != 200:
             return None
 
-        info = data.get("data", {})
+        info = fields(data.get("data"))
+        returned_id = info.get("albumid") or info.get("albumId") or info.get("id")
+        if not info or returned_id and str(returned_id) != str(album_id):
+            return None
         songs_data = info.get("musicList", [])
         album_name = info.get("name", info.get("album", ""))
 
@@ -269,18 +309,19 @@ class KuwoScraper(BaseScraper):
                 song_name=item.get("name", ""),
                 singer=item.get("artist", ""),
                 album_name=album_name, album_id=album_id,
-                duration=parse_duration(item.get("duration", 0)),
+                **duration_fields(item.get("duration")),
                 platform=self.platform, platform_name=self.platform_name,
                 url=f"http://www.kuwo.cn/play_detail/{item.get('rid', '')}",
-                extra=_remainder(item, "rid name artist duration"),
-            ) for item in songs_data[:page_size]
+                extra=_remainder(item, "rid name artist"),
+            ) for item in map(fields, songs_data[:page_size]) if item.get("rid")
         ]
 
         return AlbumInfo(
             album_id=album_id, album_name=album_name, title=album_name,
             singer=info.get("artist", ""),
             release_date=info.get("releaseDate", ""),
-            description=info.get("info", info.get("desc", "")),
+            description=info.get("info") or info.get("desc") or "",
+            company=info.get("company") if isinstance(info.get("company"), str) else "",
             language=_detect_lang(album_name),
             cover_url=info.get("pic", info.get("htsPic", "")),
             song_count=len(album_songs), songs=album_songs,
@@ -302,12 +343,12 @@ class KuwoScraper(BaseScraper):
     def _get_album_legacy(self, album_id: str, *, max_songs: int | None = None) -> Optional[AlbumInfo]:
         """专辑详情走老接口 stype=albuminfo（www 接口有反爬）"""
         page_size = max(1, min(int(max_songs), 200)) if max_songs is not None else 200
-        data = self._rs({"stype": "albuminfo", "albumid": album_id, "pn": 0, "rn": page_size})
+        data = fields(self._rs({"stype": "albuminfo", "albumid": album_id, "pn": 0, "rn": page_size}))
         name = data.get("name") or data.get("album") or ""
-        if not name:
+        if not name or data.get("albumid") and str(data["albumid"]) != str(album_id):
             return None
         songs = []
-        for item in (data.get("musiclist") or [])[:page_size]:
+        for item in map(fields, (data.get("musiclist") or [])[:page_size]):
             rid = str(item.get("rid") or item.get("id") or "").replace("MUSIC_", "")
             if not rid:
                 continue
@@ -317,12 +358,12 @@ class KuwoScraper(BaseScraper):
                 singer=item.get("artist", "") or data.get("artist", ""),
                 album_name=name,
                 album_id=album_id,
-                duration=parse_duration(item.get("duration", 0)),
+                **duration_fields(item.get("duration")),
                 language=_detect_lang(item.get("name", "")),
                 platform=self.platform,
                 platform_name=self.platform_name,
                 url=f"http://www.kuwo.cn/play_detail/{rid}",
-                extra=_remainder(item, "rid id name artist duration"),
+                extra=_remainder(item, "rid id name artist"),
             ))
         return AlbumInfo(
             album_id=album_id,
@@ -331,7 +372,8 @@ class KuwoScraper(BaseScraper):
             singer=data.get("artist", ""),
             singer_id=str(data.get("artistid", "")),
             release_date=data.get("pub", "") or data.get("releaseDate", ""),
-            description=data.get("info", ""),
+            description=data.get("info") or data.get("desc") or "",
+            company=data.get("company") if isinstance(data.get("company"), str) else "",
             language=_detect_lang(name),
             cover_url=data.get("hts_img", "") or data.get("img", "") or data.get("pic", ""),
             song_count=int(data.get("songnum") or len(songs)),

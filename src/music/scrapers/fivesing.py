@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+from html.parser import HTMLParser
 from typing import Optional
 
 from ..base_scraper import BaseScraper
@@ -28,33 +29,75 @@ _NON_USER_PATHS = {
 }
 
 
+class _SongPage(HTMLParser):
+    """只读当前歌曲页明确标注的公开资料，不执行脚本、不加载页面子资源。"""
+
+    def __init__(self):
+        super().__init__()
+        self.meta = {}
+        self.lyrics = []
+        self._container = ""
+        self._depth = 0
+        self._skip = False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag in ("script", "style"):
+            self._skip = True
+        if tag == "meta":
+            key = (attrs.get("property") or attrs.get("name") or "").lower()
+            if key in {"og:description", "music:duration", "music:release_date", "og:music:duration"}:
+                self.meta[key] = (attrs.get("content") or "").strip()
+        if self._depth:
+            if tag == self._container:
+                self._depth += 1
+            if tag == "br":
+                self.lyrics.append("\n")
+        elif (tag in {"div", "pre", "textarea", "section"} and not self.lyrics
+              and (attrs.get("id") or attrs.get("itemprop") or "").lower() in {"lyrics", "lyric", "lrc", "songlyrics"}):
+            self._container, self._depth = tag, 1
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self._skip = False
+        if self._depth and tag == self._container:
+            self._depth -= 1
+        if self._depth and tag in {"p", "li"}:
+            self.lyrics.append("\n")
+
+    def handle_data(self, data):
+        if self._depth and not self._skip:
+            self.lyrics.append(data)
+
+
 class FiveSingScraper(BaseScraper):
     platform = "5sing"
     platform_name = "5sing音乐"
     BASE = "https://5sing.kugou.com"
-
-    # 使用酷狗搜索API（5sing共享数据库）
-    KUGOU_SEARCH = "http://mobilecdn.kugou.com/api/v3/search/song"
-    KUGOU_LYRIC  = "http://m.kugou.com/app/i/krc.php"
 
     # ------------------------------------------------------------------
     def search_by_mode(self, keyword: str, mode: str, page: int = 1, limit: int = 10) -> list[SongInfo]:
         cfg = FIVESING_MODES.get(mode)
         if not cfg:
             return []
-        songs = self._search_kugou(keyword, cfg, page, limit)
-        for s in songs:
-            s.mode = cfg["name"]
-        return songs
+        return self.search_all_modes(keyword, page, limit)[cfg["name"]]
 
     def search_all_modes(self, keyword: str, page: int = 1, limit: int = 10) -> dict[str, list[SongInfo]]:
-        return {mc["name"]: self.search_by_mode(keyword, mk, page, limit) for mk, mc in FIVESING_MODES.items()}
+        groups = {cfg["name"]: [] for cfg in FIVESING_MODES.values()}
+        for song in self._search_kugou(keyword, page, limit):
+            group = groups.setdefault(song.mode, [])
+            if len(group) < limit:
+                group.append(song)
+        return groups
 
     def search_song(self, keyword: str, page: int = 1, limit: int = 10) -> list[SongInfo]:
-        merged = []
-        for s in self.search_all_modes(keyword, page, limit).values():
-            merged.extend(s)
-        return merged
+        return [s for group in self.search_all_modes(keyword, page, limit).values() for s in group]
+
+    def _mark_shared_song(self, song: SongInfo) -> None:
+        song.platform = self.platform
+        song.platform_name = self.platform_name
+        song.extra["_catalog_source"] = "5sing / 酷狗共享曲库"
+        song.url = f"{self.BASE}/m/detail/{song.song_id}.html" if song.song_id else ""
 
     # ------------------------------------------------------------------
     def get_song_detail(self, song_id: str) -> Optional[SongInfo]:
@@ -71,18 +114,16 @@ class FiveSingScraper(BaseScraper):
         song = KugouScraper().get_song_detail(song_id)
         if song is None:
             return None
-        song.platform = self.platform
-        song.platform_name = self.platform_name
-        song.url = f"https://5sing.kugou.com/m/detail/{song_id}.html"
+        self._mark_shared_song(song)
         return song
 
     def _parse_song_page(self, song_id: str) -> Optional[SongInfo]:
-        """5sing 歌曲页 HTML 解析：标题「歌名 - 歌手 - 5sing音乐」+ 封面"""
+        """解析「歌名 - 歌手 - 5sing音乐」、封面及页面已提供的简介、时长和歌词。"""
         url = f"https://5sing.kugou.com/{song_id}.html"
         with get_client() as client:
             resp = client.get(url, headers=make_headers(referer="https://5sing.kugou.com/"))
         body = resp.text
-        tm = re.search(r"<title>([^<]+)</title>", body)
+        tm = re.search(r"<title>([^<]+)</title>", body, re.I)
         song_name, singer = "", ""
         if tm:
             parts = [p.strip() for p in tm.group(1).split(" - ")]
@@ -90,8 +131,13 @@ class FiveSingScraper(BaseScraper):
                 song_name = parts[0]
             if len(parts) >= 2:
                 singer = parts[1]
-        if not song_name:
+        if not song_name or not singer:
             return None
+        page = _SongPage()
+        page.feed(body)
+        page.close()
+        meta = page.meta
+        duration = parse_duration(meta.get("music:duration") or meta.get("og:music:duration"))
         mode_key = song_id.split("/", 1)[0]
         return SongInfo(
             song_id=song_id,
@@ -100,6 +146,11 @@ class FiveSingScraper(BaseScraper):
             singer=singer,
             language=_detect_lang(song_name),
             cover_url=_first_cover(body),
+            lyrics="" if page._depth else "".join(page.lyrics).strip(),
+            duration=duration,
+            interval=duration,
+            release_date=meta.get("music:release_date", ""),
+            extra={**meta, "description": meta.get("og:description", "")},
             mode=FIVESING_MODES.get(mode_key, {}).get("name", ""),
             platform=self.platform,
             platform_name=self.platform_name,
@@ -189,6 +240,9 @@ class FiveSingScraper(BaseScraper):
             return f"{m.group(1)}/{m.group(2)}"
         if re.fullmatch(r"(yc|fc|bz)/\d+", s):
             return s
+        detail = re.search(r"/m/detail/([a-fA-F0-9]{32})\.html", s)
+        if detail:
+            return detail.group(1)
         if re.fullmatch(r"[a-fA-F0-9]{32}", s):
             return s
         return ""
@@ -199,86 +253,20 @@ class FiveSingScraper(BaseScraper):
         return FiveSingScraper._normalize_playlist_url(text or "")
 
     # ------------------------------------------------------------------
-    # 专辑：5sing 音乐空间里的「专辑」页（/{user}/zj/{hex}.html）曲目需登录、
-    # 没有公开接口；这里复用与 5sing 共享曲库的酷狗专辑接口，保证专辑解析、
-    # 整张下载与其它平台一致（页面上标注「与酷狗同库」）。
     def get_album(self, album_id: str, *, max_songs: int | None = None) -> Optional[AlbumInfo]:
-        if not album_id or album_id == "0":
-            return None
-        with get_client() as client:
-            resp = client.get(
-                "http://mobilecdn.kugou.com/api/v3/album/info",
-                params={"albumid": album_id},
-                headers=make_headers(referer="http://m.kugou.com/"))
-        data = safe_json(resp.text)
-        if not data or data.get("status") != 1:
-            return None
-        info = data.get("data", {}) or {}
-        name = info.get("albumname", "")
-        if not name:
-            return None
-        return AlbumInfo(
-            album_id=album_id, album_name=name, title=name,
-            singer=info.get("singername", ""),
-            release_date=info.get("publishtime", ""),
-            description=info.get("intro", ""),
-            cover_url=(info.get("imgurl", "") or "").replace("{size}", "480"),
-            song_count=info.get("songcount", 0),
-            songs=self._album_songs(album_id, max_songs=max_songs),
-            platform=self.platform, platform_name=self.platform_name,
-            url=f"https://5sing.kugou.com/album/{album_id}.html",
-        )
+        """共享曲库沿用酷狗的曲目解析，保留 5sing 来源及展示链接。"""
+        from .kugou import KugouScraper
 
-    def _album_songs(self, album_id: str, *, max_songs: int | None = None) -> list[SongInfo]:
-        """专辑曲目走酷狗 album/song（只给 filename，拆歌手/歌名）"""
-        params = {"albumid": album_id, "page": 1, "pagesize": 100}
-        headers = make_headers(referer="http://m.kugou.com/")
-        rows: list[dict] = []
-        page = 1
-        if max_songs is not None:
-            max_songs = max(1, min(int(max_songs), 3000))
-        with get_client() as client:
-            while page <= 30:  # 防御性上限 3000 首
-                page_size = min(100, max_songs - len(rows)) if max_songs is not None else 100
-                if page_size <= 0:
-                    break
-                params["page"] = page
-                params["pagesize"] = page_size
-                resp = client.get(
-                    "http://mobilecdn.kugou.com/api/v3/album/song",
-                    params=params, headers=headers)
-                data = safe_json(resp.text) or {}
-                batch = ((data.get("data") or {}).get("info") or [])
-                if not batch:
-                    break
-                rows.extend(batch[:page_size])
-                if max_songs is not None and len(rows) >= max_songs:
-                    break
-                if len(batch) < params["pagesize"]:
-                    break
-                page += 1
-        songs = []
-        for item in rows:
-            filename = item.get("filename", "") or ""
-            song_name, singer = filename, ""
-            if " - " in filename:
-                singer, song_name = filename.split(" - ", 1)
-            if not song_name:
-                continue
-            audio_id = str(item.get("album_audio_id", "") or "")
-            song_hash = item.get("hash", "")
-            songs.append(SongInfo(
-                song_id=song_hash, song_name=song_name, title=song_name,
-                singer=singer,
-                album_id=str(item.get("album_id", "") or ""),
-                duration=parse_duration(item.get("duration", 0)),
-                language=_detect_lang(song_name),
-                cover_url=f"http://imge.kugou.com/stdmusic/240/{audio_id}.jpg" if audio_id else "",
-                platform=self.platform, platform_name=self.platform_name,
-                url=f"https://5sing.kugou.com/m/detail/{song_hash}.html",
-                extra=_remainder(item, "hash filename album_id album_audio_id duration filesize"),
-            ))
-        return songs
+        album = KugouScraper().get_album(album_id, max_songs=max_songs)
+        if album is None or not album.album_name:
+            return None
+        album.platform = self.platform
+        album.platform_name = self.platform_name
+        album.url = f"{self.BASE}/album/{album_id}.html"
+        album.extra["_catalog_source"] = "5sing / 酷狗共享曲库"
+        for track in album.songs:
+            self._mark_shared_song(track)
+        return album
 
     # ---- 专辑搜索 / ID 解析（与酷狗共享库） ----
     def search_album(self, keyword: str, limit: int = 30) -> list[AlbumInfo]:
@@ -552,102 +540,22 @@ class FiveSingScraper(BaseScraper):
         return ""
 
     # ------------------------------------------------------------------
-    def _search_kugou(self, keyword: str, cfg: dict, page: int, limit: int) -> list[SongInfo]:
-        """通过酷狗搜索获取5sing歌曲，用 isoriginal / Accompany / album_name 区分模式"""
-        params = {"keyword": keyword, "page": page, "pagesize": limit * 3, "showtype": 1, "format": "json"}
-        headers = make_headers(referer="http://m.kugou.com/")
-        with get_client() as client:
-            resp = client.get(self.KUGOU_SEARCH, params=params, headers=headers)
-        data = safe_json(resp.text)
-        if not data or data.get("status") != 1:
-            return []
+    def _search_kugou(self, keyword: str, page: int, limit: int) -> list[SongInfo]:
+        """同一批共享曲库候选只查一次，每条只归到一个版本。"""
+        from .kugou import KugouScraper
 
-        songs = []
-        for item in data.get("data", {}).get("info", []):
-            song_hash = item.get("hash", "")
-            song_name = item.get("songname", "").replace("<em>", "").replace("</em>", "")
-            album_name = item.get("album_name", "") or ""
-            accompany = item.get("Accompany", 0)
-            is_original = item.get("isoriginal", 0)
-            othername = item.get("othername_original", "") or ""
-
-            # ---- 模式判定 ----
-            mode_key = cfg["key"]
-            matched = False
-
-            if mode_key == "yc":  # 原唱
-                # isoriginal=1 或 (非伴奏 且 非翻唱 且 非DJ)
-                if is_original == 1:
-                    matched = True
-                elif not accompany and "翻唱" not in album_name and "DJ" not in othername and "伴奏" not in song_name:
-                    matched = True
-
-            elif mode_key == "bz":  # 伴奏
-                # Accompany=1 或 歌名/专辑含"伴奏"
-                if accompany == 1:
-                    matched = True
-                elif "伴奏" in song_name or "伴奏" in album_name:
-                    matched = True
-
-            elif mode_key == "fc":  # 翻唱
-                # 非原唱 且 非伴奏 且 (含"翻唱"或默认)
-                if is_original != 1 and accompany != 1:
-                    if "翻唱" in album_name or "cover" in album_name.lower():
-                        matched = True
-                    elif not ("伴奏" in song_name or "DJ" in othername):
-                        matched = True
-
-            if not matched:
-                continue
-
-            songs.append(SongInfo(
-                song_id=song_hash,
-                song_name=song_name,
-                singer=item.get("singername", ""),
-                language=_detect_lang(song_name),
-                album_name=album_name,
-                album_id=str(item.get("album_id", "")),
-                duration=parse_duration(item.get("duration", 0)),
-                cover_url=(item.get("imgUrl", "") or item.get("imgurl", "")).replace("{size}", "480"),
-                platform=self.platform,
-                platform_name=self.platform_name,
-                url=f"https://5sing.kugou.com/m/detail/{song_hash}.html",
-                release_date=item.get("release_date", ""),
-                extra=_remainder(item, "hash songname singername album_name album_id remark duration imgUrl imgurl Accompany sourceid isoriginal"),
-            ))
-            if len(songs) >= limit:
-                break
+        songs = KugouScraper().search_song(keyword, page, limit * 3)
+        for song in songs:
+            self._mark_shared_song(song)
+            # Accompany 标志本身不能证明这条录音是伴奏。
+            label = f"{song.song_name} {song.album_name} {song.extra.get('othername_original') or ''}"
+            if re.search(r"伴奏|instrumental|off[ -]?vocal", label, re.I):
+                song.mode = "伴奏"
+            elif re.search(r"翻唱|\bcover\b", label, re.I):
+                song.mode = "翻唱"
+            elif str(song.extra.get("isoriginal")) == "1":
+                song.mode = "原唱"
         return songs
-
-    # ------------------------------------------------------------------
-    def _get_lyrics(self, song_hash: str) -> str:
-        params = {"hash": song_hash, "timelength": 300000, "cmd": "100"}
-        headers = make_headers(referer="http://m.kugou.com/")
-        with get_client() as client:
-            resp = client.get(self.KUGOU_LYRIC, params=params, headers=headers)
-        text = resp.text.strip()
-        # 去除 BOM 头
-        if text.startswith("\ufeff"):
-            text = text[1:]
-        if text.startswith("["):  # LRC/KRC 歌词格式
-            return text
-        data = safe_json(text)
-        if data:
-            content = data.get("content", "") or data.get("lyrics", "")
-            if content:
-                import base64, zlib
-                try:
-                    decoded = base64.b64decode(content)
-                    try:
-                        decompressed = zlib.decompress(decoded).decode("utf-8", errors="replace")
-                    except zlib.error:
-                        decompressed = decoded.decode("utf-8", errors="replace")
-                    lines = re.findall(r'\[(\d+),(\d+)\](.*?)(?=\[\d+,\d+\]|$)', decompressed)
-                    return "\n".join(t.strip() for _, _, t in lines if t.strip())
-                except Exception:
-                    pass
-                return content
-        return ""
 
 
 # ------------------------------------------------------------------
@@ -668,8 +576,3 @@ def _detect_lang(name: str) -> str:
     if re.search(r'[\u3040-\u309f\u30a0-\u30ff]', name): return "日语"
     if re.search(r'[\uac00-\ud7af]', name): return "韩语"
     return "外语"
-
-
-def _remainder(obj: dict, exclude: str) -> dict:
-    skip = set(exclude.split())
-    return {k: v for k, v in obj.items() if k not in skip}
