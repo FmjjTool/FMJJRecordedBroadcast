@@ -843,6 +843,10 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.post("/api/image-sorter/duplicates", image_sorter_duplicates)
 
     server.get("/api/day-counter/events", lambda req: day_counter_web.list_events())
+    server.post("/api/day-counter/events/batch/preview",
+                lambda req: day_counter_web.preview_batch(req.json), max_body=2 * 1024 * 1024)
+    server.post("/api/day-counter/events/batch/append",
+                lambda req: day_counter_web.append_batch(req.json), max_body=2 * 1024 * 1024)
     server.post("/api/day-counter/events/save",
                 lambda req: day_counter_web.save_event(req.json), max_body=64 * 1024)
     server.post("/api/day-counter/events/pin",

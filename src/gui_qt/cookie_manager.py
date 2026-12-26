@@ -13,12 +13,13 @@ import re
 import sqlite3
 import threading
 import time
+from contextlib import ExitStack
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
+    QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
 )
 from shiboken6 import isValid
 
@@ -28,6 +29,7 @@ from gui_qt.auto_hide_label import AutoHideLabel
 from gui_qt.cookie_platforms import COOKIE_PLATFORMS
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.navigation import line_icon
+from toolbox import icloud_login
 
 
 # 浏览器登录入口配置：(url, 标题, 登录特征 Cookie, 登录操作提示)
@@ -360,6 +362,10 @@ class CookieManagerDialog(QDialog):
         self._whoami_cache: dict = {}
         self._whoami_probing: set = set()
 
+        self._icloud_stop = None
+        if os.name == "nt":
+            cookie_layout.addWidget(self._icloud_bar())
+
         # 底部：浏览器环境状态（安装统一在「全局设置 → 检测依赖」，此处只显示与刷新）
         environment_bar = QFrame()
         environment_bar.setObjectName("loginEnvironmentBar")
@@ -410,11 +416,20 @@ class CookieManagerDialog(QDialog):
         if index == 1:
             self.account_center
         elif index == 0 and not self._login_loaded:
+            if os.name == "nt":
+                try:
+                    self.icloud_check.setChecked(icloud_login.enabled())
+                except icloud_login.ICloudLoginError as exc:
+                    self.icloud_check.setEnabled(False)
+                    self.icloud_setup.setEnabled(False)
+                    self._icloud_hint(str(exc))
             self._refresh_pw_status()
             self._reload()
 
     def _display_finished(self, *_args):
         self._display_closed = True
+        if self._icloud_stop is not None:
+            self._icloud_stop.set()
 
     def closeEvent(self, event):
         self._display_finished()
@@ -478,6 +493,89 @@ class CookieManagerDialog(QDialog):
 
     def _open_github_account(self):
         _GitHubTokenDialog(self).exec()
+
+    def _icloud_bar(self):
+        bar = QFrame()
+        bar.setObjectName("loginICloudBar")
+        bar.setProperty("variant", "toolbar")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(8, 6, 8, 6)
+        row.setSpacing(8)
+        self.icloud_check = QCheckBox("使用 iCloud 密码", bar)
+        self.icloud_check._toast_bound = True
+        self.icloud_check.setToolTip("仅用于内置 Edge 登录。5sing 仍用普通浏览器。")
+        self.icloud_check.clicked.connect(self._set_icloud)
+        row.addWidget(self.icloud_check)
+        self.icloud_status = QLabel(bar)
+        self.icloud_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.icloud_status.setWordWrap(True)
+        row.addWidget(self.icloud_status, 1)
+        self.icloud_busy = QProgressBar(bar)
+        self.icloud_busy.setRange(0, 0)
+        self.icloud_busy.setFixedWidth(56)
+        self.icloud_busy.hide()
+        row.addWidget(self.icloud_busy)
+        self.icloud_setup = self._btn("配置扩展", self._configure_icloud)
+        self.icloud_setup.setAutoDefault(False)
+        self.icloud_setup.setToolTip("仅添加 Apple 的 iCloud 密码扩展，请勿在配置窗口登录其他网站。")
+        row.addWidget(self.icloud_setup)
+        self._icloud_hint()
+        return bar
+
+    def _icloud_hint(self, text=""):
+        text = text or "在专用 Edge 中只添加 Apple 官方扩展，并开启「在 InPrivate 中允许」。"
+        self.icloud_status.setText(text)
+        self.icloud_status.setToolTip(text)
+
+    def _set_icloud(self, checked):
+        from gui_qt.toast import show_toast
+        try:
+            icloud_login.set_enabled(checked)
+        except icloud_login.ICloudLoginError as exc:
+            self.icloud_check.setChecked(not checked)
+            show_toast(self, str(exc), "error")
+            return
+        self._icloud_hint()
+        show_toast(self, "下次登录将使用专用 Edge" if checked else "已恢复临时浏览器")
+
+    def _configure_icloud(self):
+        if self._icloud_stop is not None:
+            self._icloud_stop.set()
+            self.icloud_setup.setEnabled(False)
+            self._icloud_hint("正在关闭专用配置窗口…")
+            return
+        if any(d.isVisible() and d.objectName() == "platformBrowserLogin"
+               for d in self.findChildren(QDialog)):
+            self._icloud_hint("请先关闭浏览器登录窗口，再配置扩展。")
+            return
+        stop = self._icloud_stop = threading.Event()
+        was_enabled = self.icloud_check.isEnabled()
+        self.icloud_check.setEnabled(False)
+        self.icloud_setup.setText("结束配置")
+        self.icloud_busy.show()
+        self._icloud_hint("请在扩展「详细信息」中允许 InPrivate，再关闭窗口。")
+
+        def configure():
+            try:
+                icloud_login.configure(stop)
+            except icloud_login.ICloudLoginError as exc:
+                return str(exc)
+            return ""
+
+        def finished(message, error):
+            if not isValid(self) or self._display_closed:
+                return
+            self._icloud_stop = None
+            self.icloud_busy.hide()
+            self.icloud_setup.setText("配置扩展")
+            self.icloud_setup.setEnabled(True)
+            self.icloud_check.setEnabled(was_enabled)
+            self._icloud_hint()
+            if message or error:
+                from gui_qt.toast import show_toast
+                show_toast(self, message or "无法配置扩展，请检查 Edge 后重试", "error")
+
+        run_bg(configure, finished, owner=self)
 
     def _refresh_pw_status(self):
         """浏览器环境状态：Playwright 库 + 系统 Edge/Chrome + 本地采集引擎（只读检测）。"""
@@ -852,6 +950,9 @@ class CookieManagerDialog(QDialog):
         对 PLAIN_BROWSER_LOGIN_PLATFORMS（5sing 等会触发腾讯防水墙的登录页）
         改用普通系统浏览器进程：Playwright 的自动化特征会让 TCaptcha 隐藏
         滑块交互条，普通进程不会；Cookie 仍通过本机 CDP 只读获取。"""
+        if self._icloud_stop is not None:
+            self._icloud_hint("请先结束扩展配置，再打开浏览器登录。")
+            return
         plain_browser = plat in PLAIN_BROWSER_LOGIN_PLATFORMS
         if plain_browser:
             try:
@@ -872,12 +973,22 @@ class CookieManagerDialog(QDialog):
         if plat not in configs:
             QMessageBox.information(self, "提示", f"{plat} 暂不支持浏览器登录，请使用「输入」")
             return
+        try:
+            use_icloud = not plain_browser and os.name == "nt" and icloud_login.enabled()
+        except icloud_login.ICloudLoginError as exc:
+            choice = QMessageBox.question(self, "无法读取浏览器配置",
+                                          f"{exc}\n本次使用原临时浏览器登录吗？",
+                                          QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if choice != QMessageBox.Yes:
+                return
+            use_icloud = False
         url, title, auth_keys, login_hint = configs[plat]
         # Cookie 名判不准的平台：登录态由站内接口确认（底部提示会显示结论）
         need_remote = plat in REMOTE_VERIFY_PLATFORMS
 
         dlg = QDialog(self)
-        dlg.setWindowTitle(title)
+        dlg.setObjectName("platformBrowserLogin")
+        dlg.setWindowTitle(f"{title} · iCloud 密码 · InPrivate" if use_icloud else title)
         dlg.resize(1100, 780)
         v = QVBoxLayout(dlg)
         v.setContentsMargins(0, 0, 0, 0)
@@ -888,15 +999,21 @@ class CookieManagerDialog(QDialog):
             "  在下方页面完成登录并等待验证后，点击「已获取」按钮保存 Cookie；已有登录态会自动回种"
             if plat == "douyin" else
             "  在下方页面完成登录后，点击「已获取」按钮保存 Cookie（页面已自动登录时可直接点击）")
-        hint = QLabel(capture_hint
-                      + ("　登录态会自动向站内接口确认" if need_remote else "")
-                      + (f"　{login_hint}" if login_hint else ""))
-        hint.setStyleSheet("color: #555; padding: 4px; background: #ffffff;")
+        if use_icloud:
+            hint = QLabel("  如需登录，点击网页中的手机号、账号或密码框，按 iCloud 密码提示操作。登录成功后点「已获取」。")
+            hint.setWordWrap(True)
+            hint.setFrameShape(QFrame.StyledPanel)
+            hint.setMargin(4)
+        else:
+            hint = QLabel(capture_hint
+                          + ("　登录态会自动向站内接口确认" if need_remote else "")
+                          + (f"　{login_hint}" if login_hint else ""))
+            hint.setStyleSheet("color: #555; padding: 4px; background: #ffffff;")
         v.addWidget(hint)
 
         # 旧持久 profile 时代留下的登录态一次性迁移（必须在 profile 创建前读库）
         from toolbox.douyin_cookie_capture import should_import_legacy_profile
-        if (plat != "tcdoc" and should_import_legacy_profile(plat)
+        if (not use_icloud and plat != "tcdoc" and should_import_legacy_profile(plat)
                 and _import_legacy_profile(plat, auth_keys)):
             self._whoami_cache.pop(plat, None)
             self._reload()
@@ -1315,7 +1432,7 @@ class CookieManagerDialog(QDialog):
             try:
                 if dlg.isActiveWindow():
                     return True
-                if _fg_root() == hwnd:
+                if _fg_root() == hwnd or _extension_popup_active(hwnd):
                     return True
                 # 前台还是登录框、鼠标已经进到页面区域：用户正要点页面，
                 # 提前保持显示（否则这一刻被收起，点击就落在空白处）
@@ -1332,6 +1449,8 @@ class CookieManagerDialog(QDialog):
             hwnd = state.get("hwnd") or 0
             if not hwnd or not state.get("overlay") or state.get("box_open"):
                 return
+            if _extension_popup_active(hwnd):
+                return  # 不抢回扩展弹层的焦点
             if _overlay_should_show():
                 state["hide_gen"] = int(state.get("hide_gen") or 0) + 1
                 _bw_show(hwnd, True)
@@ -1364,7 +1483,7 @@ class CookieManagerDialog(QDialog):
             hwnd = state.get("hwnd") or 0
             if not hwnd or not state.get("overlay"):
                 return
-            if state.get("box_open"):
+            if state.get("box_open") or _extension_popup_active(hwnd):
                 return  # 弹窗期间不动浏览器，不与其抢 z 序
             try:
                 # 拖动/缩放登录框时 Windows 的移动循环会让前台判定短暂失真，
@@ -1387,8 +1506,8 @@ class CookieManagerDialog(QDialog):
                     if same:
                         # 矩形没变也要抬 z 序：主窗口激活过就会把浏览器压到
                         # 下面（被 Qt 遮住的根因），NOMOVE|NOSIZE 不触发重绘
-                        if _mouse_down():
-                            return  # 正在页面里点击/拖拽：此刻不要动窗口
+                        if _mouse_down() or (use_icloud and _fg_root() == hwnd):
+                            return  # 不要把已激活的 Edge 再抬到输入框候选菜单上方
                         user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
                                             SWP_NOSIZE | SWP_NOMOVE
                                             | SWP_NOACTIVATE | SWP_SHOWWINDOW
@@ -1437,9 +1556,15 @@ class CookieManagerDialog(QDialog):
             except Exception:
                 return False
 
-        def _embed(hwnd):
+        def _embed(hwnd, expected_pid=None):
             """主线程：浏览器改成无边框顶层窗口，贴合 host 区域（视觉等同内嵌）。"""
+            if state["stop"].is_set():
+                return
+            if expected_pid is not None and _window_pid(hwnd) != expected_pid:
+                _set_host_hint("请在专用 Edge 窗口完成登录，再回到这里保存。")
+                return
             state["hwnd"] = hwnd
+            state["browser_pid"] = expected_pid
             if not _apply_fit(hwnd):
                 pass  # 贴合失败时浏览器保持独立窗口，登录功能不受影响
             else:
@@ -1475,12 +1600,28 @@ class CookieManagerDialog(QDialog):
                 state["focus_filter"] = filt
             _refresh_cap()
 
-        def _find_window(before, timeout=8.0):
+        def _window_pid(hwnd):
+            pid = ctypes.c_ulong()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            return pid.value
+
+        def _extension_popup_active(hwnd):
+            if not use_icloud or not state.get("browser_pid"):
+                return False
+            foreground = _fg_root()
+            return bool(foreground and foreground != hwnd
+                        and _window_pid(foreground) == state["browser_pid"])
+
+        def _find_window(before, timeout=8.0, browser_pid=None):
             """等 Playwright 启动的浏览器窗口出现（只看窗口，不等页面加载）。"""
             deadline = time.time() + timeout
             while time.time() < deadline and not state["stop"].is_set():
                 new = [h for h in _enum_browser_windows() if h not in before]
-                if new:
+                if browser_pid is not None:
+                    owned = [h for h in new if _window_pid(h) == browser_pid]
+                    if owned:
+                        return owned[0] if len(owned) == 1 else None
+                elif new:
                     # 取面积最大的那个：启动瞬间可能还有「首次运行」之类的小弹窗
                     best, area = 0, -1
                     for h in new:
@@ -1568,6 +1709,111 @@ class CookieManagerDialog(QDialog):
                 if profile is not None:
                     shutil.rmtree(profile, ignore_errors=True)
 
+        def _ordinary_context(browser):
+            login_state = None
+            if plat in STORAGE_STATE_PLATFORMS:
+                try:
+                    from toolbox.login_state_store import load_state
+                    login_state = load_state(plat)
+                except Exception:
+                    login_state = None
+                # 快照里没有登录票据（旧快照/保存到登录前状态/已过期）时不用它，
+                # 回落到扁平 Cookie 回种，避免恢复出一份未登录的上下文。
+                keys = set(auth_keys) | ({"passToken"} if plat == "kuaishou" else set())
+                from toolbox.login_state_store import has_live_cookie
+                if login_state and not has_live_cookie(login_state, keys):
+                    login_state = None
+            ctx_options = {
+                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                              "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+                # 快手新版首页在 660 视口下侧栏「立即登录」按钮会被备案号
+                # 盒子叠住（实测 elementFromPoint 命中备案按钮），保留固定
+                # 760 高度；其他平台不固定视口，页面跟随嵌入窗口尺寸，
+                # 避免高 DPI 下固定 1080x760 与窗口不一致导致大片空白/裁剪。
+                "viewport": ({"width": 1080, "height": 760}
+                             if plat == "kuaishou" else None),
+                "locale": "zh-CN",
+            }
+            if login_state:
+                ctx_options["storage_state"] = login_state
+            ctx = browser.new_context(**ctx_options)
+            # --disable-blink-features=AutomationControlled 抹不掉
+            # navigator.webdriver（实测仍为 true），必须 init script 覆写；
+            # 快手等站点检测到自动化标记会发无效票据（表面登录成功、
+            # 跳主页即掉登录态）
+            ctx.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', "
+                "{get: () => undefined});")
+            # 回种已存 Cookie：页面自动保持登录，用户可直接点「已获取」
+            # 腾讯文档重新登录使用干净的临时上下文：扁平串已经丢失域信息，
+            # 回种到 .qq.com 会让旧票与扫码新票并存，干扰跨域登录跳转。
+            from toolbox.douyin_cookie_capture import browser_seed_cookie
+            raw_stored = ("" if plat == "tcdoc" else browser_seed_cookie(
+                plat, lambda: auth.get_cookie(plat)))
+            nav_url = url
+            if plat == "weibo" and (
+                    login_state or any(k in raw_stored for k in auth_keys)):
+                # passport 登录页本身是登录表单，不会因已登录而自动跳转；
+                # 已有登录态时改开 m 站首页（采集侧同域），能直接看到是否恢复成功。
+                nav_url = "https://m.weibo.cn/"
+            stored = raw_stored
+            if login_state:
+                # storage_state 已带域名作用域与 localStorage；只补种扁平串中
+                # 快照未覆盖的字段，保证 Cookie 完整注入。
+                names = {str(c.get("name")) for c in (login_state.get("cookies") or [])
+                         if isinstance(c, dict)}
+                extra_domains = ((".weibo.com", ".weibo.cn") if plat == "weibo"
+                                 else (".kuaishou.com",))
+                for pair in (stored or "").split(";"):
+                    n, eq, val = pair.strip().partition("=")
+                    if n and eq and n not in names:
+                        for dom in extra_domains:
+                            try:
+                                ctx.add_cookies([{"name": n, "value": val,
+                                                  "domain": dom, "path": "/"}])
+                            except Exception:
+                                pass
+                stored = ""
+            if stored and plat == "douyin":
+                from toolbox.douyin_cookie_capture import browser_cookie_items
+                try:
+                    seed_items = browser_cookie_items(stored)
+                except ValueError:
+                    seed_items = []
+                for item in seed_items:
+                    try:
+                        ctx.add_cookies([item])
+                    except Exception:
+                        continue
+                    jar[item["name"]] = item["value"]
+                seeded_cookie_jar.update(jar)
+            elif stored:
+                from urllib.parse import urlparse
+                h = urlparse(nav_url).hostname or ""
+                if plat == "weibo":
+                    # 微博登录页在 passport.weibo.com，采集侧用 m.weibo.cn：
+                    # 扁平串没有域名信息，同时回种到两个可注册域。
+                    domains = (".weibo.com", ".weibo.cn")
+                elif plat == "kuaishou":
+                    domains = (".kuaishou.com",)
+                elif h.count(".") == 1:
+                    # 如 115.com：补前导点，避免 host-only 漏掉子域
+                    domains = ("." + h,)
+                else:
+                    domains = ("." + h.split(".", 1)[1]
+                               if h.count(".") >= 2 else h,)
+                for pair in stored.split(";"):
+                    n, eq, val = pair.strip().partition("=")
+                    if n and eq:
+                        for dom in domains:
+                            try:
+                                ctx.add_cookies([{"name": n, "value": val,
+                                                  "domain": dom, "path": "/"}])
+                            except Exception:
+                                pass
+                        jar[n] = val
+            return ctx, ctx.new_page(), nav_url
+
         def worker():
             """后台线程：Playwright 生命周期必须在创建线程内收尾（sync API 非线程安全）。"""
             if plain_browser:
@@ -1575,124 +1821,37 @@ class CookieManagerDialog(QDialog):
                 return
             state["worker_alive"] = True
             try:
-                before = set(_enum_browser_windows())  # 快照必须在 launch 前
-                with sync_playwright() as p:
+                before = set(_enum_browser_windows())
+                with ExitStack() as stack:
                     # 登录浏览器强制直连：全部为国内站点，走系统代理反而会被本地
                     # 代理工具干扰（代理开启时 DNS 解析失败，实测 ERR_NAME_NOT_RESOLVED）；
                     # AutomationControlled：抹掉 navigator.webdriver 自动化标记，
                     # 部分站点（实测快手）检测到会直接返回白屏
-                    browser = pw_launch(p, headless=False, args=[
-                        "--no-proxy-server",
-                        "--disable-blink-features=AutomationControlled"])
-                    login_state = None
-                    if plat in STORAGE_STATE_PLATFORMS:
-                        try:
-                            from toolbox.login_state_store import load_state
-                            login_state = load_state(plat)
-                        except Exception:
-                            login_state = None
-                        # 快照里没有登录票据（旧快照/保存到登录前状态/已过期）时不用它，
-                        # 回落到扁平 Cookie 回种，避免恢复出一份未登录的上下文。
-                        keys = set(auth_keys) | ({"passToken"} if plat == "kuaishou" else set())
-                        from toolbox.login_state_store import has_live_cookie
-                        if login_state and not has_live_cookie(login_state, keys):
-                            login_state = None
-                    ctx_options = {
-                        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                                      "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-                        # 快手新版首页在 660 视口下侧栏「立即登录」按钮会被备案号
-                        # 盒子叠住（实测 elementFromPoint 命中备案按钮），保留固定
-                        # 760 高度；其他平台不固定视口，页面跟随嵌入窗口尺寸，
-                        # 避免高 DPI 下固定 1080x760 与窗口不一致导致大片空白/裁剪。
-                        "viewport": ({"width": 1080, "height": 760}
-                                     if plat == "kuaishou" else None),
-                        "locale": "zh-CN",
-                    }
-                    if login_state:
-                        ctx_options["storage_state"] = login_state
-                    ctx = browser.new_context(**ctx_options)
-                    # --disable-blink-features=AutomationControlled 抹不掉
-                    # navigator.webdriver（实测仍为 true），必须 init script 覆写；
-                    # 快手等站点检测到自动化标记会发无效票据（表面登录成功、
-                    # 跳主页即掉登录态）
-                    ctx.add_init_script(
-                        "Object.defineProperty(navigator, 'webdriver', "
-                        "{get: () => undefined});")
-                    # 回种已存 Cookie：页面自动保持登录，用户可直接点「已获取」
-                    # 腾讯文档重新登录使用干净的临时上下文：扁平串已经丢失域信息，
-                    # 回种到 .qq.com 会让旧票与扫码新票并存，干扰跨域登录跳转。
-                    from toolbox.douyin_cookie_capture import browser_seed_cookie
-                    raw_stored = ("" if plat == "tcdoc" else browser_seed_cookie(
-                        plat, lambda: auth.get_cookie(plat)))
-                    nav_url = url
-                    if plat == "weibo" and (
-                            login_state or any(k in raw_stored for k in auth_keys)):
-                        # passport 登录页本身是登录表单，不会因已登录而自动跳转；
-                        # 已有登录态时改开 m 站首页（采集侧同域），能直接看到是否恢复成功。
-                        nav_url = "https://m.weibo.cn/"
-                    stored = raw_stored
-                    if login_state:
-                        # storage_state 已带域名作用域与 localStorage；只补种扁平串中
-                        # 快照未覆盖的字段，保证 Cookie 完整注入。
-                        names = {str(c.get("name")) for c in (login_state.get("cookies") or [])
-                                 if isinstance(c, dict)}
-                        extra_domains = ((".weibo.com", ".weibo.cn") if plat == "weibo"
-                                         else (".kuaishou.com",))
-                        for pair in (stored or "").split(";"):
-                            n, eq, val = pair.strip().partition("=")
-                            if n and eq and n not in names:
-                                for dom in extra_domains:
-                                    try:
-                                        ctx.add_cookies([{"name": n, "value": val,
-                                                          "domain": dom, "path": "/"}])
-                                    except Exception:
-                                        pass
-                        stored = ""
-                    if stored and plat == "douyin":
-                        from toolbox.douyin_cookie_capture import browser_cookie_items
-                        try:
-                            seed_items = browser_cookie_items(stored)
-                        except ValueError:
-                            seed_items = []
-                        for item in seed_items:
-                            try:
-                                ctx.add_cookies([item])
-                            except Exception:
-                                continue
-                            jar[item["name"]] = item["value"]
-                        seeded_cookie_jar.update(jar)
-                    elif stored:
-                        from urllib.parse import urlparse
-                        h = urlparse(nav_url).hostname or ""
-                        if plat == "weibo":
-                            # 微博登录页在 passport.weibo.com，采集侧用 m.weibo.cn：
-                            # 扁平串没有域名信息，同时回种到两个可注册域。
-                            domains = (".weibo.com", ".weibo.cn")
-                        elif plat == "kuaishou":
-                            domains = (".kuaishou.com",)
-                        elif h.count(".") == 1:
-                            # 如 115.com：补前导点，避免 host-only 漏掉子域
-                            domains = ("." + h,)
-                        else:
-                            domains = ("." + h.split(".", 1)[1]
-                                       if h.count(".") >= 2 else h,)
-                        for pair in stored.split(";"):
-                            n, eq, val = pair.strip().partition("=")
-                            if n and eq:
-                                for dom in domains:
-                                    try:
-                                        ctx.add_cookies([{"name": n, "value": val,
-                                                          "domain": dom, "path": "/"}])
-                                    except Exception:
-                                        pass
-                                jar[n] = val
-                    page = ctx.new_page()
+                    if use_icloud:
+                        ctx = stack.enter_context(icloud_login.login_browser(plat, state["stop"]))
+                        page, browser_pid = ctx.page, ctx.pid
+                        nav_url = "https://m.weibo.cn/" if plat == "weibo" and ctx.seeded.get("SUB") else url
+                        if plat == "douyin":
+                            seeded_cookie_jar.update(ctx.seeded)
+                    else:
+                        p = stack.enter_context(sync_playwright())
+                        browser = pw_launch(p, headless=False, args=[
+                            "--no-proxy-server",
+                            "--disable-blink-features=AutomationControlled"])
+                        if state["stop"].is_set():
+                            return
+                        ctx, page, nav_url = _ordinary_context(browser)
+                        browser_pid = None
+                    if state["stop"].is_set():
+                        return
                     # 先贴进登录框、再导航：窗口一出现就嵌入，页面在自己的窗口里
                     # 加载并显示进度条，不必等导航完成。原来的顺序是 goto 返回后
                     # 才找窗口 —— 慢站点要空白等几十秒，goto 超时更是永远不贴。
-                    hwnd = _find_window(before, 3.5)
+                    hwnd = _find_window(before, 3.5, browser_pid)
+                    if state["stop"].is_set():
+                        return
                     if hwnd:
-                        post_to_main(lambda h=hwnd: _embed(h))
+                        post_to_main(lambda h=hwnd: _embed(h, browser_pid))
                     # commit = 拿到响应头就返回（比 domcontentloaded 早得多），
                     # 慢页面不再把嵌入和 Cookie 捕获一起堵住
                     try:
@@ -1702,23 +1861,37 @@ class CookieManagerDialog(QDialog):
                         if not hwnd:
                             post_to_main(lambda: _set_host_hint(
                                 "页面加载较慢，稍候…（可点下方「刷新」重试）"))
-                    if not hwnd:
+                    if not hwnd and use_icloud:
+                        post_to_main(lambda: _set_host_hint("请在专用 Edge 窗口完成登录，再回到这里保存。"))
+                    elif not hwnd:
                         hwnd = _find_window(before, 10.0)
                         if hwnd:
                             post_to_main(lambda h=hwnd: _embed(h))
-                    # 轮询捕获（全量含 HttpOnly；窗口被用户手动关闭时退出）
+                    # 专用 Edge 只在本次私密窗口内跟踪当前平台。
                     nick_tries = 0  # 昵称抓取次数（接口风控严，只在登录窗里问得到）
                     poll_i = 0
                     while not state["stop"].is_set():
                         # 保存前可由主线程提前唤醒，立即刷新 storage_state 后再落盘
                         state["capture_wake"].wait(1.5)
                         state["capture_wake"].clear()
+                        if state["stop"].is_set():
+                            break
                         poll_i += 1
                         if state["reload"].is_set():
                             state["reload"].clear()
                             try:  # 白屏/卡死的救急重载，失败保留现状
-                                page.reload(wait_until="domcontentloaded",
-                                            timeout=45000)
+                                if use_icloud:
+                                    page = ctx.page
+                                if use_icloud and page.url == "about:blank":
+                                    page.goto(nav_url, wait_until="commit", timeout=45000)
+                                else:
+                                    page.reload(wait_until="domcontentloaded", timeout=45000)
+                            except icloud_login.ICloudLoginError as exc:
+                                if not ctx.pages:
+                                    raise
+                                post_to_main(lambda msg=str(exc): _info_box(
+                                    QMessageBox.Information, "刷新登录页", msg)
+                                    if not state["stop"].is_set() else None)
                             except Exception:
                                 pass
                             continue
@@ -1729,7 +1902,10 @@ class CookieManagerDialog(QDialog):
                                 and poll_i % 4 == 0 and _looks_logged_in(plat, jar)):
                             nick_tries += 1
                             try:
-                                got = page.evaluate(_NICK_FETCH_JS[plat])
+                                if use_icloud:
+                                    page = ctx.page
+                                got = (page.evaluate(_NICK_FETCH_JS[plat])
+                                       if not use_icloud or ctx.is_platform_url(page.url) else "")
                             except Exception:
                                 got = ""
                             if isinstance(got, str) and got.strip():
@@ -1758,13 +1934,34 @@ class CookieManagerDialog(QDialog):
                                 except Exception:
                                     pass
                             post_to_main(_refresh_cap)
+                        except icloud_login.ICloudLoginError:
+                            raise
                         except Exception:
+                            if use_icloud and not state["stop"].is_set():
+                                raise icloud_login.ICloudLoginError("无法确认本次网站登录状态，请重新打开浏览器登录。") from None
                             break
                         finally:
                             if force_capture:
                                 state["capture_done"].set()
             except Exception as e:
-                def _fail(msg=str(e)):
+                if state["stop"].is_set():
+                    return
+                message = (str(e) if not use_icloud or isinstance(e, icloud_login.ICloudLoginError)
+                           else "专用 Edge 不可用，请检查扩展配置或取消勾选「使用 iCloud 密码」。")
+
+                def _fail(msg=message):
+                    if use_icloud:
+                        if state["stop"].is_set() or not isValid(dlg):
+                            return
+                        state["overlay"] = False
+                        state["hwnd"] = 0
+                        got_btn.setEnabled(False)
+                        pop_btn.setEnabled(False)
+                        reload_btn.setEnabled(False)
+                        _set_host_hint(msg)
+                        if dlg.isVisible():
+                            _info_box(QMessageBox.Warning, "专用 Edge 不可用", msg, on_ok=dlg.close)
+                        return
                     _set_host_hint("浏览器启动失败，请改用「输入」手动粘贴 Cookie")
                     if dlg.isVisible():
                         _info_box(QMessageBox.Warning, "打开失败",
@@ -1817,14 +2014,17 @@ class CookieManagerDialog(QDialog):
                 _re_embed()
 
         def _cleanup():
+            if state["stop"].is_set():
+                return
             state["stop"].set()
             state["capture_wake"].set()  # 唤醒轮询线程立即退出
             state["overlay"] = False
             session = state.get("session")
             if session is not None:
                 threading.Thread(target=session.close, daemon=True).start()
-            if state["hwnd"]:
+            if state["hwnd"] and (not use_icloud or _window_pid(state["hwnd"]) == state.get("browser_pid")):
                 _bw_show(state["hwnd"], False)  # goto 阻塞期间避免独立窗口闪现
+            state["hwnd"] = 0
 
         def _info_box(icon, title, text, on_ok=None):
             """非阻塞提示框：show() 代替 exec()。
@@ -1998,7 +2198,11 @@ class CookieManagerDialog(QDialog):
                     return
             _do_save()
 
-        dlg.closeEvent = lambda ev: _cleanup()
+        if use_icloud:
+            dlg.finished.connect(_cleanup)
+            self.finished.connect(dlg.reject)
+        else:
+            dlg.closeEvent = lambda ev: _cleanup()
 
         threading.Thread(target=worker, daemon=True).start()
         dlg.show()

@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -342,12 +343,12 @@ def load_baseline(out_dir: Path, platform: str) -> dict:
     return payload
 
 
-def write_baseline(out_dir: Path, platform: str, payload: dict) -> None:
+def write_baseline(out_dir: Path, platform: str, payload: dict, *, check_progress=None, before_commit=None) -> None:
     """Persist a normalized payload through the sole SQLite store writer."""
     try:
         if payload.get("platform") not in (None, platform):
             raise ChatExportError("storage", detail="本地聊天记录不属于当前平台")
-        _store.write_payload(Path(out_dir), payload)
+        _store.write_payload(Path(out_dir), payload, check_progress=check_progress, before_commit=before_commit)
     except _store.StoreError as exc:
         raise ChatExportError("storage", detail=str(exc)) from None
 
@@ -402,21 +403,15 @@ def safe_local_avatar(value, existing: set[str]) -> str:
     return rel if rel and rel in existing else ""
 
 
-def _conversation_avatar_file(platform: str, conv: dict, existing: set[str]) -> str:
+def legacy_conversation_avatars(platform: str, conv: dict) -> tuple[str, ...]:
     # Old Douyin direct conversations stored their localized avatar as
     # ``avatars/conv_<sanitized uid>.webp`` even when the migrated row lost the
     # avatar column; reuse that existing index before falling back to messages.
-    if platform != "douyin":
-        return ""
     uid = str(conv.get("uid") or "").strip()
-    if not uid:
-        return ""
+    if platform != "douyin" or not uid:
+        return ()
     safe_uid = re.sub(r"[^0-9A-Za-z_]+", "_", uid)
-    for ext in ("webp", "jpg", "jpeg", "png"):
-        rel = f"avatars/conv_{safe_uid}.{ext}"
-        if rel in existing:
-            return rel
-    return ""
+    return tuple(f"avatars/conv_{safe_uid}.{ext}" for ext in ("webp", "jpg", "jpeg", "png"))
 
 
 def resolve_conversation_avatar(out_dir_or_existing, platform: str, conv: dict) -> str:
@@ -427,7 +422,7 @@ def resolve_conversation_avatar(out_dir_or_existing, platform: str, conv: dict) 
     local = safe_local_avatar(raw, existing)
     if local:
         return local
-    local = _conversation_avatar_file(platform, conv, existing)
+    local = next((rel for rel in legacy_conversation_avatars(platform, conv) if rel in existing), "")
     if local:
         return local
     if raw.startswith(("http://", "https://")):
@@ -562,8 +557,62 @@ def render_viewer_html(template_path: Path, payload: dict) -> str:
     return source.replace("__DATA__", encoded, 1)
 
 
+def _publish_douyin(out_dir: Path, page: Path, html: str, payload: dict, should_stop, identity_check) -> None:
+    """Keep the prior viewer until the SQLite transaction has committed."""
+    def check_cancelled():
+        if should_stop and should_stop():
+            raise ChatExportError("cancelled")
+
+    def check_owner():
+        check_cancelled()
+        if identity_check and not identity_check():
+            raise ChatExportError("identity")
+
+    check_owner()
+    # A unique sibling prevents competing exports sharing a fixed .tmp path.
+    work = Path(tempfile.mkdtemp(prefix=".chat-export-", dir=out_dir))
+    staged, previous = work / "viewer.tmp", work / "previous.tmp"
+    published = False
+    keep_backup = False
+
+    def publish():
+        nonlocal published
+        check_owner()
+        os.replace(staged, page)
+        published = True
+
+    try:
+        atomic_write_text(staged, html)
+        if page.exists():
+            if not page.is_file() or page.stat().st_size > _store.MAX_DB_BYTES:
+                raise ChatExportError("storage", detail="无法安全保留原有离线页面")
+            shutil.copyfile(page, previous)
+        check_owner()
+        write_baseline(out_dir, "douyin", payload, check_progress=check_cancelled, before_commit=publish)
+    except BaseException:
+        if published:
+            try:
+                if previous.exists():
+                    os.replace(previous, page)
+                else:
+                    page.unlink(missing_ok=True)
+            except OSError:
+                keep_backup = True
+                raise ChatExportError("storage", detail="离线页面恢复失败，已保留恢复文件") from None
+        raise
+    finally:
+        if not keep_backup:
+            try:
+                staged.unlink(missing_ok=True)
+                previous.unlink(missing_ok=True)
+                work.rmdir()
+            except OSError:
+                pass
+
+
 def finish_export(out_dir: Path, template_path: Path, platform: str, me: dict,
-                  convs: list[dict], *, remark: str = "") -> dict:
+                  convs: list[dict], *, remark: str = "", should_stop=None,
+                  identity_check=None) -> dict:
     out_dir = _check_target_dir(out_dir)
     meta = platform_meta(platform)
     clean_me = dict(me or {})
@@ -584,6 +633,9 @@ def finish_export(out_dir: Path, template_path: Path, platform: str, me: dict,
     page = ensure_within(out_dir, out_dir / meta["viewer_name"])
     hydrate_payload_avatars(out_dir, platform, payload)
     html = render_viewer_html(template_path, payload)
+    if platform == "douyin":
+        _publish_douyin(out_dir, page, html, payload, should_stop, identity_check)
+        return payload
     page_tmp = page.with_name(page.name + ".tmp")
     atomic_write_text(page_tmp, html)
     try:

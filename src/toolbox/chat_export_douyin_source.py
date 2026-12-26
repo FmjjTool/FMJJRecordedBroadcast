@@ -15,24 +15,33 @@ from urllib.parse import unquote
 from .output_privacy import MAX_RESPONSE_NODES, MAX_TEXT_BYTES, PrivacyError, clean_text, public_payload
 
 SOURCE = "_douyin_source"
+STICKER_FILE = re.compile(r"stickers/[a-f0-9]{64}\.(?:jpg|png|gif|webp)\Z")
 _BODY_FIELDS = ("content_json", "content")
 _REF_FIELDS = ("refmsg_content", "content", "nickname")
 _RECALL_MARKER = "recall content hidden"
 _PRIVATE = re.compile(
     r"cookie|authorization|authkey|authtoken|session|token|ticket|secret|password|passwd|"
     r"credential|csrf|xsrf|headers?|signature|privatekey|accesskey|apikey|sidtt|sidguard|"
-    r"uidtt|ttwid|passport|xbogus|abogus|^(?:sign|auth|pwd|sid|bearer|storage|webid)$"
+    r"uidtt|ttwid|passport|xbogus|abogus|(?:encryption|encrypt|decrypt|decryption|client)key|"
+    r"^(?:sign|auth|pwd|sid|bearer|storage|webid|skey|tkey|pskey)$"
 )
 _PRIVATE_TEXT = re.compile(
     r"(?:cookie|authorization|password|passwd|session(?:id(?:_ss)?)?|sid_tt|sid_guard|uid_tt|"
     r"ttwid|ms_?token|[ax]-bogus|api[_-]?key|access[_-]?key|csrf|xsrf|"
-    r"token|ticket|auth[_-]?key|credential|signature|secret|sign|auth|headers?)"
+    r"token|ticket|auth[_-]?key|credential|signature|secret|sign|auth|headers?|[st]key|"
+    r"(?:encryption|encrypt|decrypt|decryption|client)[_-]?key)"
     r"['\"]?\s*[:=]", re.I,
 )
 
 
-def is_visible(item: dict) -> bool:
-    return "visible" not in item or str(item["visible"]).strip().lower() in ("1", "true", "yes")
+def is_visible(item: dict, *, envelope: bool = False) -> bool:
+    """Respect explicit JSON restrictions. IM field 12 is not such a flag."""
+    value = item.get("visible", True)
+    # Older IM envelopes named their numeric f12 'visible'. Do not apply
+    # this exception to JSON quotes, nested resources or boolean denials.
+    if envelope and type(value) is int and "server_id" in item and "content_json" in item:
+        return True
+    return str(value).strip().lower() in ("1", "true", "yes")
 
 
 def _flagged(item: dict) -> bool:
@@ -77,13 +86,35 @@ def recalled_message(message: dict) -> dict:
     return {**result, "recall": 1, "text": "", "pics": [], "audio": ""}
 
 
+def unavailable_message(message: dict) -> dict:
+    """An explicitly restricted JSON object is not a recall event."""
+    return {**recalled_message(message), "recall": 0, "text": "[消息不可见]"}
+
+
+def safe_pictures(pics) -> list[str]:
+    """Discard old CDN signatures before deciding whether a picture is missing."""
+    if not isinstance(pics, list):
+        return []
+    return [p for p in pics if isinstance(p, str) and 0 < len(p) <= 4096
+            and not contains_private_text(p)
+            and (not p.startswith("stickers/") or STICKER_FILE.fullmatch(p))]
+
+
 def display_message(message: dict) -> dict:
     """Project the same public fields for the desktop and offline HTML."""
-    if is_recalled(message) or not is_visible(message):
+    if is_recalled(message):
         return recalled_message(message)
-    return {key: message[key] for key in (
+    if not is_visible(message):
+        return unavailable_message(message)
+    result = {key: message[key] for key in (
         "id", "ts", "from", "fromName", "direction", "avatar", "text", "pics", "audio", "video", "recall",
     ) if key in message}
+    if "recall" in result:
+        # Some legacy messages carry the string "0", which is truthy in Qt and JS.
+        result["recall"] = 0
+    if "pics" in result:
+        result["pics"] = safe_pictures(result["pics"])
+    return result
 
 
 def _inspect(text: str) -> str:
@@ -164,9 +195,9 @@ def _type_code(item: dict) -> dict:
     return {"type_code": value} if re.fullmatch(r"[0-9]{1,10}", str(value)) else {}
 
 
-def message_source(item: dict) -> dict:
+def message_source(item: dict, *, envelope: bool = False) -> dict:
     """Allow only message content, type and one visible, non-recalled quote."""
-    if not is_visible(item) or is_recalled(item):
+    if not is_visible(item, envelope=envelope) or is_recalled(item):
         return {}
     source = {"version": 1, **_type_code(item)}
     ref = item.get("_ref_msg")
@@ -192,9 +223,10 @@ def storage_message(message: dict) -> dict:
     """Validate again at the sole writer, including legacy imports and rewrites."""
     clean = display_message(message)
     source = message.get(SOURCE)
-    if not clean.get("recall") and isinstance(source, dict) and source.get("version", 1) == 1:
+    if (not clean.get("recall") and is_visible(message) and isinstance(source, dict)
+            and source.get("version", 1) == 1):
         snapshot = message_source(source)
         if not snapshot:
-            return recalled_message(clean)
+            return recalled_message(clean) if is_recalled(source) else unavailable_message(clean)
         clean[SOURCE] = snapshot
     return clean

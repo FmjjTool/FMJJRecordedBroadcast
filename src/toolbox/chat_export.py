@@ -24,6 +24,7 @@ import os
 import re
 import tempfile
 import threading
+from datetime import date
 from pathlib import Path
 
 import auth
@@ -185,6 +186,23 @@ def avatar_catalog(platform: str) -> set[str]:
         return list_local_avatars(export_dir(platform, create=False))
     except (ChatExportError, OSError):
         return set()
+
+
+def sticker_preview(relative: str) -> dict:
+    """Read a local Douyin sticker only. Return bounded RGBA pixels for Qt."""
+    from .chat_export_douyin_source import STICKER_FILE
+    from .image_safety import image_raster
+
+    if type(relative) is not str or not STICKER_FILE.fullmatch(relative):
+        return {}
+    try:
+        path = export_dir("douyin", create=False) / relative
+        image_format = {".jpg": "JPEG", ".png": "PNG", ".webp": "WEBP", ".gif": "GIF"}[path.suffix]
+        return image_raster(path, max_bytes=8 * 1024 * 1024, max_pixels=16_000_000,
+                            max_side=4096, max_frames=256, max_total_pixels=64_000_000,
+                            allowed_formats=(image_format,), side=192, timeout=5)
+    except (OSError, ValueError, ChatExportError):
+        return {}
 
 
 def _read_payload(platform: str) -> dict:
@@ -371,6 +389,40 @@ def load_conversation_messages(platform: str, conv_uid: str, *, limit: int = 120
         raise ChatExportError("storage", detail=str(exc)) from None
 
 
+def export_conversation_document(platform: str, conv_uid: str, file_format: str, *,
+                                 start: date | None = None, end: date | None = None,
+                                 include_images: bool = False, pdf_renderer=None,
+                                 expected_owner: str | None = None, progress=None, cancel_event=None) -> dict:
+    """Export one local conversation. Never fetch, migrate or rewrite its store."""
+    from .chat_export_documents import write_document
+    from .native_media_directory import locked_directory
+
+    _platform(platform)
+    if not _valid_conversation_uid(conv_uid):
+        raise ChatExportError("input", detail="请选择一个本机会话")
+    lock = _OUTPUT_LOCKS[platform]
+    if not lock.acquire(blocking=False):
+        raise ChatExportError("storage", detail="该平台有任务进行中，请稍后重试")
+    try:
+        with locked_directory(export_dir(platform, create=False)) as directory:
+            return write_document(directory, platform, conv_uid, file_format,
+                                  start=start, end=end, include_images=include_images,
+                                  expected_owner=expected_owner, pdf_renderer=pdf_renderer,
+                                  progress=progress, cancel_event=cancel_event)
+    except ChatExportError:
+        raise
+    except _store.StoreError as exc:
+        raise ChatExportError("storage", detail=str(exc)) from None
+    except FileNotFoundError:
+        raise ChatExportError("empty", detail="未找到本机聊天记录，请刷新记录后重试") from None
+    except (OSError, ValueError):
+        raise ChatExportError("storage", detail="请检查本机记录、目录权限和剩余空间后重试") from None
+    except Exception:
+        raise ChatExportError("storage", detail="未能生成会话文件，请刷新记录后重试") from None
+    finally:
+        lock.release()
+
+
 def delete_conversation(platform: str, conv_uid: str) -> dict:
     _platform(platform)
     if type(conv_uid) is not str or not conv_uid or len(conv_uid) > 200:
@@ -543,6 +595,9 @@ def run_export(platform: str, *, mode: str = "incremental", only_uid: str = "",
     if platform == "douyin":
         result["repaired"] = int(payload.get("repaired") or 0)
         result["unresolved"] = int(payload.get("unresolved") or 0)
+        result["preserved"] = int(payload.get("preserved") or 0)
+        result["stickers_saved"] = int(payload.get("stickers_saved") or 0)
+        result["stickers_missing"] = int(payload.get("stickers_missing") or 0)
     return result
 
 

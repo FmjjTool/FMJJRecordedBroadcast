@@ -52,7 +52,7 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 | [购物解析](references/shopping.md) | `src/gui_qt/pages/shopping_hub.py` | 淘宝 / 抖音商城 / B站小店 / 闲鱼（留空选默认来源，获取 → 入库 → 分享，支持勾选批量处理） |
 | [公众号文章](references/wechat-articles.md) | `src/gui_qt/pages/wechat_article.py` | 公众号资料、文章归档、历史同步与正文图片导出 |
 | [直播总结](references/livestream-summary.md) | `src/gui_qt/pages/livestream_summary.py` | 转录总结、模型接口 / 本地 CPU·GPU / 规则模式与模型参数 |
-| [聊天记录](references/chat-export.md) | `src/gui_qt/pages/chat_export.py` | 微博 / B站 / 淘宝 / 抖音聊天记录导出、账号备注、本机查看与删除 |
+| [聊天记录](references/chat-export.md) | `src/gui_qt/pages/chat_export.py` | 微博 / B站 / 淘宝 / 抖音聊天记录抓取、本机会话导出 PDF / TXT / CSV、账号备注、本机查看与删除 |
 | [抖音表情](references/douyin-emoji.md) | `src/gui_qt/pages/douyin_emoji_page.py` | 会员表情栏、直播收集与弹幕包补收（采集工具第 4 个页签） |
 | [乐迷团统计](references/netease-fans.md) | `src/gui_qt/pages/netease_fans.py` | 网易云歌手乐迷团今日听歌与成员统计快照（采集工具第 5 个页签） |
 | [歌曲下载](references/music-download.md) | `src/gui_qt/pages/containers.py` 的 `MusicSearchDownloadPage`，继承 `src/gui_qt/pages/netease.py` 的 `NeteasePage` | 单页：五平台对比 / 单平台解析 / 下载 / 导出（原「音乐信息获取」已并入） |
@@ -69,11 +69,11 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 | [快捷跳转](references/recording-workflow.md#快捷跳转) | `src/gui_qt/pages/launcher.py` | 网站多层收藏夹（导入书签 HTML / 搜索 / 编辑 / 新建文件夹与网站，图标按视口懒加载并缓存）与程序分页面板（程序固定 4 列 × 3 行槽位，不按数量合并放大），网站网格按实际行列铺满内容区，右侧中部直接标完整「网站 / 软件」的两个 28×28 圆形浮点按钮叠放在内容区上层（不占布局列）切换，按项设置进程跟随 |
 
 | [歌词转换](references/lyrics-conversion.md) | `src/gui_qt/pages/lyrics_tool.py` | 「字幕转换」内的「歌词转换」页签，支持歌词格式转换、KRC 加解密 |
-| [图片裁切](references/image-crop.md) | `src/gui_qt/pages/image_crop.py` | 四边参考线裁图与批量导出 |
+| [图片操作](references/image-crop.md) | `src/gui_qt/pages/image_crop.py` | 网图、周边、扫描优化和[长图拼接](references/image-crop.md#长图拼接) |
 | [媒体筛选](references/media-sorter.md) | `src/gui_qt/pages/image_sorter.py` | 图片 / 视频分类、重复检测、复检与双图比较 |
 | [批量改名](references/batch-rename.md) | `src/gui_qt/pages/rename_batch.py` | 八类规则批量改名 |
 | [刷题工具](references/quiz.md) | `src/gui_qt/pages/quiz.py` | 本机题库导入、题目子集、答题与考试、错题复习、历史和成绩导出 |
-| [倒数日](references/day-counter.md) | `src/gui_qt/pages/day_counter.py` | 重要日期新增、编辑、置顶、筛选与倒数 / 已过天数 |
+| [倒数日](references/day-counter.md) | `src/gui_qt/pages/day_counter.py` | 单条和批量录入、预览去重、编辑、置顶、筛选与倒数 / 已过天数 |
 | [封面制作](references/cover-maker.md) | `src/gui_qt/pages/cover_maker.py` | 底图 + 三段文字封面、识别本地视频标题日期并批量补封面 |
 | [证书制作](references/certificate-maker.md) | `src/gui_qt/pages/certificate_maker.py` | 协议录入、选项复核、自动水印、历史回填、两页认证证书与记录批量加密导出 |
 | [抖音弹幕姬](references/danmaku.md) / [B站弹幕姬](references/danmaku.md) | `src/gui_qt/pages/douyin_danmaku.py`、`src/gui_qt/pages/bili_danmaku.py` | 从「直播录制」打开独立窗口 `src/gui_qt/danmaku_window.py`，在「抖音弹幕」「B站弹幕」页签采集或回放 |

@@ -67,7 +67,7 @@
 下表由当前 app.py 的路由注册静态整理，并补充了服务端直接处理的认证路由和循环注册的动态路由。app.py 后续增删接口时，应在同一提交中更新本节。
 
 <!-- ROUTE_INDEX_START -->
-当前索引包含 382 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。2026-12-04 的独立静态清单展开为 430 个唯一 method/path；展示记录数与展开接口数采用不同口径，均不代表业务验收通过数。
+当前索引包含 384 条路由记录或路由族。动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。2026-12-04 的独立静态清单展开为 430 个唯一 method/path。展示记录数与展开接口数采用不同口径，均不代表业务验收通过数。
 
 ### 账号配置（account-config）
 
@@ -163,11 +163,18 @@
 | 方法 | 路径 |
 | --- | --- |
 | GET | /api/day-counter/events |
+| POST | /api/day-counter/events/batch/preview |
+| POST | /api/day-counter/events/batch/append |
 | POST | /api/day-counter/events/save |
 | POST | /api/day-counter/events/pin |
 | POST | /api/day-counter/events/delete |
 
 列表返回事件 id、title、date、note、pinned 和相对服务端本地日期计算的有符号 days_left。保存请求需提供 title 与 date，可选 note、pinned 和编辑时的 id；事件名称最多 80 字符、备注最多 500 字符。置顶只接受 {id,pinned}，删除只接受 {id}，额外字段拒绝。写入经共享 toolbox.day_counter 用例完成，与桌面端共用本机数据。保存请求体上限 64 KiB，置顶和删除各为 16 KiB。所有路由沿用 WebUI 令牌 / 会话鉴权；POST 同时校验 Origin。删除前的确认由页面执行，HTTP 接口本身不提供独立确认票据。
+
+两个批量接口均要求鉴权、POST 来源校验与 JSON 对象，拒绝额外字段，请求体各限 2 MiB。两端使用同一份[录入规则](day-counter.md#批量录入)。
+
+- `batch/preview` 只接收 `{text}`。只读返回 `rows`（原文行号 line、状态 new / duplicate / error、提示 message，合法行另含 title、date、note）、待新增数 new、跳过数 skipped、错误数 errors、阻塞原因 problem 和 preview_id。存在错误、超出容量或全部重复时，preview_id 为空。
+- `batch/append` 接收预览原文 text、对应 preview_id 和布尔值 `confirmed: true`。在写入锁内重新校验输入、已有事件和容量，只追加新事件，成功返回 `{added, skipped}`。输入无效或预览失效返回 400，存储错误返回 409。结果不确定时先查列表，禁止自动重放。
 
 ### 抖音指数（douyin-index）
 
@@ -692,6 +699,8 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 ## 5. 暴露边界与后续 API 层建议
 
 现有 /api 同时包含查询、文件读写、媒体处理、平台请求、计划任务、账号配置和腾讯文档操作。它是桌面 WebUI 的内部能力集合，不能直接把全部路由复制成公网 API。
+
+倒数日批量预览和追加仅服务于当前 WebUI。预览标识绑定进程、输入原文和已有事件，服务重启后需要重新预览。标识不能替代鉴权。接口不接受上传文件、备份包或本机路径。
 
 后续正式 API 层建议按以下顺序冻结：
 

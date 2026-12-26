@@ -39,7 +39,7 @@
 - [音乐标签](webui/music-tags.md)
 - [性能诊断](webui/performance.md)
 - [封面制作](webui/cover-maker.md)
-- [图片裁切 / 证书制作 / 刷题工具 / 网络代理](webui/desktop-only.md)
+- [图片操作 / 证书制作 / 刷题工具 / 网络代理](webui/desktop-only.md)
 - [资产库](webui/assets.md)
 - [录制](webui/live-recording.md)
 - [腾讯文档](webui/tcdoc.md)

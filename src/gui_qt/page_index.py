@@ -174,7 +174,8 @@ PAGE_INDEX = {
         aliases="聊天记录导出 聊天导出 私信 微博聊天 B站聊天 淘宝聊天 抖音聊天",
         card_note="四平台聊天记录导出与查看"),
     "image_crop": PageMeta(
-        "图片裁切", "本地工具", module="gui_qt.pages.image_crop", cls="ImageCropPage"),
+        "图片操作", "本地工具", module="gui_qt.pages.image_crop", cls="ImageCropPage",
+        aliases="图片裁切 图片裁剪 网图 周边 扫描优化 长图拼接 拼图 长截图 台词拼接"),
     "cover_maker": PageMeta(
         "封面制作", "本地工具", module="gui_qt.pages.cover_maker", cls="CoverMakerPage",
         aliases="套版封面制作 封面"),
@@ -222,7 +223,7 @@ PAGE_CLASSES = {
 
 # 侧栏分组与顺序（标题取 group 名，条目标题查 PAGE_INDEX）
 NAV_LAYOUT = [
-    ("", ["tcdoc"]),
+    ("", ["tcdoc", "live_record"]),
     ("内容采集", ["info_accounts", "info_results", "info_tools"]),
     ("资产管理", ["asset", "netdisk"]),
     ("录播工具箱", [
@@ -235,7 +236,6 @@ NAV_LAYOUT = [
     ]),
     ("票务购物", ["tickets", "shopping"]),
     ("音乐工具", ["music_search_download", "music_ranking", "music_playlist", "music_file_tools"]),
-    ("直播录制", ["live_record"]),
     ("本地工具", [
         "localwiki", "livestream_summary", "chat_export", "image_crop", "cover_maker",
         "certificate_maker", "image_sorter", "rename_batch", "quiz",

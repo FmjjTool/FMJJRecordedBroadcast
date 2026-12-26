@@ -9,6 +9,15 @@ class DayCounterService:
     def list_events(self) -> dict:
         return {"events": day_counter.list_events()}
 
+    def preview_batch(self, payload: dict):
+        body = _object_payload(payload, {"text"})
+        return _batch_response(day_counter.preview_batch, text=body.get("text"))
+
+    def append_batch(self, payload: dict):
+        body = _object_payload(payload, {"text", "preview_id", "confirmed"})
+        return _batch_response(day_counter.append_batch, text=body.get("text"),
+                               preview_id=body.get("preview_id"), confirmed=body.get("confirmed"))
+
     def save_event(self, payload: dict) -> dict:
         body = _object_payload(payload, {"title", "date", "note", "pinned", "id"})
         event = day_counter.save_event(
@@ -28,6 +37,15 @@ class DayCounterService:
         body = _object_payload(payload, {"id"})
         day_counter.delete_event(body.get("id"))
         return {"deleted": True}
+
+
+def _batch_response(operation, **kwargs):
+    try:
+        return operation(**kwargs)
+    except day_counter.DayCounterInputError as exc:
+        return 400, {"error": str(exc)}
+    except day_counter.DayCounterError as exc:
+        return 409, {"error": str(exc)}
 
 
 def _object_payload(payload: dict, allowed_keys: set[str]) -> dict:

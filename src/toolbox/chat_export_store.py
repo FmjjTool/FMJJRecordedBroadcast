@@ -10,10 +10,13 @@ All connections are short-lived and per-call; callers go through L3
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+from collections.abc import Callable
+from contextlib import closing, contextmanager
 from pathlib import Path
 
-from .chat_export_douyin_source import storage_message
+from .chat_export_douyin_source import safe_pictures, storage_message
 
 DB_NAME = "chat_export.db"
 SCHEMA_VERSION = 1
@@ -147,8 +150,10 @@ def _read_meta(conn: sqlite3.Connection, platform: str) -> dict:
     }
 
 
-def write_payload(out_dir: Path, payload: dict) -> None:
-    """Replace the platform database in one transaction (single writer)."""
+def write_payload(out_dir: Path, payload: dict, *,
+                  check_progress: Callable[[], None] | None = None,
+                  before_commit: Callable[[], None] | None = None) -> None:
+    """Replace the baseline, rolling back if a cancellation or publish hook fails."""
     out_dir = Path(out_dir)
     if not isinstance(payload, dict):
         raise StoreError("本地聊天记录数据结构不合法")
@@ -200,6 +205,8 @@ def write_payload(out_dir: Path, payload: dict) -> None:
                 ),
             )
             for seq, message in enumerate(raw_messages):
+                if check_progress and seq % 512 == 0:
+                    check_progress()
                 if platform == "douyin":
                     message = storage_message(message)
                 text = str(message.get("text") or "")
@@ -218,26 +225,17 @@ def write_payload(out_dir: Path, payload: dict) -> None:
         pages = conn.execute("PRAGMA page_count").fetchone()[0]
         if pages * conn.execute("PRAGMA page_size").fetchone()[0] > MAX_DB_BYTES:
             raise StoreError("本地聊天记录超过数据库大小限制")
+        if before_commit:
+            before_commit()
         conn.execute("COMMIT")
-        conn.close()
-        conn = None
-    except StoreError:
-        if conn is not None:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
-        if created:
-            _remove_db_files(db_path)
-        raise
+        created = False
     except (sqlite3.Error, OSError, ValueError, TypeError):
+        raise StoreError("本地聊天记录数据库写入失败") from None
+    finally:
         if conn is not None:
             try:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
             except sqlite3.Error:
                 pass
             try:
@@ -246,7 +244,6 @@ def write_payload(out_dir: Path, payload: dict) -> None:
                 pass
         if created:
             _remove_db_files(db_path)
-        raise StoreError("本地聊天记录数据库写入失败") from None
 
 
 def _remove_db_files(db_path: Path) -> None:
@@ -293,6 +290,8 @@ def read_payload(out_dir: Path, platform: str) -> dict:
                 raise StoreError("本地聊天记录数据库结构不合法") from None
             if not isinstance(item, dict):
                 raise StoreError("本地聊天记录数据库结构不合法")
+            if platform == "douyin" and item.get("pics"):
+                item["pics"] = safe_pictures(item["pics"])
             messages_by_uid.setdefault(str(row["conv_uid"]), []).append(item)
         convs: list[dict] = []
         total = 0
@@ -365,6 +364,64 @@ def read_panel(out_dir: Path, platform: str) -> dict:
             conn.close()
         except sqlite3.Error:
             pass
+
+
+@contextmanager
+def document_messages(directory, platform: str, conv_uid: str, *,
+                      start_ms: int | None, end_ms: int | None):
+    """Stream one ordered conversation from a pinned, read-only local database.
+
+    The directory owner pins every ancestor. The file handle prevents any
+    concurrent writer, so immutable mode never creates WAL/SHM sidecars. Do
+    not silently ignore an existing journal with uncheckpointed changes.
+    """
+    with directory.file(DB_NAME) as source:
+        if not 0 < os.fstat(source.fileno()).st_size <= MAX_DB_BYTES:
+            raise StoreError("本地聊天记录数据库大小不合法")
+        for suffix in ("-wal", "-journal"):
+            try:
+                with directory.file(DB_NAME + suffix) as journal:
+                    if os.fstat(journal.fileno()).st_size:
+                        raise StoreError("聊天记录尚未写入完成，请刷新记录后重试")
+            except FileNotFoundError:
+                pass
+        uri = (directory.path / DB_NAME).as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA trusted_schema = OFF")
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024)
+            meta = _read_meta(conn, platform)
+            if not meta["fixed"]:
+                raise StoreError("本机聊天记录不完整，请刷新记录后重试")
+            conv = conn.execute("SELECT uid, name, is_group, avatar, count FROM conversations WHERE uid = ?",
+                                (conv_uid,)).fetchone()
+            if conv is None:
+                raise StoreNotFound("未找到该会话，请刷新记录后重试")
+            where, params = "conv_uid = ?", (conv_uid,)
+            if start_ms is not None and end_ms is not None:
+                where += " AND ts >= ? AND ts < ?"
+                params += (start_ms, end_ms)
+            total = conn.execute(f"SELECT count(*) FROM messages WHERE {where}", params).fetchone()[0]
+            if start_ms is None and total != conv["count"]:
+                raise StoreError("本机会话条数不一致，请刷新记录后重试")
+
+            def messages(*, entire_conversation=False):
+                # A quoted original can fall outside the selected date range.
+                clause, args = ("conv_uid = ?", (conv_uid,)) if entire_conversation else (where, params)
+                rows = conn.execute(f"SELECT ts, data_json FROM messages WHERE {clause} ORDER BY seq", args)
+                for number, row in enumerate(rows, 1):
+                    try:
+                        message = json.loads(row["data_json"])
+                        if not isinstance(message, dict):
+                            raise ValueError
+                        message["ts"] = _timestamp_ms(row["ts"])
+                    except (ValueError, TypeError, RecursionError):
+                        raise StoreError(f"第 {number} 条消息格式无效，请刷新记录后重试") from None
+                    yield message
+
+            summary = dict(conv, owner_avatar=meta["me"].get("avatar"))
+            yield summary, str(meta["me"].get("uid") or ""), total, messages
 
 
 def conversation_avatar_fallbacks(out_dir: Path, platform: str,

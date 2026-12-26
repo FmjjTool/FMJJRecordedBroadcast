@@ -77,7 +77,7 @@ _CATALOG = (
     ("livestream_summary", "直播总结", "本地工具 → 直播总结", ("TXT", "Markdown", "DOCX")),
     ("cover_maker", "封面制作成果", "本地工具 → 封面制作", ("PNG", "JPEG")),
     ("certificate_maker", "证书制作成果", "本地工具 → 证书制作", ("JSON", "PNG", "PDF", "ZIP附件属性")),
-    ("image_crop", "图片裁切成果", "本地工具 → 图片裁切", ("图片",)),
+    ("image_crop", "图片裁切成果", "本地工具 → 图片操作", ("图片",)),
     ("image_sorter", "媒体筛选分类成果", "本地工具 → 媒体筛选", ("图片", "视频", "音频")),
 )
 _BY_ID = {item[0]: item for item in _CATALOG}

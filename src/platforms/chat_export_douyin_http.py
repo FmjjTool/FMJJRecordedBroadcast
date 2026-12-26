@@ -179,12 +179,20 @@ def _response(data: bytes, command: int) -> list:
 def _message(data: bytes) -> dict:
     result = {}
     integer_fields = {3: "server_id", 4: "created_at_us", 5: "order", 7: "sender_uid"}
-    flags = {6: "type_code", 11: "is_recalled", 12: "visible"}
+    # The wire value at f12 is also zero on ordinary delivered messages.
+    # It is not the explicit JSON visibility flag used on quotes and media.
+    flags = {6: "type_code", 11: "is_recalled"}
     texts = {1: "conv_id", 8: "content_json", 14: "sender_sec_uid"}
     for field, wire, value in _entries(data):
+        if field == 11 and wire != 0:
+            raise ChatExportError("parse")
         if wire == 0 and field in integer_fields:
             result[integer_fields[field]] = str(value)
         elif wire == 0 and field in flags:
+            if field == 11:
+                # A recall may be marked by its millisecond timestamp.
+                if "is_recalled" in result or (value not in (0, 1) and not 10**12 <= value < 253402300800000):
+                    raise ChatExportError("parse")
             result[flags[field]] = value
         elif wire == 2 and field in texts:
             result[texts[field]] = _decode(value)
@@ -375,13 +383,18 @@ class DouyinChatHTTP(SafeHTTP):
             inner = (_text(1, conv_id) + _int(2, conv_type) + _int(3, int(short_id))
                      + _int(4, 1) + _int(5, int(timestamp)) + _int(6, 50))
             rows = self._proto("message/get_by_conversation", 301, inner, inbox_type, message=True)
+            if any((field == 1 and wire != 2) or (field in (2, 3) and wire != 0)
+                   for field, wire, _ in rows):
+                raise ChatExportError("parse")
             batch = [_message(value) for field, wire, value in rows if field == 1 and wire == 2]
             if any(not item.get("server_id") or not item.get("conv_id") for item in batch):
                 raise ChatExportError("parse")
             if any(item["conv_id"] != conv_id for item in batch):
                 raise ChatExportError("parse")
             messages.extend(batch)
-            more = int(bool(_one(rows, 3, 0, 0)))
+            more = _one(rows, 3, 0, 0)
+            if more not in (0, 1):
+                raise ChatExportError("parse")
             next_ts = str(_one(rows, 2, 0, timestamp))
             if not more:
                 timestamp = next_ts

@@ -10,21 +10,36 @@
 <link rel="stylesheet" href="/account_config.css">
 <link rel="stylesheet" href="/tracker_history.css">
 <style>
-.day-counter-toolbar { align-items: center; }
-.day-counter-search { flex: 1 1 240px; min-width: 180px; max-width: 480px; }
-.day-counter-filters { display: flex; flex-wrap: wrap; gap: 6px; }
-.day-counter-filter[aria-pressed="true"] { background: var(--panel-3); border-color: var(--accent); color: var(--link); }
-.day-counter-summary { margin-left: auto; white-space: nowrap; }
-.day-counter-list { display: grid; gap: 8px; }
-.day-counter-item { display: grid; grid-template-columns: minmax(0, 1fr) minmax(144px, auto) auto; align-items: center; gap: 12px; padding: 12px; border-radius: 8px; }
-.day-counter-details { min-width: 0; }
-.day-counter-title { overflow-wrap: anywhere; font-size: 15px; font-weight: 600; }
-.day-counter-date { margin-top: 4px; }
-.day-counter-note { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.day-counter-count { min-width: 144px; padding: 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-2); color: var(--link); font-size: 22px; font-weight: 600; text-align: center; overflow-wrap: anywhere; }
-.day-counter-actions { display: flex; flex-direction: column; gap: 6px; }
-.day-counter-action { min-width: 76px; padding: 5px 8px; }
-.day-counter-empty { max-width: 560px; }
+.day-counter-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; padding: 10px 12px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
+.day-counter-search { min-width: 0; }
+.day-counter-search, .day-counter-toolbar > .btn { height: 34px; }
+.day-counter-overview { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.day-counter-filters { display: flex; gap: 8px; }
+.day-counter-filter { padding: 4px 12px; background: var(--panel-2); }
+.day-counter-filter[aria-pressed="true"], .day-counter-action[aria-pressed="true"] { background: var(--panel-3); border-color: var(--accent); color: var(--link); }
+.day-counter-summary { font-size: 12px; }
+.day-counter-list { background: var(--panel); border: 1px solid var(--input); border-radius: 10px; }
+.day-counter-item { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 16px; padding: 10px 16px; min-height: 64px; }
+.day-counter-item + .day-counter-item { border-top: 1px solid var(--border); }
+.day-counter-item:first-child { border-top-left-radius: 10px; border-top-right-radius: 10px; }
+.day-counter-item:last-child { border-bottom-left-radius: 10px; border-bottom-right-radius: 10px; }
+.day-counter-item:hover { background: var(--panel-2); }
+.day-counter-heading, .day-counter-meta { display: flex; align-items: center; gap: 8px; }
+.day-counter-title, .day-counter-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.day-counter-title { font-size: 15px; font-weight: 600; }
+.day-counter-badge { flex: none; padding: 2px 6px; border-radius: 4px; border: 1px solid var(--input); background: var(--panel-3); color: var(--link); font-size: 11px; }
+.day-counter-meta { margin-top: 4px; font-size: 12px; }
+.day-counter-date { flex: none; }
+.day-counter-note::before { content: '·'; margin-right: 8px; }
+.day-counter-count { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.day-counter-count strong { font-size: 22px; }
+.day-counter-upcoming { color: var(--link); }
+.day-counter-past { color: var(--warn); }
+.day-counter-today { color: var(--ok); font-size: 18px; font-weight: 600; }
+.day-counter-actions { display: flex; gap: 8px; }
+.day-counter-action { padding: 4px 8px; }
+.day-counter-action[aria-pressed] { min-width: 72px; }
+.day-counter-empty { padding: 16px; text-align: center; }
 .day-counter-clear { margin-top: 12px; }
 .day-counter-dialog { width: min(720px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto; padding: 18px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text); }
 .day-counter-dialog::backdrop { background: rgba(7, 15, 28, .55); }
@@ -38,19 +53,36 @@
 .day-counter-field .input[aria-invalid="true"] { border-color: var(--danger); }
 .day-counter-form-status { min-height: 18px; margin-top: 8px; color: var(--danger); font-size: 11px; }
 .day-counter-dialog-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.day-counter-batch { width: min(900px, calc(100vw - 32px)); }
+.day-batch-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
+.day-batch-section + .day-batch-section { margin-top: 12px; }
+.day-batch-section textarea.input { height: auto; min-height: 90px; line-height: 1.5; tab-size: 12; }
+.day-batch-rows { min-height: 70px; max-height: min(30vh, 300px); overflow: auto; border: 1px solid var(--input); border-radius: 6px; }
+.day-batch-rows > .muted { padding: 12px; }
+.day-batch-row { display: grid; width: 100%; grid-template-columns: 68px 126px 92px minmax(0, 1fr); align-items: baseline; gap: 8px; padding: 10px; border: 0; background: var(--panel); text-align: left; font: inherit; color: var(--text); cursor: pointer; overflow-wrap: anywhere; }
+.day-batch-row + .day-batch-row { border-top: 1px solid var(--border); }
+.day-batch-row:hover, .day-batch-row:focus-visible { background: var(--panel-3); }
+.day-batch-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.day-batch-new strong { color: var(--ok); }
+.day-batch-duplicate strong { color: var(--muted); }
+.day-batch-error strong { grid-column: 2 / -1; color: var(--danger); }
+.day-counter-batch .day-counter-dialog-footer { flex-wrap: wrap; }
 @media (max-width: 760px) {
-  .day-counter-toolbar { align-items: stretch; }
-  .day-counter-search { flex-basis: 100%; max-width: none; }
-  .day-counter-summary { margin-left: 0; }
-  .day-counter-item { grid-template-columns: minmax(0, 1fr) auto; }
-  .day-counter-count { grid-column: 1; justify-self: start; min-width: 0; }
-  .day-counter-actions { grid-column: 2; grid-row: 1 / span 2; }
+  .day-counter-batch { padding: 12px; }
+  .day-batch-row { grid-template-columns: 84px minmax(0, 1fr); gap: 4px 8px; padding: 8px; }
+  .day-batch-section { padding: 8px; }
+  .day-counter-action { min-height: 32px; }
 }
-@media (max-width: 480px) {
-  .day-counter-item { gap: 8px; padding: 10px; }
-  .day-counter-count { max-width: 100%; font-size: 18px; }
-  .day-counter-action { min-width: 68px; }
-  .day-counter-summary { flex-basis: 100%; }
+@media (max-width: 560px) {
+  .day-counter-item { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 10px 12px; }
+  .day-counter-actions { grid-column: 1 / -1; justify-content: flex-end; }
+  .day-counter-count strong { font-size: 18px; }
+}
+@media (max-width: 440px) {
+  .day-counter-toolbar { grid-template-columns: 1fr 1fr; }
+  .day-counter-search { grid-column: 1 / -1; }
+  .day-counter-filters { flex: 1 0 100%; }
+  .day-counter-filter { flex: 1; }
 }
 </style>
 </head>
@@ -64,6 +96,7 @@
     <nav id="nav">
       <button class="nav-item nav-home" data-route="home" title="查看各模块本地数据概览" aria-label="工作台：数据概览">工作台</button>
       <button class="nav-item" data-route="tcdoc">腾讯文档</button>
+      <button class="nav-item" data-route="record" title="开播监控、直播录制与 FLV / TS 修复">直播录制</button>
       <div class="nav-group-title">内容采集</div>
       <button class="nav-item" data-route="info_accounts">采集任务</button>
       <button class="nav-item" data-route="collected">采集结果</button>
@@ -95,13 +128,11 @@
       <button class="nav-item" data-route="music_ranking">歌曲榜单</button>
       <button class="nav-item" data-route="music_playlist">歌单制作</button>
       <button class="nav-item" data-route="music_tag" title="音乐标签编辑、封面提取、历史快照与编码修复">音乐标签</button>
-      <div class="nav-group-title">直播录制</div>
-      <button class="nav-item" data-route="record" title="开播监控、直播录制与 FLV / TS 修复">直播录制</button>
       <div class="nav-group-title">本地工具</div>
       <button class="nav-item" data-route="localwiki"
         title="微信小程序主程序与 Wiki 网站是两个独立项目，可分别运行或运行全部">资料站</button>
       <button class="nav-item" data-route="livestream_summary">直播总结</button>
-      <button class="nav-item" data-route="image_crop">图片裁切</button>
+      <button class="nav-item" data-route="image_crop">图片操作</button>
       <button class="nav-item" data-route="cover_maker">封面制作</button>
       <button class="nav-item" data-route="certificate_maker" title="证书记录批量选择与加密证据导出">证书制作</button>
       <button class="nav-item" data-route="image_sorter">媒体筛选</button>

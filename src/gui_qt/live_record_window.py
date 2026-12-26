@@ -600,6 +600,11 @@ class PlatformPane(QWidget):
             return
         self._build_standalone_toolbars(lay)
 
+    def _monitor_button_tip(self):
+        if self.platform == "custom":
+            return "单独控制自定义直播源：按间隔检测开播，开播即自动录制"
+        return "统一控制所有平台（自定义直播源除外）：按间隔检测开播，开播即自动录制"
+
     def _build_standalone_toolbars(self, lay):
         # 独立窗口沿用主分支的两行工具栏结构。
         bar = QHBoxLayout()
@@ -610,7 +615,7 @@ class PlatformPane(QWidget):
         self.btn_batch.clicked.connect(self._on_batch_menu)
         bar.addSpacing(10)
         self.btn_mon = self._tbtn(bar, "开启监控录制", self.on_toggle_monitor,
-                                  "按间隔检测开播，开播即自动录制", icon="play")
+                                  self._monitor_button_tip(), icon="play")
         self._tbtn(bar, "一键停止录制", self.on_stop_all, "停止本平台全部录制任务")
         self._tbtn(bar, "⟳ 立即检测", self.on_check_now, "立刻检测所有监控中的主播")
         bar.addStretch(1)
@@ -660,7 +665,7 @@ class PlatformPane(QWidget):
         self._tbtn(bar, "一键停止录制", self.on_stop_all, "停止本平台全部录制任务")
         bar.addStretch(1)
         self.btn_mon = self._tbtn(bar, "开启监控录制", self.on_toggle_monitor,
-                                  "按间隔检测开播，开播即自动录制", icon="play")
+                                  self._monitor_button_tip(), icon="play")
         lay.addLayout(bar)
 
         bar2 = QHBoxLayout()
@@ -806,8 +811,7 @@ class PlatformPane(QWidget):
         self._login_state = None  # 账号可能在统一管理里切换，下次刷新重新判定
         self.model.refresh_volatile()
         self.refresh_recording_status()
-        self.btn_mon.setText("停止监控录制" if self.manager.running else "开启监控录制")
-        self._set_toolbar_icon(self.btn_mon, "stop" if self.manager.running else "play")
+        self.win.refresh_monitor_buttons()
         self.win.refresh_status()
         self.win.schedule_save()
 
@@ -1183,25 +1187,7 @@ class PlatformPane(QWidget):
         self._log("批量导入：新增 %d 个房间" % added, "ok")
 
     def on_toggle_monitor(self):
-        if self.manager.running:
-            self.manager.stop_monitor()
-        else:
-            if not any(a.monitoring for a in self.manager.anchors):
-                # 状态刚被清除 / 首次启动：按钮直接对整张列表生效，
-                # 否则「开启监控录制」在初始状态下会一直提示先打开监控状态。
-                if not self.manager.anchors:
-                    self.win.toast("请先添加主播", "warning")
-                    self._on_changed()
-                    return
-                for anchor in self.manager.anchors:
-                    anchor.monitoring = True
-                self.model.refresh_all()
-                self._log("已把 %d 个主播加入监控；如需自动录制，"
-                          "请打开「是否录制」或使用「批量修改」" % len(self.manager.anchors),
-                          "info")
-            if not self.manager.start_monitor():
-                self.win.toast("请先给主播打开「监控状态」", "warning")
-        self._on_changed()
+        self.win.toggle_monitor(self.platform)
 
     def on_stop_all(self):
         n = self.manager.active_count()
@@ -2830,6 +2816,7 @@ class LiveRecordWindow(QMainWindow):
                 continue
             if any(a.monitoring for a in pane.manager.anchors):
                 pane.manager.start_monitor()
+        self.refresh_monitor_buttons()
 
     # ---------- 快捷键 ----------
     def _act(self, text, slot, shortcut=None, tip=None):
@@ -2909,6 +2896,85 @@ class LiveRecordWindow(QMainWindow):
     def pane(self):
         return self.panes[self.current]
 
+    # ---------- 右上角监控开关 ----------
+    def monitor_scope_keys(self, platform=None):
+        """右上角监控开关覆盖的平台：普通平台统一控制，自定义直播源单独控制。"""
+        key = platform if platform in self.panes else self.current
+        if key == "custom":
+            return ("custom",)
+        return tuple(k for k in self.panes if k != "custom")
+
+    def monitor_running(self, platform=None):
+        return any(self.panes[k].manager.running
+                   for k in self.monitor_scope_keys(platform))
+
+    def refresh_monitor_buttons(self):
+        for key, pane in self.panes.items():
+            running = self.monitor_running(key)
+            pane.btn_mon.setText("停止监控录制" if running else "开启监控录制")
+            pane._set_toolbar_icon(pane.btn_mon, "stop" if running else "play")
+
+    def toggle_monitor(self, platform=None):
+        """右上角监控开关：普通平台统一启停，自定义直播源只控制本平台。"""
+        key = platform if platform in self.panes else self.current
+        pane = self.panes[key]
+        running = [p for p in self.panes.values()
+                   if p.platform in self.monitor_scope_keys(key) and p.manager.running]
+        if running:
+            # 空闲平台不发停止：stop_monitor 会推进代次，令排队中的开录请求失效。
+            for item in running:
+                item.manager.stop_monitor()
+        elif key == "custom":
+            self._start_platform_monitor(pane)
+        else:
+            self._start_standard_monitors(pane)
+        pane._on_changed()
+
+    def _start_platform_monitor(self, pane):
+        """单平台开启监控：没有监控中的主播时沿用旧行为把本平台主播加入监控。"""
+        m = pane.manager
+        if not m.anchors:
+            self.toast("请先添加主播", "warning")
+            return False
+        if not any(a.monitoring for a in m.anchors):
+            for anchor in m.anchors:
+                anchor.monitoring = True
+            pane.model.refresh_all()
+            pane._log("已把 %d 个主播加入监控；如需自动录制，"
+                      "请打开「是否录制」或使用「批量修改」" % len(m.anchors), "info")
+        if not m.start_monitor():
+            self.toast("请先给主播打开「监控状态」", "warning")
+            return False
+        return True
+
+    def _start_standard_monitors(self, source_pane):
+        """普通平台统一开启监控：启动所有已有监控主播的平台，不替空闲平台改状态。"""
+        panes = [p for p in self.panes.values() if p.platform != "custom"]
+        with_anchors = [p for p in panes if p.manager.anchors]
+        if not with_anchors:
+            self.toast("请先添加主播", "warning")
+            return False
+        if not any(a.monitoring for p in panes for a in p.manager.anchors):
+            # 首次启动或清除状态后没有监控意图：沿用旧行为先加入监控再启动。
+            for p in with_anchors:
+                for anchor in p.manager.anchors:
+                    anchor.monitoring = True
+                p.model.refresh_all()
+            total = sum(len(p.manager.anchors) for p in with_anchors)
+            source_pane._log("已把 %d 个平台的 %d 个主播加入监控；如需自动录制，"
+                             "请打开「是否录制」或使用「批量修改」"
+                             % (len(with_anchors), total), "info")
+        started = 0
+        for p in panes:
+            if p.manager.running or not any(a.monitoring for a in p.manager.anchors):
+                continue
+            if p.manager.start_monitor():
+                started += 1
+        if not started and not any(p.manager.running for p in panes):
+            self.toast("请先给主播打开「监控状态」", "warning")
+            return False
+        return True
+
     def reset_all_states(self, initial=False):
         """把所有平台的运行状态归零；initial=True 时用于启动初始化（不写盘）。"""
         stopped = True
@@ -2939,7 +3005,7 @@ class LiveRecordWindow(QMainWindow):
         push_on = bool((cur.settings.get("push") or {}).get("enabled"))
         self.status_label.setText(
             "监控：%s | %s | 轮次%d | 检测 %s | 推送：%s | ffmpeg：%s" % (
-                "运行中" if cur.running else "已停止",
+                "运行中" if self.monitor_running() else "已停止",
                 " | ".join(parts), cur.cycles, cur.last_run or "-",
                 "开" if push_on else "关",
                 "就绪" if LR.find_ffmpeg() else "未找到"))

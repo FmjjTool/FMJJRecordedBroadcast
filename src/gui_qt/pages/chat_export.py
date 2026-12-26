@@ -14,7 +14,7 @@ from datetime import datetime
 
 from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, QSize, QRectF
 from PySide6.QtGui import (
-    QDesktopServices, QFont, QPainter, QPainterPath, QPalette, QPen, QPixmap,
+    QDesktopServices, QFont, QIcon, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
@@ -23,6 +23,8 @@ from PySide6.QtWidgets import (
     QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from gui_qt.chat_document_dialog import ChatDocumentDialog
+from gui_qt.chat_transcript_pdf import render_transcript_pdf
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
@@ -352,6 +354,11 @@ class ChatPlatformPanel(QWidget):
         self._filling_list = False
         self._avatar_files: set[str] = set()
         self._avatar_pixmap_cache: dict[tuple[str, str, int], QPixmap] = {}
+        self._sticker_icons: dict[str, QIcon] = {}
+        self._sticker_loading = False
+        self._sticker_timer = QTimer(self)
+        self._sticker_timer.setSingleShot(True)
+        self._sticker_timer.timeout.connect(self._load_sticker_preview)
         self._sender_avatars: dict[str, str] = {}
         self._sender_avatar_names: dict[str, str] = {}
         self._voice_player = None
@@ -550,7 +557,11 @@ class ChatPlatformPanel(QWidget):
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(6)
-        header = QHBoxLayout()
+        self.conv_tools = QFrame()
+        self.conv_tools.setProperty("variant", "toolbar")
+        self.conv_tools.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        header = QHBoxLayout(self.conv_tools)
+        header.setContentsMargins(8, 6, 8, 6)
         header.setSpacing(8)
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
@@ -564,10 +575,23 @@ class ChatPlatformPanel(QWidget):
         self.update_conv_btn.setToolTip("仅增量更新当前选中的会话，其他会话保持不变")
         self.update_conv_btn.setEnabled(False)
         self.update_conv_btn.clicked.connect(self._start_update_selected)
+        self.document_btn = self._button("导出此会话", "document", "secondary")
+        self.document_btn.setToolTip("将选中的本机会话导出为 PDF、TXT 或 CSV")
+        self.document_btn.clicked.connect(self._start_document)
         self.delete_btn = self._button("删除此会话", "trash", "danger")
         self.delete_btn.setToolTip("仅从本机导出记录中删除当前选中的会话，不影响平台聊天")
         self.delete_btn.setEnabled(False)
         self.delete_btn.clicked.connect(self._delete_selected)
+        self.more_actions = QPushButton("更多")
+        self.more_actions.setProperty("variant", "secondary")
+        self.more_actions.setProperty("menuButton", True)
+        self.more_actions.setMinimumWidth(80)
+        actions = QMenu(self.more_actions)
+        actions.addAction("更新此会话", self._start_update_selected)
+        actions.addSeparator()
+        actions.addAction("删除此会话…", self._delete_selected)
+        self.more_actions.setMenu(actions)
+        self.more_actions.hide()
         self.msg_search = QLineEdit()
         self.msg_search.setPlaceholderText("搜索当前会话消息")
         self.msg_search.setClearButtonEnabled(True)
@@ -575,10 +599,14 @@ class ChatPlatformPanel(QWidget):
         self.msg_search.setMaximumWidth(190)
         self.msg_search.textChanged.connect(self._schedule_message_filter)
         right_layout.addLayout(title_row)
-        header.addWidget(self.update_conv_btn)
-        header.addWidget(self.delete_btn)
         header.addWidget(self.msg_search, 1)
-        right_layout.addLayout(header)
+        header.addStretch()
+        header.addWidget(self.update_conv_btn)
+        header.addWidget(self.document_btn)
+        header.addWidget(self.more_actions)
+        header.addWidget(self.delete_btn)
+        right_layout.addWidget(self.conv_tools)
+        right.setMinimumWidth(332)
 
         self.message_scroll = QScrollArea()
         self.message_scroll.setObjectName("chatMessageScroll")
@@ -599,6 +627,7 @@ class ChatPlatformPanel(QWidget):
         self.message_scroll.verticalScrollBar().rangeChanged.connect(
             self._on_scroll_range_changed)
         self.message_scroll.viewport().installEventFilter(self)
+        self.conv_tools.installEventFilter(self)
         right_layout.addWidget(self.message_scroll, 1)
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 0)
@@ -656,6 +685,7 @@ class ChatPlatformPanel(QWidget):
         self._conversations = [item for item in conversations if isinstance(item, dict)]
         self._avatar_files = chat_export.avatar_catalog(self.platform)
         self._avatar_pixmap_cache.clear()
+        self._sticker_icons.clear()
         if summary.get("has_export"):
             when = str(summary.get("exported_at") or "")[:16].replace("T", " ")
             self.summary_label.setText(
@@ -722,6 +752,9 @@ class ChatPlatformPanel(QWidget):
     def _update_selection_actions(self) -> None:
         enabled = bool(self._selected_uid) and not self._busy
         self.update_conv_btn.setEnabled(enabled)
+        self.more_actions.setEnabled(enabled)
+        self.document_btn.setEnabled(enabled and not self._loading
+                                     and bool((self._current_conv() or {}).get("count")))
         self.delete_btn.setEnabled(enabled)
         pinned = bool((self._current_conv() or {}).get("pinned"))
         action = "取消置顶" if pinned else "置顶会话"
@@ -750,6 +783,8 @@ class ChatPlatformPanel(QWidget):
         pin_action.setEnabled(self.pin_conv_btn.isEnabled())
         menu.addSeparator()
         update_action = menu.addAction("更新此会话")
+        document_action = menu.addAction(self.document_btn.icon(), "导出此会话…")
+        document_action.setEnabled(self.document_btn.isEnabled())
         menu.addSeparator()
         delete_action = menu.addAction("删除此会话")
         update_action.setEnabled(not self._busy)
@@ -759,6 +794,8 @@ class ChatPlatformPanel(QWidget):
             self._start_pin_selected()
         elif chosen is update_action:
             self._start_update_selected()
+        elif chosen is document_action:
+            self._start_document()
         elif chosen is delete_action:
             self._delete_selected()
 
@@ -1245,6 +1282,8 @@ class ChatPlatformPanel(QWidget):
             height += 20
         if pics or audio or video:
             height += 32
+            if self.platform == "douyin" and any(p.startswith("stickers/") for p in pics):
+                height += 80
             if len(pics) > 6:
                 height += 18
         return max(min_height, min(560, int(height)))
@@ -1281,6 +1320,13 @@ class ChatPlatformPanel(QWidget):
             QTimer.singleShot(0, self._refresh_visible_items)
 
     def eventFilter(self, obj, event) -> bool:
+        if obj is self.conv_tools and event.type() in (QEvent.Resize, QEvent.Show):
+            buttons = (self.update_conv_btn, self.document_btn, self.delete_btn)
+            compact = obj.width() < sum(b.sizeHint().width() for b in buttons) + 160
+            self.msg_search.setPlaceholderText("搜索消息" if compact else "搜索当前会话消息")
+            self.update_conv_btn.setVisible(not compact)
+            self.delete_btn.setVisible(not compact)
+            self.more_actions.setVisible(compact)
         if (obj is self.message_scroll.viewport()
                 and event.type() in (QEvent.Resize, QEvent.Show)):
             QTimer.singleShot(0, self._on_viewport_resized)
@@ -1547,7 +1593,10 @@ class ChatPlatformPanel(QWidget):
 
         media_buttons: list[QPushButton] = []
         for index, pic in enumerate(pics[:6], 1):
-            media_buttons.append(self._media_button(f"查看图片 {index}", pic))
+            if self.platform == "douyin" and pic.startswith("stickers/"):
+                media_buttons.append(self._sticker_button(pic))
+            else:
+                media_buttons.append(self._media_button(f"查看图片 {index}", pic))
         if len(pics) > 6:
             caption = QLabel(f"另有 {len(pics) - 6} 张图片，详见导出文件")
             caption.setProperty("role", "caption")
@@ -1590,6 +1639,59 @@ class ChatPlatformPanel(QWidget):
             row_layout.addWidget(col_widget, 0, Qt.AlignTop)
             row_layout.addStretch(1)
         return row
+
+    def _sticker_button(self, value: str) -> QPushButton:
+        button = self._media_button("加载中…", value)
+        button.setObjectName("chatSticker")
+        button.setProperty("stickerPath", value)
+        button.setAccessibleName("查看表情包")
+        button.setFixedSize(116, 112)
+        button.setIconSize(QSize(96, 96))
+        button.setStyleSheet("QPushButton#chatSticker { padding: 4px; border: 1px solid palette(mid);"
+                             " border-radius: 8px; background: palette(base); }"
+                             "QPushButton#chatSticker:hover { border-color: palette(highlight); }")
+        button.setEnabled(False)
+        if value in self._sticker_icons:
+            self._set_sticker_icon(button, self._sticker_icons[value])
+        elif not self._sticker_loading:
+            self._sticker_timer.start(30)
+        return button
+
+    @staticmethod
+    def _set_sticker_icon(button: QPushButton, icon: QIcon) -> None:
+        button.setText("预览不可用" if icon.isNull() else "")
+        button.setToolTip("表情文件不存在或无法读取" if icon.isNull() else "查看表情包原图")
+        button.setIcon(icon)
+        button.setEnabled(not icon.isNull())
+
+    def _load_sticker_preview(self) -> None:
+        # Serialize decoding and pick from the live viewport on every pass.
+        # Scrolling away discards queued work without retaining deleted rows.
+        if self._sticker_loading or not self.isVisible():
+            return
+        buttons = self.message_container.findChildren(QPushButton, "chatSticker")
+        pending = [b for b in buttons if b.property("stickerPath") not in self._sticker_icons]
+        if not pending:
+            return
+        value = next((b for b in pending if not b.visibleRegion().isEmpty()), pending[0]).property("stickerPath")
+        self._sticker_loading = True
+
+        def loaded(raster, error):
+            self._sticker_loading = False
+            icon = QIcon()
+            if raster and not error:
+                image = QImage(raster["data"], raster["width"], raster["height"], raster["stride"],
+                               QImage.Format_RGBA8888).copy()
+                icon = QIcon(QPixmap.fromImage(image))
+            if len(self._sticker_icons) >= 96:
+                self._sticker_icons.pop(next(iter(self._sticker_icons)))
+            self._sticker_icons[value] = icon
+            for button in self.message_container.findChildren(QPushButton, "chatSticker"):
+                if button.property("stickerPath") == value:
+                    self._set_sticker_icon(button, icon)
+            self._sticker_timer.start(0)
+
+        run_bg(lambda: chat_export.sticker_preview(value), loaded, owner=self._page)
 
     def _media_button(self, text: str, value: str) -> QPushButton:
         button = QPushButton(text)
@@ -1712,7 +1814,13 @@ class ChatPlatformPanel(QWidget):
             self._append_log("语音播放失败：当前环境无法播放该音频")
             self._stop_voice()
 
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self.platform == "douyin":
+            self._sticker_timer.start(30)
+
     def hideEvent(self, event) -> None:  # noqa: N802
+        self._sticker_timer.stop()
         self._stop_voice()
         super().hideEvent(event)
 
@@ -1792,6 +1900,63 @@ class ChatPlatformPanel(QWidget):
             lambda result, err: self._page._update_done(self.platform, result, err),
             owner=self._page,
         )
+
+    def _start_document(self) -> None:
+        conv = self._current_conv()
+        if self._busy or self._loading or not conv or not conv.get("count"):
+            return
+        uid = self._selected_uid
+        owner = str((self._payload.get("me") or {}).get("uid") or "")
+        dialog = ChatDocumentDialog(self, self.platform_name, conv)
+        try:
+            if dialog.exec() != QDialog.Accepted or self._busy or uid != self._selected_uid:
+                return
+            options = dialog.options()
+        finally:
+            dialog.deleteLater()
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+        self._set_busy(True, cancellable=True)
+        self.log_view.clear()
+        self.progress_label.setText("进行中：读取本机会话")
+        self._append_log(f"开始导出本机会话为 {options['file_format'].upper()}")
+        platform = self.platform
+
+        def worker():
+            try:
+                return chat_export.export_conversation_document(
+                    platform, uid, **options, expected_owner=owner, pdf_renderer=render_transcript_pdf,
+                    progress=lambda done, total, label: post_to_main(
+                        self._page._progress_from_worker, platform, done, total, label),
+                    cancel_event=cancel_event,
+                )
+            except ChatExportError as exc:
+                # run_bg converts uncaught exceptions to strings. Preserve the
+                # cancellation code and only pass the public text to the UI.
+                return {"error": exc.public_message(), "cancelled": exc.code == "cancelled"}
+
+        run_bg(worker, self._finish_document, owner=self._page)
+
+    def _finish_document(self, result, err) -> None:
+        self._set_busy(False)
+        if err or not result or result.get("error"):
+            cancelled = bool(result and result.get("cancelled"))
+            reason = (result or {}).get("error") or "请刷新记录后重试"
+            self.progress_label.setText("已取消" if cancelled else "会话导出失败")
+            self._append_log(reason)
+            if not cancelled:
+                self._page.app.toast("会话导出失败，请查看日志", "error")
+            return
+        self.progress_bar.setRange(0, 1)
+        self.progress_bar.setValue(1)
+        self.progress_label.setText(f"已完成：导出 {result['total']:,} 条消息")
+        self._append_log(f"已将「{result['filename']}」保存到当前平台的导出目录")
+        if "with_avatar" in result:
+            count = result["with_avatar"]
+            self._append_log(f"{count:,} 条消息已嵌入头像，{result['total'] - count:,} 条使用首字标记")
+        if result["embedded"] or result["skipped"]:
+            self._append_log(f"已嵌入 {result['embedded']:,} 张图片，{result['skipped']:,} 张仅保留文字标记")
+        self._page.app.toast("会话已导出，点击「打开导出目录」查看", "success")
 
     def _start_localize_voices(self) -> None:
         if self._busy:
@@ -2100,18 +2265,23 @@ class ChatPlatformPanel(QWidget):
         added = int(result.get("added") or 0)
         repaired = int(result.get("repaired") or 0)
         unresolved = int(result.get("unresolved") or 0)
+        stickers_saved = int(result.get("stickers_saved") or 0)
+        stickers_missing = int(result.get("stickers_missing") or 0)
         after = int(result.get("after") or 0)
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(1)
-        if added or repaired or unresolved:
+        if added or repaired or unresolved or stickers_saved or stickers_missing:
+            incomplete = unresolved or stickers_missing
             detail = "，".join(part for part in (
                 f"新增 {added} 条" if added else "",
                 f"补全 {repaired} 条历史消息" if repaired else "",
+                f"补齐 {stickers_saved} 条表情图片" if stickers_saved else "",
+                f"{stickers_missing} 条表情仍缺图" if stickers_missing else "",
                 f"仍有 {unresolved} 条仅显示占位" if unresolved else "",
             ) if part)
-            self.progress_label.setText("已完成" if unresolved else f"已完成：{detail}")
+            self.progress_label.setText("已完成" if incomplete else f"已完成：{detail}")
             self._append_log(f"「{name}」更新完成：{detail}，共 {after} 条")
-            self._page.app.toast(f"「{name}」已更新，{detail}", "warning" if unresolved else "success")
+            self._page.app.toast(f"「{name}」已更新，{detail}", "warning" if incomplete else "success")
         else:
             self.progress_label.setText("已完成：无新消息")
             self._append_log(f"「{name}」已是最新，共 {after} 条")

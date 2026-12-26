@@ -30,10 +30,13 @@ from toolbox.chat_export_common import (
 )
 from toolbox.chat_export_douyin_source import (
     SOURCE, contains_private_text, decode_body, display_message, is_recalled, is_visible,
-    message_source, recalled_message,
+    message_source, recalled_message, unavailable_message,
 )
 from .chat_export_http import SafeHTTP, cookie_pairs
 from .chat_export_douyin_http import DouyinChatHTTP, MEDIA_SUFFIXES
+from .chat_export_douyin_stickers import (
+    STICKER_TYPES, StickerBatch, has_sticker_url, missing_sticker, sticker_body,
+)
 
 CHAT_URL = "https://www.douyin.com/chat?isPopup=1"
 CHAT_FALLBACK_URL = "https://www.douyin.com/chat"
@@ -304,7 +307,8 @@ def _download_voice(context, out_dir: Path, url: str, msg_id: str, cache: dict,
 
 
 _TEMPLATE_PLACEHOLDER_RE = re.compile(r"\{\{\s*([\w.-]+)\s*\}\}")
-_PLACEHOLDER_RE = re.compile(r"\[(?:非文本消息|系统消息|消息内容缺失|消息类型\s*\d+)\]")
+_PLACEHOLDER_RE = re.compile(r"\[(?:非文本消息|系统消息|消息内容缺失|消息不可见|消息类型\s*\d+)\]")
+_LOCALE_SLOT_RE = re.compile(r"\{(\d+)\}")
 
 
 def _placeholder(text: str) -> bool:
@@ -315,10 +319,41 @@ def _placeholder(text: str) -> bool:
     return not text.strip() or bool(_PLACEHOLDER_RE.fullmatch(text.strip()))
 
 
+def _localized_notice(obj: dict) -> str:
+    """Group changes use localized single-brace slots, separate from tips."""
+    locales = obj.get("locale_resources")
+    if not isinstance(locales, list):
+        return ""
+    candidates = {}
+    for entry in locales[:32]:
+        if not isinstance(entry, dict) or not is_visible(entry) or is_recalled(entry):
+            continue
+        lang = str(entry.get("lang") or "").lower().replace("_", "-")
+        text = _caption(entry, "text")
+        if text and not _placeholder(text) and "{{" not in text and text.count("{") <= 64:
+            candidates.setdefault(lang, text)
+    if not candidates:
+        return ""
+    names = {}
+    for slot, field in (("0", "active_users"), ("1", "passive_users")):
+        people = obj.get(field)
+        if isinstance(people, list):
+            labels = [_caption(person, "nickname", "name")[:80] for person in people[:20]
+                      if isinstance(person, dict) and is_visible(person) and not is_recalled(person)]
+            names[slot] = "、".join(filter(None, labels))[:512]
+    for lang in ("zh-hans", "zh-cn", "zh", *candidates):
+        text = candidates.get(lang)
+        if text and all(names.get(key) for key in _LOCALE_SLOT_RE.findall(text)):
+            return _LOCALE_SLOT_RE.sub(lambda m: names[m[1]], text).strip()
+    return ""
+
+
 def _render_template_tips(obj: dict) -> str:
     """Render Douyin system tips templates such as ``{{1}}`` placeholders."""
     tips = _caption(obj, "tips", "hint", "title")
-    if not tips or tips.startswith(("{\"", "[{")):
+    if not tips or _placeholder(tips):
+        return _localized_notice(obj)
+    if tips.startswith(("{\"", "[{")):
         return ""
     names: dict[str, str] = {}
     template = decode_body(obj.get("template"))
@@ -355,7 +390,7 @@ def _readable_text(value, depth: int = 0) -> str:
     if isinstance(value, list):
         return "".join(_readable_text(segment, depth + 1) for segment in value[:512])
     if isinstance(value, dict):
-        if value.get("tips") or value.get("template"):
+        if value.get("tips") or value.get("template") or value.get("locale_resources"):
             rendered = _render_template_tips(value)
             if rendered and not _placeholder(rendered):
                 return rendered
@@ -440,6 +475,16 @@ def _parse_content(message: dict, media_message: dict | None = None) -> dict:
                 break
         if not cj:
             text = _readable_text(body)
+        if cj.get("locale_resources") and not cj.get("text"):
+            notice = _localized_notice(cj)
+            if notice:
+                return {"text": f"[系统] {notice}", "pics": [], "audio": ""}
+        if location := _caption(cj, "poi_name"):
+            address = _caption(cj, "poi_address")
+            text = "[位置] " + location + (" | " + address if address and address != location else "")
+        elif song := _caption(cj, "music_name"):
+            artist = _caption(cj, "music_author_name")
+            text = "[音乐] " + song + (" - " + artist if artist else "")
         user_id = cj.get("secUID") or cj.get("sec_uid") or cj.get("uid")
         name = _caption(cj, "name")
         if name and user_id and re.fullmatch(r"[\w.-]{1,256}", str(user_id)):
@@ -481,13 +526,16 @@ def _parse_content(message: dict, media_message: dict | None = None) -> dict:
         voice_duration = cj.get("duration")
         if isinstance(voice_resource, dict) and voice_duration in (None, ""):
             voice_duration = voice_resource.get("duration")
-        is_video = isinstance(cj.get("video"), dict) and cj.get("video", {}).get("vid")
+        is_video = isinstance(cj.get("video"), dict) and (
+            cj["video"].get("vid") or (awe_type == 30 and isinstance(cj.get("poster"), dict)))
         sticker = _nested_object(media.get("sticker") or media.get("emoji"))
         if sticker and (not is_visible(sticker) or is_recalled(sticker)):
             sticker = {}
         image = _nested_object(media.get("image"))
         file_name = _caption(cj, "file_name", "fileName") or _caption(_nested_object(cj.get("file")), "name", "file_name")
-        if sticker or awe_type in (500, 501, 507, 508, 510, 514, 516):
+        if not file_name and awe_type == 15001 and cj.get("format"):
+            file_name = _caption(cj, "name")
+        if sticker or awe_type in STICKER_TYPES or (awe_type == 5 and sticker_body(message)):
             media_kind = "emoji"
             caption = _nested_object(cj.get("sticker") or cj.get("emoji"))
             text = text or _caption(cj, "display_name") or _caption(caption, "display_name", "name") or "[表情]"
@@ -538,7 +586,7 @@ def _parse_content(message: dict, media_message: dict | None = None) -> dict:
             if poster:
                 pics.append(poster)
         elif not text:
-            text = _readable_text(cj)
+            text = _readable_text(cj) or _caption(cj, "msgHint")
         item_id = str(cj.get("itemId") or "").strip()
         if re.fullmatch(r"[0-9]{1,30}", item_id) and media_kind not in ("voice", "image", "emoji", "video"):
             parts = []
@@ -607,9 +655,9 @@ def _to_viewer(message: dict, conv: dict, me: dict, users: dict) -> dict:
         "direction": message_direction(sender, me.get("uid") or ""),
         "avatar": info.get("avatar_url") or (me.get("avatar") if is_self else ""),
     }
-    source = message_source(message)
+    source = message_source(message, envelope=True)
     if not source:
-        return recalled_message(result)
+        return recalled_message(result) if is_recalled(message) else unavailable_message(result)
     if any(key in message and key not in source for key in ("content_json", "content")):
         raise ChatExportError("limit", detail="抖音消息原文超出安全处理范围，已保留原有记录")
     return {**result, **_viewer_content(source, message), "recall": 0, SOURCE: source}
@@ -621,11 +669,30 @@ def _needs_content(message: dict) -> bool:
     text = str(message.get("text") or "")
     if not text.strip() and any(message.get(k) for k in ("pics", "audio", "video")):
         return False
-    return _placeholder(text) or text == "[消息不可见]"
+    return _placeholder(text)
 
 
 def _has_body(source) -> bool:
     return isinstance(source, dict) and any(decode_body(source.get(k)) for k in ("content_json", "content"))
+
+
+def _pending_history(old: list[dict], limit: int, stickers: StickerBatch, out_dir: Path) -> set[str]:
+    """Repair the accidental redactions first, without paging a whole large
+    group for unrelated empty events. Every fetched row can still fill a gap.
+    """
+    missing, other = set(), set()
+    recent = old[-limit:]
+    for message in recent:
+        if not message.get("id"):
+            continue
+        if not _needs_content(message):
+            continue
+        if message.get("text") == "[消息不可见]":
+            if _needs_content(_replay(message)):
+                missing.add(str(message["id"]))
+        elif not _has_body(message.get(SOURCE)):
+            other.add(str(message["id"]))
+    return missing or stickers.pending(recent, out_dir, _replay) or other
 
 
 def _fill_content(original: dict, parsed: dict) -> dict:
@@ -643,12 +710,18 @@ def _replay(message: dict) -> dict:
     source = message.get(SOURCE)
     if is_recalled(message):
         return recalled_message(message)
-    if not isinstance(source, dict) or source.get("version", 1) != 1 or not _needs_content(message):
+    if not isinstance(source, dict) or source.get("version", 1) != 1:
         return message
-    source = message_source(source)
-    if not source:
-        return recalled_message(message)
-    return _fill_content(message, _viewer_content(source))
+    if not _needs_content(message):
+        # A redacted signed URL has no local replay value. Check for a
+        # remaining public URL before sanitizing a complete historic body.
+        raw = source.get("content_json") or source.get("content")
+        if (isinstance(raw, str) and "//" not in raw) or not missing_sticker(message):
+            return message
+    checked = message_source(source)
+    if not checked:
+        return recalled_message(message) if is_recalled(source) else unavailable_message(message)
+    return _fill_content(message, _viewer_content(checked))
 
 
 def local_message(message: dict) -> dict:
@@ -664,14 +737,20 @@ def _hidden_reference(raw: dict) -> bool:
 def _update_existing(original: dict, current: dict, raw: dict) -> dict:
     if is_recalled(original) or current["recall"]:
         return recalled_message(original)
+    if raw.get("visible") is False:
+        return unavailable_message(original)
     merged = _fill_content(original, current)
     previous = original.get(SOURCE)
     source = current[SOURCE]
     if isinstance(previous, dict):
         # A partial response must not discard an earlier body or the ID
         # needed to remove a quote if its original is later withdrawn.
-        if not _has_body(source) or (_needs_content(current) and not _needs_content(original)):
+        if not _has_body(source) or (_has_body(previous) and not _needs_content(original)):
             source = dict(previous)
+            if current[SOURCE].get("_ref_msg") and not previous.get("_ref_msg"):
+                source["_ref_msg"] = current[SOURCE]["_ref_msg"]
+            if "type_code" not in source and "type_code" in current[SOURCE]:
+                source["type_code"] = current[SOURCE]["type_code"]
         if "_ref_msg" not in raw and previous.get("_ref_msg"):
             source = {**source, "_ref_msg": previous["_ref_msg"]}
     if _hidden_reference(raw):
@@ -683,19 +762,20 @@ def _update_existing(original: dict, current: dict, raw: dict) -> dict:
 
 
 def _merge_history(old: list[dict], fetched: dict[str, dict], hidden: set[str],
-                   conv: dict, me: dict, users: dict) -> tuple[list[dict], int, int]:
+                   conv: dict, me: dict, users: dict) -> tuple[list[dict], int, int, int]:
     by_id = {str(m.get("id")): _replay(m) for m in old if isinstance(m, dict)}
     gaps = {str(m["id"]) for m in old if m.get("id") and _needs_content(m)}
     changed = []
+    preserved = 0
     for msg_id, raw in fetched.items():
         original = by_id.get(msg_id)
         current = _to_viewer(raw, conv, me, users)
+        if (original and is_visible(raw, envelope=True) and not is_recalled(original)
+                and not _needs_content(original) and _needs_content(current)):
+            preserved += 1
         changed.append(_update_existing(original, current, raw) if original else current)
-    # Keep an existing ID and its date when content is explicitly hidden.
-    # Do not infer a recall or create a new row from an invisible event.
-    for msg_id in hidden & by_id.keys():
-        if not is_recalled(by_id[msg_id]):
-            changed.append({**recalled_message(by_id[msg_id]), "recall": 0, "text": "[消息不可见]"})
+    # Missing or ambiguous rows never replace previously delivered content.
+    preserved += sum(not is_recalled(by_id[k]) and k not in gaps for k in hidden & by_id.keys())
     # Resolve backwards and forwards references after all pages are merged.
     messages = merge_messages_by_id(changed, list(by_id.values()))
     if len(messages) > MAX_MESSAGES_PER_CONV:
@@ -710,12 +790,12 @@ def _merge_history(old: list[dict], fetched: dict[str, dict], hidden: set[str],
             message[SOURCE] = {k: v for k, v in source.items() if k != "_ref_msg"}
             message["text"] = _parse_content(message[SOURCE])["text"]
         msg_id = str(message.get("id"))
-        if msg_id not in unavailable:
+        if not is_recalled(message):
             if _needs_content(message):
                 unresolved += 1
             elif msg_id in gaps:
                 repaired += 1
-    return messages, repaired, unresolved
+    return messages, repaired, unresolved, preserved
 
 
 _CONV_LIST_JS = r"""() => {
@@ -1851,7 +1931,8 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
     use_previous = mode != "full" and bool(previous)
     conversations: dict[str, dict] = {}
     exported = 0
-    repaired_total = unresolved_total = 0
+    stickers = StickerBatch()
+    repaired_total = unresolved_total = preserved_total = 0
     last_error: ChatExportError | None = None
 
     def check_identity():
@@ -1862,6 +1943,9 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
     with _chat_session(cookie, api_js, log, progress, should_stop, identity_check, selected_ids) as session:
         page, context, prepared, captured = session
         me = prepared["me"]
+        owner = str((baseline.get("me") or {}).get("uid") or "")
+        if use_previous and owner and owner != str(me.get("uid") or ""):
+            raise ChatExportError("identity", detail="当前抖音账号与本机聊天记录不一致，已保留原有记录")
         users = prepared["users"]
         direct_convs = prepared["direct_convs"]
         convs = prepared["convs"]
@@ -1908,11 +1992,15 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
         begin_stage(log, progress, "导出会话消息")
         avatar_cache: dict[str, str] = {}
         sender_sec_by_uid: dict[str, str] = {}
+        # Only discovery of an unselected browser conversation may be skipped
+        # during an incremental run. Never commit a partially read IM response.
+        require_all = isinstance(page, DouyinChatHTTP) or mode == "full" or bool(selected_ids or only_names)
         for index, conv in enumerate(convs, 1):
             if should_stop and should_stop():
                 raise ChatExportError("cancelled")
             check_identity()
             display = conv.get("nickname") or conv.get("name") or "会话"
+            reading_messages = False
             try:
                 state = {}
                 direct = bool(conv.get("direct"))
@@ -1964,6 +2052,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                                     _pause(0.3, should_stop)
                     if not short_id:
                         raise ChatExportError("parse", detail="未能获取会话分页标识")
+                reading_messages = True
                 old_conv = previous.get(conv_id) if use_previous else {}
                 old = old_conv.get("messages", []) if isinstance(old_conv, dict) else []
                 old_name = str(old_conv.get("name") or "") if isinstance(old_conv, dict) else ""
@@ -1972,31 +2061,37 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                                  or display.isdigit()):
                     display = old_name
                 # Try stored bodies first. Only a targeted incremental export
-                # pages past known IDs, and only for gaps without a local body.
+                # pages past known IDs for missing bodies or sticker images.
                 known = {str(m.get("id")) for m in old}
-                pending = {
-                    str(m["id"]) for m in old if m.get("id") and _needs_content(m)
-                    and m.get("text") != "[消息不可见]" and not _has_body(m.get(SOURCE))
-                } if selected_ids else set()
+                pending = _pending_history(old, max_messages, stickers, out_dir) if selected_ids else set()
                 scanning_history = bool(pending)
                 scanned = 0
                 fetched: dict[str, dict] = {}
                 hidden: set[str] = set()
                 cursor_ts, has_more, hit_known = "9999999999999999", True, False
                 raw_msgs_seen = False
-                for _batch in range(200):
+                # Each incremental HTTP call reads a single 50-message page.
+                # The old 200-batch stop cut a 50,000-message scan off at 10,000.
+                pages = 1 if use_previous and isinstance(page, DouyinChatHTTP) else 5
+                for _batch in range(MAX_MESSAGES_PER_CONV // 50 // pages + 1):
                     if should_stop and should_stop():
                         raise ChatExportError("cancelled")
                     check_identity()
                     if scanned >= max_messages:
                         break
-                    pages = 1 if use_previous and isinstance(page, DouyinChatHTTP) else 5
                     result = _fetch_message_batch(page, conv_id, short_id, cursor_ts, pages,
                         2 if is_group else 1, conv.get("inboxType", 1) if direct else 1)
                     if should_stop and should_stop():
                         raise ChatExportError("cancelled")
-                    msgs = result.get("msgs") if isinstance(result, dict) else None
+                    if not isinstance(result, dict) or not isinstance(result.get("msgs"), list):
+                        raise ChatExportError("parse")
+                    if result.get("error"):
+                        code = result["error"]
+                        raise ChatExportError(code if code in ("rate", "auth", "blocked", "network", "limit") else "parse")
+                    msgs = result["msgs"]
                     if not msgs:
+                        if result.get("hasMore"):
+                            raise ChatExportError("parse")
                         break
                     raw_msgs_seen = True
                     before_scan = scanned
@@ -2009,22 +2104,40 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                         msg_id = str(message.get("server_id") or "")
                         if not msg_id:
                             continue
-                        if msg_id in hidden:
+                        if msg_id in hidden and not is_recalled(message):
                             continue
-                        if msg_id not in fetched and (scanning_history or msg_id not in known):
+                        if msg_id not in fetched and msg_id not in hidden and (scanning_history or msg_id not in known):
                             if scanned >= max_messages:
                                 continue
                             scanned += 1
                         pending.discard(msg_id)
                         if msg_id in known:
                             hit_known = True
-                        if not is_visible(message) and not is_recalled(message):
+                        if msg_id in fetched and is_recalled(fetched[msg_id]):
+                            continue
+                        if not is_visible(message, envelope=True) and not is_recalled(message):
+                            # Explicit JSON denial is distinct from old numeric IM
+                            # metadata. Never ingest the denied body itself.
+                            if message.get("visible") is False and msg_id in known:
+                                fetched[msg_id] = {"server_id": msg_id, "visible": False}
+                                continue
                             hidden.add(msg_id)
                             fetched.pop(msg_id, None)
                             continue
                         if msg_id in fetched and not is_recalled(message):
-                            if is_recalled(fetched[msg_id]) or not _hidden_reference(message):
+                            earlier = fetched[msg_id]
+                            if earlier.get("visible") is False:
                                 continue
+                            # Prefer a delivered body over an empty duplicate,
+                            # keeping any withdrawal of the reference in force.
+                            if ((_has_body(earlier) or not _has_body(message))
+                                    and not (has_sticker_url(message) and not has_sticker_url(earlier))):
+                                if not _hidden_reference(message):
+                                    continue
+                                message = {**earlier, "_ref_msg": message["_ref_msg"]}
+                            elif _hidden_reference(earlier):
+                                message = {**message, "_ref_msg": earlier["_ref_msg"]}
+                        hidden.discard(msg_id)
                         fetched[msg_id] = message
                         if msg_id in known:
                             continue
@@ -2034,8 +2147,13 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                             sender_sec_by_uid.setdefault(sender_uid, sec_uid)
                     next_ts = str(result.get("nextTs") or cursor_ts)
                     has_more = result.get("hasMore", 0) == 1
-                    if (hit_known and not pending) or not has_more or next_ts == cursor_ts or scanned == before_scan:
+                    if scanning_history and _batch % 20 == 0:
+                        progress(scanned, max_messages, "按消息 ID 补全历史记录")
+                    if (hit_known and not pending) or not has_more or scanned >= max_messages:
                         break
+                    if (not re.fullmatch(r"[0-9]{1,20}", next_ts) or int(next_ts) >= int(cursor_ts)
+                            or scanned == before_scan):
+                        raise ChatExportError("parse", detail="抖音消息分页未前进，已保留原有记录")
                     cursor_ts = next_ts
                 if conv.get("localFallback") and not raw_msgs_seen:
                     raise ChatExportError("empty", detail="该会话不在当前平台会话列表中，无法获取更新")
@@ -2046,28 +2164,29 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                     "avatar": _https(conv.get("avatar") or state.get("avatar") or ""),
                     "messages": [],
                 }
-                messages, repaired, unresolved = _merge_history(old, fetched, hidden, conv_item, me, users)
+                messages, repaired, unresolved, preserved = _merge_history(old, fetched, hidden, conv_item, me, users)
+                stickers.collect(messages, fetched, hidden)
                 conv_item["messages"] = messages
                 repaired_total += repaired
                 unresolved_total += unresolved
+                preserved_total += preserved
                 if repaired:
                     log(f"已补全 {repaired} 条历史消息")
+                if preserved:
+                    log(f"本次返回内容不完整，已保留 {preserved} 条原有消息")
                 if unresolved:
                     log(f"仍有 {unresolved} 条消息仅显示占位，暂未取得可解析的正文")
                 conversations[conv_id] = conv_item
                 exported += 1
                 log(f"[{index}/{len(convs)}] {display} -> +{len(fetched.keys() - known)} 条（共 {len(messages)}）")
             except ChatExportError as exc:
-                # HTTP exports must finish every selected conversation before
-                # replacing the baseline; even a later parse/network failure
-                # must not commit an incomplete full export or partial update.
-                if isinstance(page, DouyinChatHTTP) or exc.code in (
+                if require_all or reading_messages or exc.code in (
                         "cancelled", "identity", "auth", "rate", "blocked", "limit"):
                     raise
                 last_error = exc
                 log(f"  ! 会话导出失败：{exc.public_message()}")
             except Exception:
-                if isinstance(page, DouyinChatHTTP):
+                if require_all or reading_messages:
                     raise ChatExportError("parse", detail="抖音消息处理失败，原有导出文件未更改") from None
                 last_error = ChatExportError("parse", detail="抖音聊天页面操作失败")
                 log("  ! 会话导出失败：抖音聊天页面操作失败")
@@ -2164,11 +2283,19 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
         check_identity()
     if not conversations:
         raise ChatExportError("parse", detail="本次没有成功导出任何会话，原有导出文件未更改")
+    stickers.download(out_dir, should_stop, check_identity, log, progress)
+    if (stickers.missing and selected_ids and use_previous
+            and any(len(conversations[uid]["messages"]) > max_messages for uid in selected_ids if uid in conversations)):
+        log(f"本轮最多回查最近 {max_messages} 条消息。要补更早的表情，请调高「消息上限」后点击「更新此会话」。")
     begin_stage(log, progress, "写入导出文件")
     if should_stop and should_stop():
         raise ChatExportError("cancelled")
     payload = finish_export(out_dir, template_path, "douyin", me,
-                            list(conversations.values()), remark=remark)
+                            list(conversations.values()), remark=remark,
+                            should_stop=should_stop, identity_check=identity_check)
     payload["repaired"] = repaired_total
     payload["unresolved"] = unresolved_total
+    payload["preserved"] = preserved_total
+    payload["stickers_saved"] = stickers.saved
+    payload["stickers_missing"] = stickers.missing
     return payload

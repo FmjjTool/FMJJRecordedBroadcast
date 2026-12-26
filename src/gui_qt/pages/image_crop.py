@@ -1,4 +1,4 @@
-"""实用工具 · 图片裁切页：像素级四边裁切工具（移植自 imgcut 项目）。
+"""本地工具 · 图片操作。网图与周边使用四边裁切画布，扫描优化和长图拼接各用独立面板。
 
 与 imgcut Web/桌面版功能对等：四条参考线拖动、精细模式（鼠标 20px → 参考线 1px）、
 Shift 加速、边界吸附（预计算行/列边缘画像，后台线程分析）、自动识别内容边界、
@@ -62,7 +62,8 @@ MAGNIFIER_ZOOM_MAX = 64
 EXPORT_QUALITY = 92               # JPEG/WebP 导出质量（PNG 无损）
 CROP_MODE_NETWORK = "network"
 CROP_MODE_PRODUCT = "product"
-CROP_MODE_LABELS = {CROP_MODE_PRODUCT: "周边", CROP_MODE_NETWORK: "网图"}
+CROP_MODE_LABELS = {CROP_MODE_NETWORK: "网图", CROP_MODE_PRODUCT: "周边"}
+IMAGE_MODULES = {**CROP_MODE_LABELS, "scan": "扫描优化", "stitch": "长图拼接"}
 VALID_EXTS = image_crop_files.PRODUCT_EXTS
 NETWORK_VALID_EXTS = image_crop_files.NETWORK_EXTS
 FMT_BY_EXT = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP",
@@ -6257,7 +6258,7 @@ def _restore_crop_slot(r):
 
 class ImageCropPage(BasePage):
     SESSION_FIELDS = ("_session_slots", "_active", "_slot_seq", "_crop_mode",
-                      "_active_module", "_scan_session")
+                      "_active_module", "_scan_session", "_stitch_session")
 
     def _current_workspace(self):
         return _CropWorkspace(self._slots, self._active, self._selected_rows())
@@ -6275,6 +6276,8 @@ class ImageCropPage(BasePage):
     def prepare_session_state(self):
         if self._scan_panel is not None:
             self._scan_session = self._scan_panel.export_session()
+        if self._stitch_panel is not None:
+            self._stitch_session = self._stitch_panel.export_session()
         self._session_slots = self._current_workspace().records()
         for state in self._parked.values():
             self._session_slots.extend(state.records())
@@ -6286,7 +6289,7 @@ class ImageCropPage(BasePage):
         if mode not in CROP_MODE_LABELS:
             mode = CROP_MODE_NETWORK
         module = getattr(self, "_active_module", mode)
-        if module not in (CROP_MODE_NETWORK, CROP_MODE_PRODUCT, "scan"):
+        if module not in IMAGE_MODULES:
             module = mode
         self._release_crop_view()
         self._slots, self._active = [], -1
@@ -6295,6 +6298,8 @@ class ImageCropPage(BasePage):
         self._import_running = bool(records)
         if self._scan_panel is not None and self._scan_session:
             self._scan_panel.import_session(self._scan_session)
+        if self._stitch_panel is not None:
+            self._stitch_panel.import_session(self._stitch_session)
         self._set_module(module, restoring=True)
 
         def work():
@@ -6331,7 +6336,7 @@ class ImageCropPage(BasePage):
                 self._slot_seq = max(self._slot_seq, max(seen, default=0))
                 if len(seen) != len(records):
                     self.app.toast("部分原图不可用或已变化，请重新导入后再裁切", "warning")
-                if self._active_module != "scan":
+                if self._active_module in CROP_MODE_LABELS:
                     self._open_workspace(self._crop_mode)
                     self._start_source_load()
             self._sync_ui()
@@ -6349,6 +6354,8 @@ class ImageCropPage(BasePage):
         self._parked: dict[str, _CropWorkspace] = {}
         self._scan_panel = None
         self._scan_session = {}
+        self._stitch_panel = None
+        self._stitch_session = {}
         self._import_running = False
         self.fine_mode = True
         self.snap_mode = True
@@ -6411,6 +6418,8 @@ class ImageCropPage(BasePage):
         self.canvas.update()
         if self._scan_panel is not None:
             self._scan_panel.on_theme_changed()
+        if self._stitch_panel is not None:
+            self._stitch_panel.on_theme_changed()
 
     def _build_ui(self):
         root = QVBoxLayout(self)
@@ -6421,8 +6430,8 @@ class ImageCropPage(BasePage):
         self.module_tabs.setObjectName("imageCropModules")
         self.module_tabs.setExpanding(False)
         self.module_tabs.setDrawBase(False)
-        self.module_tabs.setAccessibleName("图片处理模块")
-        for name in ("网图", "周边", "扫描优化"):
+        self.module_tabs.setAccessibleName("图片操作")
+        for name in IMAGE_MODULES.values():
             self.module_tabs.addTab(name)
         self.module_tabs.currentChanged.connect(self._on_module_changed)
         root.addWidget(self.module_tabs)
@@ -6659,14 +6668,14 @@ class ImageCropPage(BasePage):
 
     def add_dropped_files(self, files: list):
         """一次拖放可能同时包含多个目录和单张图片。"""
-        if self._active_module == "scan":
-            self._ensure_scan_panel().add_paths(files)
+        if self._active_module not in CROP_MODE_LABELS:
+            self.module_stack.currentWidget().add_paths(files)
             return
         self._load_paths(files, auto_align=self._crop_mode == CROP_MODE_PRODUCT)
 
     def add_dropped_folder(self, path: str, *, auto_align: Optional[bool] = None):
-        if self._active_module == "scan":
-            self._ensure_scan_panel().add_paths([path])
+        if self._active_module not in CROP_MODE_LABELS:
+            self.add_dropped_files([path])
             return
         product = self._crop_mode == CROP_MODE_PRODUCT
         self._load_paths([path], auto_align=product and (auto_align is None or bool(auto_align)))
@@ -7037,7 +7046,8 @@ class ImageCropPage(BasePage):
     def has_active_tasks(self):
         return (self._batch_running or self._auto_running or self._source_loading
                 or self._import_running
-                or (self._scan_panel is not None and self._scan_panel.is_busy()))
+                or (self._scan_panel is not None and self._scan_panel.is_busy())
+                or (self._stitch_panel is not None and self._stitch_panel.is_busy()))
 
     def release_idle_memory(self):
         # 原图、预览和吸附 profiles 均可从 slot.path 重建；裁切/撤销历史不动。
@@ -7053,8 +7063,8 @@ class ImageCropPage(BasePage):
 
     def on_hide(self):
         self._page_visible = False
-        if self._scan_panel is not None:
-            self._scan_panel.on_panel_hidden()
+        if self._active_module not in CROP_MODE_LABELS:
+            self.module_stack.currentWidget().on_panel_hidden()
         self._release_crop_view()
 
     def _release_crop_view(self):
@@ -7068,9 +7078,9 @@ class ImageCropPage(BasePage):
 
     def on_show(self):
         self._page_visible = True
-        if self._active_module == "scan":
+        if self._active_module not in CROP_MODE_LABELS:
             self._view_visible = False
-            self._ensure_scan_panel().on_panel_shown()
+            self.module_stack.currentWidget().on_panel_shown()
             return
         self._view_visible = True
         self._load_error = None
@@ -7106,7 +7116,10 @@ class ImageCropPage(BasePage):
         return isinstance(fw, (QLineEdit, QAbstractSpinBox, QTextEdit, QPlainTextEdit))
 
     def undo(self):
-        if self._active_module == "scan":
+        if self._active_module == "stitch" and not self._focus_in_text_input():
+            self._stitch_panel.undo()
+            return
+        if self._active_module not in CROP_MODE_LABELS:
             return
         slot = self.active_slot()
         if slot is None or slot.history_index <= 0 or self._focus_in_text_input():
@@ -7119,7 +7132,10 @@ class ImageCropPage(BasePage):
         self.canvas.update()
 
     def redo(self):
-        if self._active_module == "scan":
+        if self._active_module == "stitch" and not self._focus_in_text_input():
+            self._stitch_panel.redo()
+            return
+        if self._active_module not in CROP_MODE_LABELS:
             return
         slot = self.active_slot()
         if slot is None or slot.history_index >= len(slot.history) - 1 \
@@ -7135,9 +7151,9 @@ class ImageCropPage(BasePage):
     # ---------- 周边 / 网图模式 ----------
     def _sync_mode_button(self):
         module = getattr(self, "_active_module", self._crop_mode)
-        if module not in (CROP_MODE_NETWORK, CROP_MODE_PRODUCT, "scan"):
+        if module not in IMAGE_MODULES:
             module = self._crop_mode
-        index = (CROP_MODE_NETWORK, CROP_MODE_PRODUCT, "scan").index(module)
+        index = tuple(IMAGE_MODULES).index(module)
         blocked = self.module_tabs.blockSignals(True)
         self.module_tabs.setCurrentIndex(index)
         self.module_tabs.blockSignals(blocked)
@@ -7152,12 +7168,22 @@ class ImageCropPage(BasePage):
                 self._scan_panel.import_session(self._scan_session)
         return self._scan_panel
 
+    def _ensure_stitch_panel(self):
+        if self._stitch_panel is None:
+            from gui_qt.pages.image_stitch import StitchPanel
+            self._stitch_panel = StitchPanel(self, self.module_stack)
+            self.module_stack.addWidget(self._stitch_panel)
+            self._stitch_panel.busyChanged.connect(lambda _busy: self._sync_ui())
+            if self._stitch_session:
+                self._stitch_panel.import_session(self._stitch_session)
+        return self._stitch_panel
+
     def _on_module_changed(self, index):
-        if 0 <= index < 3:
-            self._set_module((CROP_MODE_NETWORK, CROP_MODE_PRODUCT, "scan")[index])
+        if 0 <= index < len(IMAGE_MODULES):
+            self._set_module(tuple(IMAGE_MODULES)[index])
 
     def _set_module(self, module, *, restoring=False):
-        if module not in (CROP_MODE_NETWORK, CROP_MODE_PRODUCT, "scan"):
+        if module not in IMAGE_MODULES:
             return
         if not restoring and self.has_active_tasks():
             self._sync_mode_button()
@@ -7168,17 +7194,17 @@ class ImageCropPage(BasePage):
             self._release_crop_view()
             self._slots, self._active = [], -1
             self._load_error = None
-        if module == "scan":
+        elif switching and self._active_module not in CROP_MODE_LABELS:
+            self.module_stack.currentWidget().on_panel_hidden()
+        if module not in CROP_MODE_LABELS:
             self._active_module = module
             self._view_visible = False
             self._rebuild_list()
-            panel = self._ensure_scan_panel()
+            panel = self._ensure_scan_panel() if module == "scan" else self._ensure_stitch_panel()
             self.module_stack.setCurrentWidget(panel)
             if self._page_visible:
                 panel.on_panel_shown()
         else:
-            if self._scan_panel is not None:
-                self._scan_panel.on_panel_hidden()
             self._active_module = self._crop_mode = module
             self.module_stack.setCurrentWidget(self._crop_workspace)
             self._view_visible = self._page_visible

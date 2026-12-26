@@ -29,20 +29,19 @@
 
             // ── protobuf 解码 ──
             function decodeVarint(buf, pos) {
-                let result = 0, shift = 0;
-                while (pos < buf.length) {
-                    const b = buf[pos++]; result |= (b & 0x7F) << shift;
-                    if ((b & 0x80) === 0) break; shift += 7; if (shift > 35) break;
-                }
-                return [result, pos];
+                const [value, next] = decodeVarintBig(buf, pos);
+                if (value > 0xffffffffn) throw new Error('Invalid tag or length');
+                return [Number(value), next];
             }
             function decodeVarintBig(buf, pos) {
-                let result = 0n, shift = 0n;
-                while (pos < buf.length) {
-                    const b = buf[pos++]; result |= BigInt(b & 0x7F) << shift;
-                    if ((b & 0x80) === 0) break; shift += 7n;
+                let result = 0n;
+                for (let i = 0; i < 10 && pos < buf.length; i++) {
+                    const b = buf[pos++];
+                    if (i === 9 && b > 1) break;
+                    result |= BigInt(b & 0x7F) << BigInt(i * 7);
+                    if (b < 128) return [result, pos];
                 }
-                return [result, pos];
+                throw new Error('Invalid varint');
             }
             function extractField(buf, targetField) {
                 let pos = 0;
@@ -78,13 +77,18 @@
                 const r = {}; let pos = 0;
                 while (pos < buf.length) {
                     let tag; [tag, pos] = decodeVarint(buf, pos);
-                    const fn = tag >> 3, wt = tag & 7;
-                    if (fn === 0 || fn > 500) break;
+                    const fn = tag >>> 3, wt = tag & 7;
+                    if (!fn || (fn === 11 && wt !== 0)) throw new Error('Invalid message field');
                     if (wt === 0) { let v; [v, pos] = decodeVarintBig(buf, pos);
                         if (fn===3) r.server_id=v.toString(); else if (fn===4) r.created_at_us=v.toString();
                         else if (fn===5) r.order=v.toString(); else if (fn===7) r.sender_uid=v.toString();
-                        else if (fn===6) r.type_code=Number(v); else if (fn===11) r.is_recalled=Number(v);
-                        else if (fn===12) r.visible=Number(v);
+                        else if (fn===6) r.type_code=Number(v);
+                        else if (fn===11) {
+                            const timestamp = v >= 1000000000000n && v < 253402300800000n;
+                            if (r.is_recalled !== undefined || (v !== 0n && v !== 1n && !timestamp)) throw new Error('Invalid recall flag');
+                            r.is_recalled=Number(v);
+                        }
+                        // f12 在正常消息上也为 0，不能当作正文或引用中的可见性标记。
                     } else if (wt === 2) { let len; [len, pos] = decodeVarint(buf, pos);
                         if (len < 0 || pos + len > buf.length) throw new Error('Invalid message length');
                         const slice = buf.slice(pos, pos+len);
@@ -113,54 +117,80 @@
                             } catch {}
                         }
                         pos += len;
-                    } else if (wt === 1) pos += 8; else if (wt === 5) pos += 4; else break;
+                    } else if (wt === 1) pos += 8; else if (wt === 5) pos += 4; else throw new Error('Invalid message type');
                 }
+                if (pos !== buf.length) throw new Error('Invalid message length');
                 return r;
             }
 
+            function uniqueValue(entries, field, wire) {
+                const values = entries.filter(e => e.fn === field && e.wt === wire);
+                if (values.length > 1) throw new Error('Duplicate field');
+                return values[0]?.val;
+            }
+
             function parseResponse(data) {
-                const f6 = extractField(data, 6);
-                if (!f6) return { msgs: [], hasMore: 0, nextTs: null };
-                const f301 = extractField(f6, 301);
-                if (!f301) return { msgs: [], hasMore: 0, nextTs: null };
-                let pos = 0; const msgs = []; let nextTs = null, hasMore = 0;
-                while (pos < f301.length) {
-                    let tag; [tag, pos] = decodeVarint(f301, pos);
-                    const fn = tag >> 3, wt = tag & 7;
-                    if (wt === 0) { let v; [v, pos] = decodeVarintBig(f301, pos);
-                        if (fn===2) nextTs=v.toString(); if (fn===3) hasMore=Number(v);
-                    } else if (wt === 2) { let len; [len, pos] = decodeVarint(f301, pos);
-                        if (fn===1) msgs.push(parseMessage(f301.slice(pos, pos+len)));
-                        pos += len;
-                    } else if (wt === 1) pos += 8; else if (wt === 5) pos += 4; else break;
+                const top = readEntries(data, true);
+                const status = uniqueValue(top, 3, 0);
+                if (status !== 0n && status !== 200n) {
+                    const error = status === 8n ? 'auth' : status === 429n ? 'rate'
+                        : status === undefined ? 'parse' : 'blocked';
+                    return { msgs: [], error };
                 }
+                const f6 = uniqueValue(top, 6, 2);
+                if (!f6) return { msgs: [], error: 'parse' };
+                const f301 = uniqueValue(readEntries(f6, true), 301, 2);
+                if (!f301) return { msgs: [], error: 'parse' };
+                const entries = readEntries(f301, true);
+                if (entries.some(e => (e.fn === 1 && e.wt !== 2) ||
+                    ((e.fn === 2 || e.fn === 3) && e.wt !== 0))) throw new Error('Invalid page');
+                const msgs = entries.filter(e => e.fn === 1 && e.wt === 2).map(e => parseMessage(e.val));
+                const nextTs = uniqueValue(entries, 2, 0)?.toString() ?? null;
+                const hasMore = Number(uniqueValue(entries, 3, 0) ?? 0n);
+                if (hasMore !== 0 && hasMore !== 1) throw new Error('Invalid page');
                 return { msgs, nextTs, hasMore };
             }
 
             // ── 新版 IM 会话列表直连（不依赖页面 conversationStore/IndexedDB） ──
-            function readEntries(buf) {
+            function readEntries(buf, strict = false) {
                 const out = []; let pos = 0;
                 while (pos < buf.length) {
+                    if (out.length >= 100000) throw new Error('Too many fields');
                     let tag; [tag, pos] = decodeVarint(buf, pos);
-                    const fn = tag >> 3, wt = tag & 7;
-                    if (!fn) break;
+                    const fn = tag >>> 3, wt = tag & 7;
+                    if (!fn) {
+                        if (strict) throw new Error('Invalid field');
+                        break;
+                    }
                     if (wt === 0) {
                         let v; [v, pos] = decodeVarintBig(buf, pos);
                         out.push({fn, wt, val: v});
                     } else if (wt === 2) {
                         let len; [len, pos] = decodeVarint(buf, pos);
-                        if (len < 0 || pos + len > buf.length) break;
+                        if (pos + len > buf.length) {
+                            if (strict) throw new Error('Invalid length');
+                            break;
+                        }
                         out.push({fn, wt, val: buf.slice(pos, pos + len)});
                         pos += len;
                     } else if (wt === 1) {
-                        if (pos + 8 > buf.length) break;
+                        if (pos + 8 > buf.length) {
+                            if (strict) throw new Error('Invalid length');
+                            break;
+                        }
                         out.push({fn, wt, val: buf.slice(pos, pos + 8)});
                         pos += 8;
                     } else if (wt === 5) {
-                        if (pos + 4 > buf.length) break;
+                        if (pos + 4 > buf.length) {
+                            if (strict) throw new Error('Invalid length');
+                            break;
+                        }
                         out.push({fn, wt, val: buf.slice(pos, pos + 4)});
                         pos += 4;
-                    } else break;
+                    } else {
+                        if (strict) throw new Error('Unknown wire type');
+                        break;
+                    }
                 }
                 return out;
             }
@@ -494,31 +524,31 @@
                     const allMsgs = [];
                     let ts = timestamp;
                     let hasMore = 1;
-                    let consecutiveErrors = 0;
+                    const fail = error => ({ msgs: [], hasMore: 0, nextTs: null, error });
+                    if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 5) return fail('parse');
                     for (let i = 0; i < maxPages && hasMore; i++) {
+                        let r;
                         try {
-                            const r = await this.call(convId, cursor, ts, 3, convType, inboxType);
-                            if (r.status !== 200) {
-                                console.log('[imApi] page ' + i + ': HTTP ' + r.status);
-                                consecutiveErrors++;
-                                if (consecutiveErrors >= 3) break;
-                                await new Promise(r => setTimeout(r, 3000));
-                                continue;
-                            }
-                            consecutiveErrors = 0;
+                            r = await this.call(convId, cursor, ts, 1, convType, inboxType);
+                        } catch {
+                            return fail('network');
+                        }
+                        if (r.status === 401) return fail('auth');
+                        if (r.status === 429) return fail('rate');
+                        if (r.status !== 200) return fail(r.status === 403 ? 'blocked' : 'network');
+                        if (r.data.length > 8 * 1024 * 1024) return fail('limit');
+                        try {
                             const p = this.parseResponse(r.data);
-                            if (!p.msgs || p.msgs.length === 0) break;
+                            if (p.error) return fail(p.error);
+                            if (p.msgs.some(m => !m.server_id || m.conv_id !== convId)) return fail('parse');
+                            if (p.hasMore && (!p.msgs.length || !p.nextTs || BigInt(p.nextTs) >= BigInt(ts))) {
+                                return fail('parse');
+                            }
                             for (const m of p.msgs) allMsgs.push(m);
                             hasMore = p.hasMore;
                             ts = p.nextTs;
-                            if (i % 10 === 9) await new Promise(r => setTimeout(r, 50));
-                        } catch (e) {
-                            console.log('[imApi] page ' + i + ' error: ' + e.message);
-                            consecutiveErrors++;
-                            if (consecutiveErrors >= 3) {
-                                return { msgs: allMsgs, nextTs: ts, hasMore, error: e.message };
-                            }
-                            await new Promise(r => setTimeout(r, 3000));
+                        } catch {
+                            return fail('parse');
                         }
                     }
                     return { msgs: allMsgs, nextTs: ts, hasMore };
