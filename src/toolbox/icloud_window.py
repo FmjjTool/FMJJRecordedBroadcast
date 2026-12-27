@@ -1,8 +1,4 @@
-"""专用 Edge 登录窗口。只在本次原生 InPrivate 页内衔接统一账号管理器。
-
-Playwright 将 Edge 原生私密页也列在默认 context.pages 中，但该 context 的
-存储接口实际指向普通配置。这里始终绑定私密页，绝不对默认配置读写登录态。
-"""
+"""专用 Edge 普通窗口。仅在已核对的独立配置中处理当前平台登录。"""
 from __future__ import annotations
 
 import math
@@ -37,7 +33,7 @@ _SNAPSHOT_KEYS = {
     "weibo": {"SUB"},
     "kuaishou": {"kuaishou.server.web_st", "kuaishou.server.webday7_st", "passToken"},
 }
-_PRIVATE_ERROR = "无法确认 Edge 原生 InPrivate 窗口，已停止登录。请检查浏览器隐私设置。"
+_WINDOW_ERROR = "无法确认专用 Edge 普通窗口，已停止登录。请检查系统是否强制使用隐私浏览。"
 _DATA_ERROR = "无法安全使用本次网站登录信息，请关闭专用窗口后重试。"
 
 
@@ -51,7 +47,7 @@ def _context_id(session):
     target = session.send("Target.getTargetInfo")["targetInfo"]
     value = target.get("browserContextId")
     if target.get("type") != "page" or not isinstance(value, str) or not value:
-        raise ICloudLoginError(_PRIVATE_ERROR)
+        raise ICloudLoginError(_WINDOW_ERROR)
     return value
 
 
@@ -74,7 +70,7 @@ def _matches_account(rows, keys, current):
 class LoginWindow:
     def __init__(self, base, platform, stop):
         if not isinstance(stop, threading.Event):
-            raise ICloudLoginError(_PRIVATE_ERROR)
+            raise ICloudLoginError(_WINDOW_ERROR)
         self._base = base
         self._platform = platform
         self._hosts = login_hosts(platform)
@@ -84,30 +80,38 @@ class LoginWindow:
         self._roots = {".".join(host.split(".")[-2:]) for host in self._hosts}
         self._domains = self._roots.union(self._hosts)
         self.seeded = {}
-        self._check_open()
         if (base.browser.contexts != [base] or len(base.pages) != 1
                 or base.pages[0].url != "about:blank"):
-            raise ICloudLoginError(_PRIVATE_ERROR)
+            raise ICloudLoginError(_WINDOW_ERROR)
         self._initial = page = base.pages[0]
+        self._check_open()
         self._id = self._page_id(page)
         session = base.browser.new_browser_cdp_session()
         try:
             contexts = session.send("Target.getBrowserContexts")
             default = contexts.get("defaultBrowserContextId")
-            # 普通配置和开发工具临时上下文一律拒绝。拒绝策略忽略 --inprivate 的情况。
-            if (not isinstance(default, str) or not default or self._id == default
+            # 必须是专用配置的默认上下文。拒绝强制隐私浏览或额外的临时上下文。
+            if (not isinstance(default, str) or not default or self._id != default
                     or contexts.get("browserContextIds") != []):
-                raise ICloudLoginError(_PRIVATE_ERROR)
+                raise ICloudLoginError(_WINDOW_ERROR)
             processes = session.send("SystemInfo.getProcessInfo")["processInfo"]
             pids = [item.get("id") for item in processes if item.get("type") == "browser"]
             if len(pids) != 1 or type(pids[0]) is not int or not 0 < pids[0] <= 0xffffffff:
-                raise ICloudLoginError(_PRIVATE_ERROR)
+                raise ICloudLoginError(_WINDOW_ERROR)
             self.pid = pids[0]
         finally:
             session.detach()
-        self._restore(page)
+        # 普通窗口会保留站点数据。已有数据时让网站管理自己的会话，
+        # 不将另一份账号记录或快照叠加进去，也不自动写回账号管理器。
+        existing = self.cookies()
+        if existing:
+            self.seeded = {row["name"]: row["value"] for row in existing}
+        else:
+            self._restore(page)
 
     def _check_open(self):
+        if getattr(self._base, "_fmjj_icloud_login_page", None) is not self._initial:
+            raise ICloudLoginError(_WINDOW_ERROR)
         if self._stop.is_set() or not self._base.browser.is_connected():
             raise ICloudLoginError("专用 Edge 已关闭，请重新打开浏览器登录。")
 
@@ -131,7 +135,7 @@ class LoginWindow:
             except Exception:
                 # 返回主站时，第三方登录弹窗可能恰好在查询期间自行关闭。
                 if not page.is_closed():
-                    raise ICloudLoginError(_PRIVATE_ERROR) from None
+                    raise ICloudLoginError(_WINDOW_ERROR) from None
         return pages
 
     @property
@@ -177,7 +181,7 @@ class LoginWindow:
         session = self._base.new_cdp_session(pages[0])
         try:
             if _context_id(session) != self._id:
-                raise ICloudLoginError(_PRIVATE_ERROR)
+                raise ICloudLoginError(_WINDOW_ERROR)
             self._check_open()
             data = session.send("Network.getCookies", {"urls": list(self._urls)})
             return list(self._rows(data["cookies"]))
@@ -191,7 +195,7 @@ class LoginWindow:
 
         platform = self._platform
         self._check_open()
-        # 腾讯文档沿用干净登录；总开关关闭、已清除或过期时不查旧快照。
+        # 腾讯文档不注入扁平记录。总开关关闭、已清除或过期时不查旧快照。
         raw = "" if platform == "tcdoc" else auth.get_cookie(platform)
         if not raw:
             return

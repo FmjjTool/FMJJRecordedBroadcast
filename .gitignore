@@ -75,6 +75,12 @@ test/_dump/
 # 本地语音识别程序与模型（体积大，运行时下载，不进仓库）
 models/
 
+# 本地 Dolt 运行时、数据目录与运行日志（大文件/运行数据，仅本地保留，不进仓库）
+/runtime/
+/dolt_data/
+/dolt_server.log
+/dolt_server.pid
+
 # 进度报告中的 UI 截图（可再生的展示素材，仅本地保留，不进仓库）
 Progress/*.png
 Progress/**/*.png

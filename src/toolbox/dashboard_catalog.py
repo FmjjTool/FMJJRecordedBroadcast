@@ -74,6 +74,14 @@ class _ReadSession:
             return cached
         connection = None
         try:
+            from toolbox import dolt_runtime as _dolt_rt
+            _entry = _dolt_rt.get_entry_for_path(source) if _dolt_rt.enabled() else None
+            if _entry is not None:
+                connection = sqlite3.connect(str(source), timeout=2)
+                self.connections[key] = connection
+                self.bindings[key] = [["dolt", _entry.db], None]
+                store.configure_query(connection)
+                return connection
             if self.temporary is None:
                 self.temporary = tempfile.TemporaryDirectory(prefix="fmjj-dashboard-")
             folder = Path(self.temporary.name) / str(len(self.connections))

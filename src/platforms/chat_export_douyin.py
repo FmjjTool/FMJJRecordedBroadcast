@@ -681,7 +681,7 @@ def _pending_history(old: list[dict], limit: int, stickers: StickerBatch, out_di
     group for unrelated empty events. Every fetched row can still fill a gap.
     """
     missing, other = set(), set()
-    recent = old[-limit:]
+    recent = old if limit <= 0 else old[-limit:]
     for message in recent:
         if not message.get("id"):
             continue
@@ -762,7 +762,8 @@ def _update_existing(original: dict, current: dict, raw: dict) -> dict:
 
 
 def _merge_history(old: list[dict], fetched: dict[str, dict], hidden: set[str],
-                   conv: dict, me: dict, users: dict) -> tuple[list[dict], int, int, int]:
+                   conv: dict, me: dict, users: dict, *,
+                   max_total: int = MAX_MESSAGES_PER_CONV) -> tuple[list[dict], int, int, int]:
     by_id = {str(m.get("id")): _replay(m) for m in old if isinstance(m, dict)}
     gaps = {str(m["id"]) for m in old if m.get("id") and _needs_content(m)}
     changed = []
@@ -778,7 +779,7 @@ def _merge_history(old: list[dict], fetched: dict[str, dict], hidden: set[str],
     preserved += sum(not is_recalled(by_id[k]) and k not in gaps for k in hidden & by_id.keys())
     # Resolve backwards and forwards references after all pages are merged.
     messages = merge_messages_by_id(changed, list(by_id.values()))
-    if len(messages) > MAX_MESSAGES_PER_CONV:
+    if max_total > 0 and len(messages) > max_total:
         raise ChatExportError("limit", detail="会话超过本地消息数量上限，已保留原有记录")
     unavailable = hidden | {str(m["id"]) for m in messages if m.get("id") and (
         is_recalled(m) or m.get("text") == "[消息不可见]")}
@@ -1912,7 +1913,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
            should_stop=None, identity_check=None, log=None, progress=None) -> dict:
     if mode not in ("incremental", "full"):
         raise ChatExportError("input")
-    if type(max_messages) is not int or not (1 <= max_messages <= MAX_MESSAGES_PER_CONV):
+    if type(max_messages) is not int or not (0 <= max_messages <= MAX_MESSAGES_PER_CONV):
         raise ChatExportError("input")
     if type(only) is not str or len(only) > 300:
         raise ChatExportError("input")
@@ -2071,13 +2072,14 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                 cursor_ts, has_more, hit_known = "9999999999999999", True, False
                 raw_msgs_seen = False
                 # Each incremental HTTP call reads a single 50-message page.
-                # The old 200-batch stop cut a 50,000-message scan off at 10,000.
+                # 0 表示不设数量上限，一直翻页到没有更多历史或补全项已处理完。
                 pages = 1 if use_previous and isinstance(page, DouyinChatHTTP) else 5
-                for _batch in range(MAX_MESSAGES_PER_CONV // 50 // pages + 1):
+                batch_index = 0
+                while True:
                     if should_stop and should_stop():
                         raise ChatExportError("cancelled")
                     check_identity()
-                    if scanned >= max_messages:
+                    if max_messages > 0 and scanned >= max_messages:
                         break
                     result = _fetch_message_batch(page, conv_id, short_id, cursor_ts, pages,
                         2 if is_group else 1, conv.get("inboxType", 1) if direct else 1)
@@ -2107,7 +2109,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                         if msg_id in hidden and not is_recalled(message):
                             continue
                         if msg_id not in fetched and msg_id not in hidden and (scanning_history or msg_id not in known):
-                            if scanned >= max_messages:
+                            if max_messages > 0 and scanned >= max_messages:
                                 continue
                             scanned += 1
                         pending.discard(msg_id)
@@ -2147,9 +2149,12 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                             sender_sec_by_uid.setdefault(sender_uid, sec_uid)
                     next_ts = str(result.get("nextTs") or cursor_ts)
                     has_more = result.get("hasMore", 0) == 1
-                    if scanning_history and _batch % 20 == 0:
-                        progress(scanned, max_messages, "按消息 ID 补全历史记录")
-                    if (hit_known and not pending) or not has_more or scanned >= max_messages:
+                    if scanning_history and batch_index % 20 == 0:
+                        progress(scanned, max_messages if max_messages > 0 else 0,
+                                 "按消息 ID 补全历史记录")
+                    batch_index += 1
+                    if ((hit_known and not pending) or not has_more
+                            or (max_messages > 0 and scanned >= max_messages)):
                         break
                     if (not re.fullmatch(r"[0-9]{1,20}", next_ts) or int(next_ts) >= int(cursor_ts)
                             or scanned == before_scan):
@@ -2164,7 +2169,9 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                     "avatar": _https(conv.get("avatar") or state.get("avatar") or ""),
                     "messages": [],
                 }
-                messages, repaired, unresolved, preserved = _merge_history(old, fetched, hidden, conv_item, me, users)
+                messages, repaired, unresolved, preserved = _merge_history(
+                    old, fetched, hidden, conv_item, me, users,
+                    max_total=MAX_MESSAGES_PER_CONV if max_messages > 0 else 0)
                 stickers.collect(messages, fetched, hidden)
                 conv_item["messages"] = messages
                 repaired_total += repaired
@@ -2284,7 +2291,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
     if not conversations:
         raise ChatExportError("parse", detail="本次没有成功导出任何会话，原有导出文件未更改")
     stickers.download(out_dir, should_stop, check_identity, log, progress)
-    if (stickers.missing and selected_ids and use_previous
+    if (stickers.missing and selected_ids and use_previous and max_messages > 0
             and any(len(conversations[uid]["messages"]) > max_messages for uid in selected_ids if uid in conversations)):
         log(f"本轮最多回查最近 {max_messages} 条消息。要补更早的表情，请调高「消息上限」后点击「更新此会话」。")
     begin_stage(log, progress, "写入导出文件")
@@ -2292,7 +2299,8 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
         raise ChatExportError("cancelled")
     payload = finish_export(out_dir, template_path, "douyin", me,
                             list(conversations.values()), remark=remark,
-                            should_stop=should_stop, identity_check=identity_check)
+                            should_stop=should_stop, identity_check=identity_check,
+                            max_messages=MAX_MESSAGES_PER_CONV if max_messages > 0 else 0)
     payload["repaired"] = repaired_total
     payload["unresolved"] = unresolved_total
     payload["preserved"] = preserved_total

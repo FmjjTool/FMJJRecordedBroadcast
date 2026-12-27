@@ -544,9 +544,10 @@ def records(bank=None):
             's.position, s.subset_id, s.subset_name, s.status, s.summary_total, '
             's.summary_answered, s.summary_correct, s.summary_accuracy, s.summary_total_score, '
             's.summary_earned_score, s.summary_score_rate, '
-            '(SELECT COUNT(*) FROM session_questions q WHERE q.session=s.id) AS total, '
-            '(SELECT COUNT(*) FROM session_answers a WHERE a.session=s.id) AS answered_count '
+            'COALESCE(q.total, 0) AS total, COALESCE(a.answered_count, 0) AS answered_count '
             'FROM sessions s JOIN banks b ON b.id=s.bank '
+            'LEFT JOIN (SELECT session, COUNT(*) AS total FROM session_questions GROUP BY session) q ON q.session=s.id '
+            'LEFT JOIN (SELECT session, COUNT(*) AS answered_count FROM session_answers GROUP BY session) a ON a.session=s.id '
             'WHERE b.archived=0 AND (? IS NULL OR s.bank=?) '
             'ORDER BY s.updated DESC, s.id DESC', (bank, bank))
         result = []

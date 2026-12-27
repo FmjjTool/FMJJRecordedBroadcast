@@ -9,6 +9,7 @@ nested; field discovery and JSON Pointer selection belong to the service.
 """
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import io
@@ -422,33 +423,39 @@ def _sqlite(path, root, check, notify, allowed_tables, allow_missing_tables=Fals
     if allow_missing_tables and allowed_tables is None:
         raise ReaderError("兼容旧库缺表时必须指定业务表白名单，未读取全库")
     # Do not import database owners: many read-looking functions initialise or migrate.
-    with tempfile.TemporaryDirectory(prefix="fmjj-proofreading-db-") as folder:
-        target = Path(folder) / "data.db"
-        wal, journal = Path(str(path) + "-wal"), Path(str(path) + "-journal")
-        target_wal = Path(str(target) + "-wal")
-        for attempt in range(2):
-            check()
-            for sidecar in (wal, journal):
-                if sidecar.exists():
-                    _safe_path(sidecar, root)
-            before = tuple(_stamp(item) for item in (path, wal, journal))
-            if before[0] is None or before[2] and before[2][2]:
-                raise ReaderError("数据库正在更新或回滚日志待处理，请稍后重试")
-            if sum(item[2] for item in before[:2] if item) > MAX_DB_BYTES:
-                raise ReaderError("数据库和 WAL 快照合计超过安全上限")
-            _copy(path, target, check)
-            if before[1] is not None:
-                _copy(wal, target_wal, check)
-            elif target_wal.exists():
-                target_wal.unlink()
-            if before == tuple(_stamp(item) for item in (path, wal, journal)):
-                break
+    from toolbox import dolt_runtime as _dolt_rt
+    _dolt_entry = _dolt_rt.get_entry_for_path(path) if _dolt_rt.enabled() else None
+    with contextlib.ExitStack() as _stack:
+        if _dolt_entry is not None:
+            connection = sqlite3.connect(str(path), timeout=2)
         else:
-            raise ReaderError("数据库连续更新，未取得一致快照")
-        with target.open("rb") as stream:
-            if stream.read(16) != b"SQLite format 3\x00":
-                raise ReaderError("文件不是可读取的 SQLite 数据库")
-        connection = sqlite3.connect(target.as_uri() + "?mode=ro", uri=True, timeout=2)
+            folder = _stack.enter_context(tempfile.TemporaryDirectory(prefix="fmjj-proofreading-db-"))
+            target = Path(folder) / "data.db"
+            wal, journal = Path(str(path) + "-wal"), Path(str(path) + "-journal")
+            target_wal = Path(str(target) + "-wal")
+            for attempt in range(2):
+                check()
+                for sidecar in (wal, journal):
+                    if sidecar.exists():
+                        _safe_path(sidecar, root)
+                before = tuple(_stamp(item) for item in (path, wal, journal))
+                if before[0] is None or before[2] and before[2][2]:
+                    raise ReaderError("数据库正在更新或回滚日志待处理，请稍后重试")
+                if sum(item[2] for item in before[:2] if item) > MAX_DB_BYTES:
+                    raise ReaderError("数据库和 WAL 快照合计超过安全上限")
+                _copy(path, target, check)
+                if before[1] is not None:
+                    _copy(wal, target_wal, check)
+                elif target_wal.exists():
+                    target_wal.unlink()
+                if before == tuple(_stamp(item) for item in (path, wal, journal)):
+                    break
+            else:
+                raise ReaderError("数据库连续更新，未取得一致快照")
+            with target.open("rb") as stream:
+                if stream.read(16) != b"SQLite format 3\x00":
+                    raise ReaderError("文件不是可读取的 SQLite 数据库")
+            connection = sqlite3.connect(target.as_uri() + "?mode=ro", uri=True, timeout=2)
         stopped = [False]
         try:
             connection.execute("PRAGMA query_only=ON")

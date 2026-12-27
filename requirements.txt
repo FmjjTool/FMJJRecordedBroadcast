@@ -28,6 +28,7 @@ pywin32>=312; sys_platform == "win32"  # 文件时间页改创建时间（缺失
 send2trash>=2.2.0  # 音频删除走系统回收站（缺失时退化为永久删除）
 python-docx>=1.2.0  # 证书生成器读 docx 协议（缺失时只支持 txt/md/pdf）
 PyMuPDF>=2.2  # 证书生成器读 pdf 协议（缺失时提示改用 txt/docx）
+PyMySQL>=1.2.4  # 完整 Dolt 引擎（dolt sql-server）；仅启用 Dolt 时必需，缺失拒绝启动
 
 # 可选依赖（缺失时引擎自动降级；psutil 缺失时性能监控回退 ctypes）
 playwright>=1.66.0

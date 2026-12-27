@@ -120,6 +120,45 @@ def read_recent(db_path, *, filepath: str | None = None,
         return []
 
     limit = max(1, min(60, int(limit)))
+    from toolbox import dolt_runtime as _dolt_rt
+    _dolt_entry = _dolt_rt.get_entry_for_path(path) if _dolt_rt.enabled() else None
+    if _dolt_entry is not None:
+        conn = sqlite3.connect(str(path), timeout=3)
+        try:
+            conn.row_factory = sqlite3.Row
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                ("tag_history",),
+            ).fetchone()
+            if not has_table:
+                return []
+            columns = ("serial", "filepath", "createtime") + _SNAPSHOT_FIELDS
+            select = ", ".join(columns)
+            if filepath is None:
+                rows = conn.execute(
+                    f"SELECT {select} FROM tag_history ORDER BY serial DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                return [dict(row) for row in rows]
+            canonical = lambda value: ntpath.normcase(ntpath.normpath(str(value or ""))) if os.name == "nt" else str(value or "")
+            key = canonical(filepath)
+            matched = []
+            cur = conn.execute(f"SELECT {select} FROM tag_history ORDER BY serial DESC")
+            try:
+                while len(matched) < limit:
+                    batch = cur.fetchmany(256)
+                    if not batch:
+                        break
+                    for row in batch:
+                        if canonical(row["filepath"]) == key:
+                            matched.append(dict(row))
+                            if len(matched) >= limit:
+                                break
+            finally:
+                cur.close()
+            return matched
+        finally:
+            conn.close()
     uri = path.resolve().as_uri() + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=3)
     try:

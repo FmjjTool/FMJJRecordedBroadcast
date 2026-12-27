@@ -1,4 +1,4 @@
-"""桌面登录专用 Edge。保留扩展配置，平台登录使用原生 InPrivate 窗口。"""
+"""桌面登录使用独立的 Edge 普通配置，保留 Apple 扩展和网站数据。"""
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
@@ -41,9 +41,7 @@ def _launch(p, data: Path, setup: bool, *, pins: ExitStack):
         raise ICloudLoginError("无法安全启动 Edge 本机通信，请检查 Windows 系统组件。") from None
     args = ["--profile-directory=" + PROFILE, "--disable-sync", "--disable-background-mode"]
     if not setup:
-        # Edge 的原生 InPrivate 才能让扩展后台按标签页 ID 回传消息。
-        # Playwright new_context() 创建的另一种临时窗口无法完成此回传。
-        args.extend(("--no-proxy-server", "--inprivate"))
+        args.append("--no-proxy-server")
     # 仅专用配置允许 Edge 加载已安装的扩展。使用受控驱动管道，无调试端口。
     return p.chromium.launch_persistent_context(
         str(data), channel="msedge", executable_path=executable, headless=False,
@@ -71,8 +69,13 @@ def _edge(*, setup: bool):
                     actual = page.locator("#profile_path").text_content(timeout=3000)
                     if page.url != "edge://version/" or not actual or Path(actual.strip()) != data / PROFILE:
                         raise ICloudLoginError("Edge 未使用专用配置，已停止打开登录页。")
+                    # 把已核对资料目录的首标签交给登录适配器，配置窗口不参与账号操作。
+                    if not setup:
+                        base._fmjj_icloud_login_page = page
                     yield base
                 finally:
+                    if not setup:
+                        base._fmjj_icloud_login_page = None
                     if base.browser.is_connected():
                         base.close()
         except ICloudLoginError:
@@ -83,8 +86,7 @@ def _edge(*, setup: bool):
             raise ICloudLoginError("无法使用专用 Edge，请检查浏览器和扩展，或取消勾选「使用 iCloud 密码」。") from None
 
 
-# 在 Edge 自己的管理页只查询固定 ID。isEnabled 表示开关是否可改，
-# 实际授权是 isActive。既不依赖界面语言、控件树，也不请求扩展内部数据。
+# 普通窗口只需核对固定 ID 的商店来源、类型和启用状态。
 _READ_EXTENSION = """id => new Promise(resolve => {
     if (location.origin !== 'edge://extensions' || location.pathname !== '/' ||
         typeof globalThis.chrome?.developerPrivate?.getExtensionInfo !== 'function') {
@@ -99,8 +101,7 @@ _READ_EXTENSION = """id => new Promise(resolve => {
             resolve(error?.message?.startsWith('No such extension found') ? 'missing' : null);
             return;
         }
-        resolve({id: info.id, state: info.state, type: info.type,
-                 location: info.location, allowed: info.incognitoAccess?.isActive});
+        resolve({id: info.id, state: info.state, type: info.type, location: info.location});
     });
 })"""
 
@@ -108,7 +109,6 @@ _HINTS = {
     "missing": "请在「配置扩展」中添加 Apple 官方的 iCloud 密码扩展。",
     "source": "无法确认 iCloud 密码扩展来源，请在专用 Edge 中检查是否为商店官方版本。",
     "disabled": "iCloud 密码扩展已停用，请在「配置扩展」中启用。",
-    "private": "iCloud 密码扩展已启用，请在「配置扩展」中打开「在 InPrivate 中允许」。",
     "unknown": "无法确认 iCloud 密码扩展状态，请重新打开「配置扩展」检查后重试。",
 }
 
@@ -132,9 +132,7 @@ def _read_status(page) -> str:
         return "source"
     if info.get("state") == "DISABLED":
         return "disabled"
-    if info.get("state") != "ENABLED" or type(info.get("allowed")) is not bool:
-        return "unknown"
-    return "ready" if info["allowed"] else "private"
+    return "ready" if info.get("state") == "ENABLED" else "unknown"
 
 
 def _extension_status(page, stop=None) -> str:
@@ -204,7 +202,7 @@ def configure(stop: threading.Event) -> None:
 
 @contextmanager
 def login_browser(platform: str, stop: threading.Event):
-    """复用通过检查的首个私密页，不另开上下文或切换到普通配置。"""
+    """复用专用配置的普通首标签，使扩展可以直接向登录页回传。"""
     from .icloud_window import LoginWindow, login_hosts
 
     login_hosts(platform)

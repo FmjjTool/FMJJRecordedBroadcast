@@ -1058,6 +1058,8 @@ def _environment():
                "PROGRAMFILES", "PROGRAMFILES(X86)", "COMMONPROGRAMFILES",
                "COMMONPROGRAMFILES(X86)", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"}
     result = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    if os.environ.get("FMJJ_DOLT_CONFIG"):
+        result["FMJJ_DOLT_CONFIG"] = os.environ["FMJJ_DOLT_CONFIG"]
     result["PYTHONDONTWRITEBYTECODE"] = "1"
     return result
 

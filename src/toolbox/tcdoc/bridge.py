@@ -1757,7 +1757,7 @@ def _read_remote_ro(doc_key: str, tab_id: str, *, path: Path, deadline: float) -
             "SELECT COUNT(*), COALESCE(MAX(length(CAST(data_json AS BLOB))),0), "
             "COALESCE(SUM(length(CAST(data_json AS BLOB))),0), "
             "COALESCE(SUM(CASE WHEN typeof(data_json)!='text' THEN 1 ELSE 0 END),0) "
-            "FROM (SELECT data_json FROM rows WHERE doc_key=? AND tab_id=? LIMIT ?)",
+            "FROM (SELECT data_json FROM rows WHERE doc_key=? AND tab_id=? LIMIT ?) AS recent_rows",
             (doc_key, tab_id, _REMOTE_MAX_ROWS + 1)).fetchone()
         if (not measured or any(type(item) is not int or item < 0 for item in measured)
                 or measured[0] > _REMOTE_MAX_ROWS

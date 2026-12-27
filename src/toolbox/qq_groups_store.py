@@ -346,6 +346,36 @@ class SafeHistorySession:
             side=owner.snapshot(DB_NAME+suffix,missing_ok=True)
             if side is not None and side['size']:
                 raise ValueError('QQ群历史库正被使用或存在待恢复日志，请稍后重试')
+        from toolbox import dolt_runtime as _dolt_rt
+        self._dolt_entry = None
+        _owner_path = getattr(owner, 'path', None)
+        if _dolt_rt.enabled() and _owner_path is not None:
+            self._dolt_entry = _dolt_rt.get_entry_for_path(_owner_path / DB_NAME)
+        if self._dolt_entry is not None:
+            db_path = getattr(owner, 'path') / DB_NAME
+            self.conn=sqlite3.connect(str(db_path),timeout=2)
+            self.conn.row_factory=sqlite3.Row
+            self.conn.set_progress_handler(self._progress,1000)
+            try:
+                self.conn.executescript(_SCHEMA)
+                self.conn.execute('PRAGMA trusted_schema=OFF')
+                schema=self.conn.execute('SELECT type,name FROM sqlite_master').fetchall()
+                if any((row['type'],row['name']) not in {
+                        ('table','group_snapshot'),('table','sqlite_sequence'),
+                        ('index','idx_group_snapshot_no_ts')} for row in schema):
+                    raise ValueError('QQ群历史库含未知结构，已保留原文件')
+                columns=[row['name'] for row in self.conn.execute('PRAGMA table_info(group_snapshot)')]
+                if columns!=['id','group_no','name','member_count','member_limit','avatar','avatar_path',
+                             'source','fetched_at','recorded_ts']:
+                    raise ValueError('QQ群历史库字段结构已变化')
+                if self.conn.execute('PRAGMA quick_check').fetchone()[0]!='ok':
+                    raise ValueError('QQ群历史库未通过完整性检查')
+                if self.conn.execute('SELECT COUNT(*) FROM group_snapshot').fetchone()[0]>100000:
+                    raise ValueError('QQ群历史库超过行数预算')
+            except Exception:
+                self.conn.close()
+                raise
+            return
         self.conn=sqlite3.connect(':memory:',timeout=2)
         self.conn.row_factory=sqlite3.Row
         self.conn.set_progress_handler(self._progress,1000)
@@ -402,7 +432,7 @@ class SafeHistorySession:
         rows=self.conn.execute(
             'SELECT * FROM (SELECT *, ROW_NUMBER() OVER '
             '(PARTITION BY group_no ORDER BY recorded_ts DESC,id DESC) AS rn '
-            'FROM group_snapshot) WHERE rn<=? ORDER BY recorded_ts DESC,id DESC',
+            'FROM group_snapshot) AS ranked WHERE rn<=? ORDER BY recorded_ts DESC,id DESC',
             (limit,)).fetchall()
         return [_row_to_dict(row) for row in rows]
 
@@ -424,6 +454,13 @@ class SafeHistorySession:
             self.conn.execute('UPDATE group_snapshot SET name=?,member_count=?,member_limit=?,avatar=?,avatar_path=?,source=? WHERE id=?',
                                (group.name,group.member_count,group.member_limit,'','',source,exists['id']))
         self.conn.commit()
+        if getattr(self, '_dolt_entry', None) is not None:
+            if self.check:self.check()
+            try:
+                self.snapshot=self.owner.snapshot(DB_NAME,missing_ok=True)
+            except Exception:
+                pass
+            return {'status':'saved','verified':True,'backend':'dolt','db':self._dolt_entry.db}
         data=self.conn.serialize()
         if len(data)>32*1024**2:
             raise ValueError('QQ群历史库超过大小预算')

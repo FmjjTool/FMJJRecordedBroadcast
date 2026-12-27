@@ -84,6 +84,35 @@ def database(path, *, initialize, validate, check=None):
         except Exception:
             return 1
 
+    from . import dolt_runtime as _dolt_rt
+    _dolt_entry = _dolt_rt.get_entry_for_path(path) if _dolt_rt.enabled() else None
+    if _dolt_entry is not None:
+        try:
+            connection = sqlite3.connect(str(path), timeout=0)
+            connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * 1024**2)
+            connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 65536)
+            connection.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+            connection.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 256)
+            connection.set_progress_handler(progress, 1000)
+            connection.execute('PRAGMA trusted_schema=OFF')
+            connection.execute('PRAGMA temp_store=MEMORY')
+            connection.set_authorizer(lambda action, *_: sqlite3.SQLITE_DENY if action in {
+                sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH, sqlite3.SQLITE_CREATE_VTABLE,
+                sqlite3.SQLITE_DROP_VTABLE} else sqlite3.SQLITE_OK)
+            ready()
+            initialize(connection)
+            connection.commit()
+            validate(connection)
+            ready()
+            yield connection
+            connection.commit()
+            ready()
+            validate(connection)
+        finally:
+            if connection is not None:
+                connection.close()
+        return
+
     try:
         with recording_directory(path.parent, write=True) as owner:
             def inspect():

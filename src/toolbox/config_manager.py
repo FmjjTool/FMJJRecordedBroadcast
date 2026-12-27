@@ -1016,6 +1016,7 @@ EXPORT_CATEGORIES = {
     "video_danmaku": "采集资料/作品弹幕",
     "live_record": "直播/录制", "livestream_summary": "直播/总结",
     "douyin_emoji": "图片/表情包/抖音", "bili_resource": "图片/B站资源",
+    "qqmusic_resource": "图片/QQ音乐资源",
     "images": "图片/导出的图片", "image_crop": "图片/裁切",
     "cover_source": "图片/封面底图", "cover_output": "图片/套版封面",
     "certificate": "图片/证书",

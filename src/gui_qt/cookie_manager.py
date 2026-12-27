@@ -523,7 +523,7 @@ class CookieManagerDialog(QDialog):
         return bar
 
     def _icloud_hint(self, text=""):
-        text = text or "在专用 Edge 中只添加 Apple 官方扩展，并开启「在 InPrivate 中允许」。"
+        text = text or "专用 Edge 使用普通模式，会保留网站数据，与日常 Edge 分开。"
         self.icloud_status.setText(text)
         self.icloud_status.setToolTip(text)
 
@@ -553,7 +553,7 @@ class CookieManagerDialog(QDialog):
         self.icloud_check.setEnabled(False)
         self.icloud_setup.setText("结束配置")
         self.icloud_busy.show()
-        self._icloud_hint("请在扩展「详细信息」中允许 InPrivate，再关闭窗口。")
+        self._icloud_hint("请在专用 Edge 中添加并启用 Apple 官方的「iCloud 密码」，再关闭窗口。")
 
         def configure():
             try:
@@ -988,7 +988,7 @@ class CookieManagerDialog(QDialog):
 
         dlg = QDialog(self)
         dlg.setObjectName("platformBrowserLogin")
-        dlg.setWindowTitle(f"{title} · iCloud 密码 · InPrivate" if use_icloud else title)
+        dlg.setWindowTitle(f"{title} · iCloud 密码 · 普通模式" if use_icloud else title)
         dlg.resize(1100, 780)
         v = QVBoxLayout(dlg)
         v.setContentsMargins(0, 0, 0, 0)
@@ -1000,7 +1000,7 @@ class CookieManagerDialog(QDialog):
             if plat == "douyin" else
             "  在下方页面完成登录后，点击「已获取」按钮保存 Cookie（页面已自动登录时可直接点击）")
         if use_icloud:
-            hint = QLabel("  如需登录，点击网页中的手机号、账号或密码框，按 iCloud 密码提示操作。登录成功后点「已获取」。")
+            hint = QLabel("  专用 Edge 会保留网站登录。点击手机号、账号或密码框使用 iCloud 密码，确认网页中的账号后再点「已获取」。")
             hint.setWordWrap(True)
             hint.setFrameShape(QFrame.StyledPanel)
             hint.setMargin(4)
@@ -1867,7 +1867,7 @@ class CookieManagerDialog(QDialog):
                         hwnd = _find_window(before, 10.0)
                         if hwnd:
                             post_to_main(lambda h=hwnd: _embed(h))
-                    # 专用 Edge 只在本次私密窗口内跟踪当前平台。
+                    # 专用 Edge 只跟踪本次打开的平台。
                     nick_tries = 0  # 昵称抓取次数（接口风控严，只在登录窗里问得到）
                     poll_i = 0
                     while not state["stop"].is_set():

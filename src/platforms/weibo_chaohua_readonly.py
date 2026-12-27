@@ -103,6 +103,34 @@ def read_database():
     handles, connection, api = [], None, None
     deadline = time.monotonic() + _READ_SECONDS
     try:
+        from toolbox import dolt_runtime as _dolt_rt
+        if _dolt_rt.enabled():
+            try:
+                from platforms.weibo_chaohua_store import db_path as _chaohua_db_path
+                _path = _chaohua_db_path()
+            except Exception:
+                _path = None
+            _entry = _dolt_rt.get_entry_for_path(_path) if _path is not None else None
+            if _entry is not None:
+                if not _path.is_file():
+                    yield None
+                    return
+                connection = sqlite3.connect(str(_path), timeout=1)
+                try:
+                    connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024 * 1024)
+                    connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 16384)
+                    connection.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 128)
+                    connection.row_factory = sqlite3.Row
+                    connection.execute("PRAGMA trusted_schema=OFF")
+                    connection.execute("PRAGMA temp_store=MEMORY")
+                    connection.execute("PRAGMA query_only=ON")
+                    connection.set_progress_handler(
+                        lambda: int(time.monotonic() >= deadline), 1000)
+                    yield connection
+                finally:
+                    connection.close()
+                    connection = None
+                return
         try:
             with open_config_readonly_snapshot(_directory_probe) as directory:
                 api = directory.api

@@ -353,7 +353,8 @@ def write_baseline(out_dir: Path, platform: str, payload: dict, *, check_progres
         raise ChatExportError("storage", detail=str(exc)) from None
 
 
-def normalize_conversations(convs: list[dict]) -> list[dict]:
+def normalize_conversations(convs: list[dict], *,
+                            max_messages: int = MAX_MESSAGES_PER_CONV) -> list[dict]:
     result = []
     for conv in convs or []:
         if not isinstance(conv, dict):
@@ -361,7 +362,9 @@ def normalize_conversations(convs: list[dict]) -> list[dict]:
         item = dict(conv)
         messages = [m for m in (item.get("messages") or []) if isinstance(m, dict)]
         messages.sort(key=lambda m: (m.get("ts") or 0, str(m.get("id") or "")))
-        item["messages"] = messages[:MAX_MESSAGES_PER_CONV]
+        if max_messages > 0:
+            messages = messages[:max_messages]
+        item["messages"] = messages
         item["count"] = len(item["messages"])
         result.append(item)
         if len(result) >= MAX_CONVERSATIONS:
@@ -612,13 +615,13 @@ def _publish_douyin(out_dir: Path, page: Path, html: str, payload: dict, should_
 
 def finish_export(out_dir: Path, template_path: Path, platform: str, me: dict,
                   convs: list[dict], *, remark: str = "", should_stop=None,
-                  identity_check=None) -> dict:
+                  identity_check=None, max_messages: int = MAX_MESSAGES_PER_CONV) -> dict:
     out_dir = _check_target_dir(out_dir)
     meta = platform_meta(platform)
     clean_me = dict(me or {})
     if remark:
         clean_me["remark"] = normalize_remark(remark)
-    normalized = normalize_conversations(convs)
+    normalized = normalize_conversations(convs, max_messages=max_messages)
     payload = {
         "schema_version": SCHEMA_VERSION,
         "platform": platform,

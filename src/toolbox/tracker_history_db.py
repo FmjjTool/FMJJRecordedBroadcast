@@ -267,7 +267,51 @@ class DatabaseSession:
                 time.sleep(0.02)
         raise last or RecordingStoreError()
 
+    def _dolt_entry(self):
+        from . import dolt_runtime as _dolt_rt
+        if not _dolt_rt.enabled() or self.owner is None:
+            return None
+        path = getattr(self.owner, "path", None)
+        if path is None:
+            return None
+        return _dolt_rt.get_entry_for_path(path / DB_NAME)
+
+    def _load_dolt(self, entry):
+        from pathlib import Path
+        db_path = Path(self.owner.path) / DB_NAME
+        self.db_snapshot = self.owner.snapshot(DB_NAME, missing_ok=True)
+        self.connection = sqlite3.connect(str(db_path), timeout=5)
+        self.connection.row_factory = sqlite3.Row
+        self.connection.execute("PRAGMA trusted_schema=OFF")
+        version = self.connection.execute("PRAGMA user_version").fetchone()[0]
+        if version == 1:
+            self._migrate_v1()
+        elif version != SCHEMA_VERSION:
+            raise HistoryDbError("账号历史数据库版本不受支持，原文件已保留")
+        self._validate()
+        if self.account is not None:
+            self.records = self._records_for(self.account)
+            self.snapshot = self.db_snapshot if self._has_account(self.account) else None
+        else:
+            self.snapshot = self.db_snapshot
+        self.raw = b"dolt"
+        self._dolt_mode = True
+        self._dolt_entry = entry
+        self._dolt_token = time.time_ns()
+        self.binding = {
+            "directory": list(self.owner.identity) if self.owner else None,
+            "snapshot": self.db_snapshot,
+            "sha256": hashlib.sha256(f"dolt:{entry.db}:{self._dolt_token}".encode("utf-8")).hexdigest(),
+            "context": self.binding["context"],
+            "backend": "dolt",
+        }
+
     def _load(self):
+        entry = self._dolt_entry()
+        if entry is not None:
+            self._load_dolt(entry)
+            return
+        self._dolt_mode = False
         if self.owner is not None:
             self.db_snapshot, self.raw = self._read_image()
         self.connection = sqlite3.connect(":memory:", timeout=5)
@@ -534,6 +578,29 @@ class DatabaseSession:
     def commit(self):
         if not self.write or self.owner is None or self.connection is None:
             raise _error("历史会话只读")
+        if getattr(self, "_dolt_mode", False):
+            self.connection.commit()
+            if self.connection.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
+                raise _error("账号历史数据库未通过完整性检查，原文件已保留")
+            self._validate()
+            self.raw = b"dolt"
+            self._dolt_token = time.time_ns()
+            try:
+                self.db_snapshot = self.owner.snapshot(DB_NAME, missing_ok=True)
+            except Exception:
+                pass
+            self.snapshot = self.db_snapshot
+            if self.account is not None and not self._has_account(self.account):
+                self.snapshot = None
+            self.binding = {
+                "directory": list(self.owner.identity) if self.owner else None,
+                "snapshot": self.db_snapshot,
+                "sha256": hashlib.sha256(f"dolt:{self._dolt_entry.db}:{self._dolt_token}".encode("utf-8")).hexdigest(),
+                "context": self.binding["context"],
+                "backend": "dolt",
+            }
+            self.last_receipt = {"status": "saved", "verified": True, "backend": "dolt", "db": self._dolt_entry.db}
+            return dict(self.last_receipt)
         self.connection.commit()
         if self.connection.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
             raise _error("账号历史数据库未通过完整性检查，原文件已保留")

@@ -13,6 +13,11 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
 
+# 可选 Dolt 引擎：启用 config/dolt_engine.json 时，在导入任何业务模块/worker 前
+# 安装 sqlite3 → Dolt 兼容层；未启用时保持原生 SQLite 不变。
+from toolbox import dolt_compat as _dolt_compat
+_dolt_compat.install()
+
 # 私有图片解码入口必须早于任务、配置、账号与 Qt 初始化。打包后的
 # multiprocessing 子进程由 freeze_support 消费，不进入普通应用分流。
 if __name__ == "__main__":

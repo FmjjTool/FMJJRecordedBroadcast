@@ -432,11 +432,12 @@ class ChatPlatformPanel(QWidget):
             options_row.addWidget(self.urls_edit, 1)
             self._config_controls.append(self.urls_edit)
         else:
-            limit_caption = QLabel("消息上限")
+            limit_caption = QLabel("消息上限（0=无上限）")
             limit_caption.setProperty("role", "muted")
             self.max_messages_spin = QSpinBox()
-            self.max_messages_spin.setRange(1, MAX_MESSAGES_PER_CONV)
+            self.max_messages_spin.setRange(0, MAX_MESSAGES_PER_CONV)
             self.max_messages_spin.setValue(50000)
+            self.max_messages_spin.setToolTip("填 0 表示不限制消息数量，会一直获取到没有更多历史或遇到本机已有记录")
             self.max_messages_spin.setFixedWidth(92)
             options_row.addWidget(limit_caption)
             options_row.addWidget(self.max_messages_spin)
@@ -2169,7 +2170,8 @@ class ChatPlatformPanel(QWidget):
             self.progress_label.setText(f"进行中：{label or '处理中'} {done}/{total}")
         else:
             self.progress_bar.setRange(0, 0)
-            self.progress_label.setText(f"进行中：{label or '处理中'}")
+            count = f" {done}" if done > 0 else ""
+            self.progress_label.setText(f"进行中：{label or '处理中'}{count}")
 
     def _finish_fetch(self, result, err) -> None:
         self._set_busy(False)

@@ -89,7 +89,7 @@ _ASSET_IMPORT_SUFFIXES = _STORED_SUFFIXES | {
     ".txt", ".json", ".jsonl", ".csv", ".tsv", ".md", ".html", ".htm",
     ".xml", ".xlsx", ".xls", ".pdf", ".ass", ".ssa", ".srt", ".vtt",
     ".lrc", ".log", ".yaml", ".yml", ".nfo", ".avif", ".heic", ".webm",
-    ".m3u", ".m3u8", ".m4s", ".mpd", ".jpg_large", ".krc", ".qrc",
+    ".m3u", ".m3u8", ".m4s", ".mpd", ".jpg_large", ".krc", ".qrc", ".db",
 }
 
 # 表名/列名白名单（导入的 sqlite 可能含任意对象名，防注入）
@@ -1008,9 +1008,15 @@ def _collect_asset_files() -> list:
     """[(绝对路径, 相对导出根路径)]：统一导出目录全树。"""
     root = get_export_dir()
     files = []
+    from . import dolt_runtime as _dolt_rt
+    _dolt_enabled = _dolt_rt.enabled()
     if root.is_dir():
         for p in sorted(root.rglob("*")):
             if p.is_file():
+                # Dolt 映射库的 .db 文件只是占位，真实数据在 Dolt 库里；
+                # 资产数据库走 db/ 快照通道，不把空占位当普通资产文件打包。
+                if _dolt_enabled and _dolt_rt.get_entry_for_path(p) is not None:
+                    continue
                 files.append((p, p.relative_to(root)))
     return files
 

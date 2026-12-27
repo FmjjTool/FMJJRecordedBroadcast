@@ -147,6 +147,11 @@ class Database:
 
     def publish(self):
         if not self.write: raise AnalyticsStoreError('统计会话不可写')
+        if getattr(self, '_dolt_mode', False):
+            self.connection.commit()
+            _validate(self.connection, self.schema)
+            self.receipt = {'status': 'saved', 'verified': True, 'backend': 'dolt', 'db': 'site_visit_stats'}
+            return self.receipt
         self.connection.commit()
         _validate(self.connection, self.schema)
         data = self.connection.serialize()
@@ -177,8 +182,26 @@ def database(schema, *, context=None, write=False):
     try:
         with ExitStack() as stack:
             context = context or stack.enter_context(configuration())
-            stack.enter_context(locked_directory(context['export'], create=write))
             folder = context['export']/'站点监控数据'
+            from toolbox import dolt_runtime as _dolt_rt
+            _entry = _dolt_rt.get_entry_for_path(folder / DB_NAME) if _dolt_rt.enabled() else None
+            if _entry is not None:
+                connection = sqlite3.connect(str(folder / DB_NAME), timeout=0)
+                connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024**2+8192)
+                connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 16384)
+                connection.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+                connection.execute('PRAGMA trusted_schema=OFF')
+                connection.execute('PRAGMA temp_store=MEMORY')
+                connection.execute('PRAGMA max_page_count=32768')
+                _validate(connection, schema)
+                if not write:
+                    connection.execute('PRAGMA query_only=ON')
+                session = Database(connection, None, None, None, [], schema, write)
+                session._dolt_mode = True
+                yielded = True
+                yield session
+                return
+            stack.enter_context(locked_directory(context['export'], create=write))
             folder_guard = stack.enter_context(locked_directory(folder, create=write))
             owner = stack.enter_context(recording_directory(folder, write=write))
             owner.names(128)

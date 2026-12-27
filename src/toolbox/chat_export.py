@@ -436,7 +436,7 @@ def delete_conversation(platform: str, conv_uid: str) -> dict:
                  if isinstance(item, dict) and str(item.get("uid")) != conv_uid]
         if len(convs) == len(payload.get("convs", [])):
             raise ChatExportError("input", detail="未找到要删除的会话")
-        payload["convs"] = normalize_conversations(convs)
+        payload["convs"] = normalize_conversations(convs, max_messages=0)
         payload["total"] = sum(len(item.get("messages") or []) for item in payload["convs"])
         out_dir = export_dir(platform, create=True)
         with _CONFIG_LOCK:
