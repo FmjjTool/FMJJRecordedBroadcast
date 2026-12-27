@@ -33,6 +33,7 @@ import urllib.request
 from concurrent.futures import wait
 
 from . import douyin_quality
+from .process_tree import assign_job, close_job, create_kill_job
 from .douyin_quality import QUALITY_LABEL as DOUYIN_QUALITY_LABEL, QUALITY_ORDER as DOUYIN_QUALITY_ORDER
 
 # ==================== 常量 ====================
@@ -777,6 +778,7 @@ class FfmpegRecorder:
         self.on_media_start = on_media_start   # (wall_ms, file_path, pts_ms)
         self._media_started = False
         self._proc = None
+        self._job = None
         self._errf = None
         self._out = None
         self._pump_t = None
@@ -994,7 +996,7 @@ class FfmpegRecorder:
             if use_pipe:
                 # 管道 + 追加写：断流重连后接着原文件写，不截断已录内容
                 self._out = open(self.path, "ab")
-                self._proc = subprocess.Popen(
+                self._proc = self._spawn_recording_process(
                     args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=self._errf, bufsize=0,
                     creationflags=CREATE_NO_WINDOW)
@@ -1002,11 +1004,18 @@ class FfmpegRecorder:
                                                 name="ffmpeg-pump")
                 self._pump_t.start()
             else:
-                self._proc = subprocess.Popen(
+                self._proc = self._spawn_recording_process(
                     args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                     stderr=self._errf, creationflags=CREATE_NO_WINDOW)
-        except OSError as e:
+        except (OSError, RuntimeError) as e:
             self.error = str(e)
+            if self._proc is not None:
+                try:
+                    if self._proc.poll() is None:
+                        self._proc.terminate()
+                except Exception:
+                    pass
+                self._proc = None
             self._close_all()
             self._stop_hls_relay()
             return False
@@ -1161,7 +1170,44 @@ class FfmpegRecorder:
         finally:
             self._stop_hls_relay()
 
+    def _spawn_recording_process(self, args, **kwargs):
+        """非抖音录制进程挂入本进程 Job：主程序崩溃/强杀时随进程树一起关闭。"""
+        job = create_kill_job()
+        if not job:
+            raise RuntimeError("无法建立录制进程树保护")
+        self._job = job
+        try:
+            proc = subprocess.Popen(args, **kwargs)
+        except Exception:
+            self._close_job()
+            raise
+        try:
+            assigned = bool(assign_job(job, proc))
+        except Exception:
+            assigned = False
+        if not assigned:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            self._close_job()
+            raise RuntimeError("无法将录制进程纳入程序进程树")
+        return proc
+
+    def _close_job(self):
+        job, self._job = self._job, None
+        if job is not None:
+            try:
+                close_job(job)
+            except Exception:
+                pass
+
     def _close_all(self):
+        self._close_job()
         for attr in ("_out", "_errf"):
             f = getattr(self, attr, None)
             setattr(self, attr, None)

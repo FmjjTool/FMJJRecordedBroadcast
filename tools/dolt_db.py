@@ -738,7 +738,9 @@ def main(argv=None):
         return 0
     cfg = load_cfg()
     if args.cmd == "start":
-        rt.ensure_server(cfg)
+        # 维护命令显式常驻：不绑定本进程 Job，退出不自动关闭；由 stop 子命令停止。
+        # 软件主程序启动时会把无主服务清掉并改由主程序持有。
+        rt.ensure_server(cfg, persistent=True)
         print(json.dumps(rt.status(cfg), ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "stop":

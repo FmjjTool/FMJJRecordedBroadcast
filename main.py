@@ -66,6 +66,16 @@ def _reject_ambiguous_early_entry(argv):
 
 _reject_ambiguous_early_entry(sys.argv)
 
+
+def _run_entry_with_dolt(entry):
+    """顶级入口统一持有 Dolt：启用时启动即拉起，退出即关闭；子进程只消费。"""
+    from toolbox import dolt_runtime as _dolt_runtime
+    _dolt_runtime.begin_owner_session()
+    try:
+        return entry()
+    finally:
+        _dolt_runtime.end_owner_session()
+
 if "--migrate-compare-worker" in sys.argv:
     from toolbox.migrate_compare_worker import worker_main as _migrate_compare_main
 
@@ -140,7 +150,7 @@ if "--webui" in sys.argv:
         from toolbox.webui.runner import main as _webui_main
         return _webui_main(sys.argv, token=token)
 
-    sys.exit(_run_webui())
+    sys.exit(_run_entry_with_dolt(_run_webui))
 
 # CLI-only output safety; workers, WebUI and the desktop keep their existing paths.
 if any(flag in sys.argv for flag in (
@@ -237,7 +247,7 @@ if "--tcdoc-collect" in sys.argv:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
     from toolbox.tcdoc.job import main as _tcdoc_job
 
-    sys.exit(_tcdoc_job())
+    sys.exit(_run_entry_with_dolt(_tcdoc_job))
 
 # 账号追踪定时任务入口：--tracker-collect（网媒）/ --music-collect（音乐），
 # 同样必须在 PySide6 导入前拦截（无窗口、不加载 Qt）。
@@ -248,7 +258,8 @@ if "--tracker-collect" in sys.argv or "--music-collect" in sys.argv:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
     from toolbox.account_tracker_job import main as _tracker_job
 
-    sys.exit(_tracker_job("tracker" if "--tracker-collect" in sys.argv else "music"))
+    _tracker_mode = "tracker" if "--tracker-collect" in sys.argv else "music"
+    sys.exit(_run_entry_with_dolt(lambda: _tracker_job(_tracker_mode)))
 
 # 夸克网盘备份定时任务入口：--quark-backup（同样在 PySide6 导入前拦截，无窗口）。
 if "--quark-backup" in sys.argv:
@@ -258,7 +269,7 @@ if "--quark-backup" in sys.argv:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
     from toolbox.quark.job import main as _quark_job
 
-    sys.exit(_quark_job())
+    sys.exit(_run_entry_with_dolt(_quark_job))
 
 # 站点访问统计定时任务入口：--webwiki-analytics（每日采集 mandisa.wiki 后台统计，
 # 同样在 PySide6 导入前拦截，无窗口）。
@@ -269,7 +280,7 @@ if "--webwiki-analytics" in sys.argv:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
     from toolbox.webwiki.analytics_job import main as _wiki_analytics_job
 
-    sys.exit(_wiki_analytics_job())
+    sys.exit(_run_entry_with_dolt(_wiki_analytics_job))
 
 # 粉丝群人数快照定时任务入口：--fan-groups-snapshot（同样在 PySide6 导入前拦截）。
 if "--fan-groups-snapshot" in sys.argv:
@@ -279,7 +290,7 @@ if "--fan-groups-snapshot" in sys.argv:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
     from toolbox.fan_groups_task import main as _fan_groups_job
 
-    sys.exit(_fan_groups_job())
+    sys.exit(_run_entry_with_dolt(_fan_groups_job))
 
 # 信息获取作品增量定时任务入口：--info-collect（同样在 PySide6 导入前拦截）。
 if "--info-collect" in sys.argv:
@@ -289,7 +300,7 @@ if "--info-collect" in sys.argv:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
     from toolbox.info_collect_task import main as _info_collect_job
 
-    sys.exit(_info_collect_job())
+    sys.exit(_run_entry_with_dolt(_info_collect_job))
 
 # 内容采集定时入口：超话 / 抖音指数 / 网易云乐迷团；单次执行，不创建窗口或加载 Qt。
 if ("--chaohua-collect" in sys.argv or "--douyin-index-collect" in sys.argv
@@ -300,9 +311,9 @@ if ("--chaohua-collect" in sys.argv or "--douyin-index-collect" in sys.argv
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
     from toolbox.content_collect import main as _content_collect_job
 
-    sys.exit(_content_collect_job(
-        "chaohua" if "--chaohua-collect" in sys.argv else
-        "douyin_index" if "--douyin-index-collect" in sys.argv else "netease_fans"))
+    _content_mode = ("chaohua" if "--chaohua-collect" in sys.argv else
+                    "douyin_index" if "--douyin-index-collect" in sys.argv else "netease_fans")
+    sys.exit(_run_entry_with_dolt(lambda: _content_collect_job(_content_mode)))
 
 # 歌曲合集创建命令行入口：--music-playlist（无窗口，不加载 Qt）。
 if "--music-playlist" in sys.argv:
@@ -313,7 +324,7 @@ if "--music-playlist" in sys.argv:
     from toolbox.music_playlist_job import main as _music_playlist_job
 
     _player_args = [arg for arg in sys.argv[1:] if arg != "--music-playlist"]
-    sys.exit(_music_playlist_job(_player_args))
+    sys.exit(_run_entry_with_dolt(lambda: _music_playlist_job(_player_args)))
 
 from toolbox.startup_diagnostics import (
     bootstrap as _start_diagnostics, phase as _startup_phase,
@@ -468,6 +479,11 @@ def main():
         if sys.stderr is not None:
             sys.stderr.write("应用日志初始化失败：请检查日志目录权限与磁盘空间。\n")
     _diagnostic_exception_hook()
+
+    # Dolt 数据服务随软件启动：由本进程拉起、绑定进程树，退出时关闭。
+    with _startup_phase("启动 Dolt 数据服务"):
+        from toolbox import dolt_runtime as _dolt_runtime
+        _dolt_runtime.begin_owner_session()
 
     # QtWebEngine 已随内嵌登录改造移除（登录走系统 Edge + Playwright 嵌入），
     # AA_ShareOpenGLContexts 保留给 QtMultimedia 视频预览的 GL 上下文共享
@@ -654,6 +670,14 @@ def main():
         if "toolbox.proxy" in sys.modules:
             from toolbox.proxy import shutdown as _proxy_shutdown
             _proxy_shutdown()
+    except Exception:
+        pass
+
+    # Dolt 数据服务：只关闭本进程拉起并持有的服务
+    try:
+        if "toolbox.dolt_runtime" in sys.modules:
+            from toolbox import dolt_runtime as _dolt_runtime
+            _dolt_runtime.end_owner_session()
     except Exception:
         pass
 

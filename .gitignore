@@ -80,6 +80,7 @@ models/
 /dolt_data/
 /dolt_server.log
 /dolt_server.pid
+/dolt_server.owner.json
 
 # 进度报告中的 UI 截图（可再生的展示素材，仅本地保留，不进仓库）
 Progress/*.png
