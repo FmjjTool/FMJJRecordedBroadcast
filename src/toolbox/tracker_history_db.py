@@ -276,10 +276,15 @@ class DatabaseSession:
             return None
         return _dolt_rt.get_entry_for_path(path / DB_NAME)
 
+    def _dolt_snapshot(self):
+        # Dolt 模式的数据在 Dolt 服务中，目录里的 账号历史.db 只是占位文件；
+        # 不打开它，避免并发读取会话与写入会话因文件共享权限互相拒绝。
+        return {"identity": None, "size": 0, "mtime_ns": 0}
+
     def _load_dolt(self, entry):
         from pathlib import Path
         db_path = Path(self.owner.path) / DB_NAME
-        self.db_snapshot = self.owner.snapshot(DB_NAME, missing_ok=True)
+        self.db_snapshot = self._dolt_snapshot()
         self.connection = sqlite3.connect(str(db_path), timeout=5)
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA trusted_schema=OFF")
@@ -585,10 +590,7 @@ class DatabaseSession:
             self._validate()
             self.raw = b"dolt"
             self._dolt_token = time.time_ns()
-            try:
-                self.db_snapshot = self.owner.snapshot(DB_NAME, missing_ok=True)
-            except Exception:
-                pass
+            self.db_snapshot = self._dolt_snapshot()
             self.snapshot = self.db_snapshot
             if self.account is not None and not self._has_account(self.account):
                 self.snapshot = None

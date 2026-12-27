@@ -341,17 +341,15 @@ class SafeHistorySession:
         self.owner,self.write,self.check=owner,write,check
         self.reserve=reserve
         self.deadline=time.monotonic()+10
-        self.snapshot=owner.snapshot(DB_NAME,missing_ok=True)
-        for suffix in ('-wal','-shm','-journal'):
-            side=owner.snapshot(DB_NAME+suffix,missing_ok=True)
-            if side is not None and side['size']:
-                raise ValueError('QQ群历史库正被使用或存在待恢复日志，请稍后重试')
         from toolbox import dolt_runtime as _dolt_rt
         self._dolt_entry = None
         _owner_path = getattr(owner, 'path', None)
         if _dolt_rt.enabled() and _owner_path is not None:
             self._dolt_entry = _dolt_rt.get_entry_for_path(_owner_path / DB_NAME)
         if self._dolt_entry is not None:
+            # Dolt 模式的数据在 Dolt 服务中，目录里的 qq_groups.db 只是占位文件；
+            # 不打开它，避免并发读取会话与写入会话因文件共享权限互相拒绝。
+            self.snapshot={'identity':None,'size':0,'mtime_ns':0}
             db_path = getattr(owner, 'path') / DB_NAME
             self.conn=sqlite3.connect(str(db_path),timeout=2)
             self.conn.row_factory=sqlite3.Row
@@ -376,6 +374,11 @@ class SafeHistorySession:
                 self.conn.close()
                 raise
             return
+        self.snapshot=owner.snapshot(DB_NAME,missing_ok=True)
+        for suffix in ('-wal','-shm','-journal'):
+            side=owner.snapshot(DB_NAME+suffix,missing_ok=True)
+            if side is not None and side['size']:
+                raise ValueError('QQ群历史库正被使用或存在待恢复日志，请稍后重试')
         self.conn=sqlite3.connect(':memory:',timeout=2)
         self.conn.row_factory=sqlite3.Row
         self.conn.set_progress_handler(self._progress,1000)
@@ -456,10 +459,6 @@ class SafeHistorySession:
         self.conn.commit()
         if getattr(self, '_dolt_entry', None) is not None:
             if self.check:self.check()
-            try:
-                self.snapshot=self.owner.snapshot(DB_NAME,missing_ok=True)
-            except Exception:
-                pass
             return {'status':'saved','verified':True,'backend':'dolt','db':self._dolt_entry.db}
         data=self.conn.serialize()
         if len(data)>32*1024**2:

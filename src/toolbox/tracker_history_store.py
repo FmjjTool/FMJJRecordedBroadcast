@@ -372,10 +372,18 @@ def _write_backend_owner(owner, backend):
     owner.backup_replace(BACKEND_FILE, data, snapshot)
 
 
+def _dolt_active(path):
+    """Return True when this account-history directory is backed by Dolt."""
+    from toolbox import dolt_runtime as _dolt_rt
+    return bool(_dolt_rt.enabled() and _dolt_rt.get_entry_for_path(path / DB_NAME) is not None)
+
+
 def _effective_backend(category, path):
     backend = _read_backend(path)
     if backend != 'auto':
         return backend
+    if _dolt_active(path):
+        return 'db'
     try:
         for attempt in range(40):
             try:
@@ -447,11 +455,13 @@ def history_migration_status(category):
     """Read-only dry-run report for the legacy workbook history."""
     with location(category) as path:
         backend = _read_backend(path)
-        db_exists = False
+        dolt_active = _dolt_active(path)
+        db_exists = dolt_active
         legacy, errors = [], []
         try:
             with recording_directory(path, write=False) as owner:
-                db_exists = owner.snapshot(DB_NAME, missing_ok=True) is not None
+                if not dolt_active:
+                    db_exists = owner.snapshot(DB_NAME, missing_ok=True) is not None
                 for name in owner.names(10000):
                     if not _legacy_name(name):
                         continue
@@ -494,10 +504,11 @@ def migrate_history(category, *, confirmed=False):
         names = '、'.join(item['file'] for item in status['errors'][:3])
         raise HistoryError(f'存在无法读取的旧历史文件，已停止迁移：{names}')
     with location(category) as path:
+        dolt_active = _dolt_active(path)
         with recording_directory(path, write=True) as owner:
             names = [name for name in owner.names(10000) if _legacy_name(name)]
-            db_snapshot = owner.snapshot(DB_NAME, missing_ok=True)
-            if not names and db_snapshot is None:
+            db_snapshot = None if dolt_active else owner.snapshot(DB_NAME, missing_ok=True)
+            if not names and db_snapshot is None and not dolt_active:
                 return {'status': 'empty', 'category': category,
                         'db_path': str(path / DB_NAME), 'legacy': []}
             snapshot_dir = _snapshot_dir(path)

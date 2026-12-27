@@ -108,7 +108,9 @@ class _ReadSession:
     def close(self):
         try:
             for connection in self.connections.values():
-                if isinstance(connection, sqlite3.Connection):
+                if connection is None or isinstance(connection, Exception):
+                    continue
+                if callable(getattr(connection, "close", None)):
                     connection.close()
         finally:
             if self.temporary is not None:
