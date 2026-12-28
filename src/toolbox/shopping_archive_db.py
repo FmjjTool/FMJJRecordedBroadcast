@@ -165,8 +165,28 @@ def _relative(path: Path, root: Path) -> str:
         return path.name
 
 
-def archive_json(platform: str, path, payload) -> str:
-    """Upsert one JSON sidecar into the archive; return its category label."""
+_WRITES = {
+    "item": (
+        "INSERT INTO items (platform,item_id,title,shop_id,shop_name,price,"
+        "fetched_at,json_path,payload_json,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(platform,item_id) DO UPDATE SET title=excluded.title,"
+        "shop_id=excluded.shop_id,shop_name=excluded.shop_name,price=excluded.price,"
+        "fetched_at=excluded.fetched_at,json_path=excluded.json_path,"
+        "payload_json=excluded.payload_json,updated_at=excluded.updated_at"),
+    "shop": (
+        "INSERT INTO shops (platform,shop_id,name,json_path,payload_json,updated_at) "
+        "VALUES(?,?,?,?,?,?) ON CONFLICT(platform,shop_id) DO UPDATE SET "
+        "name=excluded.name,json_path=excluded.json_path,"
+        "payload_json=excluded.payload_json,updated_at=excluded.updated_at"),
+    "batch": (
+        "INSERT INTO batches (platform,batch_key,json_path,payload_json,updated_at) "
+        "VALUES(?,?,?,?,?) ON CONFLICT(platform,batch_key) DO UPDATE SET "
+        "json_path=excluded.json_path,payload_json=excluded.payload_json,"
+        "updated_at=excluded.updated_at"),
+}
+
+
+def _archive_row(platform: str, path, payload):
     if platform not in PLATFORMS:
         raise ValueError("未知购物平台，无法归档")
     path = Path(path)
@@ -176,47 +196,42 @@ def archive_json(platform: str, path, payload) -> str:
     relative = _relative(path, root)
     item = _item_values(platform, payload, relative)
     shop = _shop_values(platform, payload)
+    if item:
+        return "item", (platform, item["item_id"], item["title"], item["shop_id"],
+                        item["shop_name"], item["price"], item["fetched_at"], relative,
+                        data.decode("utf-8"), now)
+    if shop:
+        return "shop", (platform, shop["shop_id"], shop["name"], relative, data.decode("utf-8"), now)
+    key = hashlib.sha256(relative.encode("utf-8")).hexdigest()
+    return "batch", (platform, key, relative, data.decode("utf-8"), now)
+
+
+def _store_batch(batch):
+    """同类语句复用连接和事务，按源文件的遍历顺序处理同键覆盖。"""
+    if not batch:
+        return
     conn = _connect(create=True)
     if conn is None:
         raise OSError("购物归档数据库不可用")
     try:
         conn.execute("BEGIN IMMEDIATE")
-        if item:
-            conn.execute(
-                "INSERT INTO items (platform,item_id,title,shop_id,shop_name,price,"
-                "fetched_at,json_path,payload_json,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(platform,item_id) DO UPDATE SET title=excluded.title,"
-                "shop_id=excluded.shop_id,shop_name=excluded.shop_name,price=excluded.price,"
-                "fetched_at=excluded.fetched_at,json_path=excluded.json_path,"
-                "payload_json=excluded.payload_json,updated_at=excluded.updated_at",
-                (platform, item["item_id"], item["title"], item["shop_id"],
-                 item["shop_name"], item["price"], item["fetched_at"], relative,
-                 data.decode("utf-8"), now))
-            kind = "item"
-        elif shop:
-            conn.execute(
-                "INSERT INTO shops (platform,shop_id,name,json_path,payload_json,updated_at) "
-                "VALUES(?,?,?,?,?,?) ON CONFLICT(platform,shop_id) DO UPDATE SET "
-                "name=excluded.name,json_path=excluded.json_path,"
-                "payload_json=excluded.payload_json,updated_at=excluded.updated_at",
-                (platform, shop["shop_id"], shop["name"], relative, data.decode("utf-8"), now))
-            kind = "shop"
-        else:
-            key = hashlib.sha256(relative.encode("utf-8")).hexdigest()
-            conn.execute(
-                "INSERT INTO batches (platform,batch_key,json_path,payload_json,updated_at) "
-                "VALUES(?,?,?,?,?) ON CONFLICT(platform,batch_key) DO UPDATE SET "
-                "json_path=excluded.json_path,payload_json=excluded.payload_json,"
-                "updated_at=excluded.updated_at",
-                (platform, key, relative, data.decode("utf-8"), now))
-            kind = "batch"
+        for kind, sql in _WRITES.items():
+            rows = [values for label, values in batch if kind == label]
+            if rows:
+                conn.executemany(sql, rows)
         conn.commit()
-        return kind
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
+
+
+def archive_json(platform: str, path, payload) -> str:
+    """Upsert one JSON sidecar into the archive; return its category label."""
+    row = _archive_row(platform, path, payload)
+    _store_batch([row])
+    return row[0]
 
 
 def _iter_json(root: Path, limit=20000):
@@ -244,6 +259,8 @@ def reindex(export_root=None, *, dry_run=True) -> dict:
         root = (config_manager.export_category_path(category, Path(export_root))
                 if export_root is not None else config_manager.get_export_subdir_path(category))
         stats = {"files": 0, "items": 0, "shops": 0, "batches": 0, "skipped": 0}
+        batch = []
+        batch_bytes = 0
         for path in _iter_json(root):
             stats["files"] += 1
             try:
@@ -254,12 +271,24 @@ def reindex(export_root=None, *, dry_run=True) -> dict:
                     shop = _shop_values(platform, payload)
                     stats["items" if item else "shops" if shop else "batches"] += 1
                 else:
-                    kind = archive_json(platform, path, payload)
-                    stats[{"item": "items", "shop": "shops", "batch": "batches"}[kind]] += 1
+                    row = _archive_row(platform, path, payload)
+                    size = len(row[1][-2].encode("utf-8"))
             except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
                 stats["skipped"] += 1
                 report["errors"].append({"platform": platform, "file": str(path),
                                          "error": str(exc)[:200]})
+                continue
+            if dry_run:
+                continue
+            # 数据库错误不可当作坏 JSON 跳过，也不能重试结果未知的提交。
+            if batch and (len(batch) >= 64 or batch_bytes + size > MAX_JSON):
+                _store_batch(batch)
+                batch.clear()
+                batch_bytes = 0
+            batch.append(row)
+            batch_bytes += size
+            stats[{"item": "items", "shop": "shops", "batch": "batches"}[row[0]]] += 1
+        _store_batch(batch)
         report["platforms"][platform] = stats
     report["total"] = {key: sum(int(item[key]) for item in report["platforms"].values())
                        for key in ("files", "items", "shops", "batches", "skipped")}

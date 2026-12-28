@@ -1001,8 +1001,24 @@ def _com_task_error_code(exc):
     return code if type(code) is int else None
 
 
+def _run_status(when, code, running=False) -> dict:
+    """Only pass a normalized local timestamp and an integer exit code to the task center."""
+    if isinstance(when, datetime):
+        when = when.strftime("%Y-%m-%d %H:%M:%S")
+    stamp = _next_run_dt(when) if type(when) is str and len(when) <= 32 else None
+    if type(code) is str and re.fullmatch(r"(?:-?[0-9]{1,10}|0[xX][0-9a-fA-F]{1,8})", code):
+        code = int(code, 16 if code.lower().startswith("0x") else 10)
+    if type(code) is not int or not -(2**31) <= code < 2**32:
+        code = None
+    # Never-run slots may return a sentinel date as well as SCHED_S_TASK_HAS_NOT_RUN.
+    if stamp is None or stamp.year < 2000 or code == 0x41303:
+        return {}
+    return {"last_run": stamp.strftime("%Y-%m-%d %H:%M:%S"), "last_code": code,
+            "running": running is True or code == 0x41301}
+
+
 def _com_task_status(root, name: str) -> dict:
-    """Read-only status / next-run for one whitelisted task from Task Scheduler COM."""
+    """Read-only status and run times for one whitelisted task from Task Scheduler COM."""
     unknown = {"name": name, "state": "unknown", "next_run": "-",
                "error": "系统计划任务状态无法核实"}
     task = None
@@ -1023,7 +1039,21 @@ def _com_task_status(root, name: str) -> dict:
                         next_run = text
         except Exception:
             next_run = "-"
-        return {"name": name, "state": "present", "next_run": next_run, "error": ""}
+        status = {"name": name, "state": "present", "next_run": next_run, "error": ""}
+        try:
+            last_run = task.LastRunTime
+            try:
+                code = task.LastTaskResult
+            except Exception:
+                code = None
+            try:
+                running = task.State == 4
+            except Exception:
+                running = False
+            status.update(_run_status(last_run, code, running))
+        except Exception:
+            pass  # Optional run metadata must never change the installation state.
+        return status
     finally:
         task = None
 
@@ -1084,7 +1114,12 @@ def _native_statuses_cli(checked, *, deadline=None, is_cancelled=None) -> dict[s
             result[name] = {"name": name, "state": "absent", "next_run": "-", "error": ""}
             continue
         next_run = str(data.get("Next Run Time") or data.get("下次运行时间") or "-")[:128]
-        result[name] = {"name": name, "state": "present", "next_run": next_run, "error": ""}
+        previous = _run_status(
+            data.get("Last Run Time") or data.get("上次运行时间"),
+            data.get("Last Result") or data.get("上次结果") or data.get("上次运行结果"),
+            (data.get("Status") or data.get("状态")) in ("Running", "正在运行", "运行中"))
+        result[name] = {"name": name, "state": "present", "next_run": next_run, "error": "",
+                        **previous}
     return result
 
 

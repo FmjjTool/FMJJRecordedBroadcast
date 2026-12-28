@@ -89,9 +89,18 @@ class DesktopRecordController:
             execution = "unknown" if call["started"] else "not_started"
             return public_action({"ok": False, "execution": execution}, "start_record")
 
+        def shutting_down():
+            # 只在 Qt 线程检查，已入队的请求也不能在确认退出后重新打开窗口。
+            window = getattr(self._app, "live_record_win", None)
+            return (getattr(self._app, "_quitting", False)
+                    or getattr(self._app, "_confirming_exit", False)
+                    or getattr(window, "shutdown_pending", False)
+                    or getattr(window, "shutdown_complete", False)
+                    or getattr(window, "shutdown_incomplete", False))
+
         def checkpoint():
             with self._calls_lock:
-                if (call["cancelled"] or time.monotonic() >= call["deadline"] or
+                if (shutting_down() or call["cancelled"] or time.monotonic() >= call["deadline"] or
                         (cancelled is not None and cancelled.is_set())):
                     call["cancelled"] = True
                     raise TimeoutError("录制请求已取消或过期")
@@ -103,7 +112,7 @@ class DesktopRecordController:
                 if call["done"].is_set():
                     self._pending.pop(identity, None)
                     return
-                if (call["cancelled"] or time.monotonic() >= call["deadline"] or
+                if (shutting_down() or call["cancelled"] or time.monotonic() >= call["deadline"] or
                         (cancelled is not None and cancelled.is_set())):
                     call["cancelled"] = True
                     call["result"] = rejected()

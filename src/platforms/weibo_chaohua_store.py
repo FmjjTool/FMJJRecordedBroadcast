@@ -229,7 +229,7 @@ def load_overview_history(topic_id: str, limit: int = 500, *, days=None,
         pattern = "%" + keyword + "%"
         clauses.append(
             "(category_text LIKE ? OR checkin_text LIKE ? OR post_count_str LIKE ?"
-            " OR fans_str LIKE ? OR strftime('%Y-%m-%d', captured_at, 'unixepoch',"
+            " OR fans_str LIKE ? OR date(captured_at, 'unixepoch',"
             " 'localtime') LIKE ?)")
         args.extend([pattern] * 5)
     args.append(limit)
@@ -323,10 +323,15 @@ def save_crawl(info: dict, data: dict[str, list[dict]], started_at: float,
     conn = _connect()
     try:
         with conn:
-            existing = {row[0] for row in conn.execute(
-                "SELECT post_id FROM posts WHERE topic_id = ?", (topic_id,))}
-            seen = {post.get("id") for post in merged if post.get("id")}
-            new_posts = len(seen - existing)
+            # 只查询本次出现的帖子编号，避免为增量刷新传输整个超话历史。
+            seen = list(dict.fromkeys(post["id"] for post in merged if post.get("id")))
+            new_posts = len(seen)
+            for start in range(0, len(seen), 400):
+                chunk = seen[start:start + 400]
+                marks = ",".join("?" for _ in chunk)
+                new_posts -= conn.execute(
+                    f"SELECT COUNT(*) FROM posts WHERE topic_id=? AND post_id IN ({marks})",
+                    (topic_id, *chunk)).fetchone()[0]
 
             conn.execute(
                 'INSERT INTO topics (topic_id, nick, first_seen, last_seen, labels, "desc",'
@@ -351,11 +356,27 @@ def save_crawl(info: dict, data: dict[str, list[dict]], started_at: float,
             )
             run_id = int(cursor.lastrowid)
 
-            for post in merged:
-                post_id = post.get("id") or ""
-                if not post_id:
-                    continue
-                conn.execute(
+            for start in range(0, len(merged), 128):
+                posts, metrics = [], []
+                for post in merged[start:start + 128]:
+                    post_id = post.get("id") or ""
+                    if not post_id:
+                        continue
+                    posts.append((
+                        topic_id, post_id, post.get("mblogid") or "", post.get("author") or "",
+                        post.get("uid") or "", post.get("author_followers") or 0,
+                        int(bool(post.get("author_verified"))), post.get("created_at_raw") or "",
+                        post.get("dt_str") or "", post.get("text") or "",
+                        post.get("source") or "", post.get("region") or "",
+                        post.get("pics") or 0, int(bool(post.get("is_long"))),
+                        post.get("url") or "", post.get("likes") or 0,
+                        post.get("comments") or 0, post.get("reposts") or 0,
+                        now, now, post.get("channel") or ""))
+                    metrics.append((
+                        run_id, topic_id, post_id, now, post.get("likes") or 0,
+                        post.get("comments") or 0, post.get("reposts") or 0,
+                        post.get("pics") or 0))
+                conn.executemany(
                     "INSERT INTO posts (topic_id, post_id, mblogid, author, uid,"
                     " author_followers, author_verified, created_at, dt, text, source, region,"
                     " pics, is_long, url, last_likes, last_comments, last_reposts,"
@@ -371,23 +392,11 @@ def save_crawl(info: dict, data: dict[str, list[dict]], started_at: float,
                     " last_likes=excluded.last_likes, last_comments=excluded.last_comments,"
                     " last_reposts=excluded.last_reposts, last_seen=excluded.last_seen,"
                     " last_channel=excluded.last_channel",
-                    (topic_id, post_id, post.get("mblogid") or "", post.get("author") or "",
-                     post.get("uid") or "", post.get("author_followers") or 0,
-                     int(bool(post.get("author_verified"))), post.get("created_at_raw") or "",
-                     post.get("dt_str") or "", post.get("text") or "",
-                     post.get("source") or "", post.get("region") or "",
-                     post.get("pics") or 0, int(bool(post.get("is_long"))),
-                     post.get("url") or "", post.get("likes") or 0,
-                     post.get("comments") or 0, post.get("reposts") or 0,
-                     now, now, post.get("channel") or ""),
-                )
-                conn.execute(
+                    posts)
+                conn.executemany(
                     "INSERT INTO post_metrics (run_id, topic_id, post_id, captured_at,"
                     " likes, comments, reposts, pics) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (run_id, topic_id, post_id, now, post.get("likes") or 0,
-                     post.get("comments") or 0, post.get("reposts") or 0,
-                     post.get("pics") or 0),
-                )
+                    metrics)
 
             conn.execute(
                 "INSERT INTO topic_snapshots (run_id, topic_id, captured_at, labels,"

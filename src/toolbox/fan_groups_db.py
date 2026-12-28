@@ -187,31 +187,40 @@ def save_snapshot(platform: str, owner_id: str, payload: dict, *,
         conn.close()
 
 
-def _rows_to_payload(conn: sqlite3.Connection, snapshot_row) -> dict:
-    groups = []
-    for row in conn.execute(
-            "SELECT group_id,name,group_no,owner_uid,member_count,member_limit,"
-            "entry_limit,avatar,avatar_path,tags,notice,url,raw_json FROM groups "
-            "WHERE snapshot_id=? ORDER BY group_id", (snapshot_row["id"],)):
-        try:
-            raw = json.loads(row["raw_json"] or "{}")
-        except ValueError:
-            raw = {}
-        groups.append({
-            "platform": snapshot_row["platform"], "platform_label": LABELS.get(
-                snapshot_row["platform"], snapshot_row["platform"]),
-            "group_id": row["group_id"], "name": row["name"], "group_no": row["group_no"],
-            "owner_uid": row["owner_uid"], "member_count": row["member_count"],
-            "member_limit": row["member_limit"], "entry_limit": row["entry_limit"],
-            "avatar": row["avatar"], "avatar_path": row["avatar_path"],
-            "tags": row["tags"], "notice": row["notice"], "url": row["url"],
-            "raw": raw if isinstance(raw, dict) else {},
-        })
-    return {"platform": snapshot_row["platform"],
-            "platform_label": LABELS.get(snapshot_row["platform"], snapshot_row["platform"]),
-            "owner_id": snapshot_row["owner_id"],
-            "fetched_at": snapshot_row["fetched_at"],
-            "note": snapshot_row["note"], "groups": groups}
+def _snapshot_payloads(conn: sqlite3.Connection, snapshots) -> list[dict]:
+    """按小批次读取快照明细，保留快照顺序和空群组。"""
+    payloads = []
+    for start in range(0, len(snapshots), 8):
+        chunk = snapshots[start:start + 8]
+        by_id = {}
+        for snapshot in chunk:
+            payload = {"platform": snapshot["platform"],
+                       "platform_label": LABELS.get(snapshot["platform"], snapshot["platform"]),
+                       "owner_id": snapshot["owner_id"], "fetched_at": snapshot["fetched_at"],
+                       "note": snapshot["note"], "groups": []}
+            by_id[snapshot["id"]] = payload
+            payloads.append(payload)
+        marks = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+                "SELECT snapshot_id,group_id,name,group_no,owner_uid,member_count,member_limit,"
+                "entry_limit,avatar,avatar_path,tags,notice,url,raw_json FROM groups "
+                f"WHERE snapshot_id IN ({marks}) ORDER BY snapshot_id,group_id", tuple(by_id)):
+            target = by_id[row["snapshot_id"]]
+            try:
+                raw = json.loads(row["raw_json"] or "{}")
+            except ValueError:
+                raw = {}
+            target["groups"].append({
+                "platform": target["platform"], "platform_label": LABELS.get(
+                    target["platform"], target["platform"]),
+                "group_id": row["group_id"], "name": row["name"], "group_no": row["group_no"],
+                "owner_uid": row["owner_uid"], "member_count": row["member_count"],
+                "member_limit": row["member_limit"], "entry_limit": row["entry_limit"],
+                "avatar": row["avatar"], "avatar_path": row["avatar_path"],
+                "tags": row["tags"], "notice": row["notice"], "url": row["url"],
+                "raw": raw if isinstance(raw, dict) else {},
+            })
+    return payloads
 
 
 def read_latest(platform: str, owner_id: str):
@@ -224,7 +233,7 @@ def read_latest(platform: str, owner_id: str):
         row = conn.execute(
             "SELECT * FROM snapshots WHERE platform=? AND owner_id=? "
             "ORDER BY recorded_ts DESC, id DESC LIMIT 1", (platform, owner_id)).fetchone()
-        return None if row is None else _rows_to_payload(conn, row)
+        return None if row is None else _snapshot_payloads(conn, [row])[0]
     finally:
         conn.close()
 
@@ -244,7 +253,7 @@ def read_latest_overall(platform: str | None = None):
             args = (platform,)
         sql += " ORDER BY recorded_ts DESC, id DESC LIMIT 1"
         row = conn.execute(sql, args).fetchone()
-        return None if row is None else _rows_to_payload(conn, row)
+        return None if row is None else _snapshot_payloads(conn, [row])[0]
     finally:
         conn.close()
 
@@ -261,7 +270,7 @@ def read_history(platform: str, owner_id: str, *, limit: int = MAX_HISTORY) -> d
             "SELECT * FROM snapshots WHERE platform=? AND owner_id=? "
             "ORDER BY recorded_ts DESC, id DESC LIMIT ?",
             (platform, owner_id, limit + 1)).fetchall()
-        return {"snapshots": [_rows_to_payload(conn, row) for row in rows[:limit]],
+        return {"snapshots": _snapshot_payloads(conn, rows[:limit]),
                 "truncated": len(rows) > limit}
     finally:
         conn.close()

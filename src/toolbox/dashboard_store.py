@@ -193,27 +193,69 @@ def read_json(path, expected=None, default=None):
     return value
 
 
-def files(root, depth=2, maximum=20000):
-    pending, result, visited = [(Path(root), 0)], [], 0
+@contextmanager
+def _child_directory(parent, path):
+    """祖先目录仍被固定。只打开并校验当前一级，不为每个子目录重走卷根。"""
+    child = _PinnedDirectory(parent.api, path)
+    if child.path[:3] != parent.path[:3] or child.parts[:-1] != parent.parts:
+        raise DashboardReadError()
+    child.native, child.volume = parent.native, parent.volume
+    handle = child._open(parent.handle, child.parts[-1])
+    try:
+        child.handles.append(handle)
+        child._check(handle, len(child.parts))
+        yield child
+    finally:
+        child.close()
+
+
+def files(root, depth=2, maximum=20000, *, match=None, json_lengths=False):
+    """按固定深度筛选。只对命中项复核硬链接，清单在目录句柄有效时读完。"""
+    result, visited = [], 0
+
+    def scan(folder, directory, level):
+        nonlocal visited
+        sources.check()
+        with os.scandir(folder) as entries:
+            for item in entries:
+                sources.check()
+                visited += 1
+                if visited > maximum:
+                    raise DashboardReadError("目录条目超过读取预算")
+                if item.is_symlink() or item.stat(follow_symlinks=False).st_file_attributes & 0x400:
+                    continue
+                path = Path(item.path)
+                if item.is_dir(follow_symlinks=False):
+                    if level < depth:
+                        with _child_directory(directory, path) as child:
+                            scan(path, child, level + 1)
+                    continue
+                if not item.is_file(follow_symlinks=False) or (match and not match(path)):
+                    continue
+                # Windows DirEntry 不提供可靠的硬链接计数。复查实际文件，仍拒绝链接。
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_file_attributes & 0x400:
+                    continue
+                if json_lengths:
+                    handle = directory.file(item.name, share=_SHARED_READ)
+                    try:
+                        value = decode(sources.read(handle))
+                        if not isinstance(value, list):
+                            raise DashboardReadError()
+                        result.append(len(value))
+                    finally:
+                        sources.api.close(handle)
+                else:
+                    result.append(path)
+
     try:
         with ReadFiles() as sources:
-            while pending:
-                folder, level = pending.pop()
-                try: sources.directory(folder)
-                except FileNotFoundError: continue
-                with os.scandir(folder) as entries:
-                    for item in entries:
-                        sources.check(); visited += 1
-                        if visited > maximum: raise DashboardReadError("目录条目超过读取预算")
-                        path = Path(item.path)
-                        if item.is_symlink() or item.stat(follow_symlinks=False).st_file_attributes & 0x400: continue
-                        if item.is_file(follow_symlinks=False):
-                            # Windows DirEntry 不提供可靠的硬链接计数。复查实际文件，仍拒绝链接。
-                            info = path.lstat()
-                            if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                                    and not info.st_file_attributes & 0x400):
-                                result.append(path)
-                        elif level < depth and item.is_dir(follow_symlinks=False): pending.append((path, level+1))
+            try:
+                directory = sources.directory(root)
+            except FileNotFoundError:
+                return []
+            scan(Path(root), directory, 0)
+            sources.check()
         return result
     except DashboardReadError: raise
     except Exception: raise DashboardReadError() from None
@@ -252,14 +294,37 @@ def copy_database(source, target, *, maximum=MAX_DATABASE):
         return {"size": total, "binding": [metadata, digests]}
 
 
+class _QueryBudget:
+    """同一 SQLite 副本累计限制执行时间和步数，等待其他来源不计时。"""
+
+    def __init__(self):
+        self.remaining = 3.0
+        self.calls = 0
+        self.started = time.monotonic()
+
+    def progress(self):
+        self.calls += 1
+        return int(self.calls > 2000 or time.monotonic() - self.started > self.remaining)
+
+    def fetch(self, connection, sql, params):
+        if self.remaining <= 0 or self.calls > 2000:
+            raise DashboardReadError()
+        self.started = time.monotonic()
+        try:
+            rows = connection.execute(sql, params).fetchmany(10001)
+        finally:
+            self.remaining -= time.monotonic() - self.started
+        if self.remaining < 0 or len(rows) > 10000:
+            raise DashboardReadError()
+        return rows
+
+
 def configure_query(connection):
     connection.execute("PRAGMA trusted_schema=OFF")
     connection.execute("PRAGMA query_only=ON")
     connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024**2)
     connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 16384)
     connection.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
-    deadline, calls = time.monotonic()+3, [0]
-    def progress():
-        calls[0] += 1
-        return int(time.monotonic()>deadline or calls[0]>2000)
-    connection.set_progress_handler(progress, 1000)
+    budget = _QueryBudget()
+    connection.set_progress_handler(budget.progress, 1000)
+    return budget

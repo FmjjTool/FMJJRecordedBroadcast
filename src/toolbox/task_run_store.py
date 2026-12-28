@@ -308,6 +308,24 @@ def rejected(task_id: str, summary: str, *, busy=False) -> dict:
                              "summary": summary, "skipped": int(busy)})
 
 
+def startup_failure(task_id: str, launched: float) -> None:
+    """Before the worker starts, use its own lock and never replace a concurrent result."""
+    task_id = _checked_task_id(task_id)
+    started_at = datetime.fromtimestamp(launched).strftime("%Y-%m-%d %H:%M:%S")
+    from . import content_collect_store
+    guard = (content_collect_store.exclusive_lock("run-" + task_id)
+             if task_id in content_collect_store.KINDS else exclusive_run(task_id))
+    try:
+        with guard:
+            current = last(task_id) or {}
+            if str(current.get("finished_at") or current.get("started_at") or "") >= started_at:
+                return
+            fail(task_id, "Dolt 数据库服务启动或连接失败，本轮采集未开始。", started_at=started_at)
+    except (ResultStoreError, content_collect_store.SettingsError):
+        # A live worker owns the result, or this store cannot safely be written.
+        return
+
+
 def run_guarded(task_id: str, worker) -> dict:
     """运行锁覆盖开始到结果保存。兼容自行保存完成记录的 worker。"""
     task_id = _checked_task_id(task_id)

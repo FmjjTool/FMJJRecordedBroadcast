@@ -31,7 +31,6 @@ _HOSTS = {
 }
 _SNAPSHOT_KEYS = {
     "weibo": {"SUB"},
-    "kuaishou": {"kuaishou.server.web_st", "kuaishou.server.webday7_st", "passToken"},
 }
 _WINDOW_ERROR = "无法确认专用 Edge 普通窗口，已停止登录。请检查系统是否强制使用隐私浏览。"
 _DATA_ERROR = "无法安全使用本次网站登录信息，请关闭专用窗口后重试。"
@@ -44,7 +43,10 @@ def login_hosts(platform):
 
 
 def _context_id(session):
-    target = session.send("Target.getTargetInfo")["targetInfo"]
+    result = session.send("Target.getTargetInfo")
+    target = result.get("targetInfo") if isinstance(result, dict) else None
+    if not isinstance(target, dict):
+        raise ICloudLoginError(_WINDOW_ERROR)
     value = target.get("browserContextId")
     if target.get("type") != "page" or not isinstance(value, str) or not value:
         raise ICloudLoginError(_WINDOW_ERROR)
@@ -55,6 +57,23 @@ def _valid_pair(name, value):
     return (isinstance(name, str) and re.fullmatch(r"[!#$%&'*+.^_\x60|~0-9A-Za-z-]{1,256}", name)
             and isinstance(value, str) and len(value) <= 65536
             and not re.search(r"[;\x00-\x1f\x7f]", value))
+
+
+def checked_login_row(item):
+    """专用 Edge 与临时登录窗口共用的单项格式校验。站点范围由各自入口限定。"""
+    if not isinstance(item, dict):
+        raise ICloudLoginError(_DATA_ERROR)
+    expires = item.get("expires", -1)
+    if (not _valid_pair(item.get("name"), item.get("value"))
+            or not isinstance(item.get("path"), str) or not item["path"].startswith("/")
+            or len(item["path"]) > 2048 or re.search(r"[;\x00-\x1f\x7f]", item["path"])
+            or type(expires) not in (int, float) or not math.isfinite(expires)
+            or (expires < 0 and expires != -1)
+            or any(type(item.get(k, False)) is not bool for k in ("secure", "httpOnly"))
+            or item.get("sameSite", "Lax") not in ("Strict", "Lax", "None")):
+        raise ICloudLoginError(_DATA_ERROR)
+    return {k: item[k] for k in ("name", "value", "domain", "path", "expires", "secure",
+                                "httpOnly", "sameSite") if k in item}
 
 
 def _matches_account(rows, keys, current):
@@ -68,8 +87,8 @@ def _matches_account(rows, keys, current):
 
 
 class LoginWindow:
-    def __init__(self, base, platform, stop):
-        if not isinstance(stop, threading.Event):
+    def __init__(self, base, platform, stop, *, restore=True):
+        if type(restore) is not bool or not isinstance(stop, threading.Event):
             raise ICloudLoginError(_WINDOW_ERROR)
         self._base = base
         self._platform = platform
@@ -106,7 +125,7 @@ class LoginWindow:
         existing = self.cookies()
         if existing:
             self.seeded = {row["name"]: row["value"] for row in existing}
-        else:
+        elif restore:
             self._restore(page)
 
     def _check_open(self):
@@ -162,17 +181,7 @@ class LoginWindow:
             if (not isinstance(domain, str) or domain.lower().removeprefix(".") not in self._domains
                     or item.get("partitionKey") or item.get("partitionKeyOpaque")):
                 continue
-            expires = item.get("expires", -1)
-            if (not _valid_pair(item.get("name"), item.get("value"))
-                    or not isinstance(item.get("path"), str) or not item["path"].startswith("/")
-                    or len(item["path"]) > 2048 or re.search(r"[;\x00-\x1f\x7f]", item["path"])
-                    or type(expires) not in (int, float) or not math.isfinite(expires)
-                    or (expires < 0 and expires != -1)
-                    or any(type(item.get(k, False)) is not bool for k in ("secure", "httpOnly"))
-                    or item.get("sameSite", "Lax") not in ("Strict", "Lax", "None")):
-                raise ICloudLoginError(_DATA_ERROR)
-            yield {k: item[k] for k in ("name", "value", "domain", "path", "expires", "secure",
-                                        "httpOnly", "sameSite") if k in item}
+            yield checked_login_row(item)
 
     def cookies(self):
         pages = self.pages
@@ -208,6 +217,14 @@ class LoginWindow:
                 raise ICloudLoginError(_DATA_ERROR) from None
             self.seeded = {r["name"]: r["value"] for r in rows}
             origins = []
+        elif platform == "kuaishou":
+            from .kuaishou_login import restore_data
+            snapshot, extra = restore_data(raw)
+            rows = (snapshot or {}).get("cookies", []) + extra
+            if not rows:
+                return
+            self.seeded = {r["name"]: r["value"] for r in rows}
+            origins = (snapshot or {}).get("origins", [])
         else:
             if raw.count(";") > 512:
                 raise ICloudLoginError(_DATA_ERROR)

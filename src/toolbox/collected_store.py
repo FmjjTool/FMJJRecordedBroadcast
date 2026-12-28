@@ -52,21 +52,37 @@ def _strict_schema(conn):
 
 def _write_rows(conn, rows):
     from toolbox.dedup import merge_collected_snapshot
+    # 每条记录可达 1 MiB，分块限制旧快照及合并结果的常驻量。
+    # 同键按输入顺序逐条合并，跨块的重复键能读到本事务已写入的值。
     added = 0
-    for key, platform, created_at, payload in rows:
-        old = conn.execute("SELECT data FROM videos WHERE dedup_key=?", (key,)).fetchone()
-        if old is None:
-            conn.execute("INSERT INTO videos (dedup_key,platform,created_at,data) VALUES (?,?,?,?)",
-                         (key, platform, created_at, payload))
-            added += 1
-            continue
-        previous, current = json.loads(old[0]), json.loads(payload)
-        merged = merge_collected_snapshot(previous, current)
-        if merged != previous:
-            data = json.dumps(merged, ensure_ascii=False, allow_nan=False)
-            if len(data.encode("utf-8")) > 1024**2:
-                raise ValueError("合并后的采集快照超过预算")
-            conn.execute("UPDATE videos SET data=? WHERE dedup_key=?", (data, key))
+    for start in range(0, len(rows), 32):
+        batch = rows[start:start + 32]
+        keys = list(dict.fromkeys(row[0] for row in batch))
+        previous_data = dict(conn.execute(
+            f"SELECT dedup_key, data FROM videos WHERE dedup_key IN ({','.join('?' * len(keys))})",
+            keys))
+        changed = {}
+        for key, platform, created_at, payload in batch:
+            if key in changed:
+                _, platform, created_at, old = changed[key]
+            elif key in previous_data:
+                old = previous_data[key]
+            else:
+                changed[key] = (key, platform, created_at, payload)
+                added += 1
+                continue
+            previous = json.loads(old)
+            merged = merge_collected_snapshot(previous, json.loads(payload))
+            if merged != previous:
+                data = json.dumps(merged, ensure_ascii=False, allow_nan=False)
+                if len(data.encode("utf-8")) > 1024**2:
+                    raise ValueError("合并后的采集快照超过预算")
+                changed[key] = (key, platform, created_at, data)
+        if changed:
+            conn.executemany(
+                "INSERT INTO videos (dedup_key,platform,created_at,data) VALUES (?,?,?,?) "
+                "ON CONFLICT(dedup_key) DO UPDATE SET data=excluded.data",
+                changed.values())
     return added
 
 

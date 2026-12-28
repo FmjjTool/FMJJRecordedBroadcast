@@ -6,7 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 from threading import Event
 
-from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QDialog, QDialogButtonBox,
     QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
@@ -29,6 +29,8 @@ _STATUS_TEXT = {
 
 class CoverAutomationDialog(QDialog):
     """使用封面页当前样式，在视频旁补充缺失的同名封面。"""
+
+    covers_generated = Signal(object)
 
     def __init__(self, template: dict, parent=None, *, preset: dict | None = None):
         super().__init__(parent, Qt.WindowType.Window)
@@ -621,13 +623,21 @@ class CoverAutomationDialog(QDialog):
             return
         result = result or {}
         updates = {item.get("video"): item for item in result.get("items", [])}
+        completed = {}
         for row in self._rows:
             item = updates.get(row["video"])
             if item is None:
                 continue
             row.update({key: item[key] for key in ("status", "reason", "cover") if key in item})
+            if item.get("status") == "generated" and self._root is not None:
+                video = self._root / row["video"]
+                cover = self._root / (item.get("cover") or "")
+                if cover == video.with_suffix(".jpg"):
+                    completed[video] = cover
             if row.get("status") != "ready":
                 self._selected.discard(row["video"])
+        if completed:
+            self.covers_generated.emit(completed)
         label = "已取消" if result.get("cancelled") else "已完成"
         self.status_label.setText(
             f"{label} · 生成 {result.get('generated', 0)} 张 · "

@@ -2,7 +2,7 @@
 """直播录制页面：录制界面内嵌在侧栏页面里，弹幕姬由页面工具栏按钮打开。
 
 录制 / 监控属于后台业务：切到别的页面只停界面刷新，任务照常运行；
-退出软件时由主窗口统一调用 window.shutdown() 收尾。
+退出软件时由主窗口启动后台收尾，页面回收不重复停止任务。
 """
 
 from __future__ import annotations
@@ -38,12 +38,9 @@ class LiveRecordPage(BasePage):
                 pass
 
     def has_critical_services(self):
-        try:
-            act = self.window.activity()
-        except Exception:
-            return False
-        return bool(act["recording"] or act["monitoring"])
+        return self.window.has_pending_work()
 
     def shutdown(self):
         self.close_danmaku()
-        self.window.shutdown()
+        if self.window.shutdown() and getattr(self.app, "live_record_win", None) is self.window:
+            self.app.live_record_win = None

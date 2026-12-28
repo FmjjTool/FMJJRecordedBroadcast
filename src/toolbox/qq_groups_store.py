@@ -78,45 +78,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
 
 def record(group, source: str = "") -> None:
     """追加一条快照（同一个群同一秒重复写只保留一行）。"""
-    now = datetime.now()
-    fetched_at = now.strftime("%Y-%m-%d %H:%M:%S")
-    values = (
-        str(getattr(group, "group_no", "") or getattr(group, "group_id", "")),
-        str(getattr(group, "name", "") or ""),
-        getattr(group, "member_count", None),
-        getattr(group, "member_limit", None),
-        str(getattr(group, "avatar", "") or ""),
-        str(getattr(group, "avatar_path", "") or ""),
-        str(source or ""),
-        fetched_at,
-        now.timestamp(),
-    )
-    if not values[0]:
-        return
-    with _LOCK:
-        conn = _connect()
-        if conn is None:
-            return
-        try:
-            exists = conn.execute(
-                "SELECT 1 FROM group_snapshot WHERE group_no = ? AND fetched_at = ?",
-                (values[0], fetched_at)).fetchone()
-            if exists is None:
-                conn.execute(
-                    "INSERT INTO group_snapshot (group_no, name, member_count, "
-                    "member_limit, avatar, avatar_path, source, fetched_at, recorded_ts) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
-                conn.commit()
-            else:
-                conn.execute(
-                    "UPDATE group_snapshot SET name = ?, member_count = ?, "
-                    "member_limit = ?, avatar = ?, avatar_path = ?, source = ? "
-                    "WHERE group_no = ? AND fetched_at = ?",
-                    (values[1], values[2], values[3], values[4], values[5], values[6],
-                     values[0], fetched_at))
-                conn.commit()
-        finally:
-            conn.close()
+    record_many([(group, source)])
 
 
 def record_many(entries) -> None:
@@ -125,18 +87,19 @@ def record_many(entries) -> None:
         raise ValueError('QQ群历史写入参数无效')
     now = datetime.now()
     fetched_at = now.strftime("%Y-%m-%d %H:%M:%S")
-    rows = []
+    rows = {}
     for group, source in entries:
         group_no = str(getattr(group, "group_no", "") or getattr(group, "group_id", ""))
         if not group_no:
             continue
-        rows.append((
+        # 同一秒重复出现的群沿用首次位置、最后一份内容。
+        rows[group_no] = (
             group_no, str(getattr(group, "name", "") or ""),
             getattr(group, "member_count", None), getattr(group, "member_limit", None),
             str(getattr(group, "avatar", "") or ""),
             str(getattr(group, "avatar_path", "") or ""),
             str(source or ""), fetched_at, now.timestamp(),
-        ))
+        )
     if not rows:
         return
     with _LOCK:
@@ -144,22 +107,25 @@ def record_many(entries) -> None:
         if conn is None:
             return
         try:
-            for values in rows:
-                exists = conn.execute(
-                    "SELECT 1 FROM group_snapshot WHERE group_no = ? AND fetched_at = ?",
-                    (values[0], fetched_at)).fetchone()
-                if exists is None:
-                    conn.execute(
-                        "INSERT INTO group_snapshot (group_no, name, member_count, "
-                        "member_limit, avatar, avatar_path, source, fetched_at, recorded_ts) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
-                else:
-                    conn.execute(
-                        "UPDATE group_snapshot SET name = ?, member_count = ?, "
-                        "member_limit = ?, avatar = ?, avatar_path = ?, source = ? "
-                        "WHERE group_no = ? AND fetched_at = ?",
-                        (values[1], values[2], values[3], values[4], values[5], values[6],
-                         values[0], fetched_at))
+            # 旧库没有 (group_no, fetched_at) 唯一约束。按原键批查，保留
+            # 历史同秒记录的 id 和原始时间，不需要重建索引或迁移历史。
+            conn.execute("BEGIN IMMEDIATE")
+            numbers = list(rows)
+            for start in range(0, len(numbers), 400):
+                chunk = numbers[start:start + 400]
+                marks = ",".join("?" for _ in chunk)
+                known = {r[0] for r in conn.execute(
+                    "SELECT group_no FROM group_snapshot WHERE fetched_at=? "
+                    f"AND group_no IN ({marks})", (fetched_at, *chunk))}
+                conn.executemany(
+                    "INSERT INTO group_snapshot (group_no, name, member_count, "
+                    "member_limit, avatar, avatar_path, source, fetched_at, recorded_ts) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (rows[no] for no in chunk if no not in known))
+                conn.executemany(
+                    "UPDATE group_snapshot SET name=?, member_count=?, member_limit=?, "
+                    "avatar=?, avatar_path=?, source=? WHERE group_no=? AND fetched_at=?",
+                    ((*rows[no][1:7], no, fetched_at) for no in chunk if no in known))
             conn.commit()
         finally:
             conn.close()
@@ -199,11 +165,9 @@ def latest_many(group_nos) -> dict[str, dict]:
     """一次连接读取多个群的最新记录，避免列表页逐群开库。"""
     if type(group_nos) not in (list, tuple, set):
         raise ValueError('QQ群历史查询参数无效')
-    numbers = []
-    for value in group_nos:
-        number = str(value or '').strip()
-        if number and number not in numbers:
-            numbers.append(number)
+    numbers = list(dict.fromkeys(str(value or '').strip() for value in group_nos))
+    if '' in numbers:
+        numbers.remove('')
     if not numbers:
         return {}
     with _LOCK:
@@ -211,19 +175,23 @@ def latest_many(group_nos) -> dict[str, dict]:
         if conn is None:
             return {}
         try:
-            placeholders = ','.join('?' for _ in numbers)
-            rows = conn.execute(
-                'SELECT * FROM group_snapshot WHERE group_no IN (' + placeholders + ') '
-                'ORDER BY recorded_ts DESC, id DESC', numbers).fetchall()
+            latest = {}
+            for start in range(0, len(numbers), 400):
+                chunk = numbers[start:start + 400]
+                placeholders = ','.join('?' for _ in chunk)
+                rows = conn.execute(
+                    'SELECT * FROM (SELECT *, ROW_NUMBER() OVER '
+                    '(PARTITION BY group_no ORDER BY recorded_ts DESC, id DESC) AS rn '
+                    f'FROM group_snapshot WHERE group_no IN ({placeholders})) AS ranked '
+                    'WHERE rn=1 ORDER BY recorded_ts DESC, id DESC', chunk)
+                for row in rows:
+                    item = _row_to_dict(row)
+                    latest[item['group_no']] = item
+            return latest
         except sqlite3.Error:
             return {}
         finally:
             conn.close()
-    latest: dict[str, dict] = {}
-    for row in rows:
-        item = _row_to_dict(row)
-        latest.setdefault(item['group_no'], item)
-    return latest
 
 
 def history(group_no: str, limit: int = 500) -> list[dict]:

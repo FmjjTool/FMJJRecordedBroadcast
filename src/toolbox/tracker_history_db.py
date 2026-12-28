@@ -186,12 +186,14 @@ def _insert_record(conn, account, time_text, data, fingerprint, record_id=None):
     marks = ", ".join("?" for _ in columns)
     cursor = conn.execute(f"INSERT INTO records ({quoted}) VALUES ({marks})", values)
     rid = int(record_id if record_id is not None else cursor.lastrowid)
+    extras = []
     for field, value in extra.items():
         pair = _extra_pair(value)
-        if pair is None:
-            continue
-        conn.execute("INSERT INTO record_extra (record_id, field, value_type, value_text) "
-                     "VALUES (?, ?, ?, ?)", (rid, field, pair[0], pair[1]))
+        if pair is not None:
+            extras.append((rid, field, *pair))
+    if extras:
+        conn.executemany("INSERT INTO record_extra (record_id, field, value_type, value_text) "
+                         "VALUES (?, ?, ?, ?)", extras)
     return rid
 
 
@@ -400,18 +402,23 @@ class DatabaseSession:
     def _records_for(self, name):
         rows = self.connection.execute(
             "SELECT * FROM records WHERE account=? "
-            "ORDER BY time DESC, id DESC", (name,)).fetchall()
-        result = []
-        for row in rows:
-            item = {field: row[field] for field in _KNOWN_FIELDS}
-            item["_time"] = str(row["time"] or "")
-            for extra in self.connection.execute(
-                    "SELECT field, value_type, value_text FROM record_extra WHERE record_id=?",
-                    (row["id"],)):
-                item[extra["field"]] = _extra_value(extra["value_type"], extra["value_text"])
-            result.append(item)
-        if len(result) > MAX_ROWS:
+            "ORDER BY time DESC, id DESC LIMIT ?", (name, MAX_ROWS + 1)).fetchall()
+        if len(rows) > MAX_ROWS:
             raise HistoryDbError("账号历史记录超过读取预算，原文件已保留")
+        # 保留主记录的时间和 id 顺序，只查本账号本批的扩展字段。
+        result = []
+        for start in range(0, len(rows), 400):
+            batch = {}
+            for row in rows[start:start + 400]:
+                item = {field: row[field] for field in _KNOWN_FIELDS}
+                item["_time"] = str(row["time"] or "")
+                result.append(item)
+                batch[row["id"]] = item
+            marks = ",".join("?" * len(batch))
+            for rid, field, kind, text in self.connection.execute(
+                    "SELECT record_id, field, value_type, value_text FROM record_extra "
+                    f"WHERE record_id IN ({marks})", tuple(batch)):
+                batch[rid][field] = _extra_value(kind, text)
         return result
 
     def close(self):
@@ -443,11 +450,22 @@ class DatabaseSession:
                 "SELECT COUNT(*) FROM records WHERE account=?", (self.account,)).fetchone()[0]
             if count >= MAX_ROWS:
                 raise _error("历史已达保留预算，原记录全部保留")
-            _insert_record(self.connection, self.account, now, data, None)
+            record_id = _insert_record(self.connection, self.account, now, data, None)
             self.connection.commit()
         except Exception:
             self.connection.rollback()
             raise
+        if self._dolt_mode:
+            # 账号存在或整库检查通过都不能证明本轮已入库。按本次主键读回，
+            # 无法确认时不把记录加入页面、不报成功，也不重复提交。
+            try:
+                saved = self.connection.execute(
+                    "SELECT 1 FROM records WHERE id=? AND account=? AND time=?",
+                    (record_id, self.account, now)).fetchone()
+            except Exception:
+                raise _error("无法确认本轮采集是否已保存，请先核对账号历史") from None
+            if saved is None:
+                raise _error("未读到本轮采集记录，请核对账号历史")
         item = dict(data)
         item["_time"] = now
         self.records.insert(0, item)

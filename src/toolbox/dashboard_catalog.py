@@ -15,13 +15,14 @@ from __future__ import annotations
 import sqlite3
 import sys
 import tempfile
-from contextlib import contextmanager
-from contextvars import ContextVar
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar, copy_context
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from toolbox.config_manager import EXPORT_CATEGORIES, export_category_path
-from toolbox import dashboard_store as store
+from toolbox import dashboard_queries, dashboard_store as store, dolt_runtime
 
 CST = timezone(timedelta(hours=8))
 _MAX_ENTRIES = 20000
@@ -61,10 +62,30 @@ class _ReadSession:
     def __init__(self):
         self.connections = {}
         self.bindings = {}
+        self.sources = {}
+        self.budgets = {}
         self.bytes_read = 0
         self.temporary = None
+        self.dolt = dashboard_queries.DoltReads()
 
-    def open(self, source):
+    def select(self, path, key, params=(), table=None):
+        try:
+            path = Path(path).absolute()
+            entry = dolt_runtime.get_entry_for_path(path)
+            # 同一轮不能把已经读过的业务库切换成占位文件，反向变化也拒绝。
+            if self.sources.setdefault(path, entry) != entry:
+                raise CatalogError("数据来源已变化")
+            if entry is not None:
+                return self.dolt.fetch(entry, key, params, table)
+            sql = dashboard_queries.statement(key, table)
+            conn = self.open(path, sqlite_only=True)
+            if conn is None:
+                return []
+            return self.budgets[conn].fetch(conn, sql, params)
+        except Exception:
+            raise CatalogError("历史数据暂时无法安全完整读取") from None
+
+    def open(self, source, *, sqlite_only=False):
         source = Path(source).absolute()
         key = str(source)
         if key in self.connections:
@@ -74,9 +95,10 @@ class _ReadSession:
             return cached
         connection = None
         try:
-            from toolbox import dolt_runtime as _dolt_rt
-            _entry = _dolt_rt.get_entry_for_path(source) if _dolt_rt.enabled() else None
+            _entry = dolt_runtime.get_entry_for_path(source)
             if _entry is not None:
+                if sqlite_only:
+                    raise CatalogError("数据来源已变化")
                 connection = sqlite3.connect(str(source), timeout=2)
                 self.connections[key] = connection
                 self.bindings[key] = [["dolt", _entry.db], None]
@@ -97,7 +119,7 @@ class _ReadSession:
             connection = sqlite3.connect(target.as_uri() + "?mode=ro",
                                          uri=True, timeout=2)
             self.connections[key] = connection
-            store.configure_query(connection)
+            self.budgets[connection] = store.configure_query(connection)
             return connection
         except Exception:
             if connection is not None: connection.close()
@@ -106,36 +128,22 @@ class _ReadSession:
             raise exc from None
 
     def close(self):
-        try:
-            for connection in self.connections.values():
-                if connection is None or isinstance(connection, Exception):
-                    continue
-                if callable(getattr(connection, "close", None)):
-                    connection.close()
-        finally:
+        with ExitStack() as stack:
             if self.temporary is not None:
-                self.temporary.cleanup()
+                stack.callback(self.temporary.cleanup)
+            for connection in self.connections.values():
+                if connection is not None and not isinstance(connection, Exception):
+                    stack.callback(connection.close)
+            stack.callback(self.dolt.close)
 
 
-@contextmanager
-def connect_ro(path):
-    """缺库返回 None；源目录零写入，每个请求复用一份业务库快照。"""
+def query(path, key, params=(), *, table=None):
+    """缺库返回空结果。每轮复用 SQLite 副本及 Dolt 只读会话。"""
     session = _READ_SESSION.get()
     if session is not None:
-        yield session.open(path)
-        return
-    session = _ReadSession()
-    try:
-        yield session.open(path)
-    finally:
-        session.close()
-
-
-def query(path, sql, params=()):
-    with connect_ro(path) as conn:
-        rows = conn.execute(sql, params).fetchmany(10001) if conn is not None else []
-        if len(rows)>10000: raise CatalogError("历史记录超过读取预算")
-        return rows
+        return session.select(path, key, params, table)
+    with read_session() as session:
+        return session.select(path, key, params, table)
 
 
 def query_with_binding(path, sql, params=()):
@@ -152,8 +160,8 @@ def query_with_binding(path, sql, params=()):
         if owned: session.close()
 
 
-def scalar(path, sql, params=()):
-    rows = query(path, sql, params)
+def scalar(path, key, *, table=None):
+    rows = query(path, key, table=table)
     return max(0, int(rows[0][0] or 0)) if rows else 0
 
 
@@ -169,9 +177,10 @@ def read_session():
         session.close()
 
 
-def _files(root, *, depth=2):
+def _files(root, *, depth=2, match=None, json_lengths=False):
     """只读固定深度；不跟随 symlink/junction，不递归扫描任意媒体目录。"""
-    return store.files(root, depth=depth, maximum=_MAX_ENTRIES)
+    return store.files(root, depth=depth, maximum=_MAX_ENTRIES, match=match,
+                       json_lengths=json_lengths)
 
 
 def _metric(key, label, loader, unit="条", note=""):
@@ -199,36 +208,26 @@ def account_entries(root, config, source):
     return items
 
 
-def load_catalog(root, config, export, convert):
+def _comment_stats(export):
+    sizes = _files(export_category_path("video_comments", export), depth=3,
+                   match=lambda p: p.name == "comments.json", json_lengths=True)
+    return len(sizes), sum(sizes)
+
+
+def _article_count(export):
+    # 同篇导出的 HTML/PDF/Word/Markdown 共用一个文章目录，仅计一次。
+    paths = _files(export_category_path("wechat", export),
+                   match=lambda p: p.suffix.lower() in {".html", ".pdf", ".docx", ".md"})
+    return len({p.parent for p in paths})
+
+
+def load_catalog(root, config, export, convert, *, articles, comments):
     """读取各数据 owner 的已存清单与库，不新增落盘数据。"""
     sub = lambda category: export_category_path(category, export)
     cache = {}
 
-    def files(category, depth=2):
-        key = (category, depth)
-        if key not in cache:
-            try:
-                cache[key] = _files(sub(category), depth=depth)
-            except (OSError, ValueError) as exc:
-                cache[key] = exc
-        if isinstance(cache[key], Exception):
-            raise cache[key]
-        return cache[key]
-
     def manifest_count(category, predicate, depth=2):
-        return sum(1 for path in files(category, depth) if predicate(path))
-
-    def comment_stats():
-        if "comments" not in cache:
-            manifests = [p for p in files("video_comments", 3) if p.name == "comments.json"]
-            cache["comments"] = (len(manifests), sum(
-                len(read_json(path, list, [])) for path in manifests))
-        return cache["comments"]
-
-    def article_count():
-        # 同篇导出的 HTML/PDF/Word/Markdown 共用一个文章目录，仅计一次。
-        return len({p.parent for p in files("wechat", 2)
-                    if p.suffix.lower() in {".html", ".pdf", ".docx", ".md"}})
+        return len(_files(sub(category), depth=depth, match=predicate))
 
     def live_counts():
         if "live_counts" in cache:
@@ -251,8 +250,8 @@ def load_catalog(root, config, export, convert):
 
 
     tcdoc = sub("tcdoc")
-    db_metric = lambda key, label, path, sql, unit="条", note="": _metric(
-        key, label, lambda: scalar(path, sql), unit, note)
+    db_metric = lambda key, label, path, unit="条", note="": _metric(
+        key, label, lambda: scalar(path, key), unit, note)
     qq_db = sub("fan_groups") / "QQ群" / "qq_groups.db"
     sections = [
         _section("accounts", "账号与达人", "来自已保存的账号清单和指数快照，不触发采集", [
@@ -265,33 +264,31 @@ def load_catalog(root, config, export, convert):
             _metric("index_reports", "指数达人", lambda: manifest_count("douyin_index", lambda p: p.name == "latest.json", 1), "个"),
         ]),
         _section("tcdoc", "文档资料", "本地表格、正文、修订和图片清单，分别计数", [
-            db_metric("tcdoc_sheets", "同步工作表", tcdoc / "tables.db", "SELECT COUNT(*) FROM sheets", "张"),
-            db_metric("tcdoc_changes", "表格变更记录", tcdoc / "tables.db", "SELECT COUNT(*) FROM changes"),
-            db_metric("tcdoc_pages", "正文页面", tcdoc / "pages.db", "SELECT COUNT(*) FROM pages", "页"),
-            db_metric("tcdoc_revisions", "修订记录", tcdoc / "revisions.db", "SELECT COUNT(*) FROM revision_rows"),
-            db_metric("tcdoc_images", "登记图片", tcdoc / "tables.db", "SELECT COUNT(*) FROM images", "张"),
-            db_metric("tcdoc_saved_members", "在列成员", tcdoc / "members.db", "SELECT COUNT(*) FROM members WHERE active=1", "人", "按文档分别计数，同一人可在多个文档出现"),
+            db_metric("tcdoc_sheets", "同步工作表", tcdoc / "tables.db", "张"),
+            db_metric("tcdoc_changes", "表格变更记录", tcdoc / "tables.db"),
+            db_metric("tcdoc_pages", "正文页面", tcdoc / "pages.db", "页"),
+            db_metric("tcdoc_revisions", "修订记录", tcdoc / "revisions.db"),
+            db_metric("tcdoc_images", "登记图片", tcdoc / "tables.db", "张"),
+            db_metric("tcdoc_saved_members", "在列成员", tcdoc / "members.db", "人", "按文档分别计数，同一人可在多个文档出现"),
         ]),
         _section("resources", "资源与导出", "只统计已登记索引和固定业务目录；多格式文章按目录去重", [
-            db_metric("asset_media_dirs", "媒体索引目录", config / "asset_index.db", "SELECT COUNT(*) FROM media_dir", "个"),
-            _metric("wechat_articles", "导出文章", article_count, "篇"),
-            _metric("comment_sets", "评论归档", lambda: comment_stats()[0], "组"),
-            _metric("saved_comments", "已保存评论", lambda: comment_stats()[1]),
+            db_metric("asset_media_dirs", "媒体索引目录", config / "asset_index.db", "个"),
+            _metric("wechat_articles", "导出文章", articles.result, "篇"),
+            _metric("comment_sets", "评论归档", lambda: comments.result()[0], "组"),
+            _metric("saved_comments", "已保存评论", lambda: comments.result()[1]),
         ]),
         _section("music", "音乐数据", "历史记录与已归档文件；不扫描自定义歌曲目录", [
             db_metric("media_histories", "网媒历史记录",
-                      sub("tracker") / "账号历史.db", "SELECT COUNT(*) FROM records", "条"),
+                      sub("tracker") / "账号历史.db", "条"),
             db_metric("music_histories", "音乐历史记录",
-                      sub("music_tracker") / "账号历史.db", "SELECT COUNT(*) FROM records", "条"),
+                      sub("music_tracker") / "账号历史.db", "条"),
             _metric("music_files", "歌曲归档文件", lambda: manifest_count("music", lambda p: p.suffix.lower() in {".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".ape"}, 2), "个", "统一导出目录内至多两级子目录，不含自定义位置"),
-            db_metric("music_tag_history", "标签历史记录", config / "music_tag_history.db", "SELECT COUNT(*) FROM tag_history"),
+            db_metric("music_tag_history", "标签历史记录", config / "music_tag_history.db"),
         ]),
         _section("community", "群与直播", "直播仅展示已保存设置，不代表实时开播或录制状态", [
-            db_metric("qq_groups", "已记录QQ群", qq_db, "SELECT COUNT(DISTINCT group_no) FROM group_snapshot", "个"),
-            db_metric("qq_group_snapshots", "QQ群人数快照", qq_db, "SELECT COUNT(*) FROM group_snapshot"),
+            db_metric("qq_groups", "已记录QQ群", qq_db, "个"),
+            db_metric("qq_group_snapshots", "QQ群人数快照", qq_db),
             db_metric("fan_groups", "平台粉丝群", sub("fan_groups") / "fan_groups.db",
-                      "SELECT COUNT(DISTINCT s.platform || '|' || s.owner_id || '|' || g.group_id) "
-                      "FROM \"groups\" g JOIN snapshots s ON s.id = g.snapshot_id",
                       "个", "按平台/归属/群编号去重，不含QQ群"),
             _metric("live_anchors", "已保存主播", lambda: live_counts()[0], "个"),
             _metric("live_monitoring", "已设监控主播", lambda: live_counts()[1], "个"),
@@ -309,11 +306,10 @@ def load_catalog(root, config, export, convert):
     def shopping_manifest_count(category, predicate, depth=3):
         # 商品目录/快照两级与旧扁平目录归到同一商品计数。
         homes = set()
-        for path in files(category, depth):
-            if not predicate(path):
-                continue
+        folder = sub(category)
+        for path in _files(folder, depth=depth, match=predicate):
             home = path.parent.parent if path.parent.name == "资料" else path.parent
-            if home.parent != sub(category) and not home.name.startswith("网页批次_"):
+            if home.parent != folder and not home.name.startswith("网页批次_"):
                 if not home.parent.name.startswith("网页批次_"):
                     home = home.parent
             homes.add(home)
@@ -321,7 +317,7 @@ def load_catalog(root, config, export, convert):
 
     sections.append(_section("commerce", "商品与演出", "最近解析清单与单项归档分别统计，不合并为总量", [
         db_metric("shopping_archive_items", "购物归档商品",
-                  config / "shopping_archive.db", "SELECT COUNT(*) FROM items", "件",
+                  config / "shopping_archive.db", "件",
                   "SQLite 归档索引；JSON 仍为原始资料"),
         _metric("taobao_products", "最近淘宝商品", lambda: listing_count("taobao_shop", "products"), "件"),
         _metric("douyin_products", "抖音商品归档", lambda: shopping_manifest_count("douyin_shop", lambda p: p.name.startswith("商品信息_") and p.suffix == ".json"), "件"),
@@ -331,34 +327,57 @@ def load_catalog(root, config, export, convert):
         _metric("ticket_archives", "演出资料归档", lambda: manifest_count("tickets", lambda p: p.name == "event.json", 2), "场"),
     ]))
     sections.append(_section("archive", "历史与任务成果", "主库和派生归档独立展示；此处不发起任何任务", [
-        db_metric("collected_rows", "采集主库", config / "collected.db", "SELECT COUNT(*) FROM videos"),
-        db_metric("chaohua_topics", "超话主题", config / "weibo_chaohua.db", "SELECT COUNT(*) FROM topics", "个"),
-        db_metric("netdisk_uploaded", "网盘上传记录", config / "quark_backup.db", "SELECT COUNT(*) FROM uploaded"),
-        db_metric("netdisk_runs", "网盘备份批次", config / "quark_backup.db", "SELECT COUNT(*) FROM runs", "次"),
+        db_metric("collected_rows", "采集主库", config / "collected.db"),
+        db_metric("chaohua_topics", "超话主题", config / "weibo_chaohua.db", "个"),
+        db_metric("netdisk_uploaded", "网盘上传记录", config / "quark_backup.db"),
+        db_metric("netdisk_runs", "网盘备份批次", config / "quark_backup.db", "次"),
         _metric("summary_exports", "直播总结文件", lambda: manifest_count("livestream_summary", lambda p: p.suffix.lower() in {".txt", ".md", ".docx"}, 1), "份"),
     ]))
     return sections
 
 
-def load_snapshot():
+def _read_archive(path, start=None):
+    sources, days = {}, []
+    try:
+        for (name,) in query(path, "archive_tables"):
+            if str(name).startswith(("_", "sqlite_")):
+                continue
+            sources[name] = scalar(path, "archive_count", table=name)
+            if start is not None:
+                columns = {r[1] for r in query(path, "archive_columns", table=name)}
+                if "fetched_at" in columns:
+                    days.extend(query(path, "archive_days", (start.strftime("%Y-%m-%d 00:00:00"),),
+                                      table=name))
+        return sum(sources.values()), sources, days
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return None, {}, []
+
+
+def load_snapshot(*, on_primary=None, on_overview=None):
     """一次读取共用临时业务库快照，结束即清理；不触碰源数据。"""
-    with read_session():
-        return _load_snapshot()
+    with read_session(), ThreadPoolExecutor(max_workers=3, thread_name_prefix="dashboard") as pool:
+        return _load_snapshot(pool, on_primary, on_overview)
 
 
-def _load_snapshot():
+def _load_snapshot(pool, on_primary, on_overview):
     """生成兼容旧工作台的统计，以及覆盖本地业务领域的分组指标。"""
     from toolbox.platform_names import ALL_PLATFORM_NAMES
+    from .tcdoc import legacy_metrics
 
     now = datetime.now(CST)
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     start = today - timedelta(days=6)
     root, config, export, convert = readonly_roots()
+    # 保留文档调用方的身份和嵌套读取限制，工作台数据库会话只归当前线程。
+    document_context = copy_context()
+    document_context.run(_READ_SESSION.set, None)
+    documents = pool.submit(document_context.run, legacy_metrics.read_summary)
+    comments = pool.submit(_comment_stats, export)
+    articles = pool.submit(_article_count, export)
     tcdoc = export / EXPORT_CATEGORIES["tcdoc"]
     counts = [0] * 7
     stats = {key: 0 for key in (
         "platform_items", "chaohua_posts", "tcdoc_rows", "asset_files",
-        "doc_views", "doc_members", "doc_readers", "doc_count",
         "tracked_accounts", "tracked_total", "site_visitors", "site_sessions",
         "site_pageviews", "site_online", "site_collected")}
     stats.update({"site_scope": "", "site_date": "", "site_fetched_at": ""})
@@ -391,49 +410,25 @@ def _load_snapshot():
         except (OSError, ValueError, TypeError, sqlite3.Error, OverflowError):
             trend_errors.append(True)
 
-    archive_path = config / "increment.db"
-    archive_total = None
-    archive_sources = {}
-    archive_days = []
-    try:
-        with connect_ro(archive_path) as conn:
-            archive_total = 0
-            if conn is not None:
-                tables = [r[0] for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
-                for name in tables:
-                    if str(name).startswith(("_", "sqlite_")):
-                        continue
-                    # sqlite_master 名称仍须双引号转义；不拼入未转义的 SQL。
-                    table = '"' + str(name).replace('"', '""') + '"'
-                    total = int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
-                    archive_sources[str(name)] = total
-                    archive_total += total
-                    if not (config / "collected.db").exists():
-                        columns = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
-                        if "fetched_at" in columns:
-                            archive_days.extend(conn.execute(
-                                f"SELECT date(fetched_at), COUNT(*) FROM {table}"
-                                " WHERE fetched_at >= ? GROUP BY date(fetched_at)",
-                                (start.strftime("%Y-%m-%d 00:00:00"),)).fetchall())
-    except (OSError, ValueError, TypeError, sqlite3.Error):
-        archive_total = None
-        archive_sources = {}
-
     collected_path = config / "collected.db"
-    if collected_path.exists():
+    archive_path = config / "increment.db"
+    try:
+        has_primary = dolt_runtime.get_entry_for_path(collected_path) is not None or collected_path.exists()
+    except (OSError, RuntimeError, ValueError):
+        # 无法确认主库缺失时不得用派生数据冒充；由只读查询独立报告来源错误。
+        has_primary = True
+
+    if has_primary:
         def platform_rows():
-            rows = query(collected_path, "SELECT platform, COUNT(*) FROM videos GROUP BY platform")
+            rows = query(collected_path, "platform_items")
             for platform, count in rows:
                 by_source[str(platform or "unknown")] = int(count or 0)
             return [sum(int(row[1] or 0) for row in rows)]
         assign(["platform_items"], platform_rows)
-        add_days(lambda: query(collected_path,
-            "SELECT date(created_at, 'unixepoch', '+8 hours'), COUNT(*) FROM videos"
-            " WHERE created_at >= ? GROUP BY date(created_at, 'unixepoch', '+8 hours')",
-            (start.timestamp(),)))
+        add_days(lambda: query(collected_path, "platform_days", (start.timestamp(),)))
         platform_note = "平台内容取自采集主库；派生归档独立展示，不重复相加"
     else:
+        archive_total, archive_sources, archive_days = _read_archive(archive_path, start)
         stats["platform_items"] = archive_total
         states["platform_items"] = ("error" if archive_total is None
                                      else "ready" if archive_total else "empty")
@@ -443,49 +438,16 @@ def _load_snapshot():
             trend_errors.append(True)
         platform_note = "尚无采集主库，平台内容暂按已有派生归档展示"
 
-    for key, source, path, sql in (
-        ("chaohua_posts", "weibo_chaohua", config / "weibo_chaohua.db", "SELECT COUNT(*) FROM posts"),
-        ("tcdoc_rows", "tcdoc", tcdoc / "tables.db", "SELECT COUNT(*) FROM rows"),
-        ("asset_files", "assets", config / "asset_index.db", "SELECT COUNT(*) FROM asset_json"),
+    for key, source, path in (
+        ("chaohua_posts", "weibo_chaohua", config / "weibo_chaohua.db"),
+        ("tcdoc_rows", "tcdoc", tcdoc / "tables.db"),
+        ("asset_files", "assets", config / "asset_index.db"),
     ):
-        assign([key], lambda p=path, statement=sql: [scalar(p, statement)])
+        assign([key], lambda p=path, metric=key: [scalar(p, metric)])
         if stats[key] is not None:
             by_source[source] = stats[key]
-    add_days(lambda: query(config / "weibo_chaohua.db",
-        "SELECT date(first_seen, 'unixepoch', '+8 hours'), COUNT(*) FROM posts"
-        " WHERE first_seen >= ? GROUP BY date(first_seen, 'unixepoch', '+8 hours')",
-        (start.timestamp(),)))
-    add_days(lambda: query(tcdoc / "tables.db",
-        "SELECT date(ts), COUNT(*) FROM changes WHERE kind='新增' AND ts >= ? GROUP BY date(ts)",
-        (start.strftime("%Y-%m-%d 00:00:00"),)))
-
-    # This is an explicit local historical source, not a fallback after an
-    # account-principal failure. The account-bound reader keeps its own gate.
-    doc_keys = ("doc_views", "doc_members", "doc_readers", "doc_count")
-    doc_metrics = {
-        "source": "legacy-unbound", "source_label": "本地未绑定账户历史",
-        "source_state": "error", "coverage": {}, "last_ts": "",
-        "note": "本地未绑定账户历史读取失败，请刷新重试；其他数据仍可查看",
-    }
-    try:
-        from .tcdoc import legacy_metrics
-        document_summary = legacy_metrics.read_summary()
-        doc_metrics.update(
-            source_state=document_summary["source_state"],
-            coverage=dict(document_summary["coverage"]),
-            last_ts=document_summary["last_ts"],
-            note="本地未绑定账户历史；各文档最新一次记录，未与当前账户关联",
-        )
-        for key, name in zip(doc_keys, ("views", "members", "readers", "doc_count")):
-            value = document_summary[name]
-            # A historical NULL means unrecorded. It is neither zero nor a
-            # read failure; coverage tells the UI why a total is unavailable.
-            stats[key] = value
-            states[key] = "unknown" if value is None else "ready" if value else "empty"
-    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, OverflowError):
-        for key in doc_keys:
-            stats[key] = None
-            states[key] = "error"
+    add_days(lambda: query(config / "weibo_chaohua.db", "chaohua_days", (start.timestamp(),)))
+    add_days(lambda: query(tcdoc / "tables.db", "tcdoc_days", (start.strftime("%Y-%m-%d 00:00:00"),)))
 
     def account_totals():
         keys = set()
@@ -505,13 +467,9 @@ def _load_snapshot():
     stats["site_scope"] = scope_labels[scope]
     def site_totals():
         site_db = export / EXPORT_CATEGORIES["webwiki_monitor"] / "访问统计.db"
-        rows = query(site_db,
-            "SELECT visitors,sessions,pageviews,online,stat_date,fetched_at,scope FROM snapshots"
-            " WHERE scope=? ORDER BY stat_date DESC,fetched_at DESC LIMIT 1", (scope,))
+        rows = query(site_db, "site_scope", (scope,))
         if not rows:
-            rows = query(site_db,
-                "SELECT visitors,sessions,pageviews,online,stat_date,fetched_at,scope FROM snapshots"
-                " ORDER BY stat_date DESC,fetched_at DESC LIMIT 1")
+            rows = query(site_db, "site_latest")
         if not rows:
             return [0, 0, 0, 0]
         row = rows[0]
@@ -521,12 +479,7 @@ def _load_snapshot():
         return row[:4]
     assign(["site_visitors", "site_sessions", "site_pageviews", "site_online"], site_totals)
 
-    sections = load_catalog(root, config, export, convert)
-    sections[-1]["metrics"].insert(1, {
-        "key": "increment_rows", "label": "平台派生归档", "value": archive_total, "unit": "条",
-        "note": "与采集主库可能重叠，不计入平台内容合计",
-        "state": "error" if archive_total is None else "ready" if archive_total else "empty"})
-    return {
+    overview = {
         "schema_version": 1, "generated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
         "stats": stats, "stat_states": states, "by_source": by_source,
         "source_labels": dict(ALL_PLATFORM_NAMES, weibo_chaohua="微博超话",
@@ -536,5 +489,49 @@ def _load_snapshot():
         "trend_state": "error" if trend_errors else "ready" if sum(counts) else "empty",
         "trend_note": "仅含平台内容入库、超话首次入库和表格新增；不含文件修改时间"
                       + ("；部分来源暂不可读取" if trend_errors else ""),
-        "platform_note": platform_note, "doc_metrics": doc_metrics, "sections": sections,
+        "platform_note": platform_note,
     }
+    # 把已经就绪的九个指标与两张图先交给桌面。已发出的 DTO 不再被后台改写。
+    if on_primary is not None and not documents.done():
+        on_primary(overview)
+    stats, states = stats.copy(), states.copy()
+
+    # This is an explicit local historical source, not a fallback after an
+    # account-principal failure. The account-bound reader keeps its own gate.
+    doc_keys = ("doc_views", "doc_members", "doc_readers", "doc_count")
+    doc_metrics = {
+        "source": "legacy-unbound", "source_label": "本地未绑定账户历史",
+        "source_state": "error", "coverage": {}, "last_ts": "",
+        "note": "本地未绑定账户历史读取失败，请刷新重试；其他数据仍可查看",
+    }
+    try:
+        document_summary = documents.result()
+        doc_metrics.update(
+            source_state=document_summary["source_state"],
+            coverage=dict(document_summary["coverage"]),
+            last_ts=document_summary["last_ts"],
+            note="本地未绑定账户历史；各文档最新一次记录，未与当前账户关联",
+        )
+        for key, name in zip(doc_keys, ("views", "members", "readers", "doc_count")):
+            value = document_summary[name]
+            # A historical NULL means unrecorded. It is neither zero nor a
+            # read failure; coverage tells the UI why a total is unavailable.
+            stats[key] = value
+            states[key] = "unknown" if value is None else "ready" if value else "empty"
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, OverflowError):
+        for key in doc_keys:
+            stats[key] = None
+            states[key] = "error"
+
+    overview = {**overview, "stats": stats, "stat_states": states, "doc_metrics": doc_metrics}
+    if on_overview is not None:
+        on_overview(overview)
+    if has_primary:
+        # 主库存在时，派生库只用于底部明细，不阻塞主指标和趋势。
+        archive_total, _, _ = _read_archive(archive_path)
+    sections = load_catalog(root, config, export, convert, articles=articles, comments=comments)
+    sections[-1]["metrics"].insert(1, {
+        "key": "increment_rows", "label": "平台派生归档", "value": archive_total, "unit": "条",
+        "note": "与采集主库可能重叠，不计入平台内容合计",
+        "state": "error" if archive_total is None else "ready" if archive_total else "empty"})
+    return {**overview, "sections": sections}

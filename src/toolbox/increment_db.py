@@ -262,33 +262,45 @@ def _write_platform_rows(conn, platform, rows, budget):
     from toolbox.dedup import merge_collected_snapshot
     added = 0
     columns = ", ".join(f'"{name}"' for name in _COL_NAMES)
-    for row in rows:
-        old = conn.execute(f'SELECT {columns} FROM "{platform}" WHERE dedup_key=?',
-                           (row[0],)).fetchone()
-        if old is None:
-            budget.add(row)
-            conn.execute(f'INSERT INTO "{platform}" ({columns}) '
-                         f'VALUES ({", ".join("?" * len(_COL_NAMES))})', row)
-            added += 1
-            continue
-        previous = json.loads(old[_COL_NAMES.index("raw_json")] or "{}")
-        current = json.loads(row[_COL_NAMES.index("raw_json")])
-        if type(previous) is not dict or type(current) is not dict:
-            raise ValueError("增量归档原文格式无效，原记录保留")
-        # 兼容旧归档缺少 raw_json 字段的情况，不用本次空字段抹掉旧列。
-        for name, value in zip(_COL_NAMES, old):
-            if name not in ("dedup_key", "raw_json", "content_key"):
-                previous.setdefault(name, value)
-        previous.setdefault("platform", platform)
-        current.setdefault("platform", platform)
-        merged = merge_collected_snapshot(previous, current)
-        target, updated = _row_of(merged, row[1])
-        if target != platform or updated[0] != row[0]:
-            raise ValueError("增量归档作品身份不一致，原记录保留")
-        budget.add(updated)
-        conn.execute(f'UPDATE "{platform}" SET '
-                     + ", ".join(f'"{name}"=?' for name in _COL_NAMES[1:])
-                     + ' WHERE dedup_key=?', updated[1:] + (row[0],))
+    raw_index = _COL_NAMES.index("raw_json")
+    update = ", ".join(f'"{name}"=excluded."{name}"' for name in _COL_NAMES[1:])
+    upsert = (f'INSERT INTO "{platform}" ({columns}) VALUES ({", ".join("?" * len(_COL_NAMES))}) '
+              f'ON CONFLICT(dedup_key) DO UPDATE SET {update}')
+    # 仅批量取当前块的旧行，每次合并都消耗预算，同键最终只写一次。
+    for start in range(0, len(rows), 32):
+        batch = rows[start:start + 32]
+        keys = list(dict.fromkeys(row[0] for row in batch))
+        marks = ",".join("?" * len(keys))
+        original = {r[0]: r for r in conn.execute(
+            f'SELECT {columns} FROM "{platform}" WHERE dedup_key IN ({marks})', keys)}
+        changed = {}
+        for row in batch:
+            key = row[0]
+            old = changed.get(key, original.get(key))
+            if old is None:
+                budget.add(row)
+                changed[key] = row
+                added += 1
+                continue
+            previous = json.loads(old[raw_index] or "{}")
+            current = json.loads(row[raw_index])
+            if type(previous) is not dict or type(current) is not dict:
+                raise ValueError("增量归档原文格式无效，原记录保留")
+            # 兼容旧归档缺少 raw_json 字段的情况，不用本次空字段抹掉旧列。
+            for name, value in zip(_COL_NAMES, old):
+                if name not in ("dedup_key", "raw_json", "content_key"):
+                    previous.setdefault(name, value)
+            previous.setdefault("platform", platform)
+            current.setdefault("platform", platform)
+            merged = merge_collected_snapshot(previous, current)
+            target, updated = _row_of(merged, row[1])
+            if target != platform or updated[0] != row[0]:
+                raise ValueError("增量归档作品身份不一致，原记录保留")
+            budget.add(updated)
+            if updated != old:
+                changed[key] = updated
+        if changed:
+            conn.executemany(upsert, changed.values())
     return added
 
 

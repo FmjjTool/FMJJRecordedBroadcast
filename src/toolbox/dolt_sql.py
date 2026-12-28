@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 
 SQLITE_MASTER_NAMES = {"sqlite_master", "sqlite_schema"}
-RESERVED_IDENTIFIERS = {"key", "groups", "cursor", "sql"}
+RESERVED_IDENTIFIERS = {"key", "groups", "cursor", "sql", "vector"}
 MYSQL_SAFE_KEYWORDS = {
     "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "NULL", "IS", "IN", "LIKE",
     "GLOB", "BETWEEN", "EXISTS", "CASE", "WHEN", "THEN", "ELSE", "END", "AS",
@@ -283,6 +283,10 @@ def _convert_tokens_basic(tokens: list[Tok]) -> list[Tok]:
     for t in tokens:
         if t.kind == "comment":
             out.append(Tok("ws", " "))
+        elif t.kind == "string" and "\\" in t.text:
+            # SQLite 字面量中的反斜杠是普通字符，Dolt 会用它转义后一个字符。
+            # 仅处理语句本身（例如 LIKE 的 ESCAPE），绑定参数仍由驱动编码。
+            out.append(Tok("string", t.text.replace("\\", "\\\\"), t.value))
         elif t.kind == "dquote":
             val = t.value if t.value is not None else t.text[1:-1]
             if val == "":
@@ -473,7 +477,7 @@ def _transform_paren_functions(tokens: list[Tok], ctx) -> list[Tok]:
         t = tokens[i]
         if t.kind == "word":
             low = t.lower()
-            if low in {"json_extract", "json_type", "typeof", "length", "date", "datetime", "cast"}:
+            if low in {"json_extract", "json_type", "typeof", "length", "date", "datetime", "cast", "max", "min"}:
                 j = next_sig(tokens, i + 1)
                 if j is not None and tokens[j].kind == "punct" and tokens[j].text == "(":
                     try:
@@ -483,7 +487,14 @@ def _transform_paren_functions(tokens: list[Tok], ctx) -> list[Tok]:
                         i += 1
                         continue
                     inner = tokens[j + 1:close]
-                    if low == "json_extract":
+                    if low in {"max", "min"}:
+                        # SQLite 单参数是聚合，多参数才是逐行比较。嵌套函数里的逗号不分参。
+                        name = t if len(_split_args(inner)) == 1 else _word(
+                            "GREATEST" if low == "max" else "LEAST")
+                        out.extend((name, _punct("(")))
+                        out.extend(_transform_paren_functions(inner, ctx))
+                        out.append(_punct(")"))
+                    elif low == "json_extract":
                         processed = _transform_paren_functions(inner, ctx)
                         out.extend(tokenize("JSON_UNQUOTE(JSON_EXTRACT("))
                         out.extend(processed)
@@ -681,6 +692,9 @@ def _collect_table_refs(tokens: list[Tok]) -> list[str]:
 
 
 def _replace_rowid(tokens: list[Tok], ctx) -> list[Tok]:
+    # 普通列查询、批量写入不需要加载整库的 rowid 映射。
+    if not any(t.kind == "word" and t.lower() == "rowid" for t in tokens):
+        return tokens
     tables = _collect_table_refs(tokens)
     candidates: dict[str, str] = {}
     for table in tables:

@@ -766,6 +766,8 @@ class PlatformPane(QWidget):
 
     def _on_auto_upload(self, event):
         """整场录制结束后自动命名并上传；手动停止先确认。"""
+        if self.win.shutdown_pending or self.win.shutdown_complete:
+            return
         from gui_qt.common import run_bg
         from toolbox import live_auto_upload
         if event.get('manual'):
@@ -808,6 +810,8 @@ class PlatformPane(QWidget):
         self._log(text, level)
 
     def _on_changed(self):
+        if self.win.shutdown_pending or self.win.shutdown_complete:
+            return
         self._login_state = None  # 账号可能在统一管理里切换，下次刷新重新判定
         self.model.refresh_volatile()
         self.refresh_recording_status()
@@ -1385,6 +1389,8 @@ class PlatformPane(QWidget):
 
     def _on_helper_requested(self, anchor, error):
         """监控/检测发现自定义源需要登录或防盗链时，自动打开辅助窗口一次。"""
+        if self.win.shutdown_pending or self.win.shutdown_complete:
+            return
         if self.platform != "custom" or anchor is None or self._helper_active:
             return
         if not any(item is anchor for item in self.manager.anchors):
@@ -2700,6 +2706,9 @@ class LiveRecordWindow(QMainWindow):
         menu_bar.hide()
         self.app = app
         self.embedded = bool(embedded)
+        self.shutdown_pending = False
+        self.shutdown_complete = False
+        self.package_failed = False
         if self.embedded:
             # 内嵌到主界面页面栈：当普通子控件使用
             self.setWindowFlags(Qt.Widget)
@@ -2868,18 +2877,6 @@ class LiveRecordWindow(QMainWindow):
         dialog.raise_()
         dialog.activateWindow()
 
-    def _prepare_video_danmaku_shutdown(self):
-        dialog = getattr(self, "_video_danmaku_dialog", None)
-        if dialog is None:
-            return True
-        try:
-            ready = dialog.prepare_shutdown() is True
-        except Exception:
-            ready = False
-        if not ready:
-            self.toast("视频弹幕渲染正在收尾，请稍后重试关闭", "warning")
-        return ready
-
     # ---------- 平台切换 ----------
     def switch_platform(self, key):
         if key not in self.panes:
@@ -2916,6 +2913,9 @@ class LiveRecordWindow(QMainWindow):
 
     def toggle_monitor(self, platform=None):
         """右上角监控开关：普通平台统一启停，自定义直播源只控制本平台。"""
+        if self.shutdown_incomplete:
+            self.toast("上次退出尚未完成，请先核对录制状态并重新退出", "warning")
+            return
         key = platform if platform in self.panes else self.current
         pane = self.panes[key]
         running = [p for p in self.panes.values()
@@ -3087,85 +3087,181 @@ class LiveRecordWindow(QMainWindow):
         self.statusBar().showMessage(msg, 4000)
 
     def closeEvent(self, event):
-        if not self._prepare_video_danmaku_shutdown():
-            event.ignore()
+        if self.shutdown_complete:
+            if self.app is not None and getattr(self.app, "live_record_win", None) is self:
+                self.app.live_record_win = None
+            super().closeEvent(event)
             return
-        if not self.confirm_shutdown(self):
-            event.ignore()
+        event.ignore()
+        if self.shutdown_pending:
             return
-        previews_closed = [p.preview.close() for p in self.panes.values()]
-        if not all(previews_closed):
-            self.toast("直播预览尚未完成收尾，请稍后重试关闭", "warning")
-            event.ignore()
+        choice = "quit"
+        if self.package_failed:
+            choice = self.choose_package_retry(self)
+        elif not self.confirm_shutdown(self):
             return
-        if not self._shutdown_managers_with_progress(self):
-            self.toast("直播录制尚未完成收尾，请稍后重试关闭", "warning")
-            event.ignore()
-            return
-        self._timer.stop()
-        self.save_state()
-        if self.app is not None and getattr(self.app, "live_record_win", None) is self:
-            self.app.live_record_win = None
-        super().closeEvent(event)
+        if choice != "cancel":
+            self.begin_shutdown(self._finish_window_close, keep_originals_only=choice == "keep")
 
-    def shutdown(self):
-        if not self._prepare_video_danmaku_shutdown():
-            return False
-        previews_closed = [p.preview.close() for p in self.panes.values()]
-        if not all(previews_closed):
-            self.toast("直播预览尚未完成收尾，请稍后重试关闭", "warning")
-            return False
-        if not self._shutdown_managers_with_progress(self):
-            self.toast("直播录制尚未完成收尾，请稍后重试关闭", "warning")
-            return False
-        self._timer.stop()
-        self.save_state()
-        return True
+    def _finish_window_close(self, error):
+        if error:
+            self.toast(error, "warning")
+        else:
+            self.close()
 
-    def _shutdown_managers_with_progress(self, parent=None):
-        """关闭前逐个关闭平台管理器，并显示平台/进度，避免无反馈等待。"""
-        panes = list(self.panes.items())
-        if not panes:
-            return True
-        dlg = QProgressDialog("正在停止录制并收尾…", "", 0, len(panes), parent or self)
-        dlg.setWindowTitle("收尾进度")
-        dlg.setCancelButton(None)
-        dlg.setWindowModality(Qt.WindowModal)
-        dlg.setMinimumDuration(0)
-        dlg.setAutoClose(False)
-        dlg.setAutoReset(False)
-        dlg.show()
-        QApplication.processEvents()
-        import threading
-        state = {"stopped": True, "done": 0,
-                 "text": "正在停止录制并收尾…"}
-        for index, (_key, pane) in enumerate(panes, 1):
-            pane.manager.stop_monitor()
+    @property
+    def shutdown_incomplete(self):
+        """失败恢复窗口后，未交还的资源仍归本次退出，不能开启新任务。"""
+        return not self.shutdown_complete and any(p.manager.closing for p in self.panes.values())
+
+    def _live_owners(self):
+        return tuple((key, pane.manager, pane.preview) for key, pane in self.panes.items())
+
+    def choose_package_retry(self, parent):
+        """上一次已确认停录，但打包失败。仅在用户再次要求退出时询问。"""
+        box = QMessageBox(parent)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("录制打包未完成")
+        box.setText("部分录制尚未打包，原文件已保留。")
+        box.setInformativeText("可以重试未完成的打包，或只保留这些原文件并退出。")
+        box.addButton("重试打包并退出", QMessageBox.AcceptRole)
+        box.addButton("保留原文件并退出", QMessageBox.DestructiveRole)
+        cancel = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is not None:
+            if box.buttonRole(clicked) == QMessageBox.ButtonRole.AcceptRole:
+                return "quit"
+            if box.buttonRole(clicked) == QMessageBox.ButtonRole.DestructiveRole:
+                return "keep"
+        return "cancel"
+
+    def begin_shutdown(self, finished, *, keep_originals_only=False):
+        """确认后立即收起窗口，Qt 事件循环保留到录制、预览、渲染和打包都结束。"""
+        if self.shutdown_complete:
+            QTimer.singleShot(0, lambda: finished(""))
+            return
+        if self.shutdown_pending:
+            return
+        self.shutdown_pending = True
+        self._render_was_visible = False
+
+        def done(result, error):
+            if error or getattr(result, "ok", None) is not True:
+                issue = getattr(result, "issue", "")
+                if issue == "package":
+                    self.package_failed = True
+                name = LR.PLATFORMS.get(getattr(result, "platform", ""), {}).get("name", "直播")
+                message = {
+                    "monitor": f"{name}的开播检测仍未结束，请稍后重试退出",
+                    "preview": f"{name}的预览尚未关闭，请检查预览后重试退出",
+                    "report": f"{name}的录制记录尚未写完，请检查保存目录后重试退出",
+                    "package": "录制打包失败，原文件已保留。再次退出时可选择重试或保留原文件",
+                }.get(issue, f"{name}录制收尾未确认，请核对录制状态后再退出")
+                self._finish_shutdown(finished, message)
+                return
+            if not keep_originals_only:
+                self.package_failed = False
+            self._wait_for_render(finished, time.monotonic() + 60)
 
         def work():
-            for index, (_key, pane) in enumerate(panes, 1):
-                state["text"] = "正在收尾 %s（%d/%d）…" % (
-                    pane.pinfo.get("name", pane.platform), index, len(panes))
-                try:
-                    if pane.manager.shutdown() is not True:
-                        state["stopped"] = False
-                except Exception:
-                    state["stopped"] = False
-                state["done"] = index
+            from toolbox.live_shutdown import shutdown_live
+            return shutdown_live(owners, keep_originals_only=keep)
 
-        worker = threading.Thread(target=work, daemon=True)
-        worker.start()
-        while worker.is_alive():
-            dlg.setValue(state["done"])
-            dlg.setLabelText(state["text"])
-            QApplication.processEvents()
-            time.sleep(0.05)
-        worker.join(timeout=1)
-        dlg.setValue(len(panes))
-        dlg.close()
-        return state["stopped"]
+        failure = "无法启动直播收尾，请稍后重试退出"
+        try:
+            from gui_qt.common import run_bg
 
-    # ==================== 关闭前收尾（停止录制 → 打包） ====================
+            self._timer.stop()
+            if hasattr(self, "_save_timer"):
+                self._save_timer.stop()
+            if not self.embedded:
+                self.hide()
+            dialog = getattr(self, "_video_danmaku_dialog", None)
+            if dialog is not None:
+                self._render_was_visible = not dialog.isHidden()
+                dialog.hide()
+                failure = "无法停止视频弹幕渲染，请检查渲染窗口后重试退出"
+                dialog.prepare_shutdown()
+                failure = "无法启动直播收尾，请稍后重试退出"
+            owners = self._live_owners()
+            for _, manager, _ in owners:
+                manager.request_shutdown()
+            keep = self.package_failed and keep_originals_only
+            worker = run_bg(work, done)
+            if worker is not None:
+                return
+        except Exception:
+            pass
+        self._finish_shutdown(finished, failure)
+
+    def _wait_for_render(self, finished, deadline):
+        dialog = getattr(self, "_video_danmaku_dialog", None)
+        try:
+            ready = dialog is None or dialog.prepare_shutdown() is True
+            if not ready and time.monotonic() < deadline:
+                QTimer.singleShot(100, self, lambda: self._wait_for_render(finished, deadline))
+                return
+        except Exception:
+            ready = False
+        self._finish_shutdown(finished, "" if ready else "视频弹幕渲染尚未停止，请检查渲染窗口后再退出")
+
+    def _save_before_close(self):
+        # 首次打开、未读到配置且没有主播时，沿用禁止写回空列表的保护。
+        try:
+            if not self._state_from_disk and not any(p.manager.anchors for p in self.panes.values()):
+                return True
+            return self.save_state(notify=False) is True
+        except Exception:
+            return False
+
+    def _finish_shutdown(self, finished, error):
+        media_finished = not error
+        if not error and not self._save_before_close():
+            error = "录制配置保存失败，请检查目录写入权限后重试退出"
+        self.shutdown_pending = False
+        self.shutdown_complete = not error
+        try:
+            if error:
+                if media_finished and not self.package_failed:
+                    for pane in self.panes.values():
+                        pane.manager.resume_after_shutdown()
+                self._timer.start()
+                if not self.embedded:
+                    self.show()
+                dialog = getattr(self, "_video_danmaku_dialog", None)
+                if self._render_was_visible and dialog is not None:
+                    dialog.show()
+                for pane in self.panes.values():
+                    pane.model.refresh_all()
+                self.refresh_monitor_buttons()
+                self.refresh_status()
+        finally:
+            # 即使刷新页面失败，也不能让主窗口和托盘永久隐藏。
+            finished(error)
+
+    def has_pending_work(self):
+        """正在收尾、正在渲染或平台仍持有资源时不能按空闲页面回收。"""
+        return (self.shutdown_pending or getattr(self, "_video_danmaku_dialog", None) is not None
+                or any(p.manager.has_pending_work() or p.preview.has_pending_work()
+                       for p in self.panes.values()))
+
+    def shutdown(self):
+        """页面回收只处理空闲实例，主窗口已完成的退出不能再次收尾。"""
+        if self.shutdown_complete:
+            return True
+        if self.has_pending_work():
+            return False
+        from toolbox.live_shutdown import shutdown_live
+        if shutdown_live(self._live_owners()).ok is not True:
+            return False
+        self._timer.stop()
+        if not self._save_before_close():
+            self.toast("录制配置保存失败，请检查目录写入权限", "warning")
+        self.shutdown_complete = True
+        return True
+
     # ---------- 账号配置「用于直播录制」 ----------
     def upsert_account_anchor(self, account_id, account_platform, room,
                               name="", url=""):
@@ -3241,123 +3337,46 @@ class LiveRecordWindow(QMainWindow):
         """当前录制 / 监控状态，供关闭窗口与退出软件时判断。"""
         return collect_activity(self.panes)
 
-    def confirm_shutdown(self, parent=None) -> bool:
-        """关闭窗口前的确认：录制中提示可能损坏文件，确认后停止并打包。"""
-        act = self.activity()
+    def confirm_shutdown(self, parent=None, *, activity=None, exiting=False) -> bool:
+        """主窗口与独立录制窗口共用确认框，取消不影响录制。"""
+        act = self.activity() if activity is None else activity
         if not act["recording"] and not act["monitoring"]:
             return True
-        parent = parent or self
-
-        box = QMessageBox(parent)
-        box.setWindowTitle("确认关闭")
+        action = "退出" if exiting else "关闭"
+        box = QMessageBox(parent or self)
+        box.setWindowTitle(f"确认{action}")
         box.setIcon(QMessageBox.Warning)
+        box.setTextFormat(Qt.TextFormat.PlainText)
         if act["recording"]:
             names = "、".join(item["name"] for item in act["recording"][:5])
             more = " 等" if len(act["recording"]) > 5 else ""
             box.setText(f"正在录制 {len(act['recording'])} 场：{names}{more}")
             box.setInformativeText(
-                "直接关闭可能损坏正在写入的文件（丢文件尾、打不开、花屏）。\n"
-                "点「停止并打包后关闭」会逐个停止录制、等 ffmpeg 写完，"
-                "再把分段合并、封装成 mp4 后关闭。")
-            ok = box.addButton("停止并打包后关闭", QMessageBox.AcceptRole)
+                "确认后窗口立即收起。后台会停止录制，等待文件写完，合并分段并打包。")
+            box.addButton(f"停止并打包后{action}", QMessageBox.AcceptRole)
         else:
             names = "、".join(item["name"] for item in act["monitoring"][:6])
             box.setText(f"监控正在运行：{names}")
-            box.setInformativeText("关闭窗口会停止开播检测；当前没有正在写入的录制文件。")
-            ok = box.addButton("停止监控并关闭", QMessageBox.AcceptRole)
-        box.addButton("取消", QMessageBox.RejectRole)
-        box.setDefaultButton(ok)
+            box.setInformativeText(f"窗口会立即收起，后台停止检测后自动{action}。")
+            box.addButton(f"停止监控并{action}", QMessageBox.AcceptRole)
+        cancel = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
         box.exec()
         clicked = box.clickedButton()
         # 按钮包装对象不保证同一个实例，按角色判断「确认 / 取消」。
-        if clicked is None or box.buttonRole(clicked) != QMessageBox.ButtonRole.AcceptRole:
-            return False
-        return self.stop_and_package(parent) is True
-
-    def stop_and_package(self, parent=None) -> bool:
-        """逐个停止录制 → 等文件写完 → 合并分段并封装 mp4（显示进度）。"""
-        if not self._prepare_video_danmaku_shutdown():
-            return False
-        act = self.activity()
-        outputs = [item["output"] for item in act["recording"] if item["output"]]
-        total = max(1, len(outputs))
-        parent = parent or self
-
-        dlg = QProgressDialog("正在停止录制…", "", 0, total, parent)
-        dlg.setWindowTitle("收尾打包")
-        dlg.setCancelButton(None)
-        dlg.setWindowModality(Qt.WindowModal)
-        dlg.setMinimumDuration(0)
-        dlg.setAutoClose(False)
-        dlg.setAutoReset(False)
-        dlg.show()
-        QApplication.processEvents()
-
-        # 停止各平台任务可能等待 ffmpeg 收尾，放到后台执行并保持进度框可响应，
-        # 否则关闭窗口时整块界面会像卡死一样。进度框显示当前正在停止的平台。
-        import threading
-        panes = list(self.panes.items())
-        state = {"stopped": True, "done": 0, "text": "正在停止录制…"}
-
-        def stop_work():
-            for index, (_key, pane) in enumerate(panes, 1):
-                state["text"] = "正在停止 %s（%d/%d）…" % (
-                    pane.pinfo.get("name", pane.platform), index, len(panes))
-                try:
-                    pane.manager.stop_monitor()
-                    if pane.manager.stop_all() is not True:
-                        state["stopped"] = False
-                except Exception:
-                    state["stopped"] = False
-                state["done"] = index
-
-        dlg.setMaximum(max(1, len(panes)))
-        worker = threading.Thread(target=stop_work, daemon=True)
-        worker.start()
-        while worker.is_alive():
-            dlg.setValue(state["done"])
-            dlg.setLabelText(state["text"])
-            QApplication.processEvents()
-            time.sleep(0.05)
-        worker.join(timeout=1)
-        dlg.setMaximum(total)
-        dlg.setValue(0)
-        for pane in self.panes.values():
-            pane.model.refresh_all()
-        if not state["stopped"]:
-            dlg.close()
-            self.toast('录制收尾未确认，未打包或关闭', 'warning')
-            return False
-
-        results = []
-        if outputs:
-            from toolbox import live_shutdown
-
-            def progress(done, count, text):
-                dlg.setMaximum(max(1, count))
-                dlg.setValue(max(0, done - 1))
-                dlg.setLabelText(text)
-                QApplication.processEvents()
-
-            results = live_shutdown.package_many(outputs, progress=progress)
-        dlg.setValue(dlg.maximum())
-        dlg.close()
-
-        failed = [item for item in results if not item.get("ok")]
-        if failed:
-            detail = "\n".join(
-                f"{os.path.basename(item.get('source', ''))}：{item.get('message', '')}"
-                for item in failed[:4])
-            QMessageBox.warning(parent, "打包未全部完成",
-                                f"以下文件没打包成功，原始录制文件已保留：\n{detail}")
-        elif results:
-            self.toast(f"已停止录制并打包 {len(results)} 个文件", "info")
-        return not failed
+        return clicked is not None and box.buttonRole(clicked) == QMessageBox.ButtonRole.AcceptRole
 
 
 def open_live_record_window(app, platform="douyin", room=""):
     """打开（或切到）直播录制：内嵌页面时切页，独立窗口时显示窗口。"""
     win = getattr(app, "live_record_win", None)
+    if (getattr(app, "_quitting", False) or getattr(app, "_confirming_exit", False)
+            or (win is not None and (win.shutdown_pending or win.shutdown_complete
+                                     or win.shutdown_incomplete))):
+        raise RuntimeError("直播录制窗口正在关闭")
+    if win is None and hasattr(app, "_ensure_page"):
+        # 控制桥先于侧栏打开时也复用同一组管理器，避免退出时遗漏独立窗口的任务。
+        win = app._ensure_page("live_record").window
     if win is None:
         win = LiveRecordWindow(app, platform=platform, room=room)
         if app is not None:

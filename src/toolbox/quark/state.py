@@ -17,7 +17,10 @@ import hashlib
 import json
 import math
 import sqlite3
-from contextlib import contextmanager
+import threading
+import time
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Iterator
@@ -69,15 +72,18 @@ def db_path() -> Path:
 
 
 @contextmanager
-def connect() -> Iterator[sqlite3.Connection]:
+def connect(*, read_only=False) -> Iterator[sqlite3.Connection]:
     """打开状态库（首次自动建表）。"""
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=15)
     try:
         conn.executescript(_SCHEMA)
+        if read_only:
+            conn.execute("PRAGMA query_only=ON")
         yield conn
-        conn.commit()
+        if not read_only:
+            conn.commit()
     finally:
         conn.close()
 
@@ -86,10 +92,58 @@ def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+_lookups = ContextVar("quark_backup_lookups", default=None)
+
+
+@contextmanager
+def lookup_session():
+    """同一备份任务复用短时只读连接。断点与上传记录每次仍实际查询。"""
+    with ExitStack() as stack:
+        connection = None
+        opened = 0.0
+        owner = threading.get_ident()
+        active = True
+        path = None
+
+        @contextmanager
+        def reader():
+            nonlocal connection, opened, path
+            # A copied context may outlive the mapping or run on another thread.
+            if not active or threading.get_ident() != owner:
+                with connect(read_only=True) as separate:
+                    yield separate
+                return
+            current = db_path()
+            if connection is None or current != path or time.monotonic() - opened >= 10:
+                stack.close()
+                connection = None
+                candidate = stack.enter_context(connect(read_only=True))
+                connection, path, opened = candidate, current, time.monotonic()
+            try:
+                yield connection
+            except BaseException:
+                connection = None
+                stack.close()
+                raise
+
+        token = _lookups.set(reader)
+        try:
+            yield
+        finally:
+            active = False
+            connection = None
+            _lookups.reset(token)
+
+
+def _read():
+    reader = _lookups.get()
+    return reader() if reader else connect(read_only=True)
+
+
 # ==================== 已同步文件 ====================
 
 def get_record(mapping_id: str, local_path: str) -> dict | None:
-    with connect() as conn:
+    with _read() as conn:
         row = conn.execute(
             "SELECT local_path, size, mtime, md5, fid FROM uploaded"
             " WHERE mapping_id=? AND local_path=?",
@@ -221,7 +275,7 @@ class ResumeHandle:
         self.mtime = float(mtime)
 
     def load(self) -> dict:
-        with connect() as conn:
+        with _read() as conn:
             row = conn.execute(
                 "SELECT CASE WHEN typeof(payload)='text'"
                 " AND length(CAST(payload AS BLOB)) BETWEEN 1 AND ? THEN payload END"

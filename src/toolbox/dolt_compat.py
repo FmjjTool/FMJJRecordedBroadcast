@@ -384,7 +384,7 @@ class Connection(metaclass=_ConnectionMeta):
         except Exception as exc:  # pragma: no cover
             raise _OperationalError(f"缺少 PyMySQL：{exc}") from exc
         self._pymysql = pymysql
-        self._raw = rt.admin_connect(self._cfg, db=entry.db, autocommit=True, foreign_keys=0)
+        self._raw = rt.connect_mapped(self._cfg, entry)
         self.row_factory = None
         self.text_factory = str
         self.detect_types = 0
@@ -396,8 +396,8 @@ class Connection(metaclass=_ConnectionMeta):
         self._table_info: dict[str, list[list]] = {}
         self._index_list: dict[str, list[list]] = {}
         self._index_info: dict[str, list[list]] = {}
-        self._meta_exists = False
-        self._check_meta_exists()
+        # 普通参数化读写无需查询兼容层的表结构。按连接、按需读取。
+        self._meta_exists: bool | None = None
 
     # ---- 基础属性 -----------------------------------------------------
     @property
@@ -461,28 +461,6 @@ class Connection(metaclass=_ConnectionMeta):
                     pass
 
     # ---- 元数据 -------------------------------------------------------
-    def _check_meta_exists(self):
-        try:
-            rows = self._raw_query(
-                "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s",
-                (_INTERNAL_META,),
-            )
-            exists = bool(rows and rows[0][0])
-            rows2 = self._raw_query(
-                "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s",
-                (_INTERNAL_MASTER,),
-            )
-            self._meta_exists = bool(exists and rows2 and rows2[0][0])
-        except Exception:
-            self._meta_exists = False
-            return
-        if not self._meta_exists:
-            return
-        try:
-            self._load_meta()
-        except Exception:
-            self._meta_loaded = False
-
     def _ensure_internal_tables(self):
         cur = self._raw.cursor()
         try:
@@ -504,11 +482,7 @@ class Connection(metaclass=_ConnectionMeta):
         self._meta_exists = True
 
     def _load_meta(self):
-        try:
-            rows = self._raw_query(f"SELECT `k`,`v` FROM `{_INTERNAL_META}`")
-        except Exception:
-            self._ensure_internal_tables()
-            rows = self._raw_query(f"SELECT `k`,`v` FROM `{_INTERNAL_META}`")
+        rows = self._raw_query(f"SELECT `k`,`v` FROM `{_INTERNAL_META}`")
         self._meta = {str(k): (None if v is None else str(v)) for k, v in rows}
         self._inferred = {}
         self._mysql_types = {}
@@ -547,7 +521,16 @@ class Connection(metaclass=_ConnectionMeta):
 
     def _ensure_meta_loaded(self):
         if not self._meta_loaded:
+            if self._meta_exists is None:
+                rows = self._raw_query(
+                    "SELECT COUNT(*) FROM information_schema.TABLES "
+                    "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (%s,%s)",
+                    (_INTERNAL_META, _INTERNAL_MASTER),
+                )
+                self._meta_exists = rows[0][0] == 2
             if not self._meta_exists:
+                if self._query_only:
+                    raise _OperationalError("missing schema in readonly database")
                 self._ensure_internal_tables()
             self._load_meta()
 
@@ -935,7 +918,7 @@ class Connection(metaclass=_ConnectionMeta):
                         pass
             target.commit()
             # user_version 同步
-            uv = self._meta.get("user_version")
+            uv = self._meta_get("user_version")
             if uv is not None:
                 try:
                     target.execute(f"PRAGMA user_version = {int(uv)}")
@@ -1231,8 +1214,6 @@ class Connection(metaclass=_ConnectionMeta):
         if self._table_exists(tdef.name):
             if tdef.if_not_exists:
                 cursor._set_empty()
-                self._raw_exec("COMMIT") if self._in_tx else None
-                self._in_tx = False
                 return
             raise _OperationalError(f"table {tdef.name} already exists")
         hints = self._current_index_hints()

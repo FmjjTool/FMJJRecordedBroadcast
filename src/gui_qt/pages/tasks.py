@@ -48,6 +48,9 @@ def _result_text(result) -> str:
     succeeded = result.get("succeeded")
     if status in ("success", "partial", "failed") and type(total) is int and total > 0:
         text += f" {succeeded if type(succeeded) is int else 0}/{total}"
+    when = _short_datetime(result.get("finished_at") or result.get("started_at"))
+    if when:
+        text += "\n" + when
     return text
 
 
@@ -572,7 +575,7 @@ class TasksPage(BasePage):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setWordWrap(False)
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
-        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.verticalHeader().setDefaultSectionSize(max(48, self.table.fontMetrics().lineSpacing() * 2 + 8))
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.table.horizontalHeader().setStretchLastSection(False)
         table_columns.configure_table_columns(
@@ -592,6 +595,11 @@ class TasksPage(BasePage):
         self._test_buttons: dict[str, QPushButton] = {}
         self._quick_buttons: dict[str, QPushButton] = {}
         self._refreshed_at = 0.0
+        self._watching = False
+        self._schedule_refresh = QTimer(self)
+        self._schedule_refresh.setSingleShot(True)
+        self._schedule_refresh.setTimerType(Qt.PreciseTimer)
+        self._schedule_refresh.timeout.connect(self._refresh_if_visible)
         cached = _TASK_CACHE.get("tasks")
         if cached:
             self._tasks = [dict(item) for item in cached]
@@ -604,8 +612,43 @@ class TasksPage(BasePage):
         return bool(self._testing)
 
     def on_show(self):
+        self._watching = True
         if time.monotonic() - getattr(self, "_refreshed_at", 0) > 8:
             self.refresh()
+        else:
+            self._watch_schedule()
+
+    def on_hide(self):
+        self._watching = False
+        self._schedule_refresh.stop()
+
+    def _refresh_if_visible(self):
+        if self._watching and self.isVisible():
+            self.refresh()
+
+    def _watch_schedule(self):
+        """Recheck at the next trigger and while a task runs. Never launch a job here."""
+        self._schedule_refresh.stop()
+        if not self._watching:
+            return
+        now = time.time()
+        delays = []
+        for task in self._tasks:
+            if (task.get("last_result") or {}).get("status") == "running":
+                delays.append(10)
+                break
+            if not task.get("installed") or not isinstance(task.get("next_run"), str):
+                continue
+            try:
+                stamp = task["next_run"].strip().replace("/", "-")
+                fmt = "%Y-%m-%d %H:%M" if stamp.count(":") == 1 else "%Y-%m-%d %H:%M:%S"
+                when = time.mktime(time.strptime(stamp, fmt))
+            except (KeyError, TypeError, ValueError, OSError, OverflowError):
+                continue
+            if when >= now - 60:
+                delays.append(max(5, when - now + 3))
+        if delays:
+            self._schedule_refresh.start(int(min(86400, min(delays)) * 1000))
 
     def on_theme_changed(self):
         self._render()
@@ -633,6 +676,8 @@ class TasksPage(BasePage):
             _TASK_CACHE["tasks"] = [dict(item) for item in self._tasks]
             _TASK_CACHE["refreshed_at"] = self._refreshed_at
             self._render()
+            if self._watching and self.isVisible():
+                self._watch_schedule()
 
         run_bg(work, done)
 
@@ -844,6 +889,13 @@ class TasksPage(BasePage):
         if status_color:
             status_label.setStyleSheet(f"color: {theme.color(status_color)}; font-weight: 600;")
         layout.addWidget(status_label)
+        timing = [f"{label} {result[key]}" for key, label in
+                  (("started_at", "开始"), ("finished_at", "结束")) if result.get(key)]
+        if timing:
+            times = QLabel("    ".join(timing))
+            times.setTextFormat(Qt.PlainText)
+            times.setProperty("role", "caption")
+            layout.addWidget(times)
         summary = QLabel(str(result.get("summary") or "无摘要"))
         summary.setTextFormat(Qt.PlainText)
         summary.setWordWrap(True)

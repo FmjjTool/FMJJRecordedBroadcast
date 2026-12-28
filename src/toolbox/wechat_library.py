@@ -274,20 +274,20 @@ def sync_account(biz, mode='latest', max_pages=10, on_progress=None, on_log=None
                 records = page.get('articles')
                 if not isinstance(records, list) or len(records) > 200:
                     raise WechatUserError('文章列表结构可能已变化，请稍后重试')
-                for record in records:
+                def check_page():
                     _check(is_cancelled)
-                    if str(record.get('biz') or '') != biz:
-                        raise WechatUserError('返回的公众号与本次目标不一致，已停止同步')
-                    if store.has_metadata(record['url']):
-                        stopped_at_existing = mode == 'latest'
-                        if stopped_at_existing:
-                            break
-                        continue
-                    record = dict(record)
-                    if not record.get('account'):
-                        record['account'] = account.get('name') or ''
-                    store.upsert_article(record)
-                    added += 1
+                    if not is_current(session):
+                        raise WechatUserError('阅读信息已变化或过期，本次同步已停止')
+
+                try:
+                    count, stopped_at_existing = store.archive_history_page(
+                        records, biz, account.get('name') or '',
+                        stop_at_existing=mode == 'latest', check=check_page)
+                except (WechatCancelled, WechatUserError):
+                    raise
+                except ValueError as exc:
+                    raise WechatUserError(str(exc)) from None
+                added += count
                 pages += 1
                 more = bool(page.get('has_more'))
                 next_cursor = int(page.get('next_offset', cursor))

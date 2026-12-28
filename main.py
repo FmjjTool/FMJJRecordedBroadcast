@@ -67,10 +67,20 @@ def _reject_ambiguous_early_entry(argv):
 _reject_ambiguous_early_entry(sys.argv)
 
 
-def _run_entry_with_dolt(entry):
-    """顶级入口统一持有 Dolt：启用时启动即拉起，退出即关闭；子进程只消费。"""
+def _run_entry_with_dolt(entry, *, task_id=None):
+    """Only SQL-backed entry points require a server. Preserve the original business exit code."""
+    if task_id in ("netease_fans", "douyin_index"):
+        # These scheduled snapshots only use files. Neither depends on a SQL server.
+        return entry()
     from toolbox import dolt_runtime as _dolt_runtime
-    _dolt_runtime.begin_owner_session()
+    try:
+        _dolt_runtime.begin_owner_session()
+    except Exception:
+        if task_id is None:
+            raise
+        from toolbox import task_run_store
+        task_run_store.startup_failure(task_id, _ENTRY_WALL)
+        return 1
     try:
         return entry()
     finally:
@@ -247,7 +257,7 @@ if "--tcdoc-collect" in sys.argv:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
     from toolbox.tcdoc.job import main as _tcdoc_job
 
-    sys.exit(_run_entry_with_dolt(_tcdoc_job))
+    sys.exit(_run_entry_with_dolt(_tcdoc_job, task_id="tcdoc"))
 
 # 账号追踪定时任务入口：--tracker-collect（网媒）/ --music-collect（音乐），
 # 同样必须在 PySide6 导入前拦截（无窗口、不加载 Qt）。
@@ -259,7 +269,7 @@ if "--tracker-collect" in sys.argv or "--music-collect" in sys.argv:
     from toolbox.account_tracker_job import main as _tracker_job
 
     _tracker_mode = "tracker" if "--tracker-collect" in sys.argv else "music"
-    sys.exit(_run_entry_with_dolt(lambda: _tracker_job(_tracker_mode)))
+    sys.exit(_run_entry_with_dolt(lambda: _tracker_job(_tracker_mode), task_id=_tracker_mode))
 
 # 夸克网盘备份定时任务入口：--quark-backup（同样在 PySide6 导入前拦截，无窗口）。
 if "--quark-backup" in sys.argv:
@@ -269,7 +279,7 @@ if "--quark-backup" in sys.argv:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
     from toolbox.quark.job import main as _quark_job
 
-    sys.exit(_run_entry_with_dolt(_quark_job))
+    sys.exit(_run_entry_with_dolt(_quark_job, task_id="quark"))
 
 # 站点访问统计定时任务入口：--webwiki-analytics（每日采集 mandisa.wiki 后台统计，
 # 同样在 PySide6 导入前拦截，无窗口）。
@@ -280,7 +290,7 @@ if "--webwiki-analytics" in sys.argv:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
     from toolbox.webwiki.analytics_job import main as _wiki_analytics_job
 
-    sys.exit(_run_entry_with_dolt(_wiki_analytics_job))
+    sys.exit(_run_entry_with_dolt(_wiki_analytics_job, task_id="webwiki"))
 
 # 粉丝群人数快照定时任务入口：--fan-groups-snapshot（同样在 PySide6 导入前拦截）。
 if "--fan-groups-snapshot" in sys.argv:
@@ -290,7 +300,7 @@ if "--fan-groups-snapshot" in sys.argv:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
     from toolbox.fan_groups_task import main as _fan_groups_job
 
-    sys.exit(_run_entry_with_dolt(_fan_groups_job))
+    sys.exit(_run_entry_with_dolt(_fan_groups_job, task_id="fangroups"))
 
 # 信息获取作品增量定时任务入口：--info-collect（同样在 PySide6 导入前拦截）。
 if "--info-collect" in sys.argv:
@@ -300,7 +310,7 @@ if "--info-collect" in sys.argv:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
     from toolbox.info_collect_task import main as _info_collect_job
 
-    sys.exit(_run_entry_with_dolt(_info_collect_job))
+    sys.exit(_run_entry_with_dolt(_info_collect_job, task_id="info"))
 
 # 内容采集定时入口：超话 / 抖音指数 / 网易云乐迷团；单次执行，不创建窗口或加载 Qt。
 if ("--chaohua-collect" in sys.argv or "--douyin-index-collect" in sys.argv
@@ -313,7 +323,7 @@ if ("--chaohua-collect" in sys.argv or "--douyin-index-collect" in sys.argv
 
     _content_mode = ("chaohua" if "--chaohua-collect" in sys.argv else
                     "douyin_index" if "--douyin-index-collect" in sys.argv else "netease_fans")
-    sys.exit(_run_entry_with_dolt(lambda: _content_collect_job(_content_mode)))
+    sys.exit(_run_entry_with_dolt(lambda: _content_collect_job(_content_mode), task_id=_content_mode))
 
 # 歌曲合集创建命令行入口：--music-playlist（无窗口，不加载 Qt）。
 if "--music-playlist" in sys.argv:

@@ -20,6 +20,15 @@ def extract_pic_urls(item: dict) -> tuple:
     try:
         with open(raw_path, encoding="utf-8") as fp:
             data = json.load(fp)
+    except Exception:
+        return urls, lives
+    return pic_urls_from_data(data)
+
+
+def pic_urls_from_data(data) -> tuple:
+    """提取已读原文的图片与 Live 链接，索引构建无需另按绝对路径打开文件。"""
+    urls, lives = [], []
+    try:
         if isinstance(data, list):
             data = data[0] if data else {}
         if not isinstance(data, dict):

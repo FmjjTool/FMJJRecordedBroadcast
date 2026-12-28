@@ -18,7 +18,7 @@
   （否则缓存的「预期图片数」会过期，影响「下载不完整」筛选与批量跳过判定）；
 - 原始数据（「原始数据」字段，占 json 体积 95%）不进缓存，按需现读。
 - 完成媒体匹配后的展示清单单独按来源目录入库；启动先显示上一份清单，
-  后台核对文件变化后事务替换。数据库读取不依赖逐文件扫描。
+  后台核对文件变化后按差异事务更新。数据库读取不依赖逐文件扫描。
 
 会被后台线程调用 → 每次操作短连接（开-关），禁止模块级共享连接。
 """
@@ -28,6 +28,7 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import closing
 
 _lock = threading.Lock()
 
@@ -116,30 +117,13 @@ def upsert_media_dirs(rows):
         pass
 
 
-def prune_media_dirs(keep_dirs, root=None):
-    """删除已不存在的目录缓存行（keep_dirs 为空时跳过，防目录临时不可读清空）。"""
+def prune_media_dirs(keep_dirs, root=None, *, cached=None):
+    """只清理当前扫描根下的旧目录；空清单及未变的快照均不打开写连接。"""
     keep = {_key(d) for d in keep_dirs}
     if not keep:
         return 0
-    gone = 0
-    try:
-        with _lock:
-            conn = _connect()
-            try:
-                scope = _key(os.path.abspath(root)) if root is not None else None
-                stale = [r[0] for r in conn.execute("SELECT dir FROM media_dir")
-                         if r[0] not in keep and (scope is None or
-                         r[0] == scope or r[0].startswith(scope + os.sep))]
-                if stale:
-                    conn.executemany("DELETE FROM media_dir WHERE dir=?",
-                                     [(p,) for p in stale])
-                    conn.commit()
-                    gone = len(stale)
-            finally:
-                conn.close()
-    except Exception:
-        return 0
-    return gone
+    scope = _key(os.path.abspath(root)) if root is not None else None
+    return _prune(keep, cached, media=True, scope=scope)
 
 
 def _key(path):
@@ -175,29 +159,71 @@ def fetch_view(root, kind="entries"):
         return None
 
 
+def _view_ordinals(old, payloads):
+    """保留相同前后缀的排序键，头部新增一条时不用改写后面的整份清单。"""
+    order = [key for key, _ in old]
+    if len(old) == len(payloads):
+        return order
+    prefix = suffix = 0
+    size = min(len(old), len(payloads))
+    while prefix < size and old[prefix][1] == payloads[prefix]:
+        prefix += 1
+    while suffix < size - prefix and old[-1 - suffix][1] == payloads[-1 - suffix]:
+        suffix += 1
+    count = len(payloads) - prefix - suffix
+    # 兼容旧库连续编号。中间插入没有空位时，仅重排较短的一侧。
+    if prefix and suffix and order[-suffix] - order[prefix - 1] <= count:
+        if prefix < suffix:
+            prefix = 0
+        else:
+            suffix = 0
+        count = len(payloads) - prefix - suffix
+    step = 1024
+    if prefix and suffix:
+        step = (order[-suffix] - order[prefix - 1]) // (count + 1)
+    start = order[prefix - 1] + step if prefix else (order[-suffix] - count * step if suffix else 0)
+    middle = list(range(start, start + count * step, step))
+    return order[:prefix] + middle + order[len(order) - suffix:]
+
+
 def save_view(root, items, kind="entries", metadata=None):
-    """事务替换展示清单；不保存大体积原始数据，失败保留上一份完整清单。"""
+    """同一事务比较和更新展示清单；不变时保留版本时间，失败保留上一份清单。"""
     root = _key(os.path.abspath(root))
     try:
-        rows = [(root, kind, i, json.dumps(
-            {k: v for k, v in item.items() if k != "raw_data"}, ensure_ascii=False))
-            for i, item in enumerate(items)]
+        payloads = [json.dumps({k: v for k, v in item.items() if k != "raw_data"},
+                               ensure_ascii=False) for item in items]
         meta = json.dumps(metadata or {}, ensure_ascii=False)
-        with _lock:
-            conn = _connect()
-            try:
-                with conn:
-                    conn.execute("DELETE FROM asset_view_row WHERE root=? AND kind=?", (root, kind))
-                    conn.executemany(
-                        "INSERT INTO asset_view_row(root, kind, ordinal, payload) VALUES(?,?,?,?)", rows)
-                    conn.execute(
-                        "INSERT INTO asset_view_state(root,kind,version,updated,count,metadata) "
-                        "VALUES(?,?,?,?,?,?) ON CONFLICT(root,kind) DO UPDATE SET "
-                        "version=excluded.version, updated=excluded.updated, "
-                        "count=excluded.count, metadata=excluded.metadata",
-                        (root, kind, VIEW_VER, time.time(), len(rows), meta))
-            finally:
-                conn.close()
+        with _lock, closing(_connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            state = conn.execute(
+                "SELECT version, count, metadata FROM asset_view_state WHERE root=? AND kind=?",
+                (root, kind)).fetchone()
+            old = conn.execute(
+                "SELECT ordinal, payload FROM asset_view_row WHERE root=? AND kind=? ORDER BY ordinal",
+                (root, kind)).fetchall()
+            order = _view_ordinals(old, payloads)
+            previous = dict(old)
+            changed = [(root, kind, key, payload) for key, payload in zip(order, payloads)
+                       if previous.get(key) != payload]
+            removed = list(previous.keys() - set(order))
+            if not changed and not removed and state == (VIEW_VER, len(payloads), meta):
+                return True
+            for i in range(0, len(removed), 400):
+                keys = removed[i:i + 400]
+                marks = ",".join("?" * len(keys))
+                conn.execute("DELETE FROM asset_view_row WHERE root=? AND kind=? "
+                             f"AND ordinal IN ({marks})", (root, kind, *keys))
+            if changed:
+                conn.executemany(
+                    "INSERT INTO asset_view_row(root,kind,ordinal,payload) VALUES(?,?,?,?) "
+                    "ON CONFLICT(root,kind,ordinal) DO UPDATE SET payload=excluded.payload", changed)
+            conn.execute(
+                "INSERT INTO asset_view_state(root,kind,version,updated,count,metadata) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(root,kind) DO UPDATE SET "
+                "version=excluded.version, updated=excluded.updated, "
+                "count=excluded.count, metadata=excluded.metadata",
+                (root, kind, VIEW_VER, time.time(), len(payloads), meta))
+            conn.commit()
         return True
     except Exception:
         return False
@@ -246,28 +272,38 @@ def upsert_many(rows):
         pass
 
 
-def prune(keep_paths):
+def prune(keep_paths, *, cached=None):
     """删除已不存在的 json 的缓存行（keep_paths 为空时跳过，防目录临时不可读清空）。"""
     keep = {_key(p) for p in keep_paths}
-    if not keep:
-        return 0
-    gone = 0
+    return _prune(keep, cached, media=False) if keep else 0
+
+
+def _prune(keep, cached, *, media, scope=None):
+    # 扫描已取过全量键时直接求差，避免每个根目录再读一次全表。
+    table, column = ("media_dir", "dir") if media else ("asset_json", "path")
+
+    def stale_keys(keys):
+        return [key for key in keys if key not in keep and (scope is None or
+                key == scope or key.startswith(scope + os.sep))]
+
     try:
-        with _lock:
-            conn = _connect()
-            try:
-                stale = [r[0] for r in conn.execute("SELECT path FROM asset_json")
-                         if r[0] not in keep]
-                if stale:
-                    conn.executemany("DELETE FROM asset_json WHERE path=?",
-                                     [(p,) for p in stale])
-                    conn.commit()
-                    gone = len(stale)
-            finally:
-                conn.close()
+        stale = stale_keys(cached) if cached is not None else None
+        if stale == []:
+            return 0
+        with _lock, closing(_connect()) as conn:
+            if stale is None:
+                stale = stale_keys(r[0] for r in conn.execute(f"SELECT {column} FROM {table}"))
+            removed = 0
+            for i in range(0, len(stale), 400):
+                keys = stale[i:i + 400]
+                marks = ",".join("?" * len(keys))
+                removed += conn.execute(
+                    f"DELETE FROM {table} WHERE {column} IN ({marks})", keys).rowcount
+            if stale:
+                conn.commit()
+            return removed
     except Exception:
         return 0
-    return gone
 
 
 def clear():

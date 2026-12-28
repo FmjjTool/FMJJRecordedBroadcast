@@ -39,6 +39,8 @@ from .douyin_quality import QUALITY_LABEL as DOUYIN_QUALITY_LABEL, QUALITY_ORDER
 # ==================== 常量 ====================
 
 _EVENT_WRITE_LOCK = threading.Lock()
+# 监控可能还在等待一次取流或房间解析。停止意图立即生效，所有代次共用等待上限。
+_MONITOR_SHUTDOWN_SECONDS = 60.0
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 _TAG_HDR = 11            # FLV tag 头（11 字节）
@@ -1620,9 +1622,12 @@ class RecordManager:
         # 状态代次：清除状态后 +1，正在跑的检测结果按旧代次直接丢弃，
         # 避免清完几秒后被迟到的「取流失败」重新写回表格。
         self._epoch = 0
-        self._closed = False
+        self._shutdown_requested = threading.Event()
         self._monitor_generation = 0
         self._monitor_threads = []
+        self._stopping = {}  # 主播 -> 手动停录结束事件，退出时等已有操作完成
+        self._shutdown_outputs = None
+        self.shutdown_issue = None
         self._stop_failures = {}  # key -> complete retained owner; never retried
         self._session_complete = None
 
@@ -1632,7 +1637,7 @@ class RecordManager:
 
     def _notify_session_complete(self, a, task, manual):
         callback = self._session_complete
-        if callback is None:
+        if callback is None or self.closing:
             return
         try:
             from .organize_engine import VIDEO_EXTS
@@ -1701,7 +1706,7 @@ class RecordManager:
             return
         # 原因只接受内部常量，不能把异常文本、地址或上游字段串入技术记录。
         if reason not in {"关播", "手动停止", "删除", "一键停止", "已录时间归零", "录满停止",
-                          "异常中断", "收尾未确认", "重连取消", "录制停止", "重连失败"}:
+                          "异常中断", "收尾未确认", "重连取消", "录制停止", "重连失败", "退出软件"}:
             reason = "录制停止"
         resume = self._resume.pop(a.key, None)
         if resume and resume.get("capability") is not None:
@@ -1754,15 +1759,63 @@ class RecordManager:
         with locked_directory(path, create=True):
             return path
 
+    @property
+    def closing(self):
+        return self._shutdown_requested.is_set()
+
+    def request_shutdown(self):
+        """确认关闭时立即拒绝新旧请求，不在界面线程等待管理锁或网络。"""
+        self._shutdown_requested.set()
+        self._stop.set()
+
+    @property
+    def shutdown_outputs(self):
+        return self._shutdown_outputs
+
+    def _remember_shutdown_outputs(self):
+        # 调用方持锁。手动停录也可能在退出线程取得管理锁之前刚好写完。
+        if self._shutdown_outputs is None:
+            self._shutdown_outputs = tuple(
+                (self._task_info.get(key) or {}).get('out')
+                for key in dict.fromkeys((*self._tasks, *self._resume)))
+
+    def resume_after_shutdown(self):
+        """录制资源全部归还、打包完成，但宿主尚无法退出时允许新的手动操作。"""
+        with self._lock:
+            if self.shutdown_issue != '' or self._shutdown_outputs != ():
+                return False
+            self._shutdown_outputs = None
+            self.shutdown_issue = None
+            self._shutdown_requested.clear()
+            return True
+
+    def mark_packaged(self, paths):
+        """只移除已明确完成的打包项。其余路径随管理器保留到下次确认退出。"""
+        with self._lock:
+            self._shutdown_outputs = tuple(p for p in self._shutdown_outputs if p not in paths)
+
+    def has_pending_work(self):
+        """供空闲回收判断。锁忙或仍有资源未交还时保留页面。"""
+        if not self._lock.acquire(blocking=False):
+            return True
+        try:
+            return bool(self.closing or self.running or self._tasks or self._danmaku
+                        or self._stopping or self._stop_failures or self._resume
+                        or any(t.is_alive() for t in self._monitor_threads)
+                        or any(not j.done() or j.cancelled() or j.exception() is not None
+                               for j in self._reports))
+        finally:
+            self._lock.release()
+
     def record_intent(self, a):
         with self._lock:
-            if self._closed or not any(item is a for item in self.anchors):
+            if self.closing or not any(item is a for item in self.anchors):
                 return None
             return (self._epoch, id(a), a.key, getattr(a, '_record_serial', 0))
 
     def request_start(self, a):
         with self._lock:
-            if (self._closed or a.key in self._stop_failures
+            if (self.closing or a.key in self._stop_failures
                     or not any(item is a for item in self.anchors)):
                 return None
             if not self._preparing_danmaku(a):
@@ -1795,7 +1848,7 @@ class RecordManager:
             if type(enabled) is not bool or not any(item is a for item in self.anchors):
                 return False
             if enabled:
-                if self._closed or a.key in self._stop_failures:
+                if self.closing or a.key in self._stop_failures:
                     return False
                 if not a.monitoring:
                     self.cancel_record_intent(a, suppress=False)
@@ -1816,7 +1869,7 @@ class RecordManager:
     def _monitor_current(self, monitor):
         return (monitor is None or (monitor[0] == self._monitor_generation
                 and monitor[1] is self._stop and self.running
-                and not monitor[1].is_set() and not self._closed))
+                and not monitor[1].is_set() and not self.closing))
 
     def has_stop_failures(self):
         with self._lock:
@@ -1873,7 +1926,7 @@ class RecordManager:
 
     def remove_anchor(self, a):
         with self._lock:
-            if not any(item is a for item in self.anchors):
+            if self.closing or not any(item is a for item in self.anchors):
                 return False
             had_owner = a.key in self._tasks or a.key in self._danmaku
         # 停止任务可能等待 ffmpeg 退出，不能在持锁时删除主播。
@@ -1887,7 +1940,7 @@ class RecordManager:
     # ---------- 监控 ----------
     def start_monitor(self):
         with self._lock:
-            if self._closed or self.running:
+            if self.closing or self.running:
                 return False
             if not any(a.monitoring for a in self.anchors):
                 self.emit('没有主播加入监控：请先在「监控状态」列打开', 'warn')
@@ -2429,6 +2482,8 @@ class RecordManager:
 
     def stop_record(self, a, reason='', *, keep_intent=False):
         with self._lock:
+            if a.key in self._stopping or (self.closing and reason != '退出软件'):
+                return False
             preparing = self._preparing_danmaku(a)
             self.cancel_record_intent(a, suppress=not keep_intent,
                                       stop_danmaku=False)
@@ -2445,10 +2500,22 @@ class RecordManager:
             if task and a.key in self._quality and getattr(task, "error", ""):
                 reason = "异常中断"
             a._auto_upload_reason = reason
+            key = a.key
+            done = self._stopping[key] = threading.Event()
+        try:
+            return self._finish_stop(a, task, reason, preparing)
+        finally:
+            with self._lock:
+                self._stopping.pop(key, None)
+                done.set()
+
+    def _finish_stop(self, a, task, reason, preparing):
         # 等待 ffmpeg/下载线程收尾可能很慢，必须在管理锁外执行。
         if not self._stop_owned(a, task):
             return False
         with self._lock:
+            if self.closing:
+                self._remember_shutdown_outputs()
             self._finish_quality(a, reason)
             self._tasks.pop(a.key, None)
             self._task_info.pop(a.key, None)
@@ -2466,11 +2533,14 @@ class RecordManager:
             self.record_event(a, '停止录制', reason or '')
             self.push(a, '停止录制', text, 'notify_rec_stop')
         self.changed()
-        if task is not None and reason in ('手动停止', '一键停止'):
+        if not self.closing and task is not None and reason in ('手动停止', '一键停止'):
             self._notify_session_complete(a, task, True)
         return task is not None or preparing
 
     def stop_all(self):
+        return self._stop_all('一键停止')
+
+    def _stop_all(self, reason):
         with self._lock:
             self._epoch += 1
             anchors = list(self.anchors)
@@ -2481,7 +2551,7 @@ class RecordManager:
         stopped = True
         for a in anchors:
             had_owner = self.has_record_owner(a)
-            result = self.stop_record(a, reason='一键停止')
+            result = self.stop_record(a, reason=reason)
             if had_owner and result is not True:
                 stopped = False
         return (stopped and not self.has_stop_failures()
@@ -2495,6 +2565,8 @@ class RecordManager:
         keep_intent=True 用于启动恢复：保留「是否录制」与「监控状态」两个
         用户意图标记，避免重启后把所有主播的录制/监控设置清成默认。
         """
+        if self.closing:
+            return False
         intents = [(a, a.monitoring, a._want_record) for a in self.anchors]
         self._epoch += 1
         self.stop_monitor()
@@ -2584,13 +2656,14 @@ class RecordManager:
         无论谁先发现，续录都只调度一次。
         """
         with self._lock:
-            if self._tasks.get(a.key) is not task or a.key in self._stop_failures:
+            if (self.closing or a.key in self._stopping or a.key in self._stop_failures
+                    or self._tasks.get(a.key) is not task):
                 return
             if getattr(task, "_reaped", False):
                 return
             session = self._quality.get(a.key)
             timed = bool(getattr(task, "limit_reached", False))
-            retry = (not self._closed and not timed and a.live and a.monitoring
+            retry = (not timed and a.live and a.monitoring
                      and (getattr(a, "_want_record", False) or (session and self.settings.get("record_all")))
                      and not getattr(a, "_record_suppressed", False)
                      and (session.reconnects if session else 0) < int(self.settings.get("max_retry") or 30))
@@ -2708,7 +2781,7 @@ class RecordManager:
                             for a in self.anchors]}
 
     def load_dict(self, d):
-        if self._tasks or self._danmaku or self._stop_failures or self._closed:
+        if self._tasks or self._danmaku or self._stop_failures or self.closing:
             return False
         d = d or {}
         self.settings = {**DEFAULT_SETTINGS, **(d.get("settings") or {})}
@@ -2724,19 +2797,55 @@ class RecordManager:
         return True
 
     def shutdown(self):
+        """先撤销开录意图，再等待已有资源确认停止。仅从实际持有的任务取打包路径。"""
+        self.request_shutdown()
         with self._lock:
-            self._closed = True
-            self._epoch += 1
+            self.shutdown_issue = 'recording'
+            self._remember_shutdown_outputs()
+            threads = tuple(self._monitor_threads)
+            stopping = tuple(self._stopping.values())
         self.stop_monitor()
-        stopped = self.stop_all() is True
-        threads = list(self._monitor_threads)
+        # 已在「一键停止」中时等同一份回执，避免重复停止或把进行中误判成失败。
+        deadline = time.monotonic() + _MONITOR_SHUTDOWN_SECONDS
+        for done in stopping:
+            done.wait(timeout=max(0.0, deadline - time.monotonic()))
+        stopped = self._stop_all('退出软件') is True
+        with self._lock:
+            # 断流后的重连间隔也可能持有 TS 文件，先归还再打包。
+            for a in self.anchors:
+                if a.key not in self._resume or self.has_record_owner(a):
+                    continue
+                capability = self._resume[a.key].get('capability')
+                if capability is not None:
+                    try:
+                        closed = capability.close() is True
+                    except Exception:
+                        closed = False
+                    if not closed:
+                        self._stop_failures[a.key] = {
+                            'anchor': a, 'task': None, 'retained': [capability], 'result': 'unknown'}
+                        stopped = False
+                        continue
+                self._resume.pop(a.key)
+                self._retry.pop(a.key, None)
+                self._finish_quality(a, '重连取消')
         for thread in threads:
             if thread is not threading.current_thread():
-                thread.join(timeout=1.0)
-        done, pending = wait(self._reports, timeout=15)
-        return (stopped and not pending and not any(job.exception() for job in done)
-                and not self._stop_failures and not self._tasks
-                and not self._danmaku and not any(thread.is_alive() for thread in threads))
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self._lock:
+            reports = tuple(self._reports)
+        done, pending = wait(reports, timeout=15)
+        with self._lock:
+            if (not stopped or self._stop_failures or self._tasks or self._danmaku
+                    or self._stopping or self._resume):
+                self.shutdown_issue = 'recording'
+            elif any(thread.is_alive() for thread in threads):
+                self.shutdown_issue = 'monitor'
+            elif pending or any(job.cancelled() or job.exception() is not None for job in done):
+                self.shutdown_issue = 'report'
+            else:
+                self.shutdown_issue = ''
+            return not self.shutdown_issue
 
 
 # ==================== 配置读写 ====================

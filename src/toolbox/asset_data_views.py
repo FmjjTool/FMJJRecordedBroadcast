@@ -79,6 +79,13 @@ _PREVIEW_CACHE_LOCK = threading.Lock()
 _PREVIEW_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
 _PREVIEW_SIGNATURE_SUFFIXES = (".db", ".db-wal", ".db-shm", ".json", ".xlsx")
 _IMAGE_SIGNATURE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+_PREVIEW_DATABASES = {
+    "web_accounts": ("账号历史.db",),
+    "music_accounts": ("账号历史.db",),
+    "fan_groups": ("fan_groups.db",),
+    "site_monitor": ("访问统计.db",),
+    "tcdoc_data": ("tcdoc.db", "members.db", "pages.db", "revisions.db", "tables.db"),
+}
 
 _HISTORY_METRICS = {
     "web_accounts": [
@@ -114,6 +121,10 @@ _DOUYIN_SERIES = [
 
 def profile_for_category(cat: str) -> str:
     return CATEGORY_PROFILES.get(str(cat or "").strip(), "")
+
+
+def is_database_preview(cat: str) -> bool:
+    return profile_for_category(cat) in _PREVIEW_DATABASES
 
 
 def _resolve_root(cat: str, root=None) -> Path:
@@ -161,6 +172,13 @@ def _tree_signature(root: Path, suffixes=_PREVIEW_SIGNATURE_SUFFIXES) -> tuple:
 
 def _cached_preview(kind: str, cat: str, base: Path, account_id, builder,
                     session_id=None, *, include_images: bool = False) -> dict:
+    # Dolt 提交不改变 .db 占位文件。只对实际映射的目录直接复核数据库，
+    # 其它目录仍按文件指纹缓存。预览页可以先展示上次结果，再比较本轮数据。
+    databases = _PREVIEW_DATABASES.get(profile_for_category(cat))
+    if databases:
+        from .dolt_runtime import get_entry_for_path
+        if any(get_entry_for_path(base / name) is not None for name in databases):
+            return builder()
     key = (kind, cat, str(base.resolve()))
     if account_id is not None:
         key = key + (str(account_id), str(session_id or ""))
@@ -199,7 +217,13 @@ def _connect_ro(path: Path, *, max_bytes: int = _MAX_DB_BYTES) -> sqlite3.Connec
         raise ValueError("数据库文件不存在")
     if path.stat().st_size > max_bytes:
         raise ValueError("数据库文件超过预览上限")
-    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 
 def _read_json(path: Path) -> dict | None:
@@ -377,11 +401,12 @@ def _history_account(cat: str, account_id: str, root: Path, profile: str) -> dic
     with closing(_connect_ro(db)) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
-            "SELECT * FROM records WHERE account = ? ORDER BY time, id LIMIT ?",
+            "SELECT * FROM records WHERE account = ? ORDER BY time DESC, id DESC LIMIT ?",
             (account_id, _MAX_ROWS)).fetchall()
+        rows.reverse()  # 先截取最新记录，再按时间正序绘图。
         live_rows = conn.execute(
             "SELECT start FROM live_records WHERE account = ? AND COALESCE(start, '') <> '' "
-            "ORDER BY start LIMIT ?", (account_id, _MAX_ROWS)).fetchall()
+            "ORDER BY start DESC LIMIT ?", (account_id, _MAX_ROWS)).fetchall()
     if not rows:
         raise ValueError("该账号暂无历史记录")
     times = [_time_label(row["time"] if "time" in row.keys() else "") for row in rows]
@@ -535,8 +560,12 @@ def _fan_groups_account(cat: str, account_id: str, root: Path) -> dict:
                 "g.group_id, g.member_count "
                 "FROM snapshots s LEFT JOIN groups g ON g.snapshot_id = s.id "
                 "WHERE s.platform = ? AND s.owner_id = ? "
-                "ORDER BY s.fetched_at, s.id LIMIT ?",
-                (platform, owner, _MAX_ROWS * 8)).fetchall()
+                "ORDER BY s.fetched_at DESC, s.id DESC LIMIT ?",
+                (platform, owner, _MAX_ROWS * 8 + 1)).fetchall()
+        # 不能把截断的半个快照当作完整的群人数。
+        if len(rows) > _MAX_ROWS * 8:
+            cutoff = rows[-1][0]
+            rows = [row for row in rows if row[0] != cutoff]
         snapshots = {}
         for sid, fetched, recorded, created, group_id, members in rows:
             key = sid
@@ -551,7 +580,7 @@ def _fan_groups_account(cat: str, account_id: str, root: Path) -> dict:
             if value is not None:
                 snap["members"] += value
                 snap["has_member"] = True
-        series = [snapshots[k] for k in sorted(snapshots)]
+        series = list(reversed(snapshots.values()))
     else:
         fallback = _fan_group_json_index(root)
         match = next((item for item in fallback if item["key"] == (platform, owner)), None)
@@ -1284,7 +1313,7 @@ def _site_monitor_account(cat: str, scope: str, root: Path) -> dict:
     with closing(_connect_ro(db)) as conn:
         rows = conn.execute(
             "SELECT stat_date, visitors, sessions, pageviews, online FROM snapshots "
-            "WHERE scope = ? ORDER BY stat_date LIMIT ?", (scope, _MAX_ROWS)).fetchall()
+            "WHERE scope = ? ORDER BY stat_date DESC LIMIT ?", (scope, _MAX_ROWS)).fetchall()
     if not rows:
         raise ValueError("该统计范围暂无快照")
     by_date = {}
@@ -1531,11 +1560,11 @@ def _tcdoc_docs_payload(doc_key: str, title: str, root: Path) -> dict:
                 rows = conn.execute(
                     "SELECT date, ts, views, members, views_delta, members_delta "
                     "FROM daily WHERE doc_key=? AND COALESCE(date, '') <> '' "
-                    "ORDER BY date, ts, id LIMIT ?", (doc_key, _MAX_ROWS)).fetchall()
+                    "ORDER BY date DESC, ts DESC, id DESC LIMIT ?", (doc_key, _MAX_ROWS)).fetchall()
         except sqlite3.Error:
             rows = []
         by_date = {}
-        for day, _ts, views, members, views_delta, members_delta in rows:
+        for day, _ts, views, members, views_delta, members_delta in reversed(rows):
             key = str(day or "").strip()
             if key:
                 by_date[key] = (views, members, views_delta, members_delta)

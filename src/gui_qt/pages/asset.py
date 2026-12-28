@@ -48,6 +48,10 @@ from toolbox.asset_content import (
 from toolbox.asset_bilibili import (
     av_bvid, download_video, dynamic_type, quality_to_qn,
 )
+from toolbox.asset_bili_archive import (
+    attach_unmatched_videos, backfill_covers, missing_covers, scan_archive_covers,
+    video_cover_inventory,
+)
 from toolbox.asset_files import collect_asset_files, entry_after_file_deletion, merge_asset_media
 from toolbox.asset_images import extract_pic_urls
 from toolbox.asset_media import download_item_images, download_item_media
@@ -58,6 +62,7 @@ from toolbox.asset_video import resolve_video_source
 from toolbox.asset_query import CollectedRecordReader
 from toolbox.asset_scan import append_scan_cache, scan_assets
 from toolbox.asset_data_views import profile_for_category as _data_preview_profile
+from toolbox.asset_data_views import is_database_preview as _is_database_preview
 from toolbox.config_manager import load_convert_config, save_convert_config
 from toolbox.utils import PLATFORM_CN, platform_cn
 
@@ -1305,6 +1310,9 @@ class AssetPage(BasePage):
         self._local_scanning = False    # 本地资源扫描进行中（自动扫描去重用）
         self._scanned_folder = ""       # 最近一次扫描完成的目录（切页回来不重复扫）
         self._disk_items = []           # 磁盘已下载数据全量
+        self._cover_cancel = None
+        self._cover_paused = False
+        self._cover_scanning = False
         self._collected_all_items = []  # 当前平台筛选后的列表
         self._collected_page = 1        # 当前页码（分页渲染）
         self._collected_rendering = False   # 整页渲染重入保护（分页条失焦会触发跳页）
@@ -2239,7 +2247,13 @@ class AssetPage(BasePage):
             self.ov_stop_btn.setEnabled(False)
             self.ov_refresh_btn.setEnabled(True)
 
+    def _pause_cover_backfill(self):
+        self._cover_paused = True
+        if self._cover_cancel is not None:
+            self._cover_cancel.set()
+
     def on_hide(self):
+        self._pause_cover_backfill()
         self._ov_page_visible = False
         self._ov_cancel_event_load()
         super().on_hide()
@@ -2250,11 +2264,13 @@ class AssetPage(BasePage):
         super().hideEvent(event)
 
     def closeEvent(self, event):
+        self._pause_cover_backfill()
         self._ov_page_visible = False
         self._ov_cancel_event_load()
         super().closeEvent(event)
 
     def on_unload(self):
+        self._pause_cover_backfill()
         self._ov_page_visible = False
         self._ov_cancel_event_load()
         super().on_unload()
@@ -2713,21 +2729,20 @@ class AssetPage(BasePage):
         # 只扫已获取数据和 B站资源的实际旧 / 新叶分类，不扫整个品类父目录。
         # 购物、票务等无关媒体仍不进入采集条目；读取不创建缺失分类。
         media_map = {}
-        for scan_root in AssetQueryService().media_roots(download_root):
-            self._scan_media_files(scan_root, media_map)
+        paths = AssetQueryService().collected_media_paths(download_root, self._MEDIA_EXTS)
+        self._group_media_files(paths, media_map)
 
         # 2. 扫 json（根目录旧平铺 + 所有平台一级子目录，新旧目录名均兼容）
-        # 用 scandir 一次枚举连 mtime/size 一起拿（Windows 上 DirEntry 复用目录
-        # 枚举结果，无额外 stat 开销），缓存命中判定不再逐个 os.stat。
         files = self._list_json_files(video_dir)   # {路径: (mtime, size)}，含 *_raw.json
         json_paths = sorted((p for p in files
                              if not _json_stem(p).endswith(("_raw", "_comments"))),
                             key=os.path.basename, reverse=True)
 
-        results, fresh = self._load_entries(json_paths, files)
+        cache = asset_index.fetch_all()
+        results, fresh = self._load_entries(json_paths, files, cache=cache)
         if fresh:
             asset_index.upsert_many(fresh)
-        asset_index.prune(json_paths)
+        asset_index.prune(json_paths, cached=cache)
 
         # 同一内容的重复采集记录合并（动态存两份 / 动态+视频各一份）：先去重
         # 再匹配媒体，避免一份下载的媒体被“三条一样的行”分摊
@@ -2735,6 +2750,7 @@ class AssetPage(BasePage):
 
         # 2.1/2.2 媒体匹配 + 同名条目共享（见 _match_media，已按日期/平台分桶）
         self._match_media(results, media_map)
+        attach_unmatched_videos(results, media_map, video_dir)
 
         # 2.3 预期图片数已在 _load_entries 里算好并随缓存复用（旧实现每次加载
         # 都要把 6500+ 个 *_raw.json 再读一遍算图片数，实测 5~7s；时长探测更早
@@ -2752,6 +2768,7 @@ class AssetPage(BasePage):
             pkg = next((m.get("pkg") for m in mfs if m.get("pkg")), None)
             results.append({
                 "platform": self._media_platform(mfs),
+                "raw_data": {},
                 "title": pkg or tk or "(媒体)",
                 "description": "",
                 "author": (mfs[0] or {}).get("author", "") if mfs else "",
@@ -3353,18 +3370,9 @@ class AssetPage(BasePage):
         if readme_desc:
             g["description"] = readme_desc
 
-    def _scan_media_files(self, root, media_map):
-        """递归扫描 root 下实际媒体文件，按 (date, title_key, subdir) 分组进 media_map。
-
-        B站资源（download/B站资源/<类别>/<资源包名>/...）整个资源包聚合成一个条目，
-        不再按文件名拆散（否则一个收藏集会变成 N 条散行）。
-
-        root 只会是 已获取数据/ 或 B站资源/（调用方已收窄，无需黑名单过滤）。
-        用 os.scandir 递归代替 Path.rglob：rglob 每个条目都要一次 is_file()
-        stat，4 万文件光 stat 就 4s+；scandir 的 DirEntry 在 Windows 上直接复用
-        目录枚举结果，不再有额外系统调用。
-        """
-        for full in self._iter_media_paths(root):
+    def _group_media_files(self, paths, media_map):
+        """按日期、标题和平台分组。B 站资源包按整个包聚合成一条。"""
+        for full in paths:
             parts = full.split(os.sep)
             name = parts[-1]
             ext = os.path.splitext(name)[1].lower()
@@ -3399,20 +3407,15 @@ class AssetPage(BasePage):
                 "date_part": date_part, "author": author, "subdir": subdir,
             })
 
-    @classmethod
-    def _iter_media_paths(cls, root):
-        """扫描与缓存校验交给 Qt-free 资产用例，页面只消费清单。"""
-        from toolbox.asset_query import AssetQueryService
-        return AssetQueryService().media_paths(root, cls._MEDIA_EXTS)
-
     def _list_json_files(self, video_dir):
         """保留根目录 + 平台一级范围，扫描防护由资产用例统一执行。"""
         from toolbox.asset_query import AssetQueryService
         return AssetQueryService().collected_json_files(video_dir)
 
-    def _load_entries(self, json_paths, files):
+    def _load_entries(self, json_paths, files, *, cache=None):
         """解析（或命中索引缓存取回）全部 json → (条目列表, 待回写缓存行)。"""
-        cache = asset_index.fetch_all()
+        if cache is None:
+            cache = asset_index.fetch_all()
         results, pending = [], []
         for path in json_paths:
             sig = files.get(path)
@@ -3437,22 +3440,12 @@ class AssetPage(BasePage):
 
         if not pending:
             return results, []
-        from functools import partial
-        build_entry = partial(self._build_entry, reader=CollectedRecordReader())
-        built = None
-        if len(pending) > 24:
-            # 首次建索引/新增较多时并行读盘解析（json 解码在 C 层，IO 才是瓶颈）
-            try:
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=8) as ex:
-                    built = list(ex.map(build_entry, [t[0] for t in pending]))
-            except Exception:
-                built = None
-        if built is None:
-            built = [build_entry(t[0]) for t in pending]
-
+        reader = CollectedRecordReader()
+        signatures = {path: sig for path, *sig in pending}
         fresh = []
-        for entry, (path, mt, sz, rm, rs) in zip(built, pending):
+        for path, data, pic_count, live_count in reader.index_records(signatures):
+            entry = self._build_entry(path, data, pic_count, live_count)
+            mt, sz, rm, rs = signatures[path]
             if not entry:
                 continue
             results.append(entry)
@@ -3508,7 +3501,7 @@ class AssetPage(BasePage):
                 out = [it for i, it in enumerate(out) if i not in drop]
         return out
 
-    def _build_entry(self, path, *, reader=None):
+    def _build_entry(self, path, data, pic_count, live_count):
         """解析单个 json → 条目（含缓存用派生字段）；解析失败/格式不符返回 None。"""
         name = os.path.basename(path)
         stem = name[:-5] if name.lower().endswith(".json") else os.path.splitext(name)[0]
@@ -3522,7 +3515,6 @@ class AssetPage(BasePage):
             platform = platform or "unknown"
         date_part = stem[:8] if len(stem) >= 8 and stem[:8].isdigit() else ""
         try:
-            data = (reader or CollectedRecordReader()).read(path)
             play = int(data.get("阅览量", 0) or 0) if platform == "weibo" else int(data.get("播放量", 0) or 0)
             title = data.get("标题", "") or ""
             entry = {
@@ -3570,14 +3562,8 @@ class AssetPage(BasePage):
         # 的媒体组——精确匹配必须先于任何子串匹配、跨条目全局生效）
         entry["_tn"] = _title_match_key(title).strip("_")
         entry["_jp"] = _norm_subdir(dir_name) or platform
-        # 派生字段一次算好、随缓存复用（旧实现每次加载都重读 *_raw.json 现算）
-        try:
-            pics, lives = self._extract_pic_urls(entry)
-        except Exception:
-            pics, lives = [], []
-        entry["expected_imgs"] = len(pics)
-        entry["_pic_n"] = len(pics)
-        entry["_live_n"] = len(lives)
+        entry["expected_imgs"] = entry["_pic_n"] = pic_count
+        entry["_live_n"] = live_count
         entry["_raw_video"] = self._raw_has_video(
             data.get("原始数据") if isinstance(data.get("原始数据"), dict) else {})
         return entry
@@ -3759,12 +3745,14 @@ class AssetPage(BasePage):
         else:
             self._render_collected_batch()
             self.collected_scroll.verticalScrollBar().setValue(0)
-        if not is_files and self._ever_shown:
+        if not is_files and self._ever_shown and not getattr(self, "_collected_loading", False):
             self._backfill_bili_covers()
 
     def _refresh_collected(self, keep_page=False, show_loading=True, refresh_disk=True):
         """先用数据库清单显示，再后台核对；显式刷新时核对磁盘。"""
         scope = self._collected_scope()
+        if self._cover_cancel is not None and scope != self._loaded_view_scope:
+            self._cover_cancel.set()
         # 筛选只使用当前完整清单，后台核对结束也会读取最新筛选条件。
         if not refresh_disk and scope == self._loaded_view_scope:
             self._apply_collected_view(scope, self._loaded_view_items,
@@ -3781,6 +3769,7 @@ class AssetPage(BasePage):
         self._collected_loading = True
         self._collected_request_scope = scope
         self._collected_pending = None
+        had_error = bool(self._collected_view_error)
         self._collected_view_error = ""
         self._reload_gen += 1
         gen = self._reload_gen
@@ -3834,10 +3823,25 @@ class AssetPage(BasePage):
                     return
                 items, metadata, from_cache = result
                 self._collected_view_error = ""
-                self._apply_collected_view(scope, items, metadata, keep_page)
+                # 复核期间可能已切换筛选、勾选或滚动。内容不变时沿用现有行，
+                # 只更新可能独立变化的文件夹选项，保留下载时按需读取的原文。
+                if (same_view and keep_page and not from_cache and not had_error
+                        and scope == self._loaded_view_scope
+                        and metadata == self._loaded_view_metadata
+                        and items == self._loaded_view_items):
+                    if self._view_mode == "entries":
+                        self._rebuild_folder_options(items)
+                    elif self._data_preview_ui and self._data_preview_ui.get("recheck"):
+                        # 数据库可能已更新，文件清单仍然相同。只复核预览，不重建列表。
+                        self._data_preview_ui["recheck"]()
+                else:
+                    self._apply_collected_view(scope, items, metadata, keep_page)
                 self._collected_refreshed_at = time.monotonic()
                 if from_cache and self._collected_pending is None:
                     self._collected_pending = (True, False, True)
+                elif not from_cache and self._view_mode == "entries" and self._ever_shown:
+                    # 旧缓存可能还把视频列成两条，只在磁盘核对完成后补图。
+                    self._backfill_bili_covers()
             finally:
                 self._collected_loading = False
                 pending = self._collected_pending
@@ -3892,61 +3896,38 @@ class AssetPage(BasePage):
 
 
     def _backfill_bili_covers(self):
-        """补齐已下载 B站视频的官方封面（旧版下载的视频没有同名 .jpg 索引）。
-
-        列表缩略图优先用本地媒体图——视频条目只有同名 .jpg 封面才能显示图片。
-        只补「有本地视频 + 有封面URL + 缺 .jpg」的条目，下完刷新一次列表。
-        """
-        if getattr(self, "_cover_backfill_running", False):
+        """只对当前作品清单补图，完成时按视频路径更新仍在列表中的卡片。"""
+        if (self._view_mode != "entries" or self._cover_paused
+                or self._collected_view_error or self._cover_cancel is not None):
             return
-        todo = []
-        for it in self._collected_all_items:
-            if it.get("platform") != "bilibili":
-                continue
-            cover = (it.get("cover_url") or "").strip()
-            if not cover or not cover.startswith(("http://", "https://")):
-                continue  # 独立媒体条目的 cover_url 是本地路径，不是可下载的官方封面
-            vid_path = next((m["path"] for m in it.get("media_files", [])
-                             if m["type"] == "video"), None)
-            if not vid_path or not os.path.exists(vid_path):
-                continue
-            stem = os.path.splitext(vid_path)[0]
-            # 封面可能被 _download_one 按 Content-Type 存成 .png，同 stem 任意图片扩展都算已有
-            if any(os.path.exists(stem + e) for e in (".jpg", ".jpeg", ".png", ".webp")):
-                continue
-            cext = ".png" if cover.lower().split("?")[0].endswith(".png") else ".jpg"
-            todo.append((self._dl_key(it), cover, stem + cext))
-        if not todo:
+        requests = missing_covers(self._collected_all_items)
+        if not requests:
             return
-        self._cover_backfill_running = True
-
-        def work():
-            from media_downloader import _download_one
-            hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                  "AppleWebKit/537.36",
-                    "Referer": "https://www.bilibili.com/"}
-            completed = []
-            for key, cover, cpath in todo:
-                try:
-                    _path, success = _download_one(cover, cpath, hdrs)
-                    if success:
-                        completed.append((key, _path or cpath))
-                except Exception:
-                    pass
-            return completed
+        cancel = self._cover_cancel = threading.Event()
 
         def done(completed, err):
-            self._cover_backfill_running = False
-            by_key = {self._dl_key(it): it for it in self._disk_items}
-            for key, path in completed or []:
-                target = by_key.get(key)
-                if target is not None:
-                    self._refresh_rows_for([target], new_paths=[(path, "封面")])
+            self._cover_cancel = None
+            if completed:
+                self._apply_video_covers(completed)
+            if cancel.is_set() and not getattr(self, "_collected_loading", False):
+                self._backfill_bili_covers()
 
-        run_bg(work, done)
+        run_bg(lambda: backfill_covers(requests, cancelled=cancel.is_set), done)
+
+    def _apply_video_covers(self, completed):
+        """自动补图与手动生成共用回执，避免把改前的行号用于新筛选结果。"""
+        if self._view_mode != "entries":
+            return
+        for item in self._disk_items:
+            covers = [completed[video] for m in item.get("media_files") or []
+                      if m.get("type") == "video" and (video := Path(m["path"])) in completed]
+            if covers:
+                item["media_files"] = merge_asset_media(item, [(str(p), "封面") for p in covers])
+                self._refresh_item_row(item)
 
     def _render_skeleton(self, n):
         """扫描期间渲染 n 条骨架占位行（与真实行同构的灰色块）。"""
+        self._data_preview_ui = None
         lay = self.collected_layout
         self._clear_layout(lay)
         for _ in range(n):
@@ -4011,6 +3992,8 @@ class AssetPage(BasePage):
             self._collected_rendering = False
 
     def _render_collected_batch_body(self):
+        # 即将移除预览控件，旧目录的异步结果不得再更新这些控件。
+        self._data_preview_ui = None
         # 旧分页条即将被隐藏：先屏蔽「跳至」数字框，避免失焦的
         # editingFinished 把页码改回旧值（重建时嵌套请求已被上一级忽略）。
         old_spin = self._collected_pager_spin
@@ -4214,6 +4197,7 @@ class AssetPage(BasePage):
             self._clear_layout(content_lay)
 
         def loading(text="加载中…"):
+            ui["payload"] = None
             clear_content()
             label = QLabel(text)
             label.setObjectName("assetDataEmpty")
@@ -4221,6 +4205,7 @@ class AssetPage(BasePage):
             content_lay.addWidget(label)
 
         def show_error(err, retry):
+            ui["payload"] = None
             clear_content()
             label = QLabel(f"数据读取失败：{err_text(err)}")
             label.setObjectName("assetDataEmpty")
@@ -4409,12 +4394,12 @@ class AssetPage(BasePage):
                 payload_cache = self._data_preview_payloads = {}
             cache_key = (cat, account_id, session_id or "")
             cached = payload_cache.get(cache_key)
-            if cached is not None:
-                # 先秒开展示上次结果，同时后台按文件指纹复核；源数据变化时再重绘。
+            if cached is not None and ui.get("payload") is not cached:
+                # 先展示上次结果，同时后台重新读取；源数据变化时再重绘。
                 account_meta.setText(str((cached.get("account") or {}).get("meta")
                                          or ui["account_index_meta"]))
                 render_payload(cached)
-            else:
+            elif cached is None:
                 loading()
                 account_meta.setText(ui["account_index_meta"])
 
@@ -4425,7 +4410,11 @@ class AssetPage(BasePage):
                 if not alive() or ui.get("account_token") != token:
                     return
                 if err:
-                    if cached is None:
+                    if _is_database_preview(cat):
+                        payload_cache.pop(cache_key, None)
+                        account_meta.setText("")
+                        show_error("本次数据未能更新，请稍后重试", lambda: load_account(account_id, session_id))
+                    elif cached is None:
                         show_error(err, lambda a=account_id, s=session_id: load_account(a, s))
                     return
                 payload = dict(payload or {})
@@ -4434,14 +4423,15 @@ class AssetPage(BasePage):
                     account = dict(account)
                     account.setdefault("meta", ui["account_index_meta"])
                 payload["account"] = account
+                if cached is not None and payload == cached:
+                    return
                 payload_cache[cache_key] = payload
                 actual_session = str(payload.get("selected_session") or "")
                 if actual_session and actual_session != (session_id or ""):
                     payload_cache[(cat, account_id, actual_session)] = payload
                 while len(payload_cache) > 24:
                     payload_cache.pop(next(iter(payload_cache)))
-                if cached is None or payload != cached:
-                    render_payload(payload)
+                render_payload(payload)
 
             run_bg(work, done)
 
@@ -4688,6 +4678,26 @@ class AssetPage(BasePage):
             account_meta.setText("")
             run_bg(lambda: _load_index(cat), done_index)
 
+        if _is_database_preview(cat):
+            def recheck():
+                if alive() and ui.get("index") is not None and not ui.get("checking"):
+                    ui["checking"] = True
+                    run_bg(lambda: _load_index(cat), checked)
+
+            def checked(payload, err):
+                ui["checking"] = False
+                if not alive():
+                    return
+                if err:
+                    ui["account_token"] += 1
+                    account_meta.setText("")
+                    show_error("本次数据未能更新，请稍后重试", start)
+                elif payload == ui["index"] and ui.get("account_id"):
+                    load_account(ui["account_id"], ui.get("tab"))
+                else:
+                    done_index(payload, None)
+
+            ui["recheck"] = recheck
         start()
 
     def _render_files_batch(self, lay):
@@ -4721,7 +4731,6 @@ class AssetPage(BasePage):
             lay.addWidget(box)
             lay.addStretch(1)
             return
-        self._data_preview_ui = None
         data_preview = _data_preview_profile(cat)
         if data_preview:
             if self._data_preview_cat != cat:
@@ -5698,7 +5707,16 @@ class AssetPage(BasePage):
         if no_dl:
             dl_btn.setEnabled(False)
             dl_btn.setToolTip("已标记不可下载（纯文本无媒体），右键行可解除限制")
-        actions.addWidget(dl_btn)
+        if vids and video_cover_inventory(existing_media)[1]:
+            video_actions = QHBoxLayout()
+            video_actions.setSpacing(8)
+            video_actions.addWidget(dl_btn, 1)
+            video_actions.addWidget(_asset_action(
+                "补封面", lambda _=False, e=it: self._open_cover_review(e),
+                tip="仅复核这条作品的本地视频，按封面制作页的样式生成缺失封面"))
+            actions.addLayout(video_actions)
+        else:
+            actions.addWidget(dl_btn)
         secondary_actions = QHBoxLayout()
         secondary_actions.setSpacing(12)
         secondary_actions.addWidget(_asset_action(
@@ -5807,8 +5825,11 @@ class AssetPage(BasePage):
         self._review_tcdoc(items, check_only=check_only)
 
     def _batch_cover_checked(self):
-        """为勾选作品对应的本地视频补缺失封面；沿用封面制作页当前样式与底图。"""
-        if self._view_mode != "entries":
+        self._open_cover_review()
+
+    def _open_cover_review(self, single=None):
+        """单条与批量共用复核窗口。点击卡片只处理当前作品，不改动批量勾选。"""
+        if self._view_mode != "entries" or self._cover_scanning:
             return
         if self._search_timer.isActive():
             self._search_timer.stop()
@@ -5817,8 +5838,13 @@ class AssetPage(BasePage):
                 self._collected_pending or self._loaded_view_scope != self._collected_request_scope):
             self.app.toast("资产列表正在后台刷新，请等刷新完成后再操作；已下载文件不受影响", "info")
             return
-        items = [it for it in self._collected_all_items
-                 if self._selection_key(it) in self._checked_keys]
+        if single is not None:
+            if not any(it is single for it in self._collected_all_items):
+                return
+            items = [single]
+        else:
+            items = [it for it in self._collected_all_items
+                     if self._selection_key(it) in self._checked_keys]
         if not items:
             self.app.toast("请先勾选要补封面的作品", "info")
             return
@@ -5826,6 +5852,7 @@ class AssetPage(BasePage):
         if existing is not None:
             from shiboken6 import isValid
             if isValid(existing):
+                self.app.toast("已有补封面清单，切换作品前请先关闭该窗口", "info")
                 existing.show()
                 existing.raise_()
                 existing.activateWindow()
@@ -5837,54 +5864,32 @@ class AssetPage(BasePage):
         if not str(template.get("bg") or ""):
             self.app.toast("请先在封面制作页选择底图，再补封面", "warning")
             return
-        from toolbox.config_manager import get_export_dir_readonly
-        try:
-            root = Path(get_export_dir_readonly()).resolve(strict=True)
-            if not root.is_dir():
-                raise ValueError
-        except (OSError, ValueError):
-            self.app.toast("导出目录不可用，无法补封面", "error")
-            return
-        videos = []
-        for it in items:
-            for media in it.get("media_files") or []:
-                if not isinstance(media, dict) or media.get("type") != "video":
-                    continue
-                raw = str(media.get("path") or "")
-                if not raw:
-                    continue
-                try:
-                    relative = Path(raw).resolve(strict=True).relative_to(root).as_posix()
-                except (OSError, ValueError):
-                    continue
-                if relative:
-                    videos.append(relative)
-        videos = list(dict.fromkeys(videos))
-        if not videos:
-            self.app.toast("勾选的作品没有本地视频文件，无法补封面", "info")
-            return
-        from toolbox import cover_automation
-        label = f"资源归档勾选 · {len(items)} 个作品 / {len(videos)} 个视频"
+        snapshot = [dict(it, media_files=list(it.get("media_files") or [])) for it in items]
         template_copy = dict(template)
+        self._cover_scanning = True
 
-        def work():
-            return cover_automation.scan_paths(root, videos)
-
-        def done(rows, error):
+        def done(result, error):
+            self._cover_scanning = False
             if error:
-                self.app.toast("补封面扫描失败，请稍后重试", "error")
+                self.app.toast("补封面扫描失败，请检查导出目录后重试", "error")
                 return
+            root, rows, discovered = result
+            if discovered:
+                self._apply_video_covers(discovered)
             if not rows:
-                self.app.toast("勾选的作品没有可用的本地视频文件", "info")
+                self.app.toast("所选作品没有可用的本地视频文件", "info")
                 return
+            label = (f"当前作品 · {len(rows)} 个视频" if single is not None else
+                     f"资源归档勾选 · {len(items)} 个作品 / {len(rows)} 个视频")
             from gui_qt.cover_automation_dialog import CoverAutomationDialog
             dialog = CoverAutomationDialog(
                 template_copy, self,
                 preset={"root": root, "rows": rows, "label": label})
+            dialog.covers_generated.connect(self._apply_video_covers)
             self._cover_dialog = dialog
             dialog.show()
 
-        run_bg(work, done)
+        run_bg(lambda: scan_archive_covers(snapshot), done)
 
     def _review_tcdoc(self, items, *, check_only=False, single=False):
         from toolbox.tcdoc import single_upload
@@ -6099,7 +6104,7 @@ class AssetPage(BasePage):
     def _item_media_complete(self, it) -> bool:
         """本地媒体是否已完整（批量下载跳过判定）。
 
-        视频条目（抖音视频/B站视频动态/微博等平台视频）有本地视频即完整；
+        视频条目核对视频和可补的封面，B站同一作品的多个视频分别检查；
         图文条目本地图片数达到 raw json 里的预期图数即完整
         （live 图视频计入媒体但不参与图片计数，缺图时下载会自动跳过已有文件只补缺）；
         纯文本/独立媒体条目本身已有文件，视为完整。
@@ -6122,10 +6127,11 @@ class AssetPage(BasePage):
         if is_video_item:
             if not any(m["type"] == "video" for m in mfs):
                 return False
+            if plat == "bilibili" and missing_covers([{**it, "media_files": mfs}]):
+                return False
             # 封面同样要求本地已落（资产页缩略图本地优先，网络封面会过期/403）；
             # 无封面源（cover_url 空）的视频条目只看视频本体。
-            # 旧数据只下过视频没下封面 → 判不完整，批量下载会自动补（视频
-            # 已存在走 Range/416 快速跳过，实际只补封面）
+            # 已有 B站视频只缺封面时，批量下载直接走补图流程。
             if not (it.get("cover_url") or "").strip():
                 return True
             return any(m["type"] == "image" for m in mfs)
@@ -6200,6 +6206,24 @@ class AssetPage(BasePage):
             if on_finished:
                 on_finished()
             return
+        # 旧的完成标记只说明下载过。缺图不重下视频，也不改变单条「重新下载」。
+        if not force and it.get("platform") == "bilibili" and not it.get("is_dynamic"):
+            files = [m for m in it.get("media_files") or [] if os.path.isfile(m["path"])]
+            requests = missing_covers([{**it, "media_files": files}])
+            if requests:
+                self._dl_state[key] = "downloading"
+
+                def covers_done(completed, err):
+                    ok = not err and len(completed or {}) == len(requests)
+                    self._dl_state[key] = "done" if ok else None
+                    if completed:
+                        self._apply_video_covers(completed)
+                    if on_finished:
+                        on_finished()
+
+                cancelled = cancel_ev.is_set if cancel_ev is not None else None
+                run_bg(lambda: backfill_covers(requests, cancelled=cancelled), covers_done)
+                return
         if state == "done" and not force:
             self.app.toast("文件已下载完毕，请勿重复点击", "info")
             if on_finished:
@@ -7052,6 +7076,7 @@ class AssetPage(BasePage):
         run_bg(load, done)
 
     def on_show(self):
+        self._cover_paused = False
         self._ov_page_visible = True
         if self._ov_event_view_active():
             self._ov_ensure_events()
@@ -7062,7 +7087,11 @@ class AssetPage(BasePage):
                                         refresh_disk=hasattr(self, "_collected_refreshed_at"))
             else:
                 self._backfill_bili_covers()
-        if time.monotonic() - getattr(self, "_db_refreshed_at", 0) > 30:
+        # 首次显示归档时优先核对清单。切入采集记录本来就会刷新，
+        # 仅在该页可见时才需要额外处理离开资产库后再返回的情况。
+        if (self.tabs.tabText(self.tabs.currentIndex()) == "采集记录"
+                and not getattr(self, "_db_loading", False)
+                and time.monotonic() - getattr(self, "_db_refreshed_at", 0) > 30):
             self._db_reload_tables()
         if 0 <= self.tabs.currentIndex() < self.tabs.count() \
                 and self.tabs.tabText(self.tabs.currentIndex()) == "本地文件":

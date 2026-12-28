@@ -151,8 +151,8 @@ def is_fully_qualified_windows_path(path):
         return False
 
 
-def create_kill_job():
-    """创建「句柄关闭即杀全树」的 Job Object，失败返回 None。"""
+def create_kill_job(*, name=None):
+    """创建最后一个句柄关闭即结束全树的 Job，指定名称时拒绝复用已有对象。"""
     if _SUSPENDED_LAUNCH_BLOCKED or sys.platform != "win32":
         return None
 
@@ -187,11 +187,16 @@ def create_kill_job():
         kernel32 = _kernel32()
         owner = {"kernel": kernel32, "job": None, "returned": False}
         _PENDING_NATIVE_OWNERS.append(owner)
-        job = kernel32.CreateJobObjectW(None, None)
+        if name is not None:
+            ctypes.set_last_error(0)
+        job = kernel32.CreateJobObjectW(None, name)
+        already_exists = name is not None and ctypes.get_last_error() == 183
         owner["job"] = job
         owner["returned"] = True
         if not _valid_handle(job):
             job = None
+            return None
+        if already_exists:
             return None
         info = _Extended()
         info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE

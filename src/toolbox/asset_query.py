@@ -242,28 +242,81 @@ class CollectedRecordReader:
         from toolbox.config_manager import get_export_subdir_path
         self.root = get_export_subdir_path("video_data")
 
-    def read(self, path) -> dict:
-        from toolbox.native_media_directory import locked_directory
+    def _target(self, path):
+        from toolbox.media_file_guard import valid_name
         from toolbox.utils import norm_platform_dir
 
         target = Path(path)
         parts = target.relative_to(self.root).parts
         if (target.suffix.lower() != ".json" or len(parts) not in (1, 2)
+                or not all(valid_name(part) for part in parts)
                 or (len(parts) == 2 and not norm_platform_dir(parts[0]))):
             raise ValueError("不支持的采集记录路径")
-        with locked_directory(target.parent) as directory, directory.file(target.name) as stream:
-            size = os.fstat(stream.fileno()).st_size
-            if not 0 < size <= _ENTRY_READ_MAX_BYTES:
-                raise ValueError("采集记录大小超限")
-            raw = stream.read(size + 1)
-            if len(raw) != size:
-                raise ValueError("采集记录发生变化")
+        return target
+
+    @staticmethod
+    def _read_record(directory, name, expected=None):
+        try:
+            with directory.file(name) as stream:
+                info = os.fstat(stream.fileno())
+                size = info.st_size
+                if expected is not None and (info.st_mtime, size) != expected:
+                    raise ValueError("采集记录发生变化")
+                if not 0 < size <= _ENTRY_READ_MAX_BYTES:
+                    raise _EntryReadLimit("采集记录大小超限")
+                raw = stream.read(size + 1)
+                if len(raw) != size:
+                    raise ValueError("采集记录发生变化")
+        except _EntryReadLimit:
+            raise
+        except (OSError, ValueError):
+            # 枚举后消失、被替换或写入占用时不发布不完整的清单，下一轮再核对。
+            if expected is not None:
+                raise OSError("asset_scan_directory_modified") from None
+            raise
         data = _cached_entry_payload(raw)
         if isinstance(data, list):
             data = data[0] if data else None
         if not isinstance(data, dict):
             raise ValueError("采集记录格式不正确")
         return data
+
+    def read(self, path) -> dict:
+        from toolbox.native_media_directory import locked_directory
+        target = self._target(path)
+        with locked_directory(target.parent) as directory:
+            return self._read_record(directory, target.name)
+
+    def index_records(self, signatures):
+        """按目录复用本轮句柄；逐文件验证，逐条产出，避免整批原文驻留。"""
+        from toolbox.asset_images import pic_urls_from_data
+        from toolbox.native_media_directory import locked_directory
+        groups = {}
+        for path in signatures:
+            target = self._target(path)
+            groups.setdefault(target.parent, []).append((path, target.name))
+        for parent, records in groups.items():
+            for start in range(0, len(records), 128):
+                with locked_directory(parent) as directory:
+                    for path, name in records[start:start + 128]:
+                        mt, size, raw_mt, raw_size = signatures[path]
+                        try:
+                            data = self._read_record(directory, name, (mt, size))
+                        except (ValueError, RecursionError):
+                            continue
+                        except OSError:
+                            raise ValueError("asset_scan_directory_modified") from None
+                        pics, lives = [], []
+                        if raw_mt is not None:
+                            try:
+                                raw = self._read_record(directory, name[:-5] + "_raw.json",
+                                                        (raw_mt, raw_size))
+                                pics, lives = pic_urls_from_data(raw)
+                            except (ValueError, RecursionError):
+                                pass
+                            except OSError:
+                                raise ValueError("asset_scan_directory_modified") from None
+                        yield path, data, len(pics), len(lives)
 
 
 class AssetQueryService:
@@ -443,6 +496,10 @@ class AssetQueryService:
     def media_paths(root, extensions) -> list[str]:
         from toolbox.asset_scan import iter_media_paths
         return iter_media_paths(root, extensions)
+
+    def collected_media_paths(self, export_root, extensions):
+        from toolbox.asset_scan import collected_media_paths
+        return collected_media_paths(self.media_roots(export_root), extensions)
 
     @staticmethod
     def collected_json_files(root) -> dict:

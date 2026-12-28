@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui_qt import table_sort, theme
-from gui_qt.common import run_bg
+from gui_qt.common import post_to_main, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.page_index import page_title
 from gui_qt.pages.base import BasePage
@@ -349,6 +349,9 @@ class HomePage(BasePage):
         self._stat_previews = {}
         self._tcdoc_preview_progress = {}
         self._refreshing = False
+        self._refresh_seq = 0
+        self._primary_shown = False
+        self._overview_shown = False
         self._detail_cards = []
         self._last_layout = None
         self._drawer_mode = ""
@@ -1559,37 +1562,67 @@ class HomePage(BasePage):
         super().on_unload()
 
     def _refresh(self):
-        if self._refreshing:
+        if self._refreshing or self._disposed or self._tcdoc_unloaded:
             return
         self._refreshing = True
+        self._refresh_seq += 1
+        seq = self._refresh_seq
+        self._primary_shown = False
+        self._overview_shown = False
         self.refresh_btn.setEnabled(False)
         self.refresh_btn.setText("读取中…")
-        run_bg(load_dashboard_data, self._on_data)
+
+        def work():
+            def show(data):
+                post_to_main(self._on_overview, seq, data)
+            return load_dashboard_data(on_primary=show, on_overview=show)
+
+        run_bg(work, self._on_data)
+
+    def _on_overview(self, seq, data):
+        if not self._refreshing or seq != self._refresh_seq or self._tcdoc_unloaded or self._overview_shown:
+            return
+        if "doc_metrics" not in data:
+            self._render_primary(data)
+            self.refresh_btn.setText("读取文档…")
+            return
+        self._render_overview(data)
+        self._overview_shown = True
+        self.refresh_btn.setText("读取明细…")
 
     def _on_data(self, data, err):
         self._refreshing = False
+        if self._tcdoc_unloaded:
+            return
         self.refresh_btn.setEnabled(True)
         self.refresh_btn.setText("刷新数据")
         if err or not data:
-            self.date_label.setText("读取数据失败，请点击刷新数据重试")
+            self.date_label.setText("本地明细未能完整读取，请刷新重试" if self._overview_shown
+                                    else "读取数据失败，请点击刷新数据重试")
             return
-        stats = data.get("stats") or {}
-        by_source = data.get("by_source") or {}
-        counts = data.get("counts") or []
-        labels = data.get("labels") or []
+        if not self._overview_shown:
+            self._render_overview(data)
+        self._render_sections(data.get("sections") or [])
+        incomplete = (data.get("trend_state") == "error"
+                      or "error" in (data.get("stat_states") or {}).values()
+                      or any(metric.get("state") == "error"
+                             for section in data.get("sections") or []
+                             for metric in section.get("metrics") or []))
+        if incomplete:
+            self.date_label.setText(self.date_label.text() + " · 部分数据读取失败，可刷新重试")
 
-        for key, label in self._stat_values.items():
-            value = stats.get(key)
-            label.setText("—" if value is None else f"{int(value):,}")
-        platform_note = str(data.get("platform_note") or "各平台已保存的本地内容")
-        self._stat_values["platform_items"].setToolTip(platform_note)
-        self._stat_cards[0].setToolTip(platform_note)
+    def _render_overview(self, data):
+        if not self._primary_shown:
+            self._render_primary(data)
+        stats = data.get("stats") or {}
         doc_metrics = data.get("doc_metrics") or {}
         doc_note = str(doc_metrics.get("note") or "本地未绑定账户历史暂不可读取")
         coverage = doc_metrics.get("coverage") or {}
         for index, (key, name) in enumerate((("doc_views", "views"),
                                               ("doc_members", "members"),
                                               ("doc_readers", "readers")), start=4):
+            value = stats.get(key)
+            self._stat_values[key].setText("—" if value is None else f"{int(value):,}")
             note = doc_note
             count, known = stats.get("doc_count"), coverage.get(name)
             if count is not None and known is not None:
@@ -1598,6 +1631,24 @@ class HomePage(BasePage):
                     note += "；部分文档尚未记录此项，合计暂不可用"
             self._stat_values[key].setToolTip(note)
             self._stat_cards[index].setToolTip(note)
+
+    def _render_primary(self, data):
+        stats = data.get("stats") or {}
+        by_source = data.get("by_source") or {}
+        counts = data.get("counts") or []
+        labels = data.get("labels") or []
+
+        for card in self._stat_cards:
+            key = card._key
+            if key in {"doc_views", "doc_members", "doc_readers"}:
+                continue
+            label = self._stat_values[key]
+            label.setToolTip(card.toolTip())  # 成功重读后清除上一轮的失败提示。
+            value = stats.get(key)
+            label.setText("—" if value is None else f"{int(value):,}")
+        platform_note = str(data.get("platform_note") or "各平台已保存的本地内容")
+        self._stat_values["platform_items"].setToolTip(platform_note)
+        self._stat_cards[0].setToolTip(platform_note)
         self._stat_values["tracked_accounts"].setToolTip(
             f"已观察 {int(stats.get('tracked_accounts') or 0)} / "
             f"共 {int(stats.get('tracked_total') or 0)} 个账号\n点击配置观察账号")
@@ -1625,7 +1676,6 @@ class HomePage(BasePage):
 
         self.donut.set_items(_dist_items(by_source, data.get("source_labels")))
         self.trend.set_data(labels, counts)
-        self._render_sections(data.get("sections") or [])
         week_total = int(data.get("week_total") or sum(counts))
         today_total = int(data.get("today_total") or (counts[-1] if counts else 0))
         self.trend_sub.setText(
@@ -1634,18 +1684,11 @@ class HomePage(BasePage):
         generated = str(data.get("generated_at") or "")
         if generated:
             self.date_label.setText(f"{generated} 刷新 · 本地数据")
-        incomplete = data.get("trend_state") == "error"
         for key, state in (data.get("stat_states") or {}).items():
-            if state == "error":
-                incomplete = True
-                if key in self._stat_values and key not in {"doc_views", "doc_members", "doc_readers"}:
-                    self._stat_values[key].setToolTip("读取数据失败，请刷新重试；其他数据仍可查看")
-        if any(metric.get("state") == "error"
-               for section in data.get("sections") or []
-               for metric in section.get("metrics") or []):
-            incomplete = True
-        if incomplete:
-            self.date_label.setText(self.date_label.text() + " · 部分数据读取失败，可刷新重试")
+            if state == "error" and key in self._stat_values and key not in {"doc_views", "doc_members", "doc_readers"}:
+                self._stat_values[key].setToolTip("读取数据失败，请刷新重试；其他数据仍可查看")
+
+        self._primary_shown = True
 
     # ==================== 主题 ====================
 

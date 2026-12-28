@@ -57,7 +57,7 @@ def validate_biz(value):
     return value
 
 
-def article_id(url):
+def article_id(url, *, expected_biz=None):
     """主库唯一的文章身份键，不使用过期会话或标题。"""
     p = urlsplit(str(url))
     if (p.scheme != 'https' or p.netloc != 'mp.weixin.qq.com'
@@ -68,6 +68,8 @@ def article_id(url):
         raise ValueError('文章链接包含不允许保存的参数')
     if p.path == '/s' and q:
         biz = validate_biz(q.get('__biz', [''])[0])
+        if expected_biz and biz != expected_biz:
+            raise ValueError('文章链接中的公众号与本次目标不一致')
         mid, idx = q.get('mid', [''])[0], q.get('idx', ['1'])[0]
         if not mid.isdigit() or not idx.isdigit() or len(mid) > 24 or len(idx) > 4:
             raise ValueError('文章链接缺少有效标识')
@@ -153,33 +155,92 @@ def get_account(biz, path=None):
         return dict(row) if row else None
 
 
-def upsert_article(record, path=None):
+_ARTICLE_UPSERT = (
+    'INSERT INTO articles(id,biz,account,title,url,publish_time,author,status,error,updated_at)'
+    ' VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET '
+    "status=CASE WHEN articles.biz='' AND excluded.biz!='' AND articles.status='failed' "
+    "THEN 'archived' ELSE articles.status END,"
+    "error=CASE WHEN articles.biz='' AND excluded.biz!='' AND articles.status='failed' "
+    "THEN '' ELSE articles.error END,"
+    "biz=CASE WHEN excluded.biz!='' THEN excluded.biz ELSE articles.biz END,"
+    "account=CASE WHEN excluded.account!='' THEN excluded.account ELSE articles.account END,"
+    "title=CASE WHEN excluded.title!='' THEN excluded.title ELSE articles.title END,"
+    "publish_time=CASE WHEN excluded.publish_time!='' THEN excluded.publish_time ELSE articles.publish_time END,"
+    "author=CASE WHEN excluded.author!='' THEN excluded.author ELSE articles.author END,"
+    'updated_at=excluded.updated_at')
+
+
+def _article_values(record, *, key=None):
     url = str(record.get('url') or '')
-    key = article_id(url)
     biz = str(record.get('biz') or '')
     if biz:
         validate_biz(biz)
+    if key is None:
+        key = article_id(url, expected_biz=biz)
     status = str(record.get('status') or 'archived')
     if status not in STATUS_LABELS:
         raise ValueError('文章状态无效')
+    return (key, biz, clean_text(record.get('account'), 160), clean_text(record.get('title'), 500),
+            url, clean_text(record.get('publish_time'), 32), clean_text(record.get('author'), 160),
+            status, '', now_text())
+
+
+def upsert_article(record, path=None):
+    values = _article_values(record)
+    key = values[0]
     with _write(path) as conn:
         existed = conn.execute('SELECT 1 FROM articles WHERE id=?', (key,)).fetchone() is not None
-        conn.execute('INSERT INTO articles(id,biz,account,title,url,publish_time,author,status,error,updated_at)'
-                     ' VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET '
-                     "status=CASE WHEN articles.biz='' AND excluded.biz!='' AND articles.status='failed' "
-                     "THEN 'archived' ELSE articles.status END,"
-                     "error=CASE WHEN articles.biz='' AND excluded.biz!='' AND articles.status='failed' "
-                     "THEN '' ELSE articles.error END,"
-                     "biz=CASE WHEN excluded.biz!='' THEN excluded.biz ELSE articles.biz END,"
-                     "account=CASE WHEN excluded.account!='' THEN excluded.account ELSE articles.account END,"
-                     "title=CASE WHEN excluded.title!='' THEN excluded.title ELSE articles.title END,"
-                     "publish_time=CASE WHEN excluded.publish_time!='' THEN excluded.publish_time ELSE articles.publish_time END,"
-                     "author=CASE WHEN excluded.author!='' THEN excluded.author ELSE articles.author END,"
-                     'updated_at=excluded.updated_at',
-                     (key, biz, clean_text(record.get('account'), 160), clean_text(record.get('title'), 500),
-                      url, clean_text(record.get('publish_time'), 32), clean_text(record.get('author'), 160),
-                      status, '', now_text()))
+        conn.execute(_ARTICLE_UPSERT, values)
     return key, not existed
+
+
+def archive_history_page(records, biz, account, *, stop_at_existing, check, path=None):
+    """一页一次查重并归档。保留最新模式的停止边界，失败占位仍可补全。"""
+    biz = validate_biz(biz)
+    if type(records) is not list or len(records) > 200:
+        raise ValueError('文章列表结构无效')
+    if not records:
+        return 0, False
+    # 遇到第一个无效标识先保留位置。若更前面已有停止边界，后面的文章不参与本轮。
+    page = []
+    for record in records:
+        try:
+            if not isinstance(record, dict) or type(record.get('url')) is not str:
+                break
+            article = dict(record)
+            page.append((article_id(article['url'], expected_biz=biz), article))
+        except (KeyError, TypeError, ValueError):
+            break
+    check()
+    with _write(path) as conn:
+        known = {}
+        if page:
+            marks = ','.join('?' for _ in page)
+            known.update(conn.execute(
+                f"SELECT id,biz FROM articles WHERE id IN ({marks}) AND biz<>''",
+                [key for key, _ in page]))
+        batch = []
+        stopped = False
+        for key, record in page:
+            check()
+            if str(record.get('biz') or '') != biz or known.get(key, biz) != biz:
+                raise ValueError('返回的公众号与本次目标不一致，已停止同步')
+            if key in known:
+                if stop_at_existing:
+                    stopped = True
+                    break
+                continue
+            if not record.get('account'):
+                record['account'] = account
+            batch.append(_article_values(record, key=key))
+            known[key] = biz
+        if not stopped and len(page) != len(records):
+            raise ValueError('文章链接无效或与本次公众号不匹配')
+        for start in range(0, len(batch), 64):
+            check()
+            conn.executemany(_ARTICLE_UPSERT, batch[start:start + 64])
+        check()
+    return len(batch), stopped
 
 
 def set_status(key, status, error='', path=None):

@@ -80,7 +80,7 @@ def load_tcdoc_history(doc_key, *, check=None):
     return legacy_history.read_history(doc_key, check=check)
 
 
-def load_dashboard_data():
-    """只读汇总工作台数据，保留旧 DTO 字段供既有卡片与抽屉使用。"""
+def load_dashboard_data(*, on_primary=None, on_overview=None):
+    """文档历史未就绪时先通知其余指标，再通知完整总览；返回值仍含全部明细。"""
     from toolbox.dashboard_catalog import load_snapshot
-    return load_snapshot()
+    return load_snapshot(on_primary=on_primary, on_overview=on_overview)

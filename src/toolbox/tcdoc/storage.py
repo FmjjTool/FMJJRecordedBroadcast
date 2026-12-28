@@ -228,6 +228,40 @@ def _signed(value):
         raise guard.StorageSchemaError("指标记录数值无效")
 
 
+def _save_local_browsers(conn, doc_key, rows, ts):
+    """只读本批访客的旧时间，按输入顺序统计，保留首次出现时间。"""
+    added = updated = 0
+    for start in range(0, len(rows), 128):
+        guard.check_active()
+        batch = rows[start:start + 128]
+        uids = [row["uid"] for row in batch]
+        marks = ",".join("?" for _ in uids)
+        previous = {r[0]: r[1] for r in conn.execute(
+            f"SELECT uid,last_ts FROM browsers WHERE doc_key=? AND uid IN ({marks})",
+            (doc_key, *uids))}
+        values = []
+        for row in batch:
+            uid, last_ts = row["uid"], row["last_ts"]
+            if uid not in previous:
+                added += 1
+                previous[uid] = last_ts
+            else:
+                old = previous[uid]
+                if last_ts is not None and (old is None or last_ts > old):
+                    updated += 1
+                previous[uid] = max(old or 0, last_ts or 0)
+            values.append((doc_key, uid, row["nick"], row["avatar"], row["uid_source"], last_ts, ts, ts))
+        with guard.effect():
+            conn.executemany(
+                "INSERT INTO browsers (doc_key,uid,nick,avatar,uid_source,last_ts,first_seen,last_seen) "
+                "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(doc_key,uid) DO UPDATE SET "
+                "nick=excluded.nick,avatar=excluded.avatar,uid_source=excluded.uid_source,"
+                "last_ts=MAX(COALESCE(last_ts,0),COALESCE(excluded.last_ts,0)),"
+                "last_seen=excluded.last_seen", values)
+        guard.check_active()
+    return {"added": added, "updated": updated, "total": len(rows)}
+
+
 def save_sample_local(db_path, doc_key, sample, ts, day):
     """本机库（schema 2 旧布局）单事务写入：无账户分区、无主体证明要求。
 
@@ -243,25 +277,7 @@ def save_sample_local(db_path, doc_key, sample, ts, day):
         _validate_read_schema(conn, doc_key, canonical=False)
         conn.execute("BEGIN IMMEDIATE")
         if sample["ok"] and sample["browse_state"] in ("success", "partial"):
-            added = updated = 0
-            for row in sample["rows"]:
-                uid, last_ts = row["uid"], row["last_ts"]
-                prev = conn.execute("SELECT last_ts FROM browsers WHERE doc_key=? AND uid=?",
-                                    (doc_key, uid)).fetchone()
-                if prev is None:
-                    conn.execute("INSERT INTO browsers (doc_key,uid,nick,avatar,uid_source,last_ts,"
-                                 "first_seen,last_seen) VALUES (?,?,?,?,?,?,?,?)",
-                                 (doc_key, uid, row["nick"], row["avatar"], row["uid_source"],
-                                  last_ts, ts, ts))
-                    added += 1
-                else:
-                    if last_ts is not None and (prev["last_ts"] is None or last_ts > prev["last_ts"]):
-                        updated += 1
-                    conn.execute("UPDATE browsers SET nick=?,avatar=?,uid_source=?,"
-                                 "last_ts=MAX(COALESCE(last_ts,0),COALESCE(?,0)),last_seen=? "
-                                 "WHERE doc_key=? AND uid=?",
-                                 (row["nick"], row["avatar"], row["uid_source"], last_ts, ts, doc_key, uid))
-            stats = {"added": added, "updated": updated, "total": len(sample["rows"])}
+            stats = _save_local_browsers(conn, doc_key, sample["rows"], ts)
         note = (sample["source"] if sample["ok"] and sample["views"] is None
                 and "未读取到浏览量" in sample["source"] else "")
         conn.execute("INSERT INTO snapshots (doc_key,ts,views,members,readers,ok,message) "

@@ -32,7 +32,7 @@ from . import history_generations as history_store
 from . import storage_guard as guard
 from . import tables as t
 from .revision import (
-    RevisionError, _login_user, _check_active, _storage_step, _connection, _sql, _commit,
+    RevisionError, _login_user, _check_active, _storage_step, _connection, _sql, _sql_many, _commit,
     _json_snapshot, _save_workbook, _append, _history_dir, _MAX_STORAGE_ROWS, _read_limits,
 )
 
@@ -270,7 +270,10 @@ def save(result: dict, path=None, *, expected_generation: int | None = None) -> 
     history_store.writer_path("members", doc_key, supplied=path)
     if result.get("complete") is not True:
         raise RevisionError("成员名单未完整返回，已保留原有名单")
-    if len(result.get("users") or []) > _MAX_STORAGE_ROWS:
+    users = result.get("users")
+    if not isinstance(users, (list, tuple)) or not users:
+        raise RevisionError("未返回有效成员，已保留原有名单")
+    if len(users) > _MAX_STORAGE_ROWS:
         raise RevisionError("成员记录数超出单次处理限制")
     path = init_db()
     now = result.get("fetched_at") or datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
@@ -279,26 +282,33 @@ def save(result: dict, path=None, *, expected_generation: int | None = None) -> 
         _sql(conn, "UPDATE members SET active=0 WHERE doc_key=?", (doc_key,))
         existing = {row[0] for row in _sql(conn,
             "SELECT uid FROM members WHERE doc_key=?", (doc_key,))}
-        for user in result.get("users") or []:
+        upsert = (
+            "INSERT INTO members (doc_key, uid, name, role_id, role, avatar, "
+            "uid_source, source, corp_name, is_org, is_creator, type, raw_json, "
+            "first_seen, last_seen, active) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(doc_key, uid) DO UPDATE SET "
+            "name=excluded.name, role_id=excluded.role_id, role=excluded.role, "
+            "avatar=excluded.avatar, uid_source=excluded.uid_source, "
+            "source=excluded.source, corp_name=excluded.corp_name, "
+            "is_org=excluded.is_org, is_creator=excluded.is_creator, "
+            "type=excluded.type, raw_json=excluded.raw_json, "
+            "last_seen=excluded.last_seen, active=1")
+        batch = []
+        for user in users:
             _check_active()
             if user["uid"] not in existing:
                 added += 1
-            _sql(conn,
-                "INSERT INTO members (doc_key, uid, name, role_id, role, avatar, "
-                "uid_source, source, corp_name, is_org, is_creator, type, raw_json, "
-                "first_seen, last_seen, active) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1) "
-                "ON CONFLICT(doc_key, uid) DO UPDATE SET "
-                "name=excluded.name, role_id=excluded.role_id, role=excluded.role, "
-                "avatar=excluded.avatar, uid_source=excluded.uid_source, "
-                "source=excluded.source, corp_name=excluded.corp_name, "
-                "is_org=excluded.is_org, is_creator=excluded.is_creator, "
-                "type=excluded.type, raw_json=excluded.raw_json, "
-                "last_seen=excluded.last_seen, active=1",
-                (doc_key, user["uid"], user["name"], user["role_id"], user["role"],
-                 user["avatar"], user["uid_source"], user["source"], user["corp_name"],
-                 int(user["is_org"]), int(user["is_creator"]), user["type"],
-                 json.dumps(user, ensure_ascii=False), now, now))
+                existing.add(user["uid"])
+            batch.append((
+                doc_key, user["uid"], user["name"], user["role_id"], user["role"],
+                user["avatar"], user["uid_source"], user["source"], user["corp_name"],
+                int(user["is_org"]), int(user["is_creator"]), user["type"],
+                json.dumps(user, ensure_ascii=False), now, now, 1))
+            if len(batch) == 64:
+                _sql_many(conn, upsert, batch)
+                batch.clear()
+        _sql_many(conn, upsert, batch)
         unique = int(_sql(conn, "SELECT COUNT(*) FROM members WHERE doc_key=? AND active=1", (doc_key,)).fetchone()[0])
         roles = {row[0]: row[1] for row in _sql(conn, "SELECT role,COUNT(*) FROM members WHERE doc_key=? AND active=1 GROUP BY role", (doc_key,))}
         _sql(conn,

@@ -172,6 +172,7 @@ class MainWindow(QMainWindow):
         self.pages = {}
         self._closed = False
         self._quitting = False
+        self._confirming_exit = False
         self._last_user_activity = time.monotonic()
         self._window_transitions = WindowTransitions(
             self, enabled=bool(cfg.get("window_animations_enabled", True)))
@@ -438,21 +439,11 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def quit_from_tray(self, *_args):
-        """托盘退出：先停止录制并打包，再走与关闭窗口相同的清理流程。"""
-        lrw = getattr(self, "live_record_win", None)
-        if lrw is not None:
-            try:
-                act = lrw.activity()
-            except Exception:
-                act = None
-            if act and (act["recording"] or act["monitoring"]):
-                try:
-                    packaged = lrw.stop_and_package(self) is True
-                except Exception:
-                    packaged = False
-                    self.toast("直播录制收尾未确认，已取消退出，请先核对录制状态", "warning")
-                if not packaged:
-                    return
+        """托盘菜单已选择退出，复用主窗口的后台收尾。"""
+        if self._quitting or getattr(self, "_confirming_exit", False):
+            return
+        if getattr(getattr(self, "live_record_win", None), "shutdown_pending", False):
+            return
         self._quitting = True
         self.close()
 
@@ -508,7 +499,7 @@ class MainWindow(QMainWindow):
 
     def _ui_idle_for_background(self) -> bool:
         """仅当界面持续空闲、无弹窗/按键操作且未在构造页面时允许后台检查。"""
-        if self._closed:
+        if self._closed or self._quitting:
             return False
         if (time.monotonic() - self._last_user_activity) * 1000.0 < _BACKGROUND_IDLE_MS:
             return False
@@ -1205,84 +1196,38 @@ class MainWindow(QMainWindow):
         if self._closed:
             event.accept()
             return
-        cfg = load_convert_config()
         lrw = getattr(self, "live_record_win", None)
-        act = self._live_activity()
-        has_activity = bool(act and (act["recording"] or act["monitoring"]))
-        background = (not self._quitting and self._tray is not None
-                      and bool(cfg.get("close_to_tray", True)))
-        if background:
-            if has_activity:
-                choice = self._ask_close_with_live(act)
-                if choice == "cancel":
-                    event.ignore()
-                    return
-                if choice == "quit":
-                    if lrw is not None:
-                        try:
-                            packaged = lrw.stop_and_package(self) is True
-                        except Exception:
-                            packaged = False
-                            self.toast("直播录制收尾未确认，已取消退出，请先核对录制状态", "warning")
-                        if not packaged:
-                            event.ignore()
-                            return
-                    self._quitting = True
-                else:
-                    event.ignore()
-                    self._hide_to_tray()
-                    return
-            else:
-                event.ignore()
-                self._hide_to_tray()
-                return
-        elif has_activity and not self._quitting:
-            # 没有后台模式：关闭即退出，先确认再停止录制并打包
-            box = QMessageBox(self)
-            box.setWindowTitle("确认退出")
-            box.setIcon(QMessageBox.Warning)
-            if act["recording"]:
-                names = "、".join(item["name"] for item in act["recording"][:5])
-                box.setText(f"正在录制 {len(act['recording'])} 场：{names}")
-                box.setInformativeText(
-                    "直接退出可能损坏正在写入的文件。\n"
-                    "点「停止并打包后退出」会逐个停止录制、等文件写完，"
-                    "再把分段合并、封装成 mp4 后退出。")
-                ok = box.addButton("停止并打包后退出", QMessageBox.AcceptRole)
-            else:
-                box.setText("监控正在运行")
-                box.setInformativeText("退出会停止开播检测；当前没有正在写入的录制文件。")
-                ok = box.addButton("停止监控并退出", QMessageBox.AcceptRole)
-            box.addButton("取消", QMessageBox.RejectRole)
-            box.setDefaultButton(ok)
-            box.exec()
-            clicked = box.clickedButton()
-            # 按钮由 Qt 持有，PySide 返回的包装对象与 addButton() 的返回值
-            # 不保证是同一个对象，按角色判断才能可靠区分「确定 / 取消」。
-            if clicked is None or box.buttonRole(clicked) != QMessageBox.ButtonRole.AcceptRole:
-                event.ignore()
-                return
-            if lrw is not None:
-                try:
-                    packaged = lrw.stop_and_package(self) is True
-                except Exception:
-                    packaged = False
-                    self.toast("直播录制收尾未确认，已取消退出，请先核对录制状态", "warning")
-                if not packaged:
-                    event.ignore()
-                    return
-        # Finish live owners before closing pages or marking the shell closed.
-        if lrw is not None:
+        if getattr(self, "_confirming_exit", False) or (lrw is not None and lrw.shutdown_pending):
+            event.ignore()
+            return
+        choice = "quit"
+        retry = lrw is not None and lrw.package_failed and not lrw.shutdown_complete
+        if retry or not self._quitting:
+            self._confirming_exit = True
             try:
-                live_closed = lrw.shutdown() is True
-            except Exception:
-                live_closed = False
-            if not live_closed:
+                choice = lrw.choose_package_retry(self) if retry else self._close_choice()
+            finally:
+                self._confirming_exit = False
+            if choice not in ("quit", "keep"):
                 self._quitting = False
-                self.toast("直播录制或预览尚未完成收尾，已取消退出，请稍后重试", "warning")
                 event.ignore()
+                if choice == "hide":
+                    self._hide_to_tray()
                 return
         self._quitting = True
+        if lrw is not None and not lrw.shutdown_complete:
+            # 先隐藏，所有者确认完成前保留 Qt 事件循环和整个页面。
+            event.ignore()
+            self._tray_was_visible = self._tray is not None and self._tray.isVisible()
+            danmaku = getattr(self, "danmaku_win", None)
+            self._danmaku_was_visible = danmaku is not None and danmaku.isVisible()
+            self.hide()
+            if self._tray_was_visible:
+                self._tray.hide()
+            if self._danmaku_was_visible:
+                danmaku.hide()
+            lrw.begin_shutdown(self._live_shutdown_finished, keep_originals_only=choice == "keep")
+            return
         self._closed = True
         self.page_preloader.stop()
         if self.performance_monitor is not None:
@@ -1294,6 +1239,36 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             QTimer.singleShot(0, app.quit)
+
+    def _live_shutdown_finished(self, error):
+        if error:
+            self._quitting = False
+            if self._tray_was_visible and self._tray is not None:
+                self._tray.show()
+            self._restore_from_tray()
+            danmaku = getattr(self, "danmaku_win", None)
+            if self._danmaku_was_visible and danmaku is not None:
+                danmaku.show()
+            self.toast(error, "warning")
+            return
+        self.close()
+
+    def _close_choice(self):
+        act = self._live_activity()
+        if act is None and getattr(self, "live_record_win", None) is not None:
+            self.toast("无法确认直播录制状态，请检查录制页面后重试退出", "warning")
+            return "cancel"
+        has_activity = bool(act and (act["recording"] or act["monitoring"]))
+        if not has_activity and getattr(self, "live_record_win", None) is not None:
+            if self.live_record_win.shutdown_incomplete:
+                return "quit"  # 重试上次已确认的退出，不能只隐藏到托盘。
+        if self._tray is not None and load_convert_config().get("close_to_tray", True):
+            return self._ask_close_with_live(act) if has_activity else "hide"
+        if not has_activity:
+            return "quit"
+        if self.live_record_win.confirm_shutdown(self, activity=act, exiting=True):
+            return "quit"
+        return "cancel"
 
     def _hide_to_tray(self):
         self.hide()
@@ -1312,7 +1287,8 @@ class MainWindow(QMainWindow):
     def _ask_close_with_live(self, act) -> str:
         """后台模式下带录制 / 监控关闭主窗口：返回 hide / quit / cancel。"""
         box = QMessageBox(self)
-        box.setWindowTitle("正在录制")
+        box.setWindowTitle("正在录制" if act["recording"] else "正在监控")
+        box.setTextFormat(Qt.TextFormat.PlainText)
         box.setIcon(QMessageBox.Warning)
         if act["recording"]:
             names = "、".join(item["name"] for item in act["recording"][:5])
@@ -1320,14 +1296,15 @@ class MainWindow(QMainWindow):
             box.setText(f"正在录制 {len(act['recording'])} 场：{names}{more}")
             box.setInformativeText(
                 "关闭主窗口会隐藏到系统托盘，录制继续，不会损坏文件。\n"
-                "要退出软件请选「停止录制、打包并退出」。")
+                "选择退出后窗口立即收起，后台等待文件写完并打包。")
             hide_btn = box.addButton("隐藏到托盘继续录制", QMessageBox.AcceptRole)
         else:
             names = "、".join(item["name"] for item in act["monitoring"][:6])
             box.setText(f"监控正在运行：{names}")
-            box.setInformativeText("关闭主窗口会隐藏到系统托盘，监控继续。")
+            box.setInformativeText("隐藏到托盘会继续监控。\n选择退出会立即收起窗口，后台停止检测。")
             hide_btn = box.addButton("隐藏到托盘继续监控", QMessageBox.AcceptRole)
-        box.addButton("停止录制、打包并退出", QMessageBox.DestructiveRole)
+        box.addButton("停止录制、打包并退出" if act["recording"] else "停止监控并退出",
+                      QMessageBox.DestructiveRole)
         box.addButton("取消", QMessageBox.RejectRole)
         box.setDefaultButton(hide_btn)
         box.exec()

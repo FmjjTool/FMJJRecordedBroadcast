@@ -18,6 +18,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+if __package__:
+    from . import dolt_lifecycle
+else:  # 直接运行本文件时只显示服务状态。
+    import dolt_lifecycle
+
 # 这些 SQLite 表有 rowid 查询，但主键不是 INTEGER 别名；迁移/动态创建时需加隐藏自增列。
 HIDDEN_ROWID_TABLES = {
     "config/collected.db": {"videos"},
@@ -75,6 +80,8 @@ _LOCK = threading.RLock()
 _CACHE: tuple[tuple, DoltConfig | None] | None = None
 _SERVER_PROCESS: subprocess.Popen | None = None
 _SERVER_JOB = None
+_JOB_NAME = ""
+_SESSION_CONFIG: DoltConfig | None = None
 _OWNED_SERVER = False
 _CONSUMER_ONLY = _CHILD_AT_IMPORT
 _ATEXIT_REGISTERED = False
@@ -326,13 +333,16 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def _read_owner(cfg: DoltConfig) -> tuple[int, str] | None:
+def _owner_record(cfg: DoltConfig) -> dict:
+    from .config_layout import read_config_object
     try:
-        data = json.loads(_owner_file(cfg).read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
+        return read_config_object(_owner_file(cfg), 4096) or {}
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("无法安全读取 Dolt 服务标记") from exc
+
+
+def _read_owner(cfg: DoltConfig) -> tuple[int, str] | None:
+    data = _owner_record(cfg)
     pid = data.get("pid")
     image = data.get("image")
     if type(pid) is not int or pid <= 0:
@@ -341,24 +351,24 @@ def _read_owner(cfg: DoltConfig) -> tuple[int, str] | None:
 
 
 def _write_owner(cfg: DoltConfig) -> None:
-    """写入本进程所有权标记；失败必须拒绝启动，避免其它实例把活服务误判为无主。"""
+    """Publish the server identity under the lifecycle gate, with unique temporary files."""
+    from .config_layout import checked_file
+    from .durable_io import atomic_write_json
     path = _owner_file(cfg)
-    tmp = path.with_name(path.name + ".tmp")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps({"pid": os.getpid(), "image": Path(sys.executable).name.lower()},
-                             ensure_ascii=True)
-        tmp.write_text(payload, encoding="utf-8")
-        os.replace(tmp, path)
+        checked_file(cfg.pid_file)
+        checked_file(path)
+        atomic_write_json(cfg.pid_file, _SERVER_PROCESS.pid)
+        atomic_write_json(path, {"pid": os.getpid(), "image": Path(sys.executable).name.lower(),
+                                 "job": _JOB_NAME, "server_pid": _SERVER_PROCESS.pid})
     except OSError as exc:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise RuntimeError(f"Dolt 服务所有权标记写入失败，已拒绝启动：{path}：{exc}") from exc
+        raise RuntimeError("Dolt 服务所有权标记写入失败，已拒绝启动") from exc
 
 
 def _owner_alive(cfg: DoltConfig) -> bool:
+    data = _owner_record(cfg)
+    if "job" in data:
+        return dolt_lifecycle.job_exists(data["job"])
     record = _read_owner(cfg)
     if record is None:
         return False
@@ -381,6 +391,29 @@ def _mark_consumer() -> None:
         os.environ[_CHILD_ENV] = "1"
 
 
+def _join_live_job(cfg: DoltConfig) -> bool:
+    """Pin the same service while this independent entry runs, even if the starter exits."""
+    global _SERVER_JOB, _JOB_NAME, _SESSION_CONFIG, _ATEXIT_REGISTERED
+    data = _owner_record(cfg)
+    if "job" not in data:
+        return False
+    job = dolt_lifecycle.join_job(data["job"], data.get("server_pid"), cfg.dolt_exe)
+    if not job:
+        return False
+    try:
+        if not server_responding(cfg):
+            raise RuntimeError("Dolt 服务由其它运行中的程序实例持有，当前未能就绪")
+        if not _ATEXIT_REGISTERED:
+            atexit.register(shutdown_owned)
+            _ATEXIT_REGISTERED = True
+        _mark_consumer()
+        _SERVER_JOB, _JOB_NAME, _SESSION_CONFIG = job, data["job"], cfg
+    except BaseException:
+        _close_kill_job(job)
+        raise
+    return True
+
+
 def _remove_markers(cfg: DoltConfig, expected_pid: int | None = None) -> None:
     try:
         if expected_pid is None:
@@ -395,7 +428,7 @@ def _remove_markers(cfg: DoltConfig, expected_pid: int | None = None) -> None:
         record = _read_owner(cfg)
         if record is not None and record[0] == os.getpid():
             _owner_file(cfg).unlink(missing_ok=True)
-    except OSError:
+    except (OSError, RuntimeError):
         pass
 
 
@@ -478,10 +511,13 @@ def _prepare_dirs(cfg: DoltConfig) -> None:
 
 
 def _spawn_owned(cfg: DoltConfig, timeout: float) -> DoltConfig:
-    """拉起本进程独占的 dolt sql-server：Job Object 绑定 + 退出自动关闭。"""
-    global _SERVER_PROCESS, _SERVER_JOB, _OWNED_SERVER, _ATEXIT_REGISTERED
+    """Create the service once under server_gate. Releasing the final Job handle stops it."""
+    global _SERVER_PROCESS, _SERVER_JOB, _OWNED_SERVER, _ATEXIT_REGISTERED, _JOB_NAME, _SESSION_CONFIG
     _prepare_dirs(cfg)
+    from .config_layout import checked_file
     from .process_tree import assign_job, create_kill_job
+    for path in (cfg.log_file, cfg.pid_file, _owner_file(cfg)):
+        checked_file(path)
     old_proc, old_job = _SERVER_PROCESS, _SERVER_JOB
     _SERVER_PROCESS = None
     _SERVER_JOB = None
@@ -490,21 +526,20 @@ def _spawn_owned(cfg: DoltConfig, timeout: float) -> DoltConfig:
         _close_kill_job(old_job)
     if old_proc is not None and old_proc.poll() is None:
         _terminate_process(old_proc, timeout=3.0)
-    job = create_kill_job()
+    name = dolt_lifecycle.new_job_name()
+    job = create_kill_job(name=name)
     if not job:
         raise RuntimeError("无法建立 Dolt 服务进程树保护，已拒绝启动")
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    log_handle = open(cfg.log_file, "ab", buffering=0)
     try:
-        proc = subprocess.Popen(
-            _server_command(cfg), stdin=subprocess.DEVNULL, stdout=log_handle,
-            stderr=log_handle, creationflags=creationflags, close_fds=True,
-        )
+        with open(cfg.log_file, "ab", buffering=0) as log_handle:
+            proc = subprocess.Popen(
+                _server_command(cfg), stdin=subprocess.DEVNULL, stdout=log_handle,
+                stderr=log_handle, creationflags=creationflags, close_fds=True,
+            )
     except Exception as exc:
         _close_kill_job(job)
-        raise RuntimeError(f"Dolt 服务启动失败：{exc}") from exc
-    finally:
-        log_handle.close()
+        raise RuntimeError("Dolt 服务启动失败") from exc
     assigned = False
     try:
         assigned = bool(assign_job(job, proc))
@@ -516,6 +551,7 @@ def _spawn_owned(cfg: DoltConfig, timeout: float) -> DoltConfig:
         raise RuntimeError("无法将 Dolt 服务纳入程序进程树，已拒绝启动")
     _SERVER_PROCESS = proc
     _SERVER_JOB = job
+    _JOB_NAME, _SESSION_CONFIG = name, cfg
     _OWNED_SERVER = True
     if not _ATEXIT_REGISTERED:
         try:
@@ -524,15 +560,12 @@ def _spawn_owned(cfg: DoltConfig, timeout: float) -> DoltConfig:
         except Exception:
             pass
     try:
-        cfg.pid_file.write_text(str(proc.pid), encoding="utf-8")
-    except OSError:
-        pass
-    try:
         _write_owner(cfg)
     except Exception:
         _OWNED_SERVER = False
         _SERVER_PROCESS = None
         _SERVER_JOB = None
+        _JOB_NAME, _SESSION_CONFIG = "", None
         _terminate_process(proc, timeout=5.0)
         _close_kill_job(job)
         _remove_markers(cfg, expected_pid=proc.pid)
@@ -543,15 +576,6 @@ def _spawn_owned(cfg: DoltConfig, timeout: float) -> DoltConfig:
     last_error = ""
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            if server_responding(cfg):
-                # 极端并发下端口被其它服务顶替：不抢占，只释放自身所有权。
-                _OWNED_SERVER = False
-                _SERVER_PROCESS = None
-                _SERVER_JOB = None
-                _close_kill_job(job)
-                _remove_markers(cfg, expected_pid=proc.pid)
-                _mark_consumer()
-                return cfg
             last_error = f"Dolt 服务进程提前退出（code={proc.returncode}）"
             break
         if _port_open(cfg.host, cfg.port):
@@ -567,11 +591,10 @@ def _spawn_owned(cfg: DoltConfig, timeout: float) -> DoltConfig:
     _OWNED_SERVER = False
     _SERVER_PROCESS = None
     _SERVER_JOB = None
+    _JOB_NAME, _SESSION_CONFIG = "", None
     _close_kill_job(job)
     _remove_markers(cfg, expected_pid=proc.pid)
-    raise RuntimeError(
-        f"Dolt 服务启动失败：{last_error or '等待端口超时'}；日志：\n{_read_log_tail(cfg.log_file)}"
-    )
+    raise RuntimeError(f"Dolt 服务启动失败：{last_error or '等待端口超时'}")
 
 
 def _spawn_persistent(cfg: DoltConfig, timeout: float) -> DoltConfig:
@@ -630,35 +653,42 @@ def _spawn_persistent(cfg: DoltConfig, timeout: float) -> DoltConfig:
 
 
 def shutdown_owned(cfg: DoltConfig | None = None) -> bool:
-    """停止本进程持有的 dolt sql-server，关闭 Job 句柄并清理运行标记（幂等）。"""
-    global _SERVER_PROCESS, _SERVER_JOB, _OWNED_SERVER
+    """Release just this session. The OS also releases its handle on abnormal exit."""
+    global _SERVER_PROCESS, _SERVER_JOB, _OWNED_SERVER, _JOB_NAME, _SESSION_CONFIG, _CONSUMER_ONLY
+    from .process_tree import close_job
     with _LOCK:
-        if not _OWNED_SERVER:
+        cfg = _SESSION_CONFIG or cfg
+        if _SERVER_JOB is None or cfg is None:
             return False
-        proc, job = _SERVER_PROCESS, _SERVER_JOB
-        _OWNED_SERVER = False
-        _SERVER_PROCESS = None
-        _SERVER_JOB = None
-        if cfg is None:
-            try:
-                cfg = load_config()
-            except Exception:
-                cfg = None
-        stopped = True
-        if proc is not None:
-            stopped = _terminate_process(proc, timeout=8.0)
-        _close_kill_job(job)
-        if cfg is not None:
-            _wait_port_closed(cfg, 5.0)
-            _remove_markers(cfg, expected_pid=proc.pid if proc is not None else None)
-        return stopped
+        with dolt_lifecycle.server_gate(cfg.port, 45):
+            proc, name = _SERVER_PROCESS, _JOB_NAME
+            if not close_job(_SERVER_JOB):
+                raise RuntimeError("Dolt 服务进程树句柄释放失败")
+            _SERVER_PROCESS = _SERVER_JOB = _SESSION_CONFIG = None
+            _JOB_NAME = ""
+            _OWNED_SERVER = False
+            _CONSUMER_ONLY = _CHILD_AT_IMPORT
+            if not _CHILD_AT_IMPORT:
+                os.environ.pop(_CHILD_ENV, None)
+            if dolt_lifecycle.job_exists(name):
+                return False  # Another top-level process still needs the server.
+            if proc is not None:
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    return False
+            if not _wait_port_closed(cfg, 5.0):
+                return False
+            if _owner_record(cfg).get("job") == name:
+                _clear_runtime_markers(cfg)
+            return True
 
 
 def begin_owner_session(timeout: float = 40.0) -> DoltConfig | None:
     """主程序与顶级入口启动时调用：启用 Dolt 时立即拉起或复用服务。
 
-    已有存活的其它实例持有服务时转为只读消费方（不持有、不关闭）；无主的
-    遗留服务会被清理后由本进程重新拉起并纳入自身进程树。子进程只消费。
+    同一端口的多个顶级入口共用服务，各自持有一个 Job 句柄；最后一个退出
+    才结束服务。旧版 owner 按原方式兼容。子进程只消费，不参与持有。
     """
     if not enabled():
         return None
@@ -666,13 +696,14 @@ def begin_owner_session(timeout: float = 40.0) -> DoltConfig | None:
     if cfg is None:
         return None
     if _CHILD_AT_IMPORT:
-        _CONSUMER_ONLY = True
         return cfg
-    with _LOCK:
-        if _OWNED_SERVER:
-            if _SERVER_PROCESS is not None and _SERVER_PROCESS.poll() is None and server_responding(cfg):
-                return cfg
-            return _spawn_owned(cfg, timeout)
+    with _LOCK, dolt_lifecycle.server_gate(cfg.port, timeout):
+        if _SERVER_JOB is not None:
+            if _SESSION_CONFIG != cfg or not server_responding(cfg):
+                raise RuntimeError("当前 Dolt 会话已变更或服务不可用")
+            return cfg
+        if _join_live_job(cfg):
+            return cfg
         if server_responding(cfg):
             if _owner_alive(cfg):
                 _mark_consumer()
@@ -694,7 +725,7 @@ def begin_owner_session(timeout: float = 40.0) -> DoltConfig | None:
 
 
 def end_owner_session() -> bool:
-    """顶级入口退出时调用：只关闭本进程拉起并持有的 Dolt 服务。"""
+    """顶级入口退出时释放本进程的句柄，最后一个持有者退出时服务才停止。"""
     return shutdown_owned()
 
 
@@ -705,12 +736,17 @@ def ensure_server(cfg: DoltConfig | None = None, timeout: float = 40.0,
         raise RuntimeError("未找到 Dolt 隔离配置 config/dolt_engine.json")
     if not cfg.enabled:
         raise RuntimeError("Dolt 隔离引擎未启用")
-    if server_responding(cfg):
+    # 未通过 main.py 启动的独立读写入口也要持有服务，避免在其它入口退出时断连。
+    if (_SERVER_JOB is not None or _CHILD_AT_IMPORT or persistent) and server_responding(cfg):
         return cfg
-    with _LOCK:
+    with _LOCK, dolt_lifecycle.server_gate(cfg.port, timeout):
+        if not persistent and not _CHILD_AT_IMPORT and _SERVER_JOB is None and _join_live_job(cfg):
+            return cfg
         if server_responding(cfg):
             return cfg
         if _OWNED_SERVER:
+            if _SERVER_PROCESS is not None and _SERVER_PROCESS.poll() is None:
+                raise RuntimeError("当前 Dolt 服务未响应，已保留正在使用的进程")
             return _spawn_owned(cfg, timeout)
         if _CONSUMER_ONLY:
             if _owner_alive(cfg) and _wait_responding(cfg, min(timeout, 5.0)):
@@ -803,6 +839,27 @@ def admin_connect(cfg: DoltConfig | None = None, *, db: str | None = None,
                   version_commits: bool = True):
     """返回配置好会话参数的 PyMySQL 连接。"""
     cfg = ensure_server(cfg)
+    return _open_session(cfg, db, autocommit, foreign_keys, version_commits)
+
+
+def connect_mapped(cfg: DoltConfig, entry: DatabaseEntry):
+    """已启动的本机业务库以实际连接确认可用性，每次仍使用独立会话。"""
+    if not cfg.enabled or entry not in cfg.entries:
+        raise RuntimeError("Dolt 业务库未启用或映射已变更")
+    if cfg.host == "127.0.0.1" and (_OWNED_SERVER or _CONSUMER_ONLY):
+        import pymysql
+        try:
+            return _open_session(cfg, entry.db, True, 0, True)
+        except pymysql.err.OperationalError as exc:
+            # 仅建连被拒绝才走既有启动/等待流程。认证、库名或会话初始化
+            # 失败直接上报，不重放 SQL，也不把服务当作无主进程处理。
+            if exc.args[:1] != (2003,) or not isinstance(
+                    getattr(exc, "original_exception", None), ConnectionRefusedError):
+                raise
+    return admin_connect(cfg, db=entry.db)
+
+
+def _open_session(cfg, db, autocommit, foreign_keys, version_commits):
     import pymysql
 
     conn = pymysql.connect(
@@ -824,12 +881,13 @@ def init_session(conn, *, foreign_keys: int = 0, version_commits: bool = True) -
             cur.execute("SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin")
         except Exception:
             cur.execute("SET NAMES utf8mb4")
-        cur.execute("SET SESSION sql_mode='PIPES_AS_CONCAT,NO_ENGINE_SUBSTITUTION'")
-        cur.execute("SET time_zone='+00:00'")
+        # 会话变量在一次往返中设置完毕。任何设置失败均由调用方关闭连接。
+        settings = ["sql_mode='PIPES_AS_CONCAT,NO_ENGINE_SUBSTITUTION'", "time_zone='+00:00'"]
         if version_commits:
             # 每次 SQL 事务提交自动生成一个 Dolt 版本提交，应用无需感知版本控制
-            cur.execute("SET SESSION dolt_transaction_commit=1")
-        cur.execute(f"SET FOREIGN_KEY_CHECKS={1 if foreign_keys else 0}")
+            settings.append("dolt_transaction_commit=1")
+        settings.append(f"FOREIGN_KEY_CHECKS={1 if foreign_keys else 0}")
+        cur.execute("SET SESSION " + ", ".join(settings))
 
 
 def local_offset_seconds() -> int:

@@ -370,6 +370,7 @@ def _upload_with_retry(client, path, remote_dir: str, *, hashes, resume,
 
 # ==================== 单条映射 ====================
 
+@state.lookup_session()
 def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
                 stop_event=None, force: bool = False, *, selected_dates=None,
                 all_dates: bool = False, _planned_files=None) -> BackupResult:

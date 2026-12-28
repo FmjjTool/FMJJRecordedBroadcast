@@ -65,6 +65,13 @@ class LivePreview:
         self._session = None
         self._closed = self._blocked = False
 
+    def has_pending_work(self):
+        """预览还在准备、播放或等待释放时保留录制页面。"""
+        with self._state:
+            session = self._session
+            return self._blocked or (session is not None and (
+                not session.done.is_set() or session.cleanup_ok is not True))
+
     def is_current(self, token):
         with self._state:
             return (not self._closed and self._session is not None

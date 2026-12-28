@@ -204,6 +204,14 @@ def write_payload(out_dir: Path, payload: dict, *,
                     _json_text(base),
                 ),
             )
+            # 消息仍按排序后的序号落库。限定单批行数和文本量，保持整次
+            # 替换在同一事务，取消、发布钩子和容量检查仍可回滚全部批次。
+            insert_message = (
+                "INSERT INTO messages(conv_uid, seq, msg_id, ts, text_search, from_search, data_json)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)"
+            )
+            batch = []
+            characters = 0
             for seq, message in enumerate(raw_messages):
                 if check_progress and seq % 512 == 0:
                     check_progress()
@@ -211,15 +219,17 @@ def write_payload(out_dir: Path, payload: dict, *,
                     message = storage_message(message)
                 text = str(message.get("text") or "")
                 from_name = str(message.get("fromName") or "")
-                conn.execute(
-                    "INSERT INTO messages(conv_uid, seq, msg_id, ts, text_search, from_search, data_json)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        uid, seq, str(message.get("id") or ""),
-                        _timestamp_ms(message.get("ts")), text.lower(), from_name.lower(),
-                        _json_text(message),
-                    ),
-                )
+                encoded = _json_text(message)
+                batch.append((uid, seq, str(message.get("id") or ""),
+                              _timestamp_ms(message.get("ts")), text.lower(), from_name.lower(),
+                              encoded))
+                characters += len(encoded)
+                if len(batch) >= 128 or characters >= 256 * 1024:
+                    conn.executemany(insert_message, batch)
+                    batch.clear()
+                    characters = 0
+            if batch:
+                conn.executemany(insert_message, batch)
         # Include uncheckpointed WAL pages. Do not replace a readable baseline
         # with one that exceeds the reader's size limit after adding sources.
         pages = conn.execute("PRAGMA page_count").fetchone()[0]

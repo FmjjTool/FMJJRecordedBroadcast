@@ -388,6 +388,12 @@ class PlainBrowserSession:
             return False
 
     @property
+    def pid(self) -> int | None:
+        """仅返回本次启动且仍在运行的浏览器进程号。"""
+        proc = self._proc
+        return proc.pid if proc is not None and proc.poll() is None else None
+
+    @property
     def exited(self) -> bool:
         return self._proc is None or self._proc.poll() is not None
 

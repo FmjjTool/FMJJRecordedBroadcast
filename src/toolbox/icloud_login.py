@@ -201,12 +201,12 @@ def configure(stop: threading.Event) -> None:
 
 
 @contextmanager
-def login_browser(platform: str, stop: threading.Event):
+def login_browser(platform: str, stop: threading.Event, *, restore=True):
     """复用专用配置的普通首标签，使扩展可以直接向登录页回传。"""
     from .icloud_window import LoginWindow, login_hosts
 
     login_hosts(platform)
-    if not isinstance(stop, threading.Event) or stop.is_set():
+    if type(restore) is not bool or not isinstance(stop, threading.Event) or stop.is_set():
         raise ICloudLoginError("已取消专用 Edge 登录。")
     with _edge(setup=False) as base:
         page = base.pages[0]
@@ -218,4 +218,4 @@ def login_browser(platform: str, stop: threading.Event):
         page.goto("about:blank", timeout=5000)
         if base.pages != [page]:
             raise ICloudLoginError("专用 Edge 登录页已更换，请重新打开浏览器登录。")
-        yield LoginWindow(base, platform, stop)
+        yield LoginWindow(base, platform, stop, restore=restore)

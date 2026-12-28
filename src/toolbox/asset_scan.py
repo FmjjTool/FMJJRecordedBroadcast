@@ -6,7 +6,6 @@ import json
 import os
 import stat
 import time
-from collections import deque
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -122,17 +121,38 @@ def _file_identity(info):
 
 
 @contextmanager
-def _scan_directory(path, expected=None):
-    """Pin local NTFS ancestry during enumeration; never create or follow links."""
+def _pin_directory(path, parent):
+    """根目录锁定整条 NTFS 路径；子目录只允许相对仍持有的父句柄打开一层。"""
+    from toolbox.media_file_guard import Directory
     from toolbox.native_media_directory import locked_directory
+    if parent is None:
+        with locked_directory(path) as directory:
+            yield directory
+        return
+    if (path.parent != parent.path or not valid_name(path.name)
+            or len(path.parts) > 64 or len(str(path)) > 16000):
+        raise ValueError("asset_scan_directory_changed")
+    api = parent.native
+    device = api.device(path.drive)
+    expected = os.path.normcase(os.path.normpath(device + str(path)[2:]))
+    with api.opened(path.name, parent.handle) as (handle, _, native):
+        if native != expected or api.device(path.drive) != device:
+            raise ValueError("asset_scan_directory_changed")
+        yield Directory(api, path, handle)
+        if api.device(path.drive) != device:
+            raise ValueError("asset_scan_directory_changed")
+
+
+@contextmanager
+def _pinned_scan_directory(path, expected=None, parent=None):
     path = _check_directory_chain(path)
-    with locked_directory(path):
+    with _pin_directory(path, parent) as directory:
         before = os.lstat(path)
         if (not stat.S_ISDIR(before.st_mode)
                 or getattr(before, "st_file_attributes", 0) & _REPARSE_POINT
                 or (expected is not None and _directory_identity(before) != expected)):
             raise ValueError("asset_scan_directory_changed")
-        yield before
+        yield before, directory
         after = os.lstat(path)
         if (not stat.S_ISDIR(after.st_mode)
                 or getattr(after, "st_file_attributes", 0) & _REPARSE_POINT
@@ -142,6 +162,13 @@ def _scan_directory(path, expected=None):
         # 调用方重试本轮扫描即可；目录身份（dev/inode）变化仍按 changed 拒绝。
         if before.st_mtime_ns != after.st_mtime_ns:
             raise ValueError("asset_scan_directory_modified")
+
+
+@contextmanager
+def _scan_directory(path, expected=None):
+    """Pin local NTFS ancestry during enumeration; never create or follow links."""
+    with _pinned_scan_directory(path, expected) as (info, _):
+        yield info
 
 
 def _scan_file_info(path):
@@ -187,7 +214,18 @@ def iter_media_paths(root, extensions, *, use_index=True):
         lambda: _iter_media_paths_once(root, extensions, use_index=use_index))
 
 
-def _iter_media_paths_once(root, extensions, *, use_index=True):
+def collected_media_paths(roots, extensions):
+    """多个分类共享本轮只读目录快照；各根单独校验、重试和清理。"""
+    from toolbox import asset_index
+    cache = asset_index.fetch_media_dirs() if roots else {}
+    paths = []
+    for root in roots:
+        paths.extend(_scan_with_modified_retry(
+            lambda: _iter_media_paths_once(root, extensions, cache=cache)))
+    return paths
+
+
+def _iter_media_paths_once(root, extensions, *, use_index=True, cache=None):
     """Cached breadth-first media inventory with bounded, revalidated cache names.
 
     Metadata only: downstream readers must still pin/revalidate files when opened.
@@ -196,11 +234,11 @@ def _iter_media_paths_once(root, extensions, *, use_index=True):
     """
     from toolbox import asset_index
     root = str(_check_directory_chain(root))
-    cache = asset_index.fetch_media_dirs() if use_index else {}
+    if cache is None:
+        cache = asset_index.fetch_media_dirs() if use_index else {}
     if type(cache) is not dict:
         raise ValueError("asset_media_cache_invalid")
-    fresh, visited, out = [], set(), []
-    queue = deque([(root, 0, None)])
+    fresh, visited, levels = [], set(), []
     entries_seen = 0
 
     def count_entry():
@@ -209,10 +247,9 @@ def _iter_media_paths_once(root, extensions, *, use_index=True):
         if entries_seen > _MAX_DIRECTORY_ENTRIES:
             raise ValueError("asset_media_scan_limit")
 
-    while queue:
-        directory, depth, expected = queue.popleft()
+    def walk(directory, depth, expected, parent):
         try:
-            with _scan_directory(directory, expected) as before:
+            with _pinned_scan_directory(directory, expected, parent) as (before, pinned):
                 visited.add(directory)
                 hit = cache.get(os.path.normcase(directory))
                 names, subs = [], []
@@ -260,11 +297,11 @@ def _iter_media_paths_once(root, extensions, *, use_index=True):
                         name = _scan_component(entry.name)
                         path = os.path.join(directory, name)
                         try:
-                            info = os.lstat(path)
-                            if getattr(info, "st_file_attributes", 0) & _REPARSE_POINT:
-                                continue
-                            if stat.S_ISDIR(info.st_mode):
-                                subs.append((name, info))
+                            if entry.is_dir(follow_symlinks=False):
+                                info = os.lstat(path)
+                                if (stat.S_ISDIR(info.st_mode)
+                                        and not getattr(info, "st_file_attributes", 0) & _REPARSE_POINT):
+                                    subs.append((name, info))
                             elif os.path.splitext(name)[1].lower() in extensions:
                                 if _scan_file_info(path) is not None:
                                     names.append(name)
@@ -275,18 +312,22 @@ def _iter_media_paths_once(root, extensions, *, use_index=True):
                                       [(name, info.st_mtime) for name, info in subs]))
                 if depth >= _MAX_DIRECTORY_DEPTH and subs:
                     raise ValueError("asset_media_scan_depth")
-            out.extend(os.path.join(directory, name) for name in names)
-            queue.extend((os.path.join(directory, name), depth + 1,
-                          _directory_identity(info)) for name, info in subs)
+                # 在父目录仍锁定时递归；按深度收集，保持原先广度优先的匹配顺序。
+                if depth == len(levels):
+                    levels.append([])
+                levels[depth].extend(os.path.join(directory, name) for name in names)
+                for name, info in subs:
+                    walk(os.path.join(directory, name), depth + 1, _directory_identity(info), pinned)
         except FileNotFoundError:
-            continue
+            return
         except OSError:
             raise ValueError("asset_media_scan_unavailable") from None
 
+    walk(root, 0, None, None)
     if use_index and visited:
         asset_index.upsert_media_dirs(fresh)
-        asset_index.prune_media_dirs(visited, root=root)
-    return out
+        asset_index.prune_media_dirs(visited, root=root, cached=cache)
+    return [path for level in levels for path in level]
 
 
 def list_collected_json_files(root):

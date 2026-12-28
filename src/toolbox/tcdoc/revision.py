@@ -162,6 +162,16 @@ def _sql(conn, statement, parameters=()):
     return _CheckedCursor(cursor)
 
 
+def _sql_many(conn, statement, rows):
+    """每个有限批次都沿用单条写入的任务检查和身份租约。"""
+    if not rows:
+        return
+    _check_active()
+    with guard.effect():
+        conn.executemany(statement, rows)
+    _check_active()
+
+
 def _commit(conn):
     _check_active()
     with guard.effect():
@@ -827,26 +837,14 @@ def _write_json_snapshot(doc_key: str, result: dict, db: Path, target: Path) -> 
     _json_snapshot(target, data)
 
 
-@_storage_step
-def save(result: dict, path=None, *, expected_generation: int | None = None) -> dict:
-    """增量写入 SQLite，并导出 JSON / Excel。
-
-    去重键 = (修订号, 子修订号, 编辑人)：同版本/同修订号但编辑人不同都会保留；
-    已存在且内容一致的行不重复插入，内容有变化则更新时间和昵称。
-    """
-    if expected_generation is not None:
-        raise RevisionError("旧修订保存票据已停用")
-    if type(result) is not dict:
-        raise RevisionError("修订结果结构不可用")
-    doc_key = guard.validate_capture_key(result.get("doc_key"))
-    history_store.writer_path("revisions", doc_key, supplied=path)
-    if len(result.get("rows") or []) > _MAX_STORAGE_ROWS:
-        raise RevisionError("修订记录数超出单次处理限制")
-    path = init_db()
-    now = result.get("fetched_at") or datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
+def _save_revision_rows(conn, doc_key, rows, now):
     added = updated = 0
-    with _connection(path, write=True) as conn:
-        for row in result.get("rows") or []:
+    # 旧三列主键不能用四列冲突目标。仅在本机标准布局启用批写，
+    # 不改变旧库冲突判定、账户分代事务或它们的写入入口。
+    if (history_store.local_target() is None or not isinstance(rows, list)
+            or not any(r[1] == "author_uid" and r[5] for r in _sql(
+                conn, "PRAGMA table_info(revision_rows)"))):
+        for row in rows:
             _check_active()
             cur = _sql(conn,
                 "INSERT OR IGNORE INTO revision_rows (doc_key, rev, sub_rev, version, "
@@ -874,6 +872,57 @@ def save(result: dict, path=None, *, expected_generation: int | None = None) -> 
                 (*new_values, now, doc_key, int(row["rev"]),
                  int(row["sub_rev"]), row["author_uid"]))
             updated += 1
+        return added, updated
+
+    for start in range(0, len(rows), 128):
+        batch = rows[start:start + 128]
+        keys = [(int(row["rev"]), int(row["sub_rev"]), row["author_uid"]) for row in batch]
+        marks = ",".join("(?,?,?)" for _ in keys)
+        previous = {tuple(r[:3]): tuple(r[3:]) for r in _sql(conn,
+            "SELECT rev,sub_rev,author_uid,version,ts_ms,author_name,rev_type "
+            "FROM revision_rows WHERE doc_key=? "
+            f"AND (rev,sub_rev,author_uid) IN ({marks})",
+            (doc_key, *(field for key in keys for field in key)))}
+        changes = {}
+        for key, row in zip(keys, batch):
+            _check_active()
+            values = (int(row["version"]), int(row["ts_ms"]), row["author_name"], row.get("rev_type"))
+            if key not in previous:
+                added += 1
+            elif previous[key] != values:
+                updated += 1
+            else:
+                continue
+            previous[key] = values
+            changes[key] = (doc_key, *key, *values, now)
+        _sql_many(conn,
+            "INSERT INTO revision_rows (doc_key,rev,sub_rev,author_uid,version,ts_ms,"
+            "author_name,rev_type,fetched_at) VALUES (?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(doc_key,rev,sub_rev,author_uid) DO UPDATE SET "
+            "version=excluded.version,ts_ms=excluded.ts_ms,author_name=excluded.author_name,"
+            "rev_type=excluded.rev_type,fetched_at=excluded.fetched_at", list(changes.values()))
+    return added, updated
+
+
+@_storage_step
+def save(result: dict, path=None, *, expected_generation: int | None = None) -> dict:
+    """增量写入 SQLite，并导出 JSON / Excel。
+
+    去重键 = (修订号, 子修订号, 编辑人)：同版本/同修订号但编辑人不同都会保留；
+    已存在且内容一致的行不重复插入，内容有变化则更新时间和昵称。
+    """
+    if expected_generation is not None:
+        raise RevisionError("旧修订保存票据已停用")
+    if type(result) is not dict:
+        raise RevisionError("修订结果结构不可用")
+    doc_key = guard.validate_capture_key(result.get("doc_key"))
+    history_store.writer_path("revisions", doc_key, supplied=path)
+    if len(result.get("rows") or []) > _MAX_STORAGE_ROWS:
+        raise RevisionError("修订记录数超出单次处理限制")
+    path = init_db()
+    now = result.get("fetched_at") or datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
+    with _connection(path, write=True) as conn:
+        added, updated = _save_revision_rows(conn, doc_key, result.get("rows") or [], now)
         previous = _sql(conn,
             "SELECT authors_json FROM revision_meta WHERE doc_key=?",
             (doc_key,)).fetchone()

@@ -167,6 +167,37 @@ def list_tasks() -> list[dict]:
     return task_state()["tasks"]
 
 
+def _display_result(task_id, receipt, slots):
+    """Combine Windows launches with business receipts for display only, never for storage."""
+    latest = max((slot for slot in slots if slot.get("state") == "present" and slot.get("last_run")),
+                 key=lambda slot: slot["last_run"], default=None)
+    if latest is None:
+        return receipt
+    launch = latest["last_run"]
+    previous = ""
+    if isinstance(receipt, dict):
+        # A later manual test, or a run spanning the trigger, has its own authoritative result.
+        previous = receipt.get("finished_at") or receipt.get("started_at") or ""
+        stamp = _scheduler._next_run_dt(previous)
+        previous = stamp.strftime("%Y-%m-%d %H:%M:%S") if stamp else ""
+        if previous >= launch or receipt.get("status") == "running":
+            return receipt
+    code = latest.get("last_code")
+    if latest.get("running"):
+        status, summary = "running", "Windows 已启动任务，正在等待本次采集回执。"
+    elif code is not None and code != 0:
+        status = "failed"
+        summary = f"Windows 计划任务退出码为 {code}，未收到本次采集回执，请检查任务日志。"
+    else:
+        status = "stale"
+        summary = "Windows 有新的运行记录，但没有对应的采集回执，无法确认是否完成。"
+    if previous:
+        summary += f" 上一次有回执的时间为 {previous}。"
+    return {"task_id": task_id, "status": status, "ok": False, "summary": summary,
+            "started_at": launch, "finished_at": "", "succeeded": None, "total": None,
+            "failed": None, "skipped": None, "failures": []}
+
+
 def task_state() -> dict:
     """Strict read-only overview; an empty scheduler is distinct from query failure."""
     from toolbox import task_scheduler as scheduler
@@ -232,7 +263,8 @@ def task_state() -> dict:
             "query_state": "unknown" if unknown else "present" if present else "empty",
             "next_run": min(next_values, key=lambda item: item[0])[1] if next_values else "-",
             "native_tasks": [item["name"] for item in items],
-            "last_result": last_results.get(tid),
+            "last_result": _display_result(tid, last_results.get(tid),
+                                           (statuses.get(item["name"]) or {} for item in present)),
         })
     unknown = any(item["state"] == "unknown" for item in native)
     state = "unknown" if unknown else "present" if any(item["state"] == "present" for item in native) else "empty"
