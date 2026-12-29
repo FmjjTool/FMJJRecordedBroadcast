@@ -18,7 +18,7 @@ from contextlib import ExitStack
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
+    QApplication, QBoxLayout, QCheckBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
 )
 from shiboken6 import isValid
@@ -29,7 +29,11 @@ from gui_qt.auto_hide_label import AutoHideLabel
 from gui_qt.cookie_platforms import COOKIE_PLATFORMS
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.navigation import line_icon
+from gui_qt.row_widgets import ElidedLabel
 from toolbox import icloud_login, kuaishou_login, quick_login
+
+
+_QR_LOGIN_TEXT = "扫码登陆"
 
 
 # 浏览器登录入口配置：(url, 标题, 登录特征 Cookie, 登录操作提示)
@@ -305,6 +309,7 @@ class CookieManagerDialog(QDialog):
     def __init__(self, parent, on_changed=None, initial_tab=0):
         super().__init__(parent)
         self.setWindowTitle("账号与登录")
+        self.setMinimumSize(420, 320)
         self._want_size = (820, 640)
         self.on_changed = on_changed
         self._account_center = None
@@ -320,17 +325,26 @@ class CookieManagerDialog(QDialog):
 
         # ---- 第一页：各平台登录状态 ----
         cookie_tab = QWidget()
+        cookie_tab.setStyleSheet("""
+            QScrollArea#loginStatusList, QFrame#loginPlatformRow {
+                background: palette(base); border: 1px solid palette(shadow); border-radius: 8px;
+            }
+            QLabel#loginPlatformName { font-weight: bold; }
+            QPushButton#loginAction, QPushButton#loginClear { padding: 2px 8px; }
+            QPushButton#loginClear:enabled:hover, QPushButton#loginClear:enabled:pressed {
+                color: palette(bright-text); background: palette(light); border-color: palette(bright-text);
+            }
+        """)
         cookie_layout = QVBoxLayout(cookie_tab)
         cookie_layout.setContentsMargins(0, 0, 0, 0)
         cookie_layout.setSpacing(6)
         scroll = QScrollArea()
         scroll.setObjectName("loginStatusList")
         scroll.setWidgetResizable(True)
-        scroll.setStyleSheet(
-            "QScrollArea#loginStatusList { background: palette(base); "
-            "border: 1px solid palette(shadow); border-radius: 8px; }")
         self.container = QWidget()
         self.container_layout = QVBoxLayout(self.container)
+        self.container_layout.setContentsMargins(8, 8, 8, 8)
+        self.container_layout.setSpacing(6)
         self.container_layout.setAlignment(Qt.AlignTop)
         scroll.setWidget(self.container)
         cookie_layout.addWidget(scroll, 1)
@@ -347,17 +361,21 @@ class CookieManagerDialog(QDialog):
         environment_bar = QFrame()
         environment_bar.setObjectName("loginEnvironmentBar")
         environment_bar.setProperty("variant", "toolbar")
-        bottom = QHBoxLayout(environment_bar)
-        bottom.setContentsMargins(8, 6, 8, 6)
-        self.pw_status = QLabel()
-        # 状态文字较长，允许压缩（完整内容看 tooltip），避免撑宽弹窗
-        self.pw_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        bottom.addWidget(self.pw_status, 1)
+        self._login_direction = QBoxLayout.LeftToRight
+        self._environment_layout = QBoxLayout(self._login_direction, environment_bar)
+        self._environment_layout.setSpacing(6)
+        self._environment_layout.setContentsMargins(8, 6, 8, 6)
+        self.pw_status = ElidedLabel()
+        self._environment_layout.addWidget(self.pw_status, 1)
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        bottom.addStretch()
+        self._environment_layout.addLayout(bottom)
         self.openapi_btn = self._btn("腾讯文档 OpenAPI", self._open_openapi_credentials)
         bottom.addWidget(self.openapi_btn)
         self.github_btn = self._btn("GitHub 账户", self._open_github_account)
         bottom.addWidget(self.github_btn)
-        self.pw_btn = self._btn("刷新环境", self._refresh_pw_status, True)
+        self.pw_btn = self._btn("刷新环境", self._refresh_pw_status)
         bottom.addWidget(self.pw_btn)
         cookie_layout.addWidget(environment_bar)
 
@@ -457,6 +475,7 @@ class CookieManagerDialog(QDialog):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._layout_login_rows()
         if getattr(self, "_clamping", False):
             return
         self._clamping = True
@@ -464,6 +483,17 @@ class CookieManagerDialog(QDialog):
             self._keep_on_screen()
         finally:
             self._clamping = False
+
+    def _layout_login_rows(self):
+        # 窄窗保留平台、状态和验证，整组登录操作换行；缩放时不重建按钮或重读账号。
+        direction = QBoxLayout.TopToBottom if self.width() < 736 else QBoxLayout.LeftToRight
+        if self._login_direction == direction:
+            return
+        self._login_direction = direction
+        self._environment_layout.setDirection(direction)
+        for i in range(self.container_layout.count()):
+            row = self.container_layout.itemAt(i).widget().layout()
+            row.setDirection(direction)
 
     def _open_openapi_credentials(self):
         _TcdocOpenApiDialog(self).exec()
@@ -561,7 +591,7 @@ class CookieManagerDialog(QDialog):
         except ImportError:
             self._set_pw_status(
                 "浏览器组件：Playwright 未安装（采集需要，请在「全局设置 → 检测依赖」安装）",
-                "#ff5252")
+                "danger")
             return
         try:
             from toolbox.browser import detect
@@ -572,18 +602,17 @@ class CookieManagerDialog(QDialog):
         if edge or chrome:
             which = f"Edge {edge}" if edge else f"Chrome {chrome}"
             self._set_pw_status(
-                f"浏览器环境：系统 {which}（采集走系统浏览器，无需下载）", "#4caf50")
+                f"浏览器环境：系统 {which}（采集走系统浏览器，无需下载）", "success")
         elif shell:
-            self._set_pw_status("浏览器环境：本地采集引擎已就绪", "#4caf50")
+            self._set_pw_status("浏览器环境：本地采集引擎已就绪", "success")
         else:
             self._set_pw_status(
                 "浏览器环境：无系统 Edge/Chrome，请在「全局设置 → 检测依赖」下载采集引擎（约 91MB）",
-                "#eab308")
+                "warning")
 
     def _set_pw_status(self, text: str, color: str):
         self.pw_status.setText(text)
-        self.pw_status.setToolTip(text)
-        self.pw_status.setStyleSheet(f"color: {color};")
+        self.pw_status.setStyleSheet(f"color: theme({color});")
 
     def _reload(self):
         if self._display_closed or not isValid(self):
@@ -612,45 +641,30 @@ class CookieManagerDialog(QDialog):
                 age = auth.get_cookie_age(plat)
             info = self._login_info(plat, has, states=states)
             row_states[plat] = (has, age, lite_name, info)
-            row = QHBoxLayout()
-            row.setContentsMargins(8, 2, 8, 2)
-            row.setSpacing(6)
-            row.addWidget(QLabel(name, styleSheet="font-weight: bold;"))
-            sl = QLabel(self._status_text(plat, has, age, lite_name, info=info))
-            sl.setTextFormat(Qt.PlainText)
-            sl.setStyleSheet(self._status_color(plat, has, info=info))
-            # 状态文字（含长昵称）允许被压缩，否则整行最小宽度会把弹窗撑得过宽
-            sl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            sl.setToolTip(self._status_tooltip(plat, has, age, lite_name, info=info))
-            row.addWidget(sl, 1)
-            if has:
-                row.addWidget(self._btn("验证", lambda p=plat: self._verify(p)))
-            if plat == "kugou_lite":
-                row.addWidget(self._btn("领VIP", lambda: self._kugou_lite_claim_vip(), True))
-            if plat == "kugou":
-                row.addWidget(self._btn("App扫码", self._kugou_app_qr, True))
-            if plat == "kuwo":
-                row.addWidget(self._btn("App扫码", self._kuwo_app_qr, True))
-            if can_qr:
-                row.addWidget(self._btn("扫码登录", lambda p=plat: self._qr_login(p), True))
-            if can_browser:
-                if quick_login.supports(plat):
-                    fast = self._btn("快登", lambda p=plat: self._browser_login(p, quick=True))
-                    fast.setAutoDefault(False)
-                    fast.setAccessibleName(f"{name}快登")
-                    fast.setToolTip(f"直接打开{name}官网登录界面，不导入软件保存的登录记录")
-                    row.addWidget(fast)
-                row.addWidget(self._btn("浏览器", lambda p=plat: self._browser_login(p)))
-            if plat != "kugou_lite":
-                row.addWidget(self._btn("输入", lambda p=plat: self._input(p)))
-            row.addWidget(self._btn("清除", lambda p=plat: self._clear(p), danger=True))
             w = QFrame()
             w.setObjectName("loginPlatformRow")
-            w.setLayout(row)
             w.setProperty("platform", plat)
-            w.setStyleSheet(
-                "QFrame#loginPlatformRow { background: palette(base); "
-                "border: 1px solid palette(shadow); border-radius: 6px; }")
+            row = QBoxLayout(self._login_direction, w)
+            row.setContentsMargins(8, 2, 8, 2)
+            row.setSpacing(8)
+            status = QHBoxLayout()
+            status.setSpacing(8)
+            row.addLayout(status, 1)
+            title = QLabel(name)
+            title.setObjectName("loginPlatformName")
+            title.setFixedWidth(120)
+            title.setMinimumHeight(28)
+            status.addWidget(title)
+            label = ElidedLabel()
+            label.setObjectName("loginPlatformStatus")
+            self._set_status_label(label, plat, has, age, lite_name, info)
+            status.addWidget(label, 1)
+            if has:
+                verify = self._btn("验证", lambda p=plat: self._verify(p))
+                verify.setFixedWidth(52)
+                verify.setAccessibleName(f"{name}验证")
+                status.addWidget(verify)
+            row.addLayout(self._login_actions(plat, name, can_qr, can_browser))
             self.container_layout.addWidget(w)
 
         # 自动检测只在两处发生：进入软件时（main_window 启动后台跑一遍全量）与
@@ -665,6 +679,47 @@ class CookieManagerDialog(QDialog):
             if len(cookie) > 10 and plat not in records:
                 pending.append(plat)
         self._start_probes(pending, initial_rows=row_states)
+
+    def _login_actions(self, plat, name, can_qr, can_browser):
+        """每列独立占位，平台缺少某个入口时其余按钮仍对齐。"""
+        actions = QHBoxLayout()
+        actions.setSpacing(0)
+        actions.addStretch()
+
+        def column(width, text, slot, gap=6):
+            if gap:
+                actions.addSpacing(gap)
+            if slot is None:
+                actions.addSpacing(width)
+                return
+            button = self._btn(text, slot)
+            button.setFixedWidth(width)
+            button.setAccessibleName(f"{name}{text}")
+            actions.addWidget(button)
+            return button
+
+        if plat == "kugou":
+            qr_action = self._kugou_app_qr
+        elif plat == "kuwo":
+            qr_action = self._kuwo_app_qr
+        else:
+            qr_action = (lambda: self._qr_login(plat)) if can_qr else None
+        column(76, _QR_LOGIN_TEXT, qr_action, gap=0)
+        if plat == "kugou_lite":
+            column(52, "领VIP", self._kugou_lite_claim_vip)
+        else:
+            quick = can_browser and quick_login.supports(plat)
+            fast = column(52, "快登", (lambda: self._browser_login(plat, quick=True)) if quick else None)
+            if fast:
+                fast.setAutoDefault(False)
+                fast.setToolTip(f"直接打开{name}官网登录界面，不导入软件保存的登录记录")
+        column(64, "浏览器", (lambda: self._browser_login(plat)) if can_browser else None)
+        column(52, "输入", (lambda: self._input(plat)) if plat != "kugou_lite" else None)
+        clear = column(52, "清除", lambda: self._confirm_clear(plat, name), gap=12)
+        clear.setObjectName("loginClear")
+        clear.setAutoDefault(False)
+        clear.setToolTip(f"清除{name}在本机保存的登录信息")
+        return actions
 
     def _mark_relogged(self, plat):
         """刚登录成功的平台：作废它的登录态缓存，随后 _reload 只补测这一个平台。"""
@@ -727,10 +782,11 @@ class CookieManagerDialog(QDialog):
             info["state"] = "probing"
         return info
 
-    def _status_color(self, plat, has, *, info=None):
-        state = (self._login_info(plat, has) if info is None else info)["state"]
-        return {"ok": "color: #4caf50;", "warn": "color: #eab308;",
-                "bad": "color: #ff5252;"}.get(state, "color: #9e9e9e;")
+    def _set_status_label(self, label, plat, has, age, lite_name, info):
+        role = {"ok": "success", "warn": "warning", "bad": "danger"}.get(info["state"], "muted")
+        label.setText(self._status_text(plat, has, age, lite_name, info=info))
+        label.setStyleSheet(f"color: theme({role});")
+        label.setToolTip(self._status_tooltip(plat, has, age, lite_name, info=info))
 
     def _status_tooltip(self, plat, has, age, name="", *, info=None):
         from toolbox import account_health
@@ -793,10 +849,10 @@ class CookieManagerDialog(QDialog):
             w = self.container_layout.itemAt(i).widget()
             if not w:
                 continue
-            labels = w.findChildren(QLabel)
             if w.property("platform") != plat:
                 continue
-            if labels:
+            status = w.findChild(QLabel, "loginPlatformStatus")
+            if status:
                 if row_state is not None:
                     has, age, lite_name, info = row_state
                     info = dict(info)
@@ -815,9 +871,7 @@ class CookieManagerDialog(QDialog):
                     age = auth.get_cookie_age(plat) if has else ""
                 if row_state is None:
                     info = self._login_info(plat, has)
-                labels[1].setText(self._status_text(plat, has, age, lite_name, info=info))
-                labels[1].setStyleSheet(self._status_color(plat, has, info=info))
-                labels[1].setToolTip(self._status_tooltip(plat, has, age, lite_name, info=info))
+                self._set_status_label(status, plat, has, age, lite_name, info)
                 return
 
     def _verify(self, plat):
@@ -854,23 +908,31 @@ class CookieManagerDialog(QDialog):
 
         threading.Thread(target=run, daemon=True).start()
 
-    def _btn(self, text, slot, primary=False, danger=False):
+    def _btn(self, text, slot):
         b = QPushButton(text)
+        b.setObjectName("loginAction")
         # clicked 信号自带 checked 参数，会覆盖 lambda 的默认参数（曾导致所有按钮
         # 收到 plat=False 而静默无效）——这里显式丢弃信号参数再调 slot
         b.clicked.connect(lambda *args: slot())
         b.setFixedHeight(28)
-        # :disabled 态必须显式给出：自定义 background 会盖掉 Qt 默认的禁用变灰，
-        # 按钮看起来可点实则失效（「下载浏览器组件」已安装时点了没反应的根因）
-        if primary:
-            b.setStyleSheet(
-                "QPushButton { background: #2e7d32; color: white; border-radius: 4px; padding: 2px 8px; }"
-                "QPushButton:disabled { background: #b9c4bc; color: #eef1ee; }")
-        elif danger:
-            b.setStyleSheet(
-                "QPushButton { background: #c62828; color: white; border-radius: 4px; padding: 2px 8px; }"
-                "QPushButton:disabled { background: #d8b9b9; color: #f3e9e9; }")
         return b
+
+    def _confirm_clear(self, plat, name):
+        box = QMessageBox(self)
+        box.setWindowTitle("清除登录信息")
+        box.setText(f"清除软件保存的「{name}」登录信息？")
+        box.setInformativeText("下次使用时需要重新登录。")
+        clear = box.addButton("清除", QMessageBox.DestructiveRole)
+        clear.setAutoDefault(False)
+        clear.setProperty("variant", "danger")
+        cancel = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        confirmed = box.clickedButton() is clear
+        box.deleteLater()
+        if confirmed and not self._display_closed:
+            self._clear(plat)
 
     def _input(self, plat):
         from auth import PLATFORM_NAMES
@@ -2592,7 +2654,7 @@ class CookieManagerDialog(QDialog):
             from music.scrapers.kugou_lite import session_logged_in
             if not session_logged_in():
                 QMessageBox.information(
-                    self, "未登录", "请先在酷狗概念版行点「扫码登录」，登录后才能领取 VIP。")
+                    self, "未登录", f"请先在酷狗概念版行点「{_QR_LOGIN_TEXT}」，登录后才能领取 VIP。")
                 return
         except Exception as e:
             QMessageBox.critical(self, "错误", f"读取登录态失败：\n{e}")
