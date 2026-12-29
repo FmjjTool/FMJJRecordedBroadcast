@@ -1,12 +1,13 @@
 """专用 Edge 普通窗口。仅在已核对的独立配置中处理当前平台登录。"""
 from __future__ import annotations
 
-import math
 import re
+import sys
 import threading
 import time
 
 from .icloud_profile import ICloudLoginError
+from .login_state_store import MAX_COOKIES, MAX_STATE_BYTES
 
 
 # 限制到登录入口与对应平台实际使用的站点。用户打开的其它网站不扩大范围。
@@ -33,7 +34,17 @@ _SNAPSHOT_KEYS = {
     "weibo": {"SUB"},
 }
 _WINDOW_ERROR = "无法确认专用 Edge 普通窗口，已停止登录。请检查系统是否强制使用隐私浏览。"
-_DATA_ERROR = "无法安全使用本次网站登录信息，请关闭专用窗口后重试。"
+_SITE_INVALID = "浏览器返回的网站登录信息格式异常。"
+_SITE_LIMIT = "浏览器返回的网站登录信息过多。"
+_STORED_INVALID = "已保存的登录记录格式异常，无法恢复。"
+_STORED_CONFLICT = "旧登录记录中有同名字段冲突，无法恢复。"
+_STORED_LIMIT = "旧登录记录条目过多或内容过长，无法恢复。"
+_RESTORE_CHANGED = "恢复时登录页面或窗口发生变化，已停止登录。请重新打开浏览器登录。"
+_RESTORE_TIMEOUT = "恢复网站登录快照超时，请重新打开浏览器登录。"
+
+
+class LoginDataError(ICloudLoginError):
+    """本次登录数据不可用，停止依赖该数据的操作。"""
 
 
 def login_hosts(platform):
@@ -59,19 +70,26 @@ def _valid_pair(name, value):
             and not re.search(r"[;\x00-\x1f\x7f]", value))
 
 
-def checked_login_row(item):
-    """专用 Edge 与临时登录窗口共用的单项格式校验。站点范围由各自入口限定。"""
-    if not isinstance(item, dict):
-        raise ICloudLoginError(_DATA_ERROR)
+def checked_login_row(item, *, browser=False):
+    """校验单项数据。浏览器中无法导出为请求头的名称仅跳过，不改浏览器。"""
+    if type(browser) is not bool or not isinstance(item, dict):
+        raise LoginDataError(_SITE_INVALID)
     expires = item.get("expires", -1)
-    if (not _valid_pair(item.get("name"), item.get("value"))
+    name, value = item.get("name"), item.get("value")
+    if (not isinstance(name, str) or len(name) > 256 or re.search(r"[;=\x00-\x1f\x7f]", name)
+            or not isinstance(value, str) or len(value) > 65536
+            or re.search(r"[;\x00-\x1f\x7f]", value)
             or not isinstance(item.get("path"), str) or not item["path"].startswith("/")
             or len(item["path"]) > 2048 or re.search(r"[;\x00-\x1f\x7f]", item["path"])
-            or type(expires) not in (int, float) or not math.isfinite(expires)
-            or (expires < 0 and expires != -1)
+            or type(expires) not in (int, float)
+            or not (expires == -1 or 0 <= expires <= sys.float_info.max)
             or any(type(item.get(k, False)) is not bool for k in ("secure", "httpOnly"))
             or item.get("sameSite", "Lax") not in ("Strict", "Lax", "None")):
-        raise ICloudLoginError(_DATA_ERROR)
+        raise LoginDataError(_SITE_INVALID)
+    if not _valid_pair(name, value):
+        if browser:
+            return None
+        raise LoginDataError(_SITE_INVALID)
     return {k: item[k] for k in ("name", "value", "domain", "path", "expires", "secure",
                                 "httpOnly", "sameSite") if k in item}
 
@@ -84,6 +102,10 @@ def _matches_account(rows, keys, current):
     now = time.time()
     return all(r["value"] == current[r["name"]]
                and (r.get("expires", -1) == -1 or r["expires"] > now) for r in identities)
+
+
+def _cookie_scope(row):
+    return row["domain"], row["path"], row["name"]
 
 
 class LoginWindow:
@@ -120,13 +142,40 @@ class LoginWindow:
             self.pid = pids[0]
         finally:
             session.detach()
-        # 普通窗口会保留站点数据。已有数据时让网站管理自己的会话，
-        # 不将另一份账号记录或快照叠加进去，也不自动写回账号管理器。
+        # 抖音票据可能尚未过期却已被网站撤销，不能凭名称阻止恢复。
         existing = self.cookies()
-        if existing:
-            self.seeded = {row["name"]: row["value"] for row in existing}
-        elif restore:
-            self._restore(page)
+        current = {row["name"]: row["value"] for row in existing}
+        if restore and (not existing or (platform == "douyin"
+                                        and self._douyin_restore_required(existing))):
+            self._restore(page, existing=existing)
+        if not self.seeded:
+            self.seeded = current
+
+    def _douyin_restore_required(self, existing):
+        from .douyin_cookie_capture import has_login_cookie
+
+        current = {}
+        for row in existing:
+            name, value = row["name"], row["value"]
+            if name in current and current[name] != value:
+                return False  # 同名不同域的数据不能猜成一份会话。
+            current[name] = value
+        if not has_login_cookie(current):
+            return True
+        try:
+            from tracker.whoami import verify
+
+            # 复用统一管理器的有界只读探针，不取历史状态、不保存响应票据。
+            result = verify("douyin", "; ".join(f"{k}={v}" for k, v in current.items()))
+        except Exception:
+            result = None
+        self._check_open()
+        page = self._initial
+        if (page.url != "about:blank" or self._base.pages != [page]
+                or sorted(self.cookies(), key=_cookie_scope) != sorted(existing, key=_cookie_scope)):
+            raise ICloudLoginError(_RESTORE_CHANGED)
+        # 有效或无法确认时保留网站数据。只有明确失效才允许恢复管理器记录。
+        return type(result) is dict and result.get("ok") is False
 
     def _check_open(self):
         if getattr(self._base, "_fmjj_icloud_login_page", None) is not self._initial:
@@ -171,17 +220,29 @@ class LoginWindow:
     def is_platform_url(self, url):
         return url.startswith(self._urls)
 
-    def _rows(self, rows):
-        if not isinstance(rows, list) or len(rows) > 512:
-            raise ICloudLoginError(_DATA_ERROR)
+    def _rows(self, rows, *, browser=False):
+        if not isinstance(rows, list):
+            raise LoginDataError(_SITE_INVALID)
+        if len(rows) > MAX_COOKIES:
+            raise LoginDataError(_SITE_LIMIT)
         for item in rows:
             if not isinstance(item, dict):
-                raise ICloudLoginError(_DATA_ERROR)
+                raise LoginDataError(_SITE_INVALID)
             domain = item.get("domain")
             if (not isinstance(domain, str) or domain.lower().removeprefix(".") not in self._domains
                     or item.get("partitionKey") or item.get("partitionKeyOpaque")):
                 continue
-            yield checked_login_row(item)
+            row = checked_login_row(item, browser=browser)
+            if row is not None:
+                yield row
+
+    def _stored_rows(self, rows):
+        """复用站点校验，明确指出异常来自旧记录。整份通过后才交给浏览器。"""
+        try:
+            return list(self._rows(rows))
+        except LoginDataError:
+            oversized = isinstance(rows, list) and len(rows) > MAX_COOKIES
+            raise LoginDataError(_STORED_LIMIT if oversized else _STORED_INVALID) from None
 
     def cookies(self):
         pages = self.pages
@@ -193,29 +254,51 @@ class LoginWindow:
                 raise ICloudLoginError(_WINDOW_ERROR)
             self._check_open()
             data = session.send("Network.getCookies", {"urls": list(self._urls)})
-            return list(self._rows(data["cookies"]))
+            return list(self._rows(data.get("cookies") if isinstance(data, dict) else None, browser=True))
         finally:
             session.detach()
 
-    def _restore(self, page):
+    def _restore(self, page, *, existing=None):
         import auth
-        from .douyin_cookie_capture import browser_cookie_items
+        from . import douyin_cookie_capture as douyin
         from .login_state_store import load_state
 
         platform = self._platform
         self._check_open()
         # 腾讯文档不注入扁平记录。总开关关闭、已清除或过期时不查旧快照。
         raw = "" if platform == "tcdoc" else auth.get_cookie(platform)
-        if not raw:
+        if raw is None or raw == "":
             return
-        if not isinstance(raw, str) or len(raw) > 4 * 1024 * 1024:
-            raise ICloudLoginError(_DATA_ERROR)
+        if not isinstance(raw, str):
+            raise LoginDataError(_STORED_INVALID)
+        if len(raw) > MAX_STATE_BYTES:
+            raise LoginDataError(_STORED_LIMIT)
+        if platform != "kuaishou":  # 快手由 restore_data 整份检查，无效时直接空白登录。
+            if raw.count(";") > MAX_COOKIES:
+                raise LoginDataError(_STORED_LIMIT)
+            if re.search(r"[\x00-\x1f\x7f]", raw):
+                raise LoginDataError(_STORED_INVALID)
         if platform == "douyin":
             try:
-                rows = browser_cookie_items(raw)
+                rows = douyin.browser_cookie_items(raw)
+            except douyin.ConflictingLoginValue:
+                raise LoginDataError(_STORED_CONFLICT) from None
+            except douyin.LoginRecordLimit:
+                raise LoginDataError(_STORED_LIMIT) from None
             except ValueError:
-                raise ICloudLoginError(_DATA_ERROR) from None
+                raise LoginDataError(_STORED_INVALID) from None
             self.seeded = {r["name"]: r["value"] for r in rows}
+            # 扁平记录默认恢复到根域。已有主机域的同名旧值也须在原作用域更新，
+            # 否则网站会收到新旧两份票据。其它名称与其它站点的数据保持不动。
+            if existing is not None:
+                existing = self._stored_rows(existing)
+                known = {_cookie_scope(row) for row in rows}
+                for row in existing:
+                    if row["name"] in self.seeded and _cookie_scope(row) not in known:
+                        replacement = dict(row, value=self.seeded[row["name"]])
+                        replacement.pop("expires", None)
+                        rows.append(replacement)
+                        known.add(_cookie_scope(row))
             origins = []
         elif platform == "kuaishou":
             from .kuaishou_login import restore_data
@@ -226,19 +309,21 @@ class LoginWindow:
             self.seeded = {r["name"]: r["value"] for r in rows}
             origins = (snapshot or {}).get("origins", [])
         else:
-            if raw.count(";") > 512:
-                raise ICloudLoginError(_DATA_ERROR)
             for part in raw.split(";"):
                 pair = part.strip()
                 name, sep, value = pair.partition("=")
                 if not pair or (sep and not value):
                     continue
-                if not sep or not _valid_pair(name, value) or self.seeded.get(name, value) != value:
-                    raise ICloudLoginError(_DATA_ERROR)
+                if len(name) > 256 or len(value) > 65536:
+                    raise LoginDataError(_STORED_LIMIT)
+                if not sep or not _valid_pair(name, value):
+                    raise LoginDataError(_STORED_INVALID)
+                if self.seeded.get(name, value) != value:
+                    raise LoginDataError(_STORED_CONFLICT)
                 self.seeded[name] = value
             keys = _SNAPSHOT_KEYS.get(platform, ())
             state = (load_state(platform) or {}) if keys else {}
-            rows = list(self._rows(state.get("cookies", [])))
+            rows = self._stored_rows(state.get("cookies", []))
             if not _matches_account(rows, keys, self.seeded):
                 rows = []
             origins = state.get("origins", []) if rows else []
@@ -249,20 +334,28 @@ class LoginWindow:
                     domains = (self._hosts[:1] if platform in ("qq", "qqgroup") or name.startswith("__Host-")
                                else ("." + root for root in self._roots))
                     rows.extend(dict(name=name, value=value, domain=d, path="/", secure=True) for d in domains)
+        rows = self._stored_rows(rows)
         session = self._base.new_cdp_session(page)
         try:
             self._check_open()
             if (_context_id(session) != self._id or page.url != "about:blank"
-                    or self._base.pages != [page] or auth.get_cookie(platform) != raw):
-                raise ICloudLoginError(_DATA_ERROR)
+                    or self._base.pages != [page]):
+                raise ICloudLoginError(_RESTORE_CHANGED)
+            if auth.get_cookie(platform) != raw:
+                raise ICloudLoginError("恢复时账号或登录设置发生变化，已停止登录。请核对后重试。")
+            if (platform == "douyin" and existing is not None
+                    and sorted(self.cookies(), key=_cookie_scope) != sorted(existing, key=_cookie_scope)):
+                raise ICloudLoginError(_RESTORE_CHANGED)
             if rows:
-                session.send("Network.setCookies", {"cookies": list(self._rows(rows))})
+                session.send("Network.setCookies", {"cookies": rows})
             if origins:
                 self._restore_origins(page, session, origins)
         finally:
             session.detach()
 
     def _restore_origins(self, page, session, origins):
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
         # 只为已核对的站点建立临时空文档。禁用外部加载，数据不经页面脚本或 URL。
         def blank(route):
             if route.request.url == target and route.request.is_navigation_request():
@@ -281,18 +374,27 @@ class LoginWindow:
                     continue
                 self._check_open()
                 if time.monotonic() >= deadline:
-                    raise ICloudLoginError(_DATA_ERROR)
+                    raise ICloudLoginError(_RESTORE_TIMEOUT)
                 target = origin + "/"
                 page.goto(target, timeout=4000)
-                if page.url != target or _context_id(session) != self._id:
-                    raise ICloudLoginError(_DATA_ERROR)
+                if page.url != target or self._base.pages != [page] or _context_id(session) != self._id:
+                    raise ICloudLoginError(_RESTORE_CHANGED)
                 store = {"securityOrigin": origin, "isLocalStorage": True}
                 for item in row["localStorage"]:
                     self._check_open()
-                    if time.monotonic() >= deadline or page.url != target:
-                        raise ICloudLoginError(_DATA_ERROR)
+                    if time.monotonic() >= deadline:
+                        raise ICloudLoginError(_RESTORE_TIMEOUT)
+                    if page.url != target or self._base.pages != [page]:
+                        raise ICloudLoginError(_RESTORE_CHANGED)
                     session.send("DOMStorage.setDOMStorageItem", {
                         "storageId": store, "key": item["name"], "value": item["value"]})
+            self._check_open()
+            if time.monotonic() >= deadline:
+                raise ICloudLoginError(_RESTORE_TIMEOUT)
             page.goto("about:blank", timeout=4000)
+            if page.url != "about:blank" or self._base.pages != [page] or _context_id(session) != self._id:
+                raise ICloudLoginError(_RESTORE_CHANGED)
+        except (TimeoutError, PlaywrightTimeout):
+            raise ICloudLoginError(_RESTORE_TIMEOUT) from None
         finally:
             page.unroute("**/*", blank)

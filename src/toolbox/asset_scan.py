@@ -215,17 +215,24 @@ def iter_media_paths(root, extensions, *, use_index=True):
 
 
 def collected_media_paths(roots, extensions):
-    """多个分类共享本轮只读目录快照；各根单独校验、重试和清理。"""
+    return [path for _, paths in iter_collected_media(roots, extensions) for path in paths]
+
+
+def iter_collected_media(roots, extensions, *, on_progress=None):
+    """多个分类共享本轮只读目录快照，各根单独校验、重试和清理。"""
     from toolbox import asset_index
     cache = asset_index.fetch_media_dirs() if roots else {}
-    paths = []
+    scanned = 0
     for root in roots:
-        paths.extend(_scan_with_modified_retry(
-            lambda: _iter_media_paths_once(root, extensions, cache=cache)))
-    return paths
+        paths = _scan_with_modified_retry(
+            lambda: _iter_media_paths_once(root, extensions, cache=cache,
+                                          on_progress=on_progress, offset=scanned))
+        scanned += len(paths)
+        yield root, paths
 
 
-def _iter_media_paths_once(root, extensions, *, use_index=True, cache=None):
+def _iter_media_paths_once(root, extensions, *, use_index=True, cache=None,
+                           on_progress=None, offset=0):
     """Cached breadth-first media inventory with bounded, revalidated cache names.
 
     Metadata only: downstream readers must still pin/revalidate files when opened.
@@ -240,14 +247,26 @@ def _iter_media_paths_once(root, extensions, *, use_index=True, cache=None):
         raise ValueError("asset_media_cache_invalid")
     fresh, visited, levels = [], set(), []
     entries_seen = 0
+    media_seen = offset
+
+    def add_media(names, name):
+        nonlocal media_seen
+        names.append(name)
+        media_seen += 1
+        if on_progress and media_seen % 128 == 0:
+            on_progress(media_seen)
 
     def count_entry():
         nonlocal entries_seen
         entries_seen += 1
+        if on_progress and entries_seen % 128 == 0:
+            on_progress(media_seen)
         if entries_seen > _MAX_DIRECTORY_ENTRIES:
             raise ValueError("asset_media_scan_limit")
 
     def walk(directory, depth, expected, parent):
+        if on_progress:
+            on_progress(media_seen)
         try:
             with _pinned_scan_directory(directory, expected, parent) as (before, pinned):
                 visited.add(directory)
@@ -269,7 +288,7 @@ def _iter_media_paths_once(root, extensions, *, use_index=True, cache=None):
                             continue
                         try:
                             if _scan_file_info(os.path.join(directory, name)) is not None:
-                                names.append(name)
+                                add_media(names, name)
                         except FileNotFoundError:
                             continue
                     for item in hit[2]:
@@ -304,7 +323,7 @@ def _iter_media_paths_once(root, extensions, *, use_index=True, cache=None):
                                     subs.append((name, info))
                             elif os.path.splitext(name)[1].lower() in extensions:
                                 if _scan_file_info(path) is not None:
-                                    names.append(name)
+                                    add_media(names, name)
                         except FileNotFoundError:
                             continue
                     if use_index:
@@ -324,20 +343,22 @@ def _iter_media_paths_once(root, extensions, *, use_index=True, cache=None):
             raise ValueError("asset_media_scan_unavailable") from None
 
     walk(root, 0, None, None)
+    if on_progress:
+        on_progress(media_seen)
     if use_index and visited:
         asset_index.upsert_media_dirs(fresh)
         asset_index.prune_media_dirs(visited, root=root, cached=cache)
     return [path for level in levels for path in level]
 
 
-def list_collected_json_files(root):
+def list_collected_json_files(root, *, on_progress=None):
     """带并发写入重试的已采集 JSON 清单入口。"""
-    return _scan_with_modified_retry(lambda: _list_collected_json_files_once(root))
+    return _scan_with_modified_retry(lambda: _list_collected_json_files_once(root, on_progress))
 
 
-def _list_collected_json_files_once(root):
+def _list_collected_json_files_once(root, on_progress=None):
     """Root + one platform level, including raw JSON; no creation or link reads."""
-    from toolbox.utils import norm_platform_dir
+    from toolbox.asset_archive import archive_platform
     root = str(_check_directory_chain(root))
     out, entries_seen = {}, 0
 
@@ -347,6 +368,8 @@ def _list_collected_json_files_once(root):
         with os.scandir(directory) as iterator:
             for entry in iterator:
                 entries_seen += 1
+                if on_progress and entries_seen % 128 == 0:
+                    on_progress(len(out))
                 if entries_seen > _MAX_DIRECTORY_ENTRIES:
                     raise ValueError("asset_json_scan_limit")
                 entries.append(entry)
@@ -359,6 +382,8 @@ def _list_collected_json_files_once(root):
             info = _scan_file_info(path)
             if info is not None:
                 out[path] = (info.st_mtime, info.st_size)
+                if on_progress and len(out) % 128 == 0:
+                    on_progress(len(out))
 
     try:
         with _scan_directory(root):
@@ -371,7 +396,7 @@ def _list_collected_json_files_once(root):
                         continue
                     if stat.S_ISREG(info.st_mode):
                         add_json(root, entry)
-                    elif stat.S_ISDIR(info.st_mode) and norm_platform_dir(name):
+                    elif stat.S_ISDIR(info.st_mode) and archive_platform(name):
                         with _scan_directory(path, _directory_identity(info)):
                             for child in read_entries(path):
                                 try:
@@ -384,4 +409,6 @@ def _list_collected_json_files_once(root):
         return {}
     except OSError:
         raise ValueError("asset_json_scan_unavailable") from None
+    if on_progress:
+        on_progress(len(out))
     return out

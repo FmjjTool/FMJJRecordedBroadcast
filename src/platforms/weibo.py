@@ -7,6 +7,7 @@ from typing import Optional
 import re
 import json
 import time
+from urllib.parse import parse_qs, urlsplit
 import httpx
 from .base import PlatformBase, VideoInfo, now_str, normalize_datetime
 from .media_cover import weibo_cover_url
@@ -515,7 +516,7 @@ class WeiboParser(PlatformBase):
 
         # 层级 4: Playwright 浏览器（最后兜底）
         print("[微博] 尝试 Playwright...")
-        return self._fetch_pw(uid, count)
+        return self._fetch_pw(uid, count, stop_check=stop_check)
 
     def _try_api_fetch(self, uid: str, count: int, headers: dict,
                        pause_every: int = 0, pause_secs: float = 0.0,
@@ -658,7 +659,11 @@ class WeiboParser(PlatformBase):
             print(f"[微博-HTTP] 页面请求失败: {e}")
         return results
 
-    def _fetch_pw(self, uid: str, count: int = 10) -> list:
+    def _fetch_pw(self, uid: str, count: int = 10, stop_check=None) -> list:
+        if (not isinstance(uid, str) or not re.fullmatch(r"[0-9]{5,15}", uid)
+                or type(count) is not int or count <= 0
+                or (stop_check is not None and stop_check())):
+            return []
         try:
             from toolbox.browser_process import sync_playwright
         except ImportError:
@@ -697,31 +702,96 @@ class WeiboParser(PlatformBase):
                             except: pass
             page = ctx.new_page()
             collected = []
-            api_urls_seen = []
+            seen_ids = set()
+            api_responses_seen = 0
+            received_bytes = 0
+            max_body_bytes = 2 * 1024 * 1024
+            max_total_bytes = 8 * 1024 * 1024
             # 长文展开会话（extend 接口，游客可用；有 Cookie 时带上）
             ext_headers = dict(self.HEADERS)
             ext_headers["Cookie"] = ck or ""
             ext_client = httpx.Client(headers=ext_headers, timeout=15, follow_redirects=True)
 
-            def on_resp(r):
-                if r.status != 200:
+            def on_request_finished(request):
+                nonlocal api_responses_seen, received_bytes
+                if (len(collected) >= min(count, 10000)
+                        or received_bytes >= max_total_bytes
+                        or (stop_check is not None and stop_check())):
                     return
-                url = r.url
-                if "container/getIndex" in url:
-                    api_urls_seen.append(url)
-                    try:
-                        d = r.json()
-                        if d.get("ok") == 1:
-                            for c in d.get("data",{}).get("cards",[]):
-                                if c.get("mblog"): collected.append(c["mblog"])
-                        else:
-                            print(f"[微博-Playwright] API 返回 ok={d.get('ok')}, msg={d.get('msg','')}")
-                    except Exception as e:
-                        print(f"[微博-Playwright] API 响应解析失败: {e}")
-                if "statuses/" in url and "container" not in url:
-                    api_urls_seen.append(url)
+                try:
+                    parts = urlsplit(request.url)
+                    if (parts.scheme != "https" or parts.hostname != "m.weibo.cn"
+                            or parts.port not in (None, 443)
+                            or parts.username is not None or parts.password is not None
+                            or parts.path != "/api/container/getIndex"):
+                        return
+                    query = parse_qs(parts.query, max_num_fields=32)
+                    if query.get("containerid") != [f"107603{uid}"]:
+                        return
+                    r = request.response()
+                    if r is None or r.status != 200:
+                        return
+                    api_responses_seen += 1
+                    media_type = r.headers.get("content-type", "").partition(";")[0].strip().lower()
+                    if media_type != "application/json":
+                        return
+                    length = r.headers.get("content-length", "").strip()
+                    if length and (not length.isascii() or not length.isdigit()
+                                   or int(length) > min(max_body_bytes, max_total_bytes - received_bytes)):
+                        return
+                    if request.sizes()["responseBodySize"] > max_body_bytes:
+                        return
+                    # response 事件只有响应头可用；requestfinished 后立即读完正文，
+                    # 不将 Response 留到滚动、导航或浏览器关闭后再读取。
+                    body = r.body()
+                    received_bytes += len(body)
+                    if len(body) > max_body_bytes or received_bytes > max_total_bytes:
+                        print("[微博-Playwright] API 响应超过读取上限")
+                        return
+                    d = json.loads(body)
+                    if not isinstance(d, dict) or d.get("ok") != 1:
+                        print("[微博-Playwright] API 未返回可用数据")
+                        return
+                    data = d.get("data")
+                    cards = data.get("cards") if isinstance(data, dict) else None
+                    if not isinstance(cards, list):
+                        print("[微博-Playwright] API 数据结构异常")
+                        return
+                    for card in cards:
+                        mblog = card.get("mblog") if isinstance(card, dict) else None
+                        if not isinstance(mblog, dict):
+                            continue
+                        mid = mblog.get("id") or mblog.get("mid")
+                        if type(mid) not in (str, int) or not mid:
+                            continue
+                        mid = str(mid)
+                        if mid not in seen_ids:
+                            collected.append(mblog)
+                            seen_ids.add(mid)
+                        if len(collected) >= min(count, 10000):
+                            break
+                except Exception as e:
+                    # 页面自行导航仍可能使单个响应失效；保留其它已完成响应，
+                    # 不输出平台消息、响应正文或带参数的 URL。
+                    print(f"[微博-Playwright] API 响应读取失败，继续处理其它响应: {type(e).__name__}")
 
-            page.on("response", on_resp)
+            page.on("requestfinished", on_request_finished)
+
+            def append_collected():
+                for item in collected:
+                    mblog = item.get("mblog", item)
+                    if not isinstance(mblog, dict):
+                        continue
+                    if len(results) >= count:
+                        break
+                    try:
+                        mid = str(mblog.get("mid") or mblog.get("id") or "")
+                        info = self._build_info(
+                            mblog, mid, f"https://weibo.com/{uid}/{mblog.get('bid') or mid}", ext_client)
+                        if info:
+                            results.append(info)
+                    except Exception as e:
+                        print(f"[微博-Playwright] 单条帖子解析失败: {type(e).__name__}")
 
             try:
                 print("[微博-Playwright] 启动隐身浏览器...")
@@ -756,17 +826,19 @@ class WeiboParser(PlatformBase):
                         info = self._build_info(mblog, mblog.get("mid",""), f"https://weibo.com/{uid}/{mblog.get('bid') or mblog.get('mid')}", ext_client)
                         if info: results.append(info)
                     if results:
-                        browser.close()
                         return results
 
                 # 滚动触发 API
                 for i in range(8):
+                    if (len(collected) >= count
+                            or (stop_check is not None and stop_check())):
+                        break
                     page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
                     page.wait_for_timeout(2000)
                     if len(collected) >= count:
                         break
 
-                if not collected:
+                if not collected and not (stop_check is not None and stop_check()):
                     page.wait_for_timeout(3000)
                     # 最后再检查一次页面数据
                     html = page.content()
@@ -775,27 +847,18 @@ class WeiboParser(PlatformBase):
                         if mblog not in collected:
                             collected.append({"mblog": mblog})
 
-                for item in collected:
-                    if isinstance(item, dict) and item.get("id"):
-                        # 直接是 mblog 对象
-                        mblog = item
-                    elif isinstance(item, dict) and item.get("mblog"):
-                        mblog = item["mblog"]
-                    else:
-                        continue
-                    if len(results) >= count:
-                        break
-                    info = self._build_info(mblog, mblog.get("mid",""), f"https://weibo.com/{uid}/{mblog.get('bid') or mblog.get('mid')}", ext_client)
-                    if info: results.append(info)
+                append_collected()
 
                 if not results:
-                    if api_urls_seen:
-                        print(f"[微博-Playwright] 拦截到 API 但无数据，URL 示例: {api_urls_seen[0][:80]}...")
+                    if api_responses_seen:
+                        print("[微博-Playwright] 已完成 API 请求但未获取到可用帖子")
                     else:
-                        print(f"[微博-Playwright] 未拦截到 API 请求（页面标题: {page.title()}）")
+                        print("[微博-Playwright] 未获取到目标账号的已完成 API 响应")
             except Exception as e:
-                print(f"[微博-Playwright] 失败: {e}")
+                print(f"[微博-Playwright] 失败: {type(e).__name__}")
+                append_collected()
             finally:
+                page.remove_listener("requestfinished", on_request_finished)
                 ext_client.close()
                 browser.close()
         return results

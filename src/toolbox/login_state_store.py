@@ -122,7 +122,7 @@ def _clean_state(state) -> dict | None:
     return {"cookies": clean_cookies, "origins": clean_origins}
 
 
-def save_state(platform: str, state: dict | None) -> bool:
+def save_state(platform: str, state: dict | None, *, expected_account=None) -> bool:
     """加密保存；空/非法状态或加密不可用时返回 False，不写明文。"""
     if not isinstance(platform, str) or not _platform_re.fullmatch(platform):
         raise ValueError("平台标识无效")
@@ -131,23 +131,45 @@ def save_state(platform: str, state: dict | None) -> bool:
         return False
     try:
         import auth
+        account = expected_account or auth.cookie_account_ref(platform)
+        if type(account) is not auth.CookieAccountRef or account.platform != platform:
+            return False
+        if account.managed:
+            auth.save_account_browser_state(
+                platform, json.dumps(clean, ensure_ascii=False), expected=account)
+            return True
         encrypted = auth._encrypt_cookie(json.dumps(clean, ensure_ascii=False))
     except Exception:
         return False
     if not encrypted:
         return False
-    with _LOCK:
-        data = _read_all()
-        data["states"][platform] = encrypted
-        _write_all(data)
+    with auth.cookie_identity_lease(platform):
+        if auth.cookie_account_ref(platform).key != account.key:
+            return False
+        with _LOCK:
+            data = _read_all()
+            data["states"][platform] = encrypted
+            _write_all(data)
     return True
 
 
-def load_state(platform: str) -> dict | None:
+def load_state(platform: str, *, expected_account=None) -> dict | None:
     if not isinstance(platform, str) or not _platform_re.fullmatch(platform):
         return None
-    with _LOCK:
-        encrypted = _read_all()["states"].get(platform)
+    try:
+        import auth
+        account = expected_account or auth.cookie_account_ref(platform)
+        if type(account) is not auth.CookieAccountRef or account.platform != platform:
+            return None
+        text = auth.load_account_browser_state(platform, expected=account)
+        if text is not None:
+            return _clean_state(json.loads(text)) if text else None
+        with _LOCK:
+            encrypted = _read_all()["states"].get(platform)
+        if auth.cookie_account_ref(platform).key != account.key:
+            return None
+    except Exception:
+        return None
     if not isinstance(encrypted, str) or not encrypted:
         return None
     try:
@@ -159,15 +181,28 @@ def load_state(platform: str) -> dict | None:
     return _clean_state(state)
 
 
-def clear_state(platform: str) -> bool:
+def clear_state(platform: str, *, expected_account=None) -> bool:
     if not isinstance(platform, str) or not _platform_re.fullmatch(platform):
         return False
-    with _LOCK:
-        data = _read_all()
-        if platform not in data["states"]:
+    try:
+        import auth
+        account = expected_account or auth.cookie_account_ref(platform)
+        if type(account) is not auth.CookieAccountRef or account.platform != platform:
+            return False
+        if account.managed:
+            auth.save_account_browser_state(platform, "", expected=account)
             return True
-        data["states"].pop(platform, None)
-        _write_all(data)
+    except Exception:
+        return False
+    with auth.cookie_identity_lease(platform):
+        if auth.cookie_account_ref(platform).key != account.key:
+            return False
+        with _LOCK:
+            data = _read_all()
+            if platform not in data["states"]:
+                return True
+            data["states"].pop(platform, None)
+            _write_all(data)
     return True
 
 

@@ -334,6 +334,7 @@ class ChatPlatformPanel(QWidget):
         self._msg_loading = False
         self._msg_error = ""
         self._msg_token = 0
+        self._msg_cancel_event: threading.Event | None = None
         self._older_loading = False
         self._older_token = 0
         self._virtual_items: list[dict] = []
@@ -697,6 +698,7 @@ class ChatPlatformPanel(QWidget):
             self.summary_label.setText("本机暂无导出记录")
         self._apply_conv_filter()
         if not self._conversations:
+            self._cancel_message_read()
             self._selected_uid = ""
             self._messages = []
             self._msg_total = 0
@@ -867,6 +869,7 @@ class ChatPlatformPanel(QWidget):
         )
 
     def _request_current_messages(self) -> None:
+        self._cancel_message_read()
         self._msg_token += 1
         token = self._msg_token
         self._older_token += 1
@@ -879,6 +882,7 @@ class ChatPlatformPanel(QWidget):
             return
         query = self.msg_search.text().strip()
         limit = self.MAX_SEARCH_RESULTS if query else self.MSG_PAGE_SIZE
+        cancel_event = self._msg_cancel_event = threading.Event()
         self._msg_loading = True
         self._msg_error = ""
         self._render_current_messages(scroll_mode="top")
@@ -886,11 +890,17 @@ class ChatPlatformPanel(QWidget):
             lambda: chat_export.load_conversation_messages(
                 self.platform, uid, limit=limit, search=query,
                 max_results=self.MAX_SEARCH_RESULTS,
+                cancel_event=cancel_event,
             ),
             lambda result, err: self._page._messages_done(
                 self.platform, token, uid, query, result, err),
             owner=self._page,
         )
+
+    def _cancel_message_read(self) -> None:
+        if self._msg_cancel_event is not None:
+            self._msg_cancel_event.set()
+            self._msg_cancel_event = None
 
     @staticmethod
     def _safe_int(value, default: int = 0) -> int:
@@ -958,6 +968,7 @@ class ChatPlatformPanel(QWidget):
         anchor = self._capture_anchor()
         added = len(older)
         self._messages = older + self._messages
+        self._merge_sender_avatar_index(data.get("avatarIndex"))
         self._index_sender_avatars(older)
         raw_oldest = data.get("oldest_seq")
         if isinstance(raw_oldest, int) and not isinstance(raw_oldest, bool):
@@ -977,6 +988,10 @@ class ChatPlatformPanel(QWidget):
     def _replace_sender_avatar_index(self, raw_index) -> None:
         self._sender_avatars = {}
         self._sender_avatar_names = {}
+        self._merge_sender_avatar_index(raw_index)
+        self._index_sender_avatars(self._messages)
+
+    def _merge_sender_avatar_index(self, raw_index) -> None:
         index = raw_index if isinstance(raw_index, dict) else {}
         for key, target in (("byFrom", self._sender_avatars), ("byName", self._sender_avatar_names)):
             mapping = index.get(key)
@@ -985,8 +1000,7 @@ class ChatPlatformPanel(QWidget):
             for sender, value in mapping.items():
                 rel = normalize_avatar_rel(value)
                 if rel and rel in self._avatar_files:
-                    target[str(sender)] = rel
-        self._index_sender_avatars(self._messages)
+                    target.setdefault(str(sender), rel)
 
     def _index_sender_avatars(self, messages: list[dict]) -> None:
         for message in messages:
@@ -1495,12 +1509,15 @@ class ChatPlatformPanel(QWidget):
         self._older_token += 1
         token = self._older_token
         before_seq = self._msg_oldest_seq
+        self._cancel_message_read()
+        cancel_event = self._msg_cancel_event = threading.Event()
         if self._more_button is not None:
             self._more_button.setEnabled(False)
             self._more_button.setText("正在加载更早消息…")
         run_bg(
             lambda: chat_export.load_conversation_messages(
                 self.platform, uid, limit=self.MSG_PAGE_SIZE, before_seq=before_seq,
+                cancel_event=cancel_event,
             ),
             lambda result, err: self._page._older_messages_done(
                 self.platform, token, uid, before_seq, result, err),
@@ -1907,7 +1924,6 @@ class ChatPlatformPanel(QWidget):
         if self._busy or self._loading or not conv or not conv.get("count"):
             return
         uid = self._selected_uid
-        owner = str((self._payload.get("me") or {}).get("uid") or "")
         dialog = ChatDocumentDialog(self, self.platform_name, conv)
         try:
             if dialog.exec() != QDialog.Accepted or self._busy or uid != self._selected_uid:
@@ -1926,7 +1942,7 @@ class ChatPlatformPanel(QWidget):
         def worker():
             try:
                 return chat_export.export_conversation_document(
-                    platform, uid, **options, expected_owner=owner, pdf_renderer=render_transcript_pdf,
+                    platform, uid, **options, pdf_renderer=render_transcript_pdf,
                     progress=lambda done, total, label: post_to_main(
                         self._page._progress_from_worker, platform, done, total, label),
                     cancel_event=cancel_event,
@@ -2364,12 +2380,14 @@ class ChatExportPage(BasePage):
 
     def shutdown(self):
         for panel in self._panels.values():
+            panel._cancel_message_read()
             if panel._cancel_event is not None:
                 panel._cancel_event.set()
             panel._release_voice_player()
 
     def on_unload(self):
         for panel in self._panels.values():
+            panel._cancel_message_read()
             panel._release_voice_player()
         super().on_unload()
 

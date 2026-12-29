@@ -548,15 +548,6 @@ class ImageSearchDialog(QDialog):
             f" · 本次新增 {stats.get('embedded', 0)} 张{note}"
             f" · 耗时 {stats.get('seconds', 0)} 秒；选图后识别会直接复用。")
         self.status.setToolTip(self._skipped_tooltip(stats) if skipped else "")
-        if skipped:
-            preview = "\n".join(
-                f"{Path(str(path)).name}：{reason}"
-                for path, reason in (stats.get("skipped_items") or [])[:10])
-            QMessageBox.information(
-                self, "部分图片未纳入索引",
-                f"有 {skipped} 张图片无法读取，已跳过（空文件、下载不完整或格式损坏）：\n\n"
-                f"{preview}" + ("\n…" if skipped > 10 else "")
-                + "\n\n可在资产页对这些条目重新下载后再建索引。")
 
     def _start(self) -> None:
         if self._running:
@@ -701,7 +692,11 @@ class ImageSearchDialog(QDialog):
     def _skipped_tooltip(stats: dict) -> str:
         items = stats.get("skipped_items") or []
         lines = [f"{Path(str(path)).name}：{reason}" for path, reason in items[:20]]
-        return "以下图片无法读取，已跳过（文件损坏或格式不支持）：\n" + "\n".join(lines)
+        remaining = max(0, int(stats.get("skipped") or 0) - len(lines))
+        if remaining:
+            lines.append(f"另有 {remaining} 张未列出。")
+        return ("以下文件未纳入图片索引，具体原因如下：\n" + "\n".join(lines)
+                + "\n空文件或截断图片需重新下载；误存为图片的视频请使用对应封面。")
 
     def _fill_results(self, rows: list[dict]) -> None:
         signature = tuple(

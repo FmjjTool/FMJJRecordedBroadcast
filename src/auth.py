@@ -11,6 +11,8 @@ import errno
 import stat
 import tempfile
 import time
+import uuid
+from dataclasses import dataclass
 from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -189,6 +191,225 @@ PLATFORM_NAMES = {
     "115": "115网盘",
 }
 
+# cookies/cookie_times remain the single active record used by existing callers.
+# cookie_accounts v1 holds labels, selection generations and inactive records.
+# This module is the only writer. Merely reading an old store never migrates it.
+_COOKIE_ACCOUNT_LIMIT = 12
+_DEFAULT_ACCOUNT = "default"
+
+
+@dataclass(frozen=True)
+class CookieAccountRef:
+    platform: str
+    selected: str
+    generation: int
+    accounts: tuple
+    managed: bool
+
+    @property
+    def key(self):
+        return f"{self.selected}:{self.generation}"
+
+
+def _account_platform(platform):
+    if type(platform) is not str or platform not in PLATFORM_NAMES or platform == "kugou_lite":
+        raise CookieStorageError("该登录类型不支持多账号选择")
+
+
+def _account_label(label):
+    if (type(label) is not str or not 1 <= len(label.strip()) <= 60
+            or any(ord(c) < 32 or ord(c) == 127 for c in label)):
+        raise CookieStorageError("账号名称应为 1–60 个字符，不能包含换行或控制字符")
+    return label.strip()
+
+
+def _validate_cookie_accounts(raw):
+    groups = raw.get("cookie_accounts", {})
+    if type(groups) is not dict or len(groups) > len(PLATFORM_NAMES):
+        raise CookieStorageError("账号列表格式无效，未保存更改")
+    for platform, group in groups.items():
+        _account_platform(platform)
+        if (type(group) is not dict
+                or set(group) != {"v", "selected", "generation", "accounts"}
+                or type(group["v"]) is not int or group["v"] != 1
+                or type(group["generation"]) is not int
+                or not 1 <= group["generation"] <= _COOKIE_EPOCH_MAX
+                or type(group["selected"]) is not str
+                or type(group["accounts"]) is not dict
+                or not 2 <= len(group["accounts"]) <= _COOKIE_ACCOUNT_LIMIT
+                or _DEFAULT_ACCOUNT not in group["accounts"]
+                or group["selected"] not in group["accounts"]):
+            raise CookieStorageError("账号列表格式无效，未保存更改")
+        names = set()
+        for account_id, entry in group["accounts"].items():
+            if (type(account_id) is not str
+                    or (account_id != _DEFAULT_ACCOUNT and (len(account_id) != 32
+                        or any(c not in "0123456789abcdef" for c in account_id)))
+                    or type(entry) is not dict
+                    or not {"label"} <= set(entry) <= {"label", "cookie", "saved_at", "browser_state"}):
+                raise CookieStorageError("账号记录格式无效，未保存更改")
+            label = _account_label(entry["label"])
+            if label != entry["label"] or label.casefold() in names:
+                raise CookieStorageError("账号名称重复或格式无效，未保存更改")
+            names.add(label.casefold())
+            active = account_id == group["selected"]
+            if active and ("cookie" in entry or "saved_at" in entry):
+                raise CookieStorageError("当前账号记录冲突，未保存更改")
+            if not active and (type(entry.get("cookie")) is not str
+                               or type(entry.get("saved_at")) is not str
+                               or len(entry["saved_at"]) > 19
+                               or (entry["cookie"] and not entry["cookie"].startswith("enc:"))):
+                raise CookieStorageError("备用账号记录无效，未保存更改")
+            if "browser_state" in entry and (type(entry["browser_state"]) is not str
+                    or (entry["browser_state"] and not entry["browser_state"].startswith("enc:"))):
+                raise CookieStorageError("账号快照格式无效，未保存更改")
+
+
+def _account_ref(raw, platform):
+    group = raw.get("cookie_accounts", {}).get(platform)
+    if group is None:
+        return CookieAccountRef(platform, _DEFAULT_ACCOUNT, 0,
+                                ((_DEFAULT_ACCOUNT, "默认账号"),), False)
+    return CookieAccountRef(platform, group["selected"], group["generation"],
+                            tuple((key, entry["label"]) for key, entry in group["accounts"].items()), True)
+
+
+def cookie_account_ref(platform):
+    """只读账号标识与名称，不解密、不迁移、不创建存储或锁文件。"""
+    _account_platform(platform)
+    with _cookie_lock:
+        try:
+            return _account_ref(_read_store()[0], platform)
+        except CookieStorageError:
+            raise
+        except Exception:
+            raise CookieStorageError("账号列表无法安全读取，请检查本机存储后重试") from None
+
+
+def cookie_account_key(platform):
+    """供派生健康状态绑定选择代次，读取失败必须拒绝采用旧状态。"""
+    if platform == "kugou_lite":
+        return "default:0"
+    return cookie_account_ref(platform).key
+
+
+def _check_account_ref(raw, platform, expected, *, required=False):
+    if expected is None and not required:
+        return
+    current = _account_ref(raw, platform)
+    if (type(expected) is not CookieAccountRef or expected.platform != platform
+            or current.key != expected.key):
+        raise CookieIdentityError("登录账号已切换，本次未保存，请重新打开登录窗口")
+
+
+def _archive_active_account(raw, platform, group):
+    value = raw.get("cookies", {}).get(platform, "")
+    clear = _decrypt_cookie(value)
+    if value.startswith("enc:") and not clear:
+        raise CookieStorageError("当前登录信息无法安全读取，未切换账号")
+    entry = group["accounts"][group["selected"]]
+    entry["cookie"] = value if value.startswith("enc:") else _encrypt_cookie(clear)
+    entry["saved_at"] = _cookie_times_from_raw(raw).get(platform, "")
+
+
+def _activate_account(raw, platform, group, account_id):
+    if group["generation"] >= _COOKIE_EPOCH_MAX:
+        raise CookieStorageError("账号选择版本已达上限，未切换账号")
+    target = group["accounts"][account_id]
+    value = target.get("cookie", "")
+    if value.startswith("enc:") and not _decrypt_cookie(value):
+        raise CookieStorageError("所选登录信息无法安全读取，未切换账号")
+    _archive_active_account(raw, platform, group)
+    times = _cookie_times_from_raw(raw)
+    cookies = raw.setdefault("cookies", {})
+    if value:
+        cookies[platform] = value
+    else:
+        cookies.pop(platform, None)
+    saved_at = target.pop("saved_at", "")
+    target.pop("cookie", None)
+    times.pop(platform, None)
+    if saved_at:
+        times[platform] = saved_at
+    raw["cookie_times"] = times
+    group["selected"] = account_id
+    group["generation"] += 1
+
+
+def add_cookie_account(platform, label, *, expected):
+    """显式新增并选中空账号，原记录仅在用户操作时保留为备用项。"""
+    _account_platform(platform)
+    label = _account_label(label)
+    with _write_scope():
+        raw, version = _read_store()
+        _check_account_ref(raw, platform, expected, required=True)
+        groups = raw.setdefault("cookie_accounts", {})
+        group = groups.setdefault(platform, {"v": 1, "selected": _DEFAULT_ACCOUNT,
+            "generation": 0, "accounts": {_DEFAULT_ACCOUNT: {"label": "默认账号"}}})
+        if len(group["accounts"]) >= _COOKIE_ACCOUNT_LIMIT:
+            raise CookieStorageError("每个平台最多保存 12 个账号")
+        if label.casefold() in {entry["label"].casefold() for entry in group["accounts"].values()}:
+            raise CookieStorageError("该平台已有同名账号，请换一个名称")
+        account_id = uuid.uuid4().hex
+        group["accounts"][account_id] = {"label": label}
+        _activate_account(raw, platform, group, account_id)
+        _validate_cookie_accounts(raw)
+        _write_store(raw, version)
+        return account_id
+
+
+def select_cookie_account(platform, account_id, *, expected):
+    """原子切换当前记录，保留各账号原加密值与保存时间，不自动登录。"""
+    _account_platform(platform)
+    with _write_scope():
+        raw, version = _read_store()
+        _check_account_ref(raw, platform, expected, required=True)
+        group = raw.get("cookie_accounts", {}).get(platform)
+        current = _account_ref(raw, platform)
+        if type(account_id) is not str or account_id not in dict(current.accounts):
+            raise CookieStorageError("所选账号不存在，请刷新账号列表")
+        if account_id == current.selected:
+            return
+        _activate_account(raw, platform, group, account_id)
+        _validate_cookie_accounts(raw)
+        _write_store(raw, version)
+
+
+def load_account_browser_state(platform, *, expected):
+    """多账号快照留在统一加密存储，None 表示默认项可读原有快照。"""
+    _account_platform(platform)
+    with _cookie_lock:
+        raw, _ = _read_store()
+        _check_account_ref(raw, platform, expected, required=True)
+        group = raw.get("cookie_accounts", {}).get(platform)
+        if group and not raw.get("cookies", {}).get(platform):
+            return ""
+        entry = group["accounts"][group["selected"]] if group else {}
+        value = entry.get("browser_state")
+        if value is None:
+            return None if expected.selected == _DEFAULT_ACCOUNT else ""
+        clear = _decrypt_cookie(value)
+        if value and not clear:
+            raise CookieStorageError("账号快照无法安全读取")
+        return clear
+
+
+def save_account_browser_state(platform, text, *, expected):
+    _account_platform(platform)
+    if type(text) is not str or len(text.encode("utf8")) > _COOKIE_MAX_BYTES:
+        raise CookieStorageError("账号快照超过限额或格式无效")
+    encrypted = _encrypt_cookie(text)
+    with _write_scope():
+        raw, version = _read_store()
+        _check_account_ref(raw, platform, expected, required=True)
+        group = raw.get("cookie_accounts", {}).get(platform)
+        if group is None:
+            raise CookieStorageError("当前账号使用原有快照存储")
+        if text and not raw.get("cookies", {}).get(platform):
+            raise CookieIdentityError("当前账号尚无登录记录，未保存快照")
+        group["accounts"][group["selected"]]["browser_state"] = encrypted
+        _write_store(raw, version)
+
 
 def _file_stamp(info) -> tuple:
     # Windows 的 fstat/lstat 对旧 st_ctime 字段语义不一致；内容摘要另行防冲突。
@@ -276,6 +497,7 @@ def _read_store() -> tuple[dict, tuple | None]:
                 or not 1 <= raw["cookie_identity_epoch"] <= _COOKIE_EPOCH_MAX))
             or ("updated_at" in raw and not isinstance(raw["updated_at"], str))):
         raise CookieStorageError("凭据存储格式无效，未保存更改")
+    _validate_cookie_accounts(raw)
     return raw, (_file_stamp(after), hashlib.sha256(data).digest())
 
 
@@ -579,25 +801,33 @@ def set_cookie_enabled(enabled: bool):
         pass  # 写入已成功；可选终端输出失败不改变保存结果。
 
 
-def set_cookie(platform: str, cookie_str: str):
+def set_cookie(platform: str, cookie_str: str, *, expected_account=None):
     """保存 Cookie 并记录时间戳"""
     with _write_scope():
         raw, expected = _read_store()
+        _check_account_ref(raw, platform, expected_account)
         all_cookies = _cookies_for_update(raw)
         all_cookies[platform] = cookie_str
         cookie_times = _cookie_times_from_raw(raw)
         cookie_times[platform] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        group = raw.get("cookie_accounts", {}).get(platform)
+        if group and all_cookies.get(platform) != _decrypt_cookie(raw.get("cookies", {}).get(platform, "")):
+            group["accounts"][group["selected"]]["browser_state"] = ""
         _save_cookies_locked(raw, expected, all_cookies, cookie_times)
 
 
-def clear_cookie(platform: str):
+def clear_cookie(platform: str, *, expected_account=None):
     """清除指定平台的 Cookie 及时间记录"""
     with _write_scope():
         raw, expected = _read_store()
+        _check_account_ref(raw, platform, expected_account)
         all_cookies = _cookies_for_update(raw)
         all_cookies.pop(platform, None)
         cookie_times = _cookie_times_from_raw(raw)
         cookie_times.pop(platform, None)
+        group = raw.get("cookie_accounts", {}).get(platform)
+        if group:
+            group["accounts"][group["selected"]]["browser_state"] = ""
         _save_cookies_locked(raw, expected, all_cookies, cookie_times)
 
 

@@ -101,8 +101,9 @@ def _cached_digest(value):
 class _Fingerprints:
     """一次扫描共用一个读盘限额，只保留本轮见过的文件摘要。"""
 
-    def __init__(self, previous):
+    def __init__(self, previous, on_progress=None):
         self.cache = previous
+        self.on_progress = on_progress
         self.verified = {}
         self.remaining = _MAX_READ
 
@@ -112,7 +113,8 @@ class _Fingerprints:
             if length > self.remaining:
                 return None
             self.remaining -= length
-            digest = track_digest(stream, os.fstat(stream.fileno()).st_size)
+            digest = track_digest(stream, os.fstat(stream.fileno()).st_size,
+                                  on_progress=self.on_progress)
             if not digest:
                 return None
         self.verified[key] = digest
@@ -161,10 +163,13 @@ def _verified_groups(directory, videos, owners, shared, fingerprints):
     for group in candidates.values():
         if not 2 <= len(group) <= 32:
             continue
-        # 在读取载荷前排除归属冲突和共享文件，不能把不同投稿的相同内容并为一条。
-        paths = [path for path, _ in group]
-        entry = _unique_record(directory, paths, videos, owners)
-        if entry is None or any(p.with_suffix("") in shared for p in paths):
+        # 载荷长度只作预筛。相同长度的另一作品不能阻止本作品核实副本。
+        group = [(p, sig) for p, sig in group if p.with_suffix("") not in shared]
+        if len(group) < 2:
+            continue
+        # 作品 ID 各不相同且无落单文件时，无需读取媒体载荷。
+        if all(videos[p] is not None for p, _ in group) and len({
+                id(videos[p]) for p, _ in group}) == len(group):
             continue
         try:
             # 包含缓存命中。每组在同一批只读句柄内复核，防止读盘期间文件被替换。
@@ -176,8 +181,21 @@ def _verified_groups(directory, videos, owners, shared, fingerprints):
                         raise ValueError("视频已变化")
                     opened.append((path, stream, *sig))
                 for matches in _group_digests(opened, fingerprints):
-                    if any(videos[p] is entry for p in matches):
-                        yield entry, matches
+                    works = defaultdict(list)
+                    for path in matches:
+                        works[id(videos[path]) if videos[path] is not None else None].append(path)
+                    loose = works.pop(None, [])
+                    if len(works) == 1:
+                        paths = next(iter(works.values()))
+                        if loose and _unique_record(directory, paths + loose, videos, owners):
+                            paths.extend(loose)
+                            loose = []
+                    if loose:
+                        # 内容相同不能证明是同一投稿。只打标记，保留各自的卡片与附件。
+                        yield None, loose
+                    for paths in works.values():
+                        if len(paths) >= 2 and (entry := _unique_record(directory, paths, videos, owners)):
+                            yield entry, paths
         except (OSError, ValueError):
             continue
 
@@ -191,6 +209,7 @@ def _unique_record(directory, paths, videos, owners):
     vid = str(entry.get("video_id") or "")
     author = entry.get("author")
     if (not vid or vid.startswith("dyn_") or entry.get("is_dynamic") or entry.get("_live_n")
+            or entry.get("archive_conflict") or entry.get("archive_metadata_issue")
             or (entry.get("platform") == "douyin" and entry.get("_pic_n"))
             or not isinstance(author, str) or author in ("", "未知")
             or sanitize_filename(author, 255, "") != directory.path.name
@@ -206,30 +225,30 @@ def _redundant(directory, entry, paths, videos, images, shared, fingerprints):
         for suffix in COVER_SUFFIXES:
             stem = path.with_name(path.stem + suffix)
             if stem in shared:
-                return set()
+                return {}
             for image, record in images.get(stem, ()):
                 if record is not videos[path]:
-                    return set()
+                    return {}
                 covers[path].append(image)
     # 优先保留采集记录中已有封面的原日期版本。落单文件不能扩大删除/上传范围。
     primary = min((p for p in paths if videos[p] is entry),
                   key=lambda p: (not covers[p], p.stem[:8] != entry.get("date_part"), len(p.name), p))
-    skipped = set()
-    seen = set()
+    skipped = {}
+    seen = {}
     for path in [primary, *(p for p in paths if p != primary)]:
         for image in covers[path]:
             with directory.file(image.name) as stream:
                 identity = fingerprints.image(stream)
             if not identity:
-                return set()
+                return {}
             if identity in seen:
-                skipped.add(image)
+                skipped[image] = (entry, seen[identity], "image")
             elif videos[path] is None:
                 # 另一卡片有独立封面，不将这份素材孤立或悄悄转入采集记录。
-                return set()
-            seen.add(identity)
+                return {}
+            seen.setdefault(identity, image)
         if path != primary:
-            skipped.add(path)
+            skipped[path] = (entry, primary, "video")
     return skipped
 
 
@@ -252,6 +271,9 @@ def _inventory(entries, media_map, root):
                     or norm_platform_dir(parts[0]) != platform or not all(valid_name(s) for s in parts)
                     or not re.match(r"^\d{8}_", path.stem)
                     or not path.stem[9:].startswith(path.parent.name + "_")):
+                continue
+            if media.get("archive_issue"):
+                shared.add(path.with_suffix(""))
                 continue
             if path in seen:
                 shared.add(path.with_suffix(""))
@@ -276,7 +298,7 @@ def _inventory(entries, media_map, root):
     return folders, images, shared
 
 
-def fold_video_copies(entries, media_map, root):
+def fold_video_copies(entries, media_map, root, *, on_progress=None, partial=False):
     """在后台清单构建时收起已核实的副本。索引仅保存可重建的摘要，不提供路径。"""
     root = Path(root)
     try:
@@ -290,26 +312,36 @@ def fold_video_copies(entries, media_map, root):
     # 复用 asset_index 的派生视图，按归档根目录只保留本轮候选的文件身份和摘要。
     previous = asset_index.fetch_view(root, _CACHE_KIND)
     cache = previous["metadata"] if previous else {}
-    fingerprints = _Fingerprints(cache)
-    skipped = set()
-    for folder, videos in folders.items():
-        if len(videos) < 2 or not any(videos.values()):
+
+    def report_bytes(done, total):
+        on_progress("核对视频内容", done, total, "bytes")
+
+    fingerprints = _Fingerprints(cache, report_bytes if on_progress else None)
+    skipped, unclaimed = {}, set()
+    for index, (folder, videos) in enumerate(folders.items()):
+        if on_progress:
+            on_progress("核对副本", index, len(folders))
+        if len(videos) < 2:
             continue
         owners = read_owners(folder)
         if owners is None:
             continue
         try:
             with locked_directory(folder) as directory:
-                rejected = set()
+                rejected, loose = {}, set()
                 groups = _verified_groups(directory, videos, owners, shared, fingerprints)
                 for entry, paths in groups:
+                    if entry is None:
+                        loose.update(paths)
+                        continue
                     try:
                         rejected.update(_redundant(directory, entry, paths, videos, images, shared,
                                                    fingerprints))
                     except (OSError, ValueError):
                         continue
-            if rejected and read_owners(folder) == owners:
+            if (rejected or loose) and read_owners(folder) == owners:
                 skipped.update(rejected)
+                unclaimed.update(loose)
         except (OSError, ValueError):
             continue
     try:
@@ -317,10 +349,22 @@ def fold_video_copies(entries, media_map, root):
             return
     except (ValueError, OSError, ConvertCacheError):
         return
-    if fingerprints.verified != cache:
-        asset_index.save_view(root, [], _CACHE_KIND, fingerprints.verified)
+    if on_progress:
+        on_progress("核对副本", len(folders), len(folders))
+    updated = {**cache, **fingerprints.verified} if partial else fingerprints.verified
+    if updated != cache:
+        asset_index.save_view(root, [], _CACHE_KIND, updated)
+    if unclaimed:
+        for files in media_map.values():
+            for media in files:
+                if Path(media["path"]) in unclaimed:
+                    media["archive_same_content"] = True
     if not skipped:
         return
+    # 仅展示对应关系。回执、删除、上传和补图仍然只消费 media_files。
+    for path, (entry, primary, kind) in skipped.items():
+        entry.setdefault("archive_copies", []).append(
+            {"path": str(path), "primary": str(primary), "type": kind})
     for entry in entries:
         if entry.get("platform") in _PLATFORMS:
             entry["media_files"] = [m for m in entry["media_files"] if Path(m["path"]) not in skipped]

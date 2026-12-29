@@ -182,7 +182,7 @@ def capture(context, rows, *, dedicated=False):
     return _snapshot(latest, state)
 
 
-def save_capture(state):
+def save_capture(state, *, expected_account=None):
     """只接受本次读取的快手账号。主记录与快照仍由原有的两个存储接口负责。"""
     rows = _site_rows(state["cookies"])
     if not _identity(rows):
@@ -193,9 +193,10 @@ def save_capture(state):
     for row in rows:
         if row["name"] not in values or row["domain"].lower().removeprefix(".") == "kuaishou.com":
             values[row["name"]] = row["value"]
-    auth.set_cookie("kuaishou", "; ".join(f"{k}={v}" for k, v in values.items()))
+    auth.set_cookie("kuaishou", "; ".join(f"{k}={v}" for k, v in values.items()),
+                    expected_account=expected_account)
     try:
-        return bool(states.save_state("kuaishou", snapshot))
+        return bool(states.save_state("kuaishou", snapshot, expected_account=expected_account))
     except Exception:
         # 账号已由管理器写入。单独报告快照失败，不能把这次写入误报为未保存。
         return False

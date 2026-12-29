@@ -8,7 +8,7 @@
 为什么必须单独一层：
 - 检测要联网（每个平台一次接口校验），不能放在绘制路径上；
 - 结果要跨会话保留（「最后正常时间」只有落盘才有意义）；
-- 登录态按平台维护（一个平台一张票），同一份结果要给「登录状态」页签和侧栏卡片
+- 登录态按平台当前选中的账号维护，同一份结果要给「登录状态」页签和侧栏卡片
   同时使用，检测逻辑只写一处，避免两边各问一遍、结论互相打架。
 
 状态（界面绿/黄/红/灰）：
@@ -125,7 +125,7 @@ def _valid_cache_data(data) -> bool:
         login = entry.get("login", STATE_UNKNOWN)
         if not isinstance(login, str) or login not in STATE_TEXT:
             return False
-        for field in ("platform", "username", "detail"):
+        for field in ("platform", "username", "detail", "account_key"):
             if field in entry and not isinstance(entry[field], str):
                 return False
         for field in ("checked_at", "ok_at"):
@@ -142,6 +142,20 @@ def _valid_cache_data(data) -> bool:
     return True
 
 
+def _current_accounts(data):
+    """切换后不采用另一账号的状态或历史正常时间，不写回缓存。"""
+    import auth
+    entries = {}
+    for platform, entry in data["platforms"].items():
+        try:
+            if (platform not in _FORGOTTEN_PLATFORMS
+                    and entry.get("account_key", "default:0") == auth.cookie_account_key(platform)):
+                entries[platform] = entry
+        except Exception:
+            pass
+    return dict(data, platforms=entries)
+
+
 def _read() -> dict:
     with _LOCK:
         try:
@@ -149,7 +163,7 @@ def _read() -> dict:
             if _PENDING_CACHE is not None and _PENDING_CACHE[0] == os.fspath(path):
                 # This snapshot already includes forgotten entries being removed.
                 # Disk tombstones must not hide a subsequent valid recheck.
-                return json.loads(_PENDING_CACHE[1])
+                return _current_accounts(json.loads(_PENDING_CACHE[1]))
             if _CACHE_INVALID:
                 return _empty()
             with path.open("rb") as cache_file:
@@ -161,11 +175,7 @@ def _read() -> dict:
             return _empty()
         if not _valid_cache_data(data):
             return _empty()  # 结构升级（旧版记录的是账号主页探测）：旧结果不可信，重测
-        data["platforms"] = {
-            platform: entry for platform, entry in data["platforms"].items()
-            if platform not in _FORGOTTEN_PLATFORMS
-        }
-        return data
+        return _current_accounts(data)
 
 
 def _write(data: dict) -> bool:
@@ -368,7 +378,11 @@ def probe_platform(platform: str) -> tuple[str, str, str]:
     return STATE_WARN, username, _WARNING_MESSAGES[reason][1]
 
 
-def _store_platform(platform: str, state: str, username: str, detail: str) -> None:
+def _store_platform(platform: str, state: str, username: str, detail: str, *, account_key=None) -> None:
+    import auth
+    current_key = auth.cookie_account_key(platform)
+    if account_key is not None and current_key != account_key:
+        return
     now = time.time()
     with _LOCK:
         data = _read()
@@ -383,11 +397,17 @@ def _store_platform(platform: str, state: str, username: str, detail: str) -> No
             "detail": detail,
             "checked_at": now,
             "ok_at": ok_at,
+            "account_key": current_key,
         }
         _write(data)
 
 
 def _probe_and_store(platform: str) -> None:
+    import auth
+    try:
+        account_key = auth.cookie_account_key(platform)
+    except Exception:
+        return
     ticket = object()
     with _LOCK:
         if (platform not in _PROBE_TICKETS
@@ -398,7 +418,7 @@ def _probe_and_store(platform: str) -> None:
         state, username, detail = probe_platform(platform)
         with _LOCK:
             if _PROBE_TICKETS.get(platform) is ticket:
-                _store_platform(platform, state, username, detail)
+                _store_platform(platform, state, username, detail, account_key=account_key)
     finally:
         with _LOCK:
             if _PROBE_TICKETS.get(platform) is ticket:

@@ -277,7 +277,7 @@ class DouyinChatHTTP(SafeHTTP):
 
     def _proto(self, route: str, command: int, inner: bytes, inbox_type=1, *, message=False):
         routes = {2043: "message/get_message_by_init", 2006: "conversation/list",
-                  301: "message/get_by_conversation"}
+                  301: "message/get_by_conversation", 2004: "media/get_urls"}
         if routes.get(command) != route or type(inbox_type) is not int or not 0 <= inbox_type <= 100:
             raise ChatExportError("input")
         content = self._envelope(command, inner, inbox_type, message=message)
@@ -285,6 +285,33 @@ class DouyinChatHTTP(SafeHTTP):
             headers={**self.headers, "Content-Type": "application/x-protobuf",
                      "Accept": "application/x-protobuf"})
         return _response(data, command)
+
+    def video_urls(self, vid: str) -> list[str]:
+        """Resolve an ordinary attachment using the native IM media contract."""
+        if type(vid) is not str or not re.fullmatch(r"[0-9A-Za-z_-]{1,128}", vid):
+            raise ChatExportError("input")
+        # GetMediaUrls: uri=f2, VIDEO=f3, VideoOption=f6 (vid=f1).
+        rows = self._proto("media/get_urls", 2004,
+                           _text(2, vid) + _int(3, 2) + _bytes(6, _text(1, vid)))
+        if _one(rows, 2, 0) != 2 or any(field == 7 for field, _, _ in rows):
+            raise ChatExportError("unsupported", detail="视频未返回普通可播放资源")
+        urls = []
+        for field, wire, value in rows:
+            if field != 4:
+                continue
+            if wire != 2:
+                raise ChatExportError("parse")
+            option = _entries(value)
+            if _decode(_one(option, 1, 2, b"")) != vid:
+                raise ChatExportError("parse")
+            for key, kind, url in option:
+                if key == 100:
+                    if kind != 2 or len(url) > 4096 or len(urls) >= 8:
+                        raise ChatExportError("limit")
+                    urls.append(_decode(url))
+        if not urls:
+            raise ChatExportError("parse", detail="视频没有可用播放地址")
+        return urls
 
     def conversations(self) -> dict:
         seen = {}

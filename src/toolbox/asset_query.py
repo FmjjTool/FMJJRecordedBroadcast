@@ -16,6 +16,7 @@ from io import BytesIO
 from pathlib import Path
 
 from toolbox import asset_groups, asset_index, increment_db
+from toolbox.asset_related import comment_source_stem
 from toolbox.config_manager import (
     EXPORT_CATEGORIES, LEGACY_EXPORT_CATEGORIES, _check_directory_chain,
     export_category_names, export_named_category_path, get_export_dir_readonly,
@@ -244,13 +245,13 @@ class CollectedRecordReader:
 
     def _target(self, path):
         from toolbox.media_file_guard import valid_name
-        from toolbox.utils import norm_platform_dir
+        from toolbox.asset_archive import archive_platform
 
         target = Path(path)
         parts = target.relative_to(self.root).parts
         if (target.suffix.lower() != ".json" or len(parts) not in (1, 2)
                 or not all(valid_name(part) for part in parts)
-                or (len(parts) == 2 and not norm_platform_dir(parts[0]))):
+                or (len(parts) == 2 and not archive_platform(parts[0]))):
             raise ValueError("不支持的采集记录路径")
         return target
 
@@ -288,8 +289,15 @@ class CollectedRecordReader:
             return self._read_record(directory, target.name)
 
     def index_records(self, signatures):
-        """按目录复用本轮句柄；逐文件验证，逐条产出，避免整批原文驻留。"""
+        """保留索引查询的原有四元组，只返回能解析的采集记录。"""
         from toolbox.asset_images import pic_urls_from_data
+        for path, data, raw in self.archive_records(signatures):
+            if data is not None:
+                pics, lives = pic_urls_from_data(raw)
+                yield path, data, len(pics), len(lives)
+
+    def archive_records(self, signatures):
+        """按目录复用句柄，逐条产出主记录与伴随原文。解析失败的文件保留为 None。"""
         from toolbox.native_media_directory import locked_directory
         groups = {}
         for path in signatures:
@@ -303,20 +311,20 @@ class CollectedRecordReader:
                         try:
                             data = self._read_record(directory, name, (mt, size))
                         except (ValueError, RecursionError):
+                            yield path, None, None
                             continue
                         except OSError:
                             raise ValueError("asset_scan_directory_modified") from None
-                        pics, lives = [], []
+                        raw = None
                         if raw_mt is not None:
                             try:
                                 raw = self._read_record(directory, name[:-5] + "_raw.json",
                                                         (raw_mt, raw_size))
-                                pics, lives = pic_urls_from_data(raw)
                             except (ValueError, RecursionError):
                                 pass
                             except OSError:
                                 raise ValueError("asset_scan_directory_modified") from None
-                        yield path, data, len(pics), len(lives)
+                        yield path, data, raw
 
 
 class AssetQueryService:
@@ -501,10 +509,20 @@ class AssetQueryService:
         from toolbox.asset_scan import collected_media_paths
         return collected_media_paths(self.media_roots(export_root), extensions)
 
+    def collected_media_groups(self, export_root, extensions, image_extensions, *, on_progress=None) -> dict:
+        """各分类按自身根目录识别相对路径，共用一份媒体索引快照。"""
+        from toolbox.asset_archive import group_media
+        from toolbox.asset_scan import iter_collected_media
+        groups = {}
+        for root, paths in iter_collected_media(self.media_roots(export_root), extensions,
+                                                on_progress=on_progress):
+            group_media(root, paths, image_extensions, groups)
+        return groups
+
     @staticmethod
-    def collected_json_files(root) -> dict:
+    def collected_json_files(root, *, on_progress=None) -> dict:
         from toolbox.asset_scan import list_collected_json_files
-        return list_collected_json_files(root)
+        return list_collected_json_files(root, on_progress=on_progress)
 
     def folder_names(self, export_root=None) -> list[str]:
         """Desktop folder choices: registered leaves plus safe unregistered roots.
@@ -872,7 +890,8 @@ class AssetQueryService:
                 return None
             target = Path(os.path.abspath(file_path))
             rel = target.relative_to(root).as_posix()
-            if target.suffix.lower() != ".json" or target.stem.endswith(("_raw", "_comments")):
+            if (target.suffix.lower() != ".json" or target.stem.endswith("_raw")
+                    or comment_source_stem(target.stem)):
                 return None
         except (ValueError, OSError):
             return None
@@ -904,7 +923,7 @@ class AssetQueryService:
                 if not name.lower().endswith(".json"):
                     continue
                 stem = os.path.splitext(name)[0]
-                if stem.endswith(("_raw", "_comments")):
+                if stem.endswith("_raw") or comment_source_stem(stem):
                     continue
                 scanned += 1
                 if scanned > 2000:
@@ -947,7 +966,8 @@ def _entry_target(root: Path, rel: str) -> Path:
         target.relative_to(root.resolve())
     except ValueError as exc:
         raise ValueError("条目不在已获取数据目录内") from exc
-    if target.suffix.lower() != ".json" or target.stem.endswith(("_raw", "_comments")):
+    if (target.suffix.lower() != ".json" or target.stem.endswith("_raw")
+            or comment_source_stem(target.stem)):
         raise ValueError("只支持已获取资源的 JSON 条目")
     return target
 

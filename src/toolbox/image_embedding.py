@@ -16,7 +16,7 @@ import weakref
 from pathlib import Path, PureWindowsPath
 
 import numpy as np
-from PIL import Image, ImageFile, ImageOps
+from PIL import Image, ImageFile, ImageOps, UnidentifiedImageError
 
 try:
     import onnxruntime as ort
@@ -29,6 +29,8 @@ DEFAULT_SIZE = 224
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 _MAX_IMAGE_BYTES = 32 * 1024 * 1024
 _MAX_IMAGE_PIXELS = 20_000_000
+_MAX_JPEG_SOURCE_PIXELS = 80_000_000
+_MAX_IMAGE_SIDE = 32_768
 _MIN_TARGET_SIZE = 32
 _MAX_TARGET_SIZE = 1024
 _REPARSE_POINT = 0x400
@@ -250,10 +252,16 @@ def _reject_unsafe_image_path(path) -> Path:
         stat = candidate.stat()
     except EmbeddingError:
         raise
+    except FileNotFoundError as exc:
+        raise EmbeddingError("图片不存在或已移动") from exc
+    except PermissionError as exc:
+        raise EmbeddingError("图片被占用或没有读取权限") from exc
     except OSError as exc:
         raise EmbeddingError("图片文件不可用") from exc
-    if not candidate.is_file() or stat.st_size <= 0:
+    if not candidate.is_file():
         raise EmbeddingError("图片文件不可用")
+    if stat.st_size <= 0:
+        raise EmbeddingError("空文件（0 字节），请重新下载")
     if stat.st_size > _MAX_IMAGE_BYTES:
         raise EmbeddingError("图片文件过大")
     if getattr(stat, "st_nlink", 1) != 1:
@@ -277,7 +285,8 @@ def preprocess_image(path, size: int = DEFAULT_SIZE) -> np.ndarray:
     if not _MIN_TARGET_SIZE <= target <= _MAX_TARGET_SIZE:
         raise EmbeddingError("图片输入尺寸无效")
     candidate = _reject_unsafe_image_path(path)
-    source_image = transformed = rgb = resized = cropped = None
+    source_image = transformed = rgb = cropped = None
+    payload = b""
     try:
         before = candidate.stat()
         with candidate.open("rb") as stream:
@@ -295,11 +304,26 @@ def preprocess_image(path, size: int = DEFAULT_SIZE) -> np.ndarray:
                     actual_format = str(getattr(source_image, "format", "") or "").lower()
                     if actual_format not in {"jpeg", "png", "webp", "gif", "bmp"}:
                         raise EmbeddingError("图片格式不受支持")
+                    # 先检查文件头，再分配解码内存。JPEG 可原生降采样，
+                    # 原图上限与实际解码上限分别受控，不开启截断兼容模式。
+                    width, height = source_image.size
+                    source_limit = (_MAX_JPEG_SOURCE_PIXELS
+                                    if actual_format == "jpeg" else _MAX_IMAGE_PIXELS)
+                    if (min(width, height) <= 0 or max(width, height) > _MAX_IMAGE_SIDE
+                            or width * height > source_limit):
+                        raise EmbeddingError("图片尺寸超出安全处理限制")
+                    if width * height > _MAX_IMAGE_PIXELS:
+                        factor = 2
+                        while (factor < 8 and ((width + factor - 1) // factor)
+                               * ((height + factor - 1) // factor) > _MAX_IMAGE_PIXELS):
+                            factor *= 2
+                        source_image.draft("RGB", (max(1, width // factor),
+                                                   max(1, height // factor)))
+                        width, height = source_image.size
+                        if min(width, height) <= 0 or width * height > _MAX_IMAGE_PIXELS:
+                            raise EmbeddingError("图片尺寸超出安全处理限制，无法缩略解码")
                     source_image.load()
                     transformed = ImageOps.exif_transpose(source_image)
-                    width, height = transformed.size
-                    if width <= 0 or height <= 0 or width * height > _MAX_IMAGE_PIXELS:
-                        raise EmbeddingError("图片尺寸超出限制")
                     rgb = transformed.convert("RGB")
                     cropped = ImageOps.fit(
                         rgb, (target, target), method=Image.Resampling.BICUBIC,
@@ -313,10 +337,22 @@ def preprocess_image(path, size: int = DEFAULT_SIZE) -> np.ndarray:
         raise EmbeddingError("图片尺寸超出限制") from exc
     except EmbeddingError:
         raise
+    except UnidentifiedImageError as exc:
+        # 只识别固定视频品牌，HEIF/AVIF 等图片容器不误报为视频。
+        if payload[4:8] == b"ftyp" and payload[8:12] in {
+                b"iso5", b"iso6", b"isom", b"mp41", b"mp42", b"dash"}:
+            raise EmbeddingError("文件实际为视频，不能作为图片索引；请使用对应封面") from exc
+        raise EmbeddingError("无法识别图片内容，可能已损坏或格式不受支持") from exc
+    except PermissionError as exc:
+        raise EmbeddingError("图片被占用或没有读取权限") from exc
+    except OSError as exc:
+        if "truncated" in str(exc).lower():
+            raise EmbeddingError("图片数据不完整或已截断，请重新下载") from exc
+        raise EmbeddingError("图片解码失败，文件可能损坏或不可用") from exc
     except Exception as exc:  # noqa: BLE001 - 损坏/不支持格式按单张失败
-        raise EmbeddingError(f"无法读取图片：{candidate.name}") from exc
+        raise EmbeddingError("图片解码失败，文件可能损坏或格式不受支持") from exc
     finally:
-        for image in (cropped, resized, rgb, transformed):
+        for image in (cropped, rgb, transformed):
             if image is not None and image is not source_image:
                 try:
                     image.close()

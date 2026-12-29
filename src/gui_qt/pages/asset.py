@@ -1,9 +1,7 @@
 """资产管理页（PySide6 版）：已获取资源、数据库浏览与本地资源。
 
-对应原版 gui/asset_page.py：
-- 已获取资源：先读取数据库清单，再后台核对历史导出（封面/本地媒体缩略图 + 摘要），
-  支持平台筛选、关键词搜索（防抖）、状态筛选（未下载/已下载/下载不完整）、时间排序、
-  点击行弹详情窗、单条下载（B站 draw/av 分发、抖音重解析、图片兜底）、删除（json+md+xlsx+raw+媒体）
+- 资源归档：支持平台、作者、类型、整理状态和关键词筛选、时间排序与分页，
+  点击行打开作品详情，按缺项补全资源或重新下载。
 - 本地资源：选文件夹 → 扫描图片/视频/音频 → 缩略图（图片）+ 摘要（视频/音频）懒加载预览，
   支持扫描上限（0=全部）、分批间隔（限流）、增量模式（扫描结果增量写入索引文件）
 - 详情窗：完整信息 + 正文 + 媒体文件网格（5 列）+ 导出预览图（紫色渐变拼贴）
@@ -19,6 +17,7 @@ import re
 import threading
 import time
 from collections import Counter
+from concurrent.futures import CancelledError
 from functools import lru_cache
 from pathlib import Path
 
@@ -40,7 +39,8 @@ from gui_qt.common import FlowLayout as _FlowLayout, _fmt, icon_button, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from gui_qt.row_widgets import ElidedLabel
-from toolbox import asset_index, offline_events
+from toolbox import asset_archive, asset_index, asset_review, offline_events
+from toolbox.asset_related import comment_source_stem
 from toolbox.asset_content import (
     docx_to_html, files_summary_html, fmt_size as _fmt_size,
     html_to_content, md_to_html, read_text_file, text_preview_html,
@@ -50,10 +50,10 @@ from toolbox.asset_bilibili import (
 )
 from toolbox.asset_bili_archive import (
     attach_unmatched_videos, backfill_covers, missing_covers, scan_archive_covers,
-    video_cover_inventory,
 )
+from toolbox.asset_changes import ArchiveChanges
 from toolbox.asset_files import collect_asset_files, entry_after_file_deletion, merge_asset_media
-from toolbox.asset_images import extract_pic_urls
+from toolbox.asset_images import pic_urls_from_data
 from toolbox.asset_media import download_item_images, download_item_media
 from toolbox.asset_records import (
     export_rows_json, norm_dy_source_link as _norm_dy_source_link,
@@ -64,7 +64,7 @@ from toolbox.asset_scan import append_scan_cache, scan_assets
 from toolbox.asset_data_views import profile_for_category as _data_preview_profile
 from toolbox.asset_data_views import is_database_preview as _is_database_preview
 from toolbox.config_manager import load_convert_config, save_convert_config
-from toolbox.utils import PLATFORM_CN, platform_cn
+from toolbox.utils import platform_cn
 
 _ASSET_IMAGE_MAX_BYTES = 20 * 1024 * 1024
 _ASSET_IMAGE_MAX_PIXELS = 40_000_000
@@ -151,7 +151,6 @@ def _fetch_asset_bytes(url, headers):
 BATCH = 20  # 懒加载：每批渲染数量
 
 # 平台筛选下拉显示中文名 -> 英文标识（筛选用英文键）
-_CN2EN = {cn: en for en, cn in PLATFORM_CN.items()}
 
 # 资源归档「文件夹」下拉的分组顺序：同前缀目录归到同一分类组
 _FOLDER_GROUP_ORDER = (
@@ -237,6 +236,11 @@ def _asset_styles() -> str:
     QLabel#assetTimelineAccount { color: palette(placeholder-text); font-size: 11px; }
     QLabel#assetTimelineDetail { color: palette(window-text); font-size: 11px; }
     QLabel#assetBadge, QWidget#assetRow QLabel#assetBadge { color: palette(link); background: palette(alternate-base); border: none; border-radius: 5px; padding: 3px 7px; font-size: 11px; }
+    QWidget#assetRow QLabel#assetBadge[reviewTone] { border: 1px solid palette(shadow); border-radius: 6px; padding: 1px 6px; }
+    QWidget#assetRow QLabel#assetBadge[reviewTone="ok"] { color: theme(success); }
+    QWidget#assetRow QLabel#assetBadge[reviewTone="gap"] { color: theme(warning); }
+    QWidget#assetRow QLabel#assetBadge[reviewTone="conflict"] { color: theme(danger); background: theme(danger_soft); }
+    QWidget#assetRow QLabel#assetBadge[reviewTone="plain"] { color: palette(placeholder-text); }
     QLabel#assetThumbnail, QWidget#assetRow QLabel#assetThumbnail { background: palette(alternate-base); color: palette(placeholder-text); border: none; border-radius: 8px; font-size: 12px; }
     QPushButton#assetPrimary { background: palette(highlight); color: palette(highlighted-text); border: 1px solid palette(highlight); padding: 6px 12px; border-radius: 7px; }
     QPushButton#assetPrimary:hover { background: palette(link); }
@@ -312,9 +316,12 @@ class _AssetBatchBar(QWidget):
             self.box.addLayout(group)
 
     def resizeEvent(self, event):
+        self.reflow()
+        super().resizeEvent(event)
+
+    def reflow(self):
         required = self.filters.minimumSize().width() + self.actions.minimumSize().width() + 12
         self.box.setDirection(QBoxLayout.TopToBottom if self.width() < required else QBoxLayout.LeftToRight)
-        super().resizeEvent(event)
 
 
 def _upload_error(error):
@@ -1198,40 +1205,28 @@ class _DanmakuStatsPreview(QWidget):
                                Qt.AlignCenter, mid)
 
 
-def _sanitize_title_key(title: str) -> str:
-    """规范化标题用于媒体匹配键（只留中英文/数字，去掉下划线和所有标点/符号）。"""
-    s = re.sub(r'[^\w\u4e00-\u9fff]', '', title or "")
-    return re.sub(r'_', '', s)
-
-
-def _title_match_key(title: str) -> str:
-    """媒体匹配用标题键：去标点后为空（纯符号标题如「'͜'」）时退回原文。
-
-    否则空键永远匹配不上 json 条目，下载的媒体会落成一条独立的「(媒体)」行。
-    """
-    return _sanitize_title_key(title) or (title or "").strip()
-
-
 def _json_stem(path: str) -> str:
     """文件名去扩展名（路径字符串版，避免为 6500+ 个文件构造 Path 对象）。"""
     name = os.path.basename(path)
     return name[:-5] if name.lower().endswith(".json") else os.path.splitext(name)[0]
 
 
-@lru_cache(maxsize=8192)
-def _norm_subdir(subdir: str) -> str:
-    """规范化平台子目录名（新旧结构/中英文统一为英文 platform）。"""
-    from toolbox.utils import norm_platform_dir
-    return norm_platform_dir(subdir)
 
 
-# 递归扫描时跳过的目录（缓存/版本库/系统还原点，扫进来只会是垃圾条目）
+class _ArchiveTitle(ElidedLabel):
+    """短标题让状态紧随其后，长标题先省略，窗口变宽时仍按完整标题计算。"""
 
+    def __init__(self, title):
+        super().__init__(" ".join(title.split()))
+        self.setObjectName("assetRowTitle")
+        self.setProperty("role", "sectionTitle")
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self.setMinimumWidth(1)
 
-
-
-
-
+    def sizeHint(self):
+        size = super().sizeHint()
+        size.setWidth(self.fontMetrics().horizontalAdvance(self.full_text()) + 2)
+        return size
 
 
 class _RowWidget(QWidget):
@@ -1296,6 +1291,35 @@ class _ThumbLabel(QLabel):
             pass
 
 
+class _IndexRun:
+    """每轮一个进度快照。工作线程不接触控件，界面按帧取最新值。"""
+
+    def __init__(self, title):
+        self.title = title
+        self.cancelled = threading.Event()
+        self.saving = False
+        self.latest = ("读取清单", 0, 0, "")
+
+    def progress(self, stage, done=0, total=0, unit=""):
+        if self.cancelled.is_set():
+            raise CancelledError
+        self.latest = (stage, done, total, unit)
+
+    def status(self):
+        stage, done, total, unit = self.latest
+        if total:
+            counts = (f"{_fmt_size(done)} / {_fmt_size(total)}" if unit == "bytes"
+                      else f"{done:,} / {total:,}")
+            stage += f"  {counts}  ({done * 100 // total}%)"
+        elif done:
+            stage += f"  {done:,} 个文件"
+        return stage, done, total
+
+    def cancel(self):
+        if not self.saving:
+            self.cancelled.set()
+
+
 class AssetPage(BasePage):
     def __init__(self, app):
         super().__init__(app)
@@ -1318,11 +1342,25 @@ class AssetPage(BasePage):
         self._collected_rendering = False   # 整页渲染重入保护（分页条失焦会触发跳页）
         self._collected_pager_spin = None   # 当前分页条「跳至」数字框（重建前屏蔽信号）
         self._dl_state = {}             # 条目下载状态：'downloading' / 'done'
+        self._archive_reserved = set()   # 批次已选中但尚未轮到的作品
+        self._cover_busy = set()
         self._no_dl = _load_no_dl()     # 不可下载标记（auto/manual/allow，持久化）
         self._search_var = ""           # 搜索关键词
         self._checked_keys = set()      # 只对当前筛选范围执行勾选操作
+        self._archive_reviews = {}
+        self._archive_scope_filters = {}
         self._tcdoc_preparing = False
         self._reload_gen = 0            # 骨架加载代数守卫（中途刷新作废旧轮）
+        self._index_run = None
+        self._collected_loading = False
+        self._collected_pending = None
+        self._archive_visible = False
+        self._archive_changes = None
+        self._archive_receipts = set()
+        self._archive_gap = False
+        self._archive_sync_timer = QTimer(self)
+        self._archive_sync_timer.setInterval(250)
+        self._archive_sync_timer.timeout.connect(self._sync_new_assets)
         self._view_mode = "entries"     # entries=已获取条目 / files=下载目录文件清单
         self._plain_groups = []         # files 视图的数据源（按一次导出的产物聚合）
         self._plain_dir = ""            # files 视图对应的 download 子目录名
@@ -1398,6 +1436,10 @@ class AssetPage(BasePage):
 
     def _on_tab_changed(self, idx: int):
         name = self.tabs.tabText(idx) if 0 <= idx < self.tabs.count() else ""
+        if name == "资源归档":
+            self._resume_archive_sync()
+        else:
+            self._archive_sync_timer.stop()
         if name != "活动视频":
             self._ov_cancel_event_load()
         if name == "采集记录":
@@ -2253,27 +2295,41 @@ class AssetPage(BasePage):
             self._cover_cancel.set()
 
     def on_hide(self):
+        self._archive_visible = False
+        self._archive_sync_timer.stop()
         self._pause_cover_backfill()
         self._ov_page_visible = False
         self._ov_cancel_event_load()
         super().on_hide()
 
     def hideEvent(self, event):
+        self._archive_sync_timer.stop()
         self._ov_page_visible = False
         self._ov_cancel_event_load()
         super().hideEvent(event)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._archive_visible:
+            self._resume_archive_sync()
+
     def closeEvent(self, event):
+        self._stop_archive_index()
         self._pause_cover_backfill()
         self._ov_page_visible = False
         self._ov_cancel_event_load()
         super().closeEvent(event)
 
     def on_unload(self):
+        self._stop_archive_index()
         self._pause_cover_backfill()
         self._ov_page_visible = False
         self._ov_cancel_event_load()
         super().on_unload()
+
+    def shutdown(self):
+        self._stop_archive_index()
+        super().shutdown()
 
     def _ov_build_year_options(self):
         years = sorted({e.year for e in self._ov_events if e.year}, reverse=True)
@@ -2581,13 +2637,6 @@ class AssetPage(BasePage):
         # 过滤与操作分两行，在最小窗口下仍给文件夹与关键词留出空间。
         filters = QHBoxLayout()
         filters.setSpacing(8)
-        filters.addWidget(_asset_label("平台"))
-        self.plat_sel = QComboBox()
-        self.plat_sel.addItems(["全部"] + list(PLATFORM_CN.values()))
-        self.plat_sel.setMinimumWidth(92)
-        self.plat_sel.setMaximumWidth(132)
-        self.plat_sel.currentTextChanged.connect(lambda _: self._refresh_collected(refresh_disk=False))
-        filters.addWidget(self.plat_sel)
         filters.addWidget(_asset_label("文件夹"))
         self.folder_sel = QComboBox()
         self.folder_sel.addItem("已获取数据", "")
@@ -2604,8 +2653,19 @@ class AssetPage(BasePage):
             "回到默认", self._reset_folder_default,
             tip="快速切回默认资源目录：已获取数据")
         filters.addWidget(self.folder_reset_btn)
+        self.plat_sel = QComboBox()
+        self.author_sel = QComboBox()
+        for combo, name, width in ((self.plat_sel, "全部平台", 112), (self.author_sel, "全部作者", 136)):
+            combo.addItem(name, "")
+            combo.setAccessibleName(name[2:])
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(5)
+            combo.setFixedWidth(width)
+            filters.addWidget(combo)
+        self.plat_sel.currentIndexChanged.connect(self._on_archive_platform)
+        self.author_sel.currentIndexChanged.connect(lambda _: self._refresh_collected(refresh_disk=False))
         self.search_entry = QLineEdit()
-        self.search_entry.setPlaceholderText("搜索标题、作者或 ID")
+        self.search_entry.setPlaceholderText("搜索标题、作者、ID 或文件名")
         self.search_entry.setClearButtonEnabled(True)
         self.search_entry.setMinimumWidth(130)
         self._search_timer = QTimer(self)
@@ -2613,6 +2673,7 @@ class AssetPage(BasePage):
         self._search_timer.setInterval(300)
         self._search_timer.timeout.connect(self._apply_search)
         self.search_entry.textChanged.connect(self._on_search_key)
+        self.search_entry.returnPressed.connect(self._apply_search)
         filters.addWidget(self.search_entry, 2)
         toolbar.addLayout(filters)
 
@@ -2620,29 +2681,44 @@ class AssetPage(BasePage):
         batch_bar.setObjectName("assetBatchBar")
         actions = batch_bar.filters
         self.status_sel = QComboBox()
-        self.status_sel.addItems(["全部状态", "未下载", "已下载", "下载不完整"])
-        self.status_sel.setToolTip(
-            "未下载：本地无媒体文件且未标记不可下载；\n"
-            "纯文本等不可下载条目不在此列，可右键手动标记或解除")
-        self.status_sel.setMinimumWidth(106)
+        self.status_sel.addItems(asset_review.STATUSES)
+        self.status_sel.setAccessibleName("整理状态")
+        self.status_sel.setToolTip("每条作品只有一个主状态。「待整理」包含缺件、归属存疑和有副本的条目。")
+        self.status_sel.setMinimumWidth(126)
         self.status_sel.currentTextChanged.connect(lambda _: self._refresh_collected(refresh_disk=False))
         actions.addWidget(self.status_sel)
+        self.type_sel = QComboBox()
+        self.type_sel.setAccessibleName("资源类型")
+        self.type_sel.addItems(asset_review.WORK_TYPES)
+        self.type_sel.setMinimumWidth(106)
+        self.type_sel.currentIndexChanged.connect(lambda _: self._refresh_collected(refresh_disk=False))
+        actions.addWidget(self.type_sel)
         self._time_desc = True
         self.sort_btn = _asset_action(
             "时间倒序", self._toggle_time_sort,
             tip="当前按发布时间从新到旧，点击切换为从旧到新")
         actions.addWidget(self.sort_btn)
-        actions.addWidget(_asset_action("刷新", self._refresh_collected, tip="重新核对文件变化并更新清单"))
-        actions.addWidget(_asset_action(
-            "图识别", self._open_image_search,
-            tip="用一张图片在资源归档中查找视觉最接近的图片与对应条目"))
+        self.archive_refresh_btn = _asset_action("刷新", self._refresh_collected, tip="核对磁盘变动，或选择目录更新")
+        self.archive_refresh_btn.clicked.disconnect()
+        refresh_menu = QMenu(self.archive_refresh_btn)
+        refresh_action = refresh_menu.addAction("刷新变动", lambda: self._refresh_collected(keep_page=True))
+        directory_action = refresh_menu.addAction("更新目录…", self._update_archive_directory)
+        separator = refresh_menu.addSeparator()
+        rebuild_action = refresh_menu.addAction("完整重建索引", lambda: self._refresh_collected(rebuild=True))
+        self._archive_refresh_actions = refresh_action, directory_action, separator, rebuild_action
+        self.archive_refresh_btn.setMenu(refresh_menu)
+        actions.addWidget(self.archive_refresh_btn)
+        self.image_search_btn = _asset_action(
+            "图识别", self._open_image_search, tip="在已获取数据中查找最接近的图片与作品")
+        actions.addWidget(self.image_search_btn)
         actions.addStretch(1)
         actions = batch_bar.actions
         actions.addStretch(1)
         self.select_all_cb = QCheckBox("全选")
         self.select_all_cb.stateChanged.connect(self._toggle_select_all)
         actions.addWidget(self.select_all_cb)
-        actions.addWidget(_asset_label("线程"))
+        self.archive_thread_label = _asset_label("线程")
+        actions.addWidget(self.archive_thread_label)
         self.batch_thread_sel = QComboBox()
         self.batch_thread_sel.addItems(common.THREAD_OPTIONS)
         self.batch_thread_sel.setCurrentText(str(common.CURRENT_THREADS))
@@ -2662,7 +2738,29 @@ class AssetPage(BasePage):
         for button in (self.batch_check_btn, self.batch_upload_btn,
                        self.batch_cover_btn, self.batch_dl_btn):
             actions.addWidget(button)
+        self._archive_batch_bar = batch_bar
         toolbar.addWidget(batch_bar)
+        summary = QHBoxLayout()
+        summary.setSpacing(8)
+        self.archive_summary = _asset_label("正在核对归档…", "assetViewSummary", elide=True)
+        summary.addWidget(self.archive_summary, 1)
+        self.index_stage = _asset_label("", "assetViewSummary")
+        self.index_progress = QProgressBar()
+        self.index_progress.setTextVisible(False)
+        self.index_progress.setFixedHeight(10)
+        self.index_progress.setMinimumWidth(54)
+        self.index_cancel_btn = _asset_action("取消", self._cancel_index, tip="停止本轮核对，保留上次完整结果")
+        for control in (self.index_stage, self.index_progress, self.index_cancel_btn):
+            control.hide()
+            summary.addWidget(control, int(control is self.index_progress))
+        self._index_timer = QTimer(self)
+        self._index_timer.setInterval(80)
+        self._index_timer.timeout.connect(self._show_index_progress)
+        self.review_btn = _asset_action("待整理", self._toggle_review, tip="在当前平台、作者、类型和搜索结果中查看待整理项")
+        summary.addWidget(self.review_btn)
+        self.reset_filters_btn = _asset_action("清空筛选", self._clear_archive_filters)
+        summary.addWidget(self.reset_filters_btn)
+        toolbar.addLayout(summary)
 
         self.collected_scroll, _, self.collected_layout = self._make_scroll()
         self.collected_scroll.viewport().installEventFilter(self)
@@ -2672,7 +2770,7 @@ class AssetPage(BasePage):
         self._grid_resize_timer.timeout.connect(self._relayout_files_grid)
         self._grid_layout_key = None
         v.addWidget(self.collected_scroll, 1)
-        # 初始读取由预载/首次显示触发，避免构造与 on_show 各扫描一次。
+        self._set_archive_mode(False)
         return f
 
     def _toggle_time_sort(self):
@@ -2690,6 +2788,7 @@ class AssetPage(BasePage):
         self._search_timer.start()
 
     def _apply_search(self):
+        self._search_timer.stop()
         text = self.search_entry.text().strip()
         if text == self._search_var:
             return
@@ -2705,8 +2804,8 @@ class AssetPage(BasePage):
                                    open_detail=self._show_detail, owner=self)
         dialog.exec()
 
-    _MEDIA_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".mov", ".mp4", ".m4v"}
-    _IMG_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+    _MEDIA_EXTS = asset_archive.MEDIA_EXTENSIONS
+    _IMG_EXTS = asset_archive.IMAGE_EXTENSIONS
     # 目录聚合视图的「一篇/一条」文档扩展名（公众号导出产物）
     _ARTICLE_DOC_EXTS = {".md", ".html", ".htm", ".docx", ".doc", ".pdf"}
     _RENDER_DOC_EXTS = {".md", ".html", ".htm", ".docx"}
@@ -2714,8 +2813,8 @@ class AssetPage(BasePage):
 
     # 目录聚合规则与实现见 toolbox.asset_groups（L3），页面只调用服务。
 
-    def _load_disk_items(self, download_root=None) -> list:
-        """扫描数据 json + 实际媒体文件，按「日期+标题」合并为一个条目。
+    def _load_disk_items(self, download_root=None, *, progress=None) -> list:
+        """扫描采集记录和媒体，按平台及作品归属组装清单。
 
         性能：json 解析结果按 (路径, mtime, size) 缓存在 config/asset_index.db
         （toolbox.asset_index），未改动直接命中缓存、只有新增/改动才重新解析；
@@ -2728,63 +2827,41 @@ class AssetPage(BasePage):
 
         # 只扫已获取数据和 B站资源的实际旧 / 新叶分类，不扫整个品类父目录。
         # 购物、票务等无关媒体仍不进入采集条目；读取不创建缺失分类。
-        media_map = {}
-        paths = AssetQueryService().collected_media_paths(download_root, self._MEDIA_EXTS)
-        self._group_media_files(paths, media_map)
+        report = progress or (lambda *_: None)
+        report("扫描媒体")
+        media_map = AssetQueryService().collected_media_groups(
+            download_root, self._MEDIA_EXTS, self._IMG_EXTS,
+            on_progress=lambda n: report("扫描媒体", n))
 
         # 2. 扫 json（根目录旧平铺 + 所有平台一级子目录，新旧目录名均兼容）
-        files = self._list_json_files(video_dir)   # {路径: (mtime, size)}，含 *_raw.json
+        report("查找采集文件")
+        files = self._list_json_files(video_dir, on_progress=lambda n: report("查找采集文件", n))
         json_paths = sorted((p for p in files
-                             if not _json_stem(p).endswith(("_raw", "_comments"))),
+                              if not os.path.basename(p).startswith(".")
+                              and not _json_stem(p).endswith("_raw")
+                              and not comment_source_stem(_json_stem(p))),
                             key=os.path.basename, reverse=True)
 
+        report("读取本地索引")
         cache = asset_index.fetch_all()
-        results, fresh = self._load_entries(json_paths, files, cache=cache)
+        results, fresh = self._load_entries(json_paths, files, cache=cache, progress=report)
+        report("更新记录索引")
         if fresh:
             asset_index.upsert_many(fresh)
         asset_index.prune(json_paths, cached=cache)
 
-        # 同一内容的重复采集记录合并（动态存两份 / 动态+视频各一份）：先去重
-        # 再匹配媒体，避免一份下载的媒体被“三条一样的行”分摊
-        results = self._dedupe_entries(results)
+        report("核对作品归属")
+        results = asset_archive.dedupe_entries(results)
+        asset_archive.match_media(results, media_map, on_progress=lambda n, total: report("匹配媒体目录", n, total))
+        attach_unmatched_videos(results, media_map, video_dir, on_progress=report)
 
-        # 2.1/2.2 媒体匹配 + 同名条目共享（见 _match_media，已按日期/平台分桶）
-        self._match_media(results, media_map)
-        attach_unmatched_videos(results, media_map, video_dir)
-
-        # 2.3 预期图片数已在 _load_entries 里算好并随缓存复用（旧实现每次加载
-        # 都要把 6500+ 个 *_raw.json 再读一遍算图片数，实测 5~7s；时长探测更早
-        # 已移除——ffprobe 子进程风暴会拖住界面，改详情窗按需后台探测）
-        for entry in results:
-            entry.pop("_tn", None)
-            entry.pop("_jp", None)
-
-        # 3. 剩余未匹配媒体（无对应 json）→ 独立条目
-        for (date_part, tk, subdir), mfs in media_map.items():
-            if not mfs:
-                continue
-            imgs = [m for m in mfs if m["type"] == "image"]
-            vids = [m for m in mfs if m["type"] == "video"]
-            pkg = next((m.get("pkg") for m in mfs if m.get("pkg")), None)
-            results.append({
-                "platform": self._media_platform(mfs),
-                "raw_data": {},
-                "title": pkg or tk or "(媒体)",
-                "description": "",
-                "author": (mfs[0] or {}).get("author", "") if mfs else "",
-                "play_count": 0, "like_count": 0, "comment_count": 0,
-                "cover_url": imgs[0]["path"] if imgs else (vids[0]["path"] if vids else ""),
-                "publish_time": "", "video_url": "",
-                "duration": 0,
-                "fetched_at": "",
-                "date_part": date_part,
-                "file_path": (mfs[0] or {}).get("path", "") if mfs else "",
-                "media_files": mfs,
-                "expected_imgs": len(imgs),  # 独立媒体条目本身完整
-            })
+        # 没有可靠归属的文件保留独立入口，不能静默消失或分给多位作者。
+        results.extend(asset_archive.unassigned_entry(files) for files in media_map.values() if files)
         # 3.1 来源文件夹（相对 已获取数据/ 的目录）：主归属取 json 所在目录，
         # json 缺失时回退媒体目录；仅用于行内 标注（筛选走「平台」下拉与分类目录）
-        for entry in results:
+        for index, entry in enumerate(results):
+            if index % 128 == 0:
+                report("整理作品", index, len(results))
             primary = self._rel_src_dir(
                 entry.get("file_path"), video_dir, download_root)
             if not primary:
@@ -2795,20 +2872,7 @@ class AssetPage(BasePage):
                         break
             entry["src_dir"] = primary
 
-        results.sort(key=lambda r: (r.get("date_part") or ""), reverse=True)
-        # 纯文本条目自动写入「不可下载」标记（用户解除过的在 allow 豁免集里不再自动加回）
-        changed = False
-        for it in results:
-            key = self._dl_key(it)
-            if (key and key not in self._no_dl["allow"]
-                    and key not in self._no_dl["manual"]
-                    and key not in self._no_dl["auto"]
-                    and self._item_is_text_only(it)):
-                self._no_dl["auto"].add(key)
-                changed = True
-        if changed:
-            _save_no_dl(self._no_dl)
-        return results
+        return asset_review.date_order(results, True)
 
     @staticmethod
     def _rel_src_dir(path, *bases):
@@ -2938,7 +3002,83 @@ class AssetPage(BasePage):
         self.folder_sel.setCurrentIndex(0)
 
     def _on_folder_changed(self, _idx=0):
-        """「文件夹」下拉切换：按新值刷新列表。"""
+        """记住各目录自己的搜索与类型，不让已隐藏的筛选条件影响新目录。"""
+        previous = getattr(self, "_archive_directory", "")
+        self._archive_scope_filters[previous] = self.search_entry.text(), self.type_sel.currentText()
+        current = self._archive_directory = self.folder_sel.currentData() or ""
+        files = bool(current)
+        self._search_timer.stop()
+        text, kind = self._archive_scope_filters.get(current, ("", "全部类型"))
+        self.search_entry.blockSignals(True)
+        self.search_entry.setText(text)
+        self._search_var = text.strip()
+        self.search_entry.setPlaceholderText("搜索名称、文件名或路径" if files else "搜索标题、作者、ID 或文件名")
+        self.search_entry.blockSignals(False)
+        self.type_sel.blockSignals(True)
+        self.type_sel.clear()
+        self.type_sel.addItems(list(asset_review.FILE_TYPES) if files else asset_review.WORK_TYPES)
+        self.type_sel.setCurrentText(kind)
+        self.type_sel.blockSignals(False)
+        self._checked_keys.clear()
+        self._set_archive_mode(files)
+        self._refresh_collected(refresh_disk=False)
+
+    def _set_archive_mode(self, files):
+        refresh, *entry_actions = self._archive_refresh_actions
+        refresh.setText("刷新当前目录" if files else "刷新变动")
+        for action in entry_actions:
+            action.setVisible(not files)
+        for control in (self.plat_sel, self.author_sel, self.status_sel, self.image_search_btn,
+                        self.review_btn, self.select_all_cb, self.archive_thread_label, self.batch_thread_sel,
+                        self.batch_dl_btn, self.batch_cover_btn, self.batch_check_btn, self.batch_upload_btn):
+            control.setVisible(not files)
+        self.folder_reset_btn.setVisible(files)
+        self._archive_batch_bar.reflow()
+
+    @staticmethod
+    def _set_archive_options(combo, label, options, *, keep_missing=True):
+        current = combo.currentData()
+        selected = combo.currentText()
+        blocked = combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(label, "")
+        for key, text in options:
+            combo.addItem(text, key)
+        if keep_missing and current and combo.findData(current) < 0:
+            # 最后一条移除后保留筛选空态，不能悄悄扩大到其它平台或作者。
+            combo.addItem(selected, current)
+        combo.setCurrentIndex(max(0, combo.findData(current)))
+        combo.blockSignals(blocked)
+
+    def _on_archive_platform(self, *_):
+        self._rebuild_archive_authors(keep_missing=False)
+        self._refresh_collected(refresh_disk=False)
+
+    def _rebuild_archive_authors(self, *, keep_missing=True):
+        platform = self.plat_sel.currentData()
+        authors = {it.get("author") or "" for it in self._disk_items
+                   if not platform or it.get("platform") == platform}
+        self._set_archive_options(self.author_sel, "全部作者",
+                                  [(a, a) for a in sorted(authors, key=str.casefold) if a],
+                                  keep_missing=keep_missing)
+
+    def _toggle_review(self):
+        self.status_sel.setCurrentText("全部状态" if self.status_sel.currentText() == "待整理" else "待整理")
+
+    def _clear_archive_filters(self):
+        self._search_timer.stop()
+        blocked = self.search_entry.blockSignals(True)
+        self.search_entry.clear()
+        self.search_entry.blockSignals(blocked)
+        self._search_var = ""
+        controls = ((self.type_sel,) if self._view_mode == "files"
+                    else (self.plat_sel, self.author_sel, self.type_sel, self.status_sel))
+        for combo in controls:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(0)
+            combo.blockSignals(False)
+        if self._view_mode == "entries":
+            self._rebuild_archive_authors()
         self._refresh_collected(refresh_disk=False)
 
     @staticmethod
@@ -2954,13 +3094,13 @@ class AssetPage(BasePage):
             return "", "", root, cat
         return "", "", "", ""
 
-    def _load_dir_groups(self, root, limit_files: int = 20000, cat: str = "") -> list:
+    def _load_dir_groups(self, root, limit_files: int = 0, cat: str = "", *, on_progress=None) -> tuple[list, bool]:
         """目录分组聚合委托 toolbox.asset_groups，页面再补展示所需的商品/票务摘要。"""
         from toolbox.asset_groups import load_dir_groups
-        groups, self._dir_group_truncated = load_dir_groups(
-            root, limit_files=limit_files, cat=cat)
+        groups, truncated = load_dir_groups(
+            root, limit_files=limit_files, cat=cat, on_progress=on_progress)
         self._attach_group_meta(groups, cat)
-        return groups
+        return groups, truncated
 
     @staticmethod
     def _group_meta_source(g, kind):
@@ -3370,54 +3510,19 @@ class AssetPage(BasePage):
         if readme_desc:
             g["description"] = readme_desc
 
-    def _group_media_files(self, paths, media_map):
-        """按日期、标题和平台分组。B 站资源包按整个包聚合成一条。"""
-        for full in paths:
-            parts = full.split(os.sep)
-            name = parts[-1]
-            ext = os.path.splitext(name)[1].lower()
-            if "B站资源" in parts:
-                i = parts.index("B站资源")
-                category = parts[i + 1] if len(parts) > i + 1 else ""
-                pkg = parts[i + 2] if len(parts) > i + 2 else category
-                if not pkg:
-                    continue
-                base = _sanitize_title_key(pkg)[:20] or "B站资源"
-                key = ("", base, "bilibili")
-                mtype = "image" if ext in self._IMG_EXTS else "video"
-                media_map.setdefault(key, []).append({
-                    "path": full, "name": name, "type": mtype,
-                    "date_part": "", "author": category, "subdir": "bilibili",
-                    "pkg": pkg,
-                })
-                continue
-            # 平台子目录（取路径中第一个匹配的子目录名，规范化为英文，否则空）
-            subdir = ""
-            for part in parts:
-                n = _norm_subdir(part)
-                if n:
-                    subdir = n
-                    break
-            date_part, author, title_key = self._parse_media_name(name)
-            base = _title_match_key(title_key)[:20] if title_key else ""
-            key = (date_part, base, subdir)
-            mtype = "image" if ext in self._IMG_EXTS else "video"
-            media_map.setdefault(key, []).append({
-                "path": full, "name": name, "type": mtype,
-                "date_part": date_part, "author": author, "subdir": subdir,
-            })
-
-    def _list_json_files(self, video_dir):
+    def _list_json_files(self, video_dir, *, on_progress=None):
         """保留根目录 + 平台一级范围，扫描防护由资产用例统一执行。"""
         from toolbox.asset_query import AssetQueryService
-        return AssetQueryService().collected_json_files(video_dir)
+        return AssetQueryService().collected_json_files(video_dir, on_progress=on_progress)
 
-    def _load_entries(self, json_paths, files, *, cache=None):
+    def _load_entries(self, json_paths, files, *, cache=None, progress=None):
         """解析（或命中索引缓存取回）全部 json → (条目列表, 待回写缓存行)。"""
         if cache is None:
             cache = asset_index.fetch_all()
         results, pending = [], []
-        for path in json_paths:
+        for index, path in enumerate(json_paths):
+            if progress:
+                progress("核对采集记录", index, len(json_paths))
             sig = files.get(path)
             if not sig:
                 continue
@@ -3430,7 +3535,10 @@ class AssetPage(BasePage):
                     entry = json.loads(hit[4])
                 except Exception:
                     entry = None
-                if isinstance(entry, dict) and entry.get("_v") == asset_index.VER:
+                if (isinstance(entry, dict) and entry.get("_v") == asset_index.VER
+                        and (entry.get("_record_schema") == asset_archive.RECORD_SCHEMA
+                             or ("_record_schema" not in entry
+                                 and entry.get("_archive_schema") in (2, 3)))):
                     entry["file_path"] = path
                     entry["raw_data"] = {}      # 原始数据不进缓存，用到时 _ensure_raw 现读
                     entry["media_files"] = []
@@ -3438,257 +3546,40 @@ class AssetPage(BasePage):
                     continue
             pending.append((path, sig[0], sig[1], rm, rs))
 
+        if progress:
+            progress("核对采集记录", len(json_paths), len(json_paths))
         if not pending:
             return results, []
         reader = CollectedRecordReader()
         signatures = {path: sig for path, *sig in pending}
         fresh = []
-        for path, data, pic_count, live_count in reader.index_records(signatures):
-            entry = self._build_entry(path, data, pic_count, live_count)
+        if progress:
+            progress("解析采集记录", 0, len(pending))
+        for index, (path, data, raw) in enumerate(reader.archive_records(signatures), 1):
             mt, sz, rm, rs = signatures[path]
+            entry = self._build_entry(path, data, raw, has_raw=rm is not None) if data is not None else None
             if not entry:
-                continue
+                # 异常文件不写解析缓存，下次刷新可重新核对。
+                entry = asset_archive.unreadable_entry(path)
+            elif not entry.get("archive_metadata_issue"):
+                fresh.append((path, mt, sz, rm, rs, json.dumps(entry, ensure_ascii=False)))
             results.append(entry)
-            fresh.append((path, mt, sz, rm, rs, json.dumps(entry, ensure_ascii=False)))
+            if progress:
+                progress("解析采集记录", index, len(pending))
         # 恢复 json_paths 顺序（缓存命中的先追加、新解析的后追加，不恢复的话
         # 同一天的条目会全排在更新过的条目之前）
         order = {p: i for i, p in enumerate(json_paths)}
         results.sort(key=lambda e: order.get(e.get("file_path", ""), -1))
         return results, fresh
 
-    @staticmethod
-    def _dedupe_entries(entries):
-        """合并同一内容的重复采集记录（只影响列表展示，磁盘 json 不动）。
-
-        - 同平台 + 同视频ID：B站动态被「动态获取 / 账号追踪」各存一份是常态
-          （实测同一条动态两份 json 一字不差），只保留获取时间最新的一条；
-        - B站 AV 动态与它指向的投稿视频（archive.bvid 相同）：动态那条的
-          标题/封面/日期都和视频一致，列表里就是两行“一模一样”，留视频行。
-        """
-        out, by_id = [], {}
-        for it in entries:
-            vid = str(it.get("video_id") or "")
-            key = (it.get("platform"), vid)
-            if not vid:
-                out.append(it)
-                continue
-            idx = by_id.get(key)
-            if idx is None:
-                by_id[key] = len(out)
-                out.append(it)
-            elif (it.get("fetched_at") or "") > (out[idx].get("fetched_at") or ""):
-                out[idx] = it
-        # B站：动态与对应投稿视频合并（保留 video_id 就是 bvid 的视频条目）。
-        # 只在「同 bvid + 同日期 + 同标题」时合并——跨天/不同标题的转发动态
-        # 是一条独立内容，不能误删。
-        video_idx = {}
-        for i, it in enumerate(out):
-            bvid = it.get("_bili_bvid") or ""
-            if (it.get("platform") == "bilibili" and bvid
-                    and it.get("video_id") == bvid):
-                video_idx.setdefault(
-                    (bvid, it.get("date_part"), it.get("_tn")), i)
-        if video_idx:
-            drop = set()
-            for i, it in enumerate(out):
-                if it.get("platform") != "bilibili":
-                    continue
-                bvid = it.get("_bili_bvid") or ""
-                if (bvid and it.get("video_id") != bvid
-                        and (bvid, it.get("date_part"), it.get("_tn")) in video_idx):
-                    drop.add(i)
-            if drop:
-                out = [it for i, it in enumerate(out) if i not in drop]
-        return out
-
-    def _build_entry(self, path, data, pic_count, live_count):
-        """解析单个 json → 条目（含缓存用派生字段）；解析失败/格式不符返回 None。"""
-        name = os.path.basename(path)
-        stem = name[:-5] if name.lower().endswith(".json") else os.path.splitext(name)[0]
-        dir_name = os.path.basename(os.path.dirname(path))
-        # 平台：子目录从目录名（新旧结构均可），根目录旧平铺从文件名末段
-        platform = _norm_subdir(dir_name)
-        if not platform:
-            from toolbox.utils import norm_platform_dir
-            parts = stem.rsplit("_", 1)
-            platform = norm_platform_dir(parts[1]) if len(parts) == 2 else ""
-            platform = platform or "unknown"
-        date_part = stem[:8] if len(stem) >= 8 and stem[:8].isdigit() else ""
-        try:
-            play = int(data.get("阅览量", 0) or 0) if platform == "weibo" else int(data.get("播放量", 0) or 0)
-            title = data.get("标题", "") or ""
-            entry = {
-                "platform": platform,
-                "video_id": data.get("视频ID", "") or "",
-                "title": title,
-                "description": data.get("正文") or "",
-                "author": data.get("作者", "") or "",
-                "play_count": play,
-                "like_count": int(data.get("点赞数", 0) or 0),
-                "comment_count": int(data.get("评论数", 0) or 0),
-                "cover_url": data.get("封面URL", "") or "",
-                "duration": _parse_duration_text(data.get("时长", "")),
-                "publish_time": data.get("发布时间", "") or "",
-                "video_url": _norm_dy_source_link(platform,
-                                                  str(data.get("视频ID", "") or ""),
-                                                  data.get("链接", "") or ""),
-                "raw_url": data.get("原始URL", "") or "",
-                "raw_data": {},     # 占 json 体积 95%，不进缓存；需要时 _ensure_raw 现读
-                "fetched_at": data.get("获取时间", "") or "",
-                "date_part": date_part,
-                "file_path": path,
-                "media_files": [],
-                "_v": asset_index.VER,
-            }
-        except Exception:
-            return None
-        # B站类型标记：动态 video_id=dyn_*（或 t.bilibili.com 链接），视频 BV/av 开头
-        if platform == "bilibili":
-            vid = str(entry["video_id"])
-            link = entry["video_url"]
-            entry["is_dynamic"] = (vid.startswith("dyn_") or "t.bilibili.com" in link)
-            # 动态 json 内嵌原始数据里有它指向的投稿 bvid（AV 动态）：
-            # 记下来供列表去重（同一条内容常被存成「动态」和「视频」两条）
-            bvid = vid if vid.startswith("BV") else ""
-            raw0 = data.get("原始数据")
-            if not bvid and isinstance(raw0, dict):
-                major = (((raw0.get("modules") or {}).get("module_dynamic") or {})
-                         .get("major") or {})
-                bvid = (major.get("archive") or {}).get("bvid") or ""
-            entry["_bili_bvid"] = bvid
-        # 匹配用的规范化标题/平台（匹配挪到全部 json 解析完后统一做：
-        # 文件名倒序逐条匹配时，先处理的长标题 json（如「封茗囧菌 都先
-        # 好好休息——！辛苦啦」）会按子串抢走短标题 json（「封茗囧菌」）
-        # 的媒体组——精确匹配必须先于任何子串匹配、跨条目全局生效）
-        entry["_tn"] = _title_match_key(title).strip("_")
-        entry["_jp"] = _norm_subdir(dir_name) or platform
-        entry["expected_imgs"] = entry["_pic_n"] = pic_count
-        entry["_live_n"] = live_count
-        entry["_raw_video"] = self._raw_has_video(
-            data.get("原始数据") if isinstance(data.get("原始数据"), dict) else {})
-        return entry
+    def _build_entry(self, path, data, raw, *, has_raw):
+        from toolbox.asset_catalog_records import build_entry
+        return build_entry(path, data, raw, has_raw=has_raw)
 
     @staticmethod
-    def _raw_has_video(raw) -> bool:
-        """raw_data 里是否含视频直链（微博 page_info.media_info / fid playinfo）。"""
-        if not isinstance(raw, dict):
-            return False
-        mi = (raw.get("page_info") or {}).get("media_info") or {}
-        if isinstance(mi, dict) and (mi.get("stream_url") or mi.get("stream_url_hd")):
-            return True
-        if isinstance(raw.get("urls"), dict) and raw.get("urls"):
-            return True
-        return bool(raw.get("stream_url"))
-
-    def _match_media(self, results, media_map):
-        """把媒体组挂到 json 条目上（平台 + 日期 + 标题：精确 → 子串两级）。
-
-        平台归属由文件夹 {平台}_{文件|媒体} 决定：媒体的平台目录必须与
-        json 的平台一致才可合并（同内容双平台各发一份时，跨平台匹配会把
-        B站下载的媒体抢给抖音条目——json 平台列与实际媒体张冠李戴）。
-        轮次优先级：①同日期+同平台 → ②同日期+旧平铺无平台目录 → ③旧格式
-        无日期无平台目录；每轮先全局精确匹配再全局子串兜底。
-
-        原实现是「每个条目 × 全部媒体组」双循环（6500×6500×6 轮 ≈ 2.5 亿次
-        比较，实测 6.6s）；这里按 (日期, 平台) 分桶 + 精确匹配建哈希表，轮次
-        优先级与匹配顺序（先插入的媒体组优先）完全不变，复杂度降到 O(条目数)。
-        """
-        _owner = {}
-
-        def _sub(tn, m_t):
-            m_t = m_t.strip("_") if m_t else ""
-            if not m_t or not tn or len(m_t) < 4:  # 太短的标题片段不匹配（避免误配）
-                return False
-            return m_t in tn or tn[:40] in m_t
-
-        exact_idx, buckets = {}, {}
-        for key, mfs in media_map.items():
-            if not mfs or mfs[0].get("pkg"):
-                continue  # B站资源包整体条目，不参与 json 匹配
-            m_date, m_title, m_sub = key
-            t = (m_title or "").strip("_")
-            exact_idx.setdefault((m_date, m_sub, t), key)
-            buckets.setdefault((m_date, m_sub), []).append((t, key))
-
-        def _phase(is_exact, date_same, sub_same):
-            for entry in results:
-                if entry["media_files"]:
-                    continue
-                tn, jp, dp = entry["_tn"], entry["_jp"], entry["date_part"]
-                d = dp if date_same else ""
-                s = jp if sub_same else ""
-                if is_exact:
-                    if not tn or len(tn) < 2:
-                        continue
-                    k = exact_idx.get((d, s, tn))
-                    if k is not None and k in media_map:
-                        entry["media_files"] = media_map.pop(k)
-                        _owner.setdefault((tn, jp, dp), entry)
-                    continue
-                for t, k in buckets.get((d, s), ()):
-                    if k not in media_map:
-                        continue
-                    if _sub(tn, t):
-                        entry["media_files"] = media_map.pop(k)
-                        _owner.setdefault((tn, jp, dp), entry)
-                        break
-
-        def _share():
-            """同名条目共享：同日期+同平台+标题完全一致的多条 json（B站转发动态
-            与原视频同标题同日发布最典型——同一份媒体两边都是正主），没抢到媒体
-            组的条目从抢到的条目共享一份（列表独立，互不影响删除）。"""
-            for it in results:
-                if not it.get("media_files") and len(it["_tn"]) >= 4:
-                    owner = _owner.get((it["_tn"], it["_jp"], it["date_part"]))
-                    if owner is not None:
-                        it["media_files"] = list(owner["media_files"])
-
-        _phase(True, True, True)
-        # 精确匹配后先共享，再跑子串轮：否则同标题双胞胎里没抢到媒体组的
-        # 那一条会被子串匹配拉到不相干的媒体（实测 20240930 两条同标题 json：
-        # 一条吃到整组、另一条抓到别的微博图，下载补全后重启又判「下载不完整」）
-        _share()
-        _phase(False, True, True)
-        _phase(True, True, False)
-        _phase(False, True, False)
-        _phase(True, False, False)
-        _phase(False, False, False)
-        # 兜底共享（媒体组经宽松日期/无平台目录轮次命中的情况）
-        _share()
-
-    def _parse_media_name(self, name):
-        """从媒体文件名解析 (date, author, title_key)。命名 {date}_{author}_{title}_{i}.ext"""
-        stem = name.rsplit(".", 1)[0]
-        parts = stem.split("_")
-        date_part = parts[0] if parts and len(parts[0]) == 8 and parts[0].isdigit() else ""
-        author = parts[1] if len(parts) > 1 and date_part else ""
-        rest = parts[2:] if date_part else parts
-        # 去掉末尾序号 / live 后缀（_1、_live、_live2）；单张 live 图存的是
-        # {stem}_live.mov，原先只认「live+数字」，裸 live 留在标题里 → live 视频
-        # 自成一组，子串匹配时先抢走条目、同组图片反而匹配不上（视频条目只剩
-        # 「视频 1」被判下载不完整）。
-        while rest and (rest[-1].isdigit()
-                        or re.fullmatch(r"live\d*", rest[-1].lower())):
-            rest = rest[:-1]
-        # 封面文件与正文媒体同组：download_media 存 {stem}_封面.ext，短标题时
-        # 封面组键=标题+封面 → 与正文不同组 → json 只弹一组封面就落单成
-        # 「播放0赞0」的独立行（抖音/快手/小红书/微博通病；长标题因[:20]截断侥幸同组）
-        while rest and rest[-1] == "封面":
-            rest = rest[:-1]
-        # 同目录同名产物独占后缀（toolbox.utils.claim_output_stem 的 ~xxxxxx）
-        title = re.sub(r"~[0-9a-f]{6}\d*$", "", "_".join(rest))
-        return date_part, author, title
-
-    @staticmethod
-    def _media_platform(mfs):
-        """从媒体文件路径推断平台（兼容 {平台}_媒体 新目录名）。"""
-        from toolbox.utils import norm_platform_dir
-        for m in mfs:
-            for part in Path(m["path"]).parts:
-                plat = norm_platform_dir(part)
-                if plat:
-                    return plat
-        return "unknown"
+    def _raw_has_video(raw):
+        from toolbox.asset_catalog_records import raw_has_video
+        return raw_has_video(raw)
 
     def _collected_scope(self):
         """在 GUI 线程固定本次来源，防后台读取时切换工作目录或筛选。"""
@@ -3706,211 +3597,474 @@ class AssetPage(BasePage):
         else:
             root = get_export_dir_readonly()
         is_files = bool(dir_name or custom_root)
-        kind = f"files:{cat or root.name}:20000" if is_files else f"entries:{asset_index.VER}"
+        kind = f"files:{cat or root.name}:bounded-v2" if is_files else f"entries:{asset_index.VER}"
         return os.path.normcase(os.path.abspath(root)), kind
 
-    def _apply_collected_view(self, scope, items, metadata, keep_page, refresh_options=True):
+    def _apply_collected_view(self, scope, items, metadata, keep_page, refresh_options=True, *,
+                              reuse_rows=False, changed_keys=()):
         """按当前条件显示清单；搜索/排序不扫描磁盘，也不保存筛选后的子集。"""
+        if reuse_rows:
+            # 卡片的详情、右键和按钮都绑定原条目，保留行时也要保留同一个对象。
+            previous = {self._selection_key(it): it for it in self._disk_items}
+            changed = set(changed_keys)
+            for index, item in enumerate(items):
+                old = previous.get(self._selection_key(item))
+                if old == item:
+                    items[index] = old
+                else:
+                    changed.add(self._dl_key(item))
         self._loaded_view_scope = scope
         self._loaded_view_items = items
         self._loaded_view_metadata = metadata
         is_files = scope[1].startswith("files:")
         self._view_mode = "files" if is_files else "entries"
-        self._set_batch_enabled(not is_files)
-        kw = (self._search_var or "").strip().lower()
+        self._set_archive_mode(is_files)
+        self._set_batch_enabled(not is_files and not getattr(self, "_collected_loading", False))
+        kw = (self._search_var or "").strip().casefold()
         desc = self._time_desc
         if is_files:
             self._plain_dir = scope[0]
             self._dir_group_truncated = bool(metadata.get("truncated"))
-            groups = items
-            if kw:
-                groups = [g for g in groups
-                          if kw in (g.get("title") or "").lower()
-                          or any(kw in (f.get("name") or "").lower()
-                                 for f in g.get("files") or [])
-                          or any(kw in (d or "").lower() for d in g.get("dirs") or [])]
-            self._plain_groups = groups if desc else list(reversed(groups))
+            self._collected_all_items = []
+            self._plain_groups = asset_review.filter_groups(items, self.type_sel.currentText(), kw, desc)
+            text = f"当前 {len(self._plain_groups)} / {len(items)} 个条目"
+            if self._dir_group_truncated:
+                text += "  ·  达到扫描上限，结果仅覆盖已读取的文件"
+            self.archive_summary.setText(text)
+            self.archive_summary.setToolTip(text)
         else:
             self._plain_groups = []
             self._disk_items = items
             if refresh_options:
+                if reuse_rows:
+                    self._archive_reviews = {id(it): self._archive_reviews[id(it)] for it in items
+                                             if id(it) in self._archive_reviews}
+                else:
+                    self._archive_reviews.clear()
                 self._rebuild_folder_options(items)
-            plat = _CN2EN.get(self.plat_sel.currentText(), self.plat_sel.currentText())
+                platforms = sorted({it["platform"] for it in items}, key=asset_archive.platform_label)
+                self._set_archive_options(self.plat_sel, "全部平台",
+                                          [(p, asset_archive.platform_label(p)) for p in platforms])
+                self._rebuild_archive_authors()
+                self._checked_keys.intersection_update(self._selection_key(it) for it in items)
             self._collected_all_items = self._apply_item_filters(
-                items, plat, self.status_sel.currentText(), desc, kw)
+                items, self.plat_sel.currentData(), self.status_sel.currentText(), desc, kw)
         if not keep_page:
             self._collected_page = 1
-        if keep_page:
+        if reuse_rows:
+            self._sync_collected_rows(changed_keys=changed)
+        elif keep_page:
             self._render_collected_batch_keep_scroll()
         else:
             self._render_collected_batch()
             self.collected_scroll.verticalScrollBar().setValue(0)
-        if not is_files and self._ever_shown and not getattr(self, "_collected_loading", False):
-            self._backfill_bili_covers()
 
-    def _refresh_collected(self, keep_page=False, show_loading=True, refresh_disk=True):
-        """先用数据库清单显示，再后台核对；显式刷新时核对磁盘。"""
+    def _stop_archive_index(self):
+        self._archive_visible = False
+        self._collected_pending = None
+        self._reload_gen += 1
+        self._cancel_index()
+        self._index_timer.stop()
+        self._close_archive_changes()
+
+    def _close_archive_changes(self):
+        self._archive_sync_timer.stop()
+        source, self._archive_changes = self._archive_changes, None
+        if source is not None:
+            self._archive_gap = True
+            try:
+                source.close()
+            except Exception:
+                # ExitStack 已依次关闭每个句柄，目录失效也不能阻断切换或退出。
+                import logging
+                logging.getLogger(__name__).warning("归档目录通知结束时出现异常")
+
+    def _watch_archive(self, scope, *, drain=False):
+        """在扫描前订阅，不能在显示清单之后才开始接收本轮写入。"""
+        if scope[1].startswith("files:"):
+            self._close_archive_changes()
+            return ()
+        try:
+            source = self._archive_changes
+            changes = source.begin_scan() if source is not None and drain else ()
+            carry = (source.begin_scan() if source is not None and not drain and source.reopen
+                     and source.root == Path(scope[0]) else ())
+            uncertain = source.uncertain if source is not None else ()
+            if source is not None and source.root != Path(scope[0]):
+                changes, uncertain = (), ()
+            if source is None or source.reopen or source.root != Path(scope[0]):
+                self._close_archive_changes()
+                self._archive_changes = ArchiveChanges(scope[0], self._MEDIA_EXTS)
+                self.destroyed.connect(self._archive_changes.close)
+                self._archive_changes.enqueue(carry)
+                if uncertain or self._archive_gap:
+                    self.app.toast("目录通知存在间断，可在刷新菜单中选择刷新变动补查", "warning")
+                self._archive_gap = False
+            if self._archive_visible and self.tabs.currentIndex() == 0:
+                self._archive_sync_timer.start()
+            if self._archive_receipts:
+                receipts = {p for p in self._archive_receipts if p.is_relative_to(Path(scope[0]))}
+                self._archive_changes.enqueue(receipts)
+                self._archive_receipts.difference_update(receipts)
+                if drain:
+                    changes = set(changes) | self._archive_changes.begin_scan()
+            return changes
+        except Exception:
+            self._archive_sync_unavailable()
+            return ()
+
+    def _changed_cover_keys(self, paths):
+        # 同名替换不会改变清单。仅用通知标识匹配现有卡片，图片仍从复核后的记录读取。
+        changed = set()
+        if paths:
+            for index in range(self.collected_layout.count()):
+                row = self.collected_layout.itemAt(index).widget()
+                cover = getattr(row, "_asset_cover", None)
+                if cover and any(Path(cover) == p or Path(cover).is_relative_to(p) for p in paths):
+                    changed.add(row._asset_key)
+        return changed
+
+    def _archive_sync_unavailable(self):
+        self._close_archive_changes()
+        if self._archive_visible:
+            self.app.toast("无法接收目录变化，请在刷新菜单中手动刷新变动", "warning")
+
+    def _update_archive_directory(self):
+        scope = self._collected_scope()
+        if scope[1].startswith("files:"):
+            self._refresh_collected()
+            return
+        folder = QFileDialog.getExistingDirectory(self, "更新归档目录", scope[0])
+        if folder:
+            self._refresh_collected(keep_page=True, directories=(folder,))
+
+    def _resume_archive_sync(self):
+        if (self._archive_visible and self.tabs.currentIndex() == 0
+                and self._archive_changes is not None):
+            self._archive_sync_timer.start()
+            self._sync_new_assets(immediate=True)
+
+    def _sync_new_assets(self, *, immediate=False):
+        # 只查询已订阅的事件，没有变化时不读取配置、访问文件或重建列表。
+        source = self._archive_changes
+        if (source is None or self._disposed or not self._archive_visible
+                or self.tabs.currentIndex() != 0 or self._view_mode != "entries"):
+            return
+        try:
+            ready = source.ready(immediate=immediate)
+        except Exception:
+            self._archive_sync_unavailable()
+            return
+        if (not ready or self._collected_loading or self._cover_busy or self._archive_reserved
+                or "downloading" in self._dl_state.values()):
+            return
+        self._refresh_collected(keep_page=True, show_loading=False, sync=True)
+
+    def _acknowledge_archive_files(self, paths):
+        # 回执已更新卡片，仍保留精确路径给特征失效和归属复核，不吞同名替换。
+        paths = {Path(p) for p in paths if p}
+        self._archive_receipts.update(paths)
+        if self._archive_changes is not None:
+            try:
+                scoped = {p for p in paths if p.is_relative_to(self._archive_changes.root)}
+                self._archive_changes.enqueue(scoped)
+                self._archive_receipts.difference_update(scoped)
+            except Exception:
+                self._archive_sync_unavailable()
+
+    def _cancel_index(self):
+        if self._index_run is not None:
+            self._index_run.cancel()
+            self._show_index_progress()
+
+    def _show_index_progress(self):
+        run = self._index_run
+        if run is None:
+            return
+        stage, completed, total = run.status()
+        stopped = run.cancelled.is_set()
+        text = "正在取消…" if stopped else f"{run.title} · {stage}"
+        if self.index_stage.text() != text:
+            self.index_stage.setText(text)
+            self.index_progress.setAccessibleName(text)
+        self.index_progress.setRange(0, total)
+        self.index_progress.setValue(completed if total else 0)
+        self.index_cancel_btn.setEnabled(not (stopped or run.saving))
+
+    def _set_index_run(self, run):
+        self._index_run = run
+        active = run is not None
+        self.archive_refresh_btn.setEnabled(not active)
+        self.archive_summary.setVisible(not active)
+        for control in (self.index_stage, self.index_progress, self.index_cancel_btn):
+            control.setVisible(active)
+        if active:
+            self._show_index_progress()
+            self._index_timer.start()
+        else:
+            self._index_timer.stop()
+            self.index_progress.setRange(0, 1)
+
+    def _refresh_collected(self, keep_page=False, show_loading=True, refresh_disk=True, *, sync=False,
+                           rebuild=False, directories=(), entry_path=None):
+        """启动读 SQL，手动刷新发现磁盘差异，通知/选定目录局部核对。"""
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+            self._search_var = self.search_entry.text().strip()
         scope = self._collected_scope()
         if self._cover_cancel is not None and scope != self._loaded_view_scope:
             self._cover_cancel.set()
         # 筛选只使用当前完整清单，后台核对结束也会读取最新筛选条件。
-        if not refresh_disk and scope == self._loaded_view_scope:
+        if (not refresh_disk and scope == self._loaded_view_scope
+                and (not getattr(self, "_collected_loading", False) or scope == self._collected_request_scope)
+                and not getattr(self, "_collected_pending", None)):
+            if not scope[1].startswith("files:") and self._archive_changes is None:
+                self._watch_archive(scope)
             self._apply_collected_view(scope, self._loaded_view_items,
                                        self._loaded_view_metadata, keep_page, refresh_options=False)
             return
         if getattr(self, "_collected_loading", False):
-            if not refresh_disk and scope == self._collected_request_scope:
+            if (not refresh_disk and scope == self._collected_request_scope
+                    and self._collected_pending is None):
                 if not keep_page:
                     self._collected_page = 1
                 return
             self._reload_gen += 1
-            self._collected_pending = (keep_page, show_loading, refresh_disk)
+            self._cancel_index()
+            # A → B → A：B 尚未显示时 A 的旧清单还在内存，但已经停止了 A 的通知。
+            # 恢复来源时重新订阅通知，已有清单仍可复用。
+            self._collected_pending = (keep_page, show_loading, refresh_disk, rebuild, directories, entry_path)
             return
         self._collected_loading = True
+        self._set_batch_enabled(False)
         self._collected_request_scope = scope
         self._collected_pending = None
-        had_error = bool(self._collected_view_error)
+        previous_error = self._collected_view_error
         self._collected_view_error = ""
         self._reload_gen += 1
         gen = self._reload_gen
         same_view = scope == self._loaded_view_scope
+        previous_rows = {self._selection_key(it): it for it in self._loaded_view_items} if same_view else {}
+        notified = self._watch_archive(scope, drain=refresh_disk and entry_path is None)
+        changed_files = (set(notified) | set(map(Path, directories))) if entry_path is None else set()
+        delta = None
+        run = _IndexRun("刷新此条" if entry_path is not None else
+                        "同步资源" if sync else "更新索引" if refresh_disk else "读取索引")
+        self._set_index_run(run)
         if not keep_page:
             self._collected_page = 1
         self._view_mode = "files" if scope[1].startswith("files:") else "entries"
         if not same_view:
             self._collected_all_items = []
             self._plain_groups = []
-            self._set_batch_enabled(self._view_mode == "entries")
+            self.archive_summary.setText("正在核对归档…")
         if show_loading and not same_view:
             self._render_skeleton(8)
 
-        def work():
+        def load():
+            nonlocal delta
+            if not scope[1].startswith("files:") and not rebuild:
+                cached = asset_index.fetch_view(*scope)
+                restored = None if cached is None else asset_archive.restore_cached_entries(
+                    scope[0], cached["items"], cached["metadata"])
+                if restored is None:
+                    raise RuntimeError("asset_index_missing")
+                items, metadata = restored
+                discover = refresh_disk and not sync and not directories and entry_path is None
+                if not refresh_disk or (not changed_files and not discover and entry_path is None):
+                    if metadata != cached["metadata"]:
+                        run.progress("更新缓存格式")
+                        run.saving = True
+                        if not asset_index.save_view(scope[0], items, scope[1], metadata):
+                            raise RuntimeError("asset_index_save_failed")
+                    return items, metadata, True
+                from toolbox.asset_delta import update_catalog
+                delta, metadata = update_catalog(
+                    scope[0], scope[1], items, changed_files, metadata, progress=run.progress,
+                    cancel=run.cancelled.is_set, saving=lambda: setattr(run, 'saving', True),
+                    discover=discover, entry_path=entry_path)
+                return delta.items, metadata, False
             if not refresh_disk:
                 cached = asset_index.fetch_view(*scope)
-                if cached is not None:
-                    for item in cached["items"]:
+                restored = None if cached is None else (
+                    (cached["items"], cached["metadata"]) if scope[1].startswith("files:") else
+                    asset_archive.restore_cached_entries(scope[0], cached["items"], cached["metadata"]))
+                if restored is not None:
+                    items, metadata = restored
+                    for item in items:
                         if not scope[1].startswith("files:"):
                             item["raw_data"] = {}
-                    return cached["items"], cached["metadata"], True
+                    if metadata != cached["metadata"]:
+                        run.progress("更新缓存格式")
+                        run.saving = True
+                        if not asset_index.save_view(scope[0], items, scope[1], metadata):
+                            raise RuntimeError("asset_index_save_failed")
+                    return items, metadata, True
+                run.title = "建立索引"
             if scope[1].startswith("files:"):
                 cat = scope[1][len("files:"):].rsplit(":", 1)[0]
-                items = self._load_dir_groups(scope[0], cat=cat)
-                metadata = {"truncated": self._dir_group_truncated}
+                items, truncated = self._load_dir_groups(
+                    scope[0], cat=cat, on_progress=lambda n: run.progress("扫描目录", n))
+                metadata = {"truncated": truncated}
             else:
-                items = self._load_disk_items(scope[0])
-                metadata = {}
+                items = self._load_disk_items(scope[0], progress=run.progress)
+                metadata = {"archive_schema": asset_archive.SCHEMA,
+                            "archive_match_schema": asset_archive.MATCH_SCHEMA}
             # 失败不替换旧清单；原始文件仍是事实来源，数据库仅保存展示索引。
-            asset_index.save_view(scope[0], items, scope[1], metadata)
+            run.saving = True
+            run.progress("保存索引")
+            if not asset_index.save_view(scope[0], items, scope[1], metadata):
+                raise RuntimeError("asset_index_save_failed")
             return items, metadata, False
+
+        def work():
+            try:
+                try:
+                    return load()
+                except ValueError as exc:
+                    if str(exc) != "asset_scan_directory_modified":
+                        raise
+                    # 文件可能刚创建、还没关闭。只在并发写入时等一次，目录身份异常不重试。
+                    run.progress("等待文件写入")
+                    if not run.cancelled.wait(0.65):
+                        return load()
+            except CancelledError:
+                return None
 
         def done(result, err):
             try:
                 if gen != self._reload_gen or scope != self._collected_scope():
                     return
+                if run.cancelled.is_set():
+                    self._collected_view_error = previous_error if same_view else "cancelled"
+                    if not same_view:
+                        self._apply_collected_view(scope, [], {}, keep_page)
+                        self._loaded_view_scope = None
+                    self.archive_summary.setText(f"已取消（{run.status()[0]}），点击刷新重新核对")
+                    return
                 if err:
-                    self._collected_view_error = str(err or "unknown")
-                    if same_view:
-                        self._apply_collected_view(scope, self._loaded_view_items,
-                                                   self._loaded_view_metadata, True)
-                    else:
+                    self._collected_view_error = (previous_error if entry_path is not None and same_view
+                                                  else str(err or "unknown"))
+                    if not same_view:
                         self._apply_collected_view(scope, [], {}, keep_page)
                     if str(err) == "asset_scan_directory_modified":
-                        self.app.toast(
-                            "资产目录正在下载写入，列表稍后再刷新；已下载文件不受影响",
-                            "info")
+                        self.app.toast("归档目录仍在写入，请等文件保存后点击刷新", "info")
+                    elif err == "asset_index_save_failed":
+                        self.app.toast("索引保存失败，请检查磁盘空间和目录权限后刷新", "error")
+                    elif err == "asset_index_missing":
+                        self.app.toast("尚无可用归档索引，请在刷新菜单中选择完整重建索引", "info")
+                    elif str(err) == "asset_delta_entry_missing":
+                        self.app.toast("此条已不在当前索引，请刷新变动后重新选择", "info")
+                    elif str(err).startswith("asset_delta_"):
+                        self.app.toast("局部核对未完成，请选择归档内的较小目录重试", "warning")
                     else:
                         self.app.toast("资产清单更新失败，请点击刷新重试", "error")
                     return
                 items, metadata, from_cache = result
                 self._collected_view_error = ""
+                changed_covers = self._changed_cover_keys(changed_files | (
+                    set(map(Path, delta.changed_images)) if delta is not None else set()))
                 # 复核期间可能已切换筛选、勾选或滚动。内容不变时沿用现有行，
                 # 只更新可能独立变化的文件夹选项，保留下载时按需读取的原文。
-                if (same_view and keep_page and not from_cache and not had_error
+                if (same_view and keep_page and not from_cache and not previous_error and not changed_covers
                         and scope == self._loaded_view_scope
                         and metadata == self._loaded_view_metadata
                         and items == self._loaded_view_items):
                     if self._view_mode == "entries":
                         self._rebuild_folder_options(items)
+                        self._sync_select_all()
                     elif self._data_preview_ui and self._data_preview_ui.get("recheck"):
                         # 数据库可能已更新，文件清单仍然相同。只复核预览，不重建列表。
                         self._data_preview_ui["recheck"]()
                 else:
-                    self._apply_collected_view(scope, items, metadata, keep_page)
+                    self._apply_collected_view(scope, items, metadata, keep_page, changed_keys=changed_covers,
+                                               reuse_rows=same_view and self._view_mode == "entries" and not rebuild)
                 self._collected_refreshed_at = time.monotonic()
-                if from_cache and self._collected_pending is None:
-                    self._collected_pending = (True, False, True)
-                elif not from_cache and self._view_mode == "entries" and self._ever_shown:
-                    # 旧缓存可能还把视频列成两条，只在磁盘核对完成后补图。
-                    self._backfill_bili_covers()
+                if entry_path is not None:
+                    self.app.toast("此条已刷新并保存索引", "success")
+                if (self._view_mode == "entries" and self._ever_shown and not from_cache
+                        and entry_path is None):
+                    changed_items = None if rebuild else [it for it in items
+                        if it != previous_rows.get(self._selection_key(it))]
+                    self._backfill_bili_covers(changed_items)
             finally:
+                if (changed_files and (err or run.cancelled.is_set() or gen != self._reload_gen)
+                        and self._archive_changes is not None
+                        and self._archive_changes.root == Path(scope[0])):
+                    retry = (changed_files - set(map(Path, directories))
+                             if str(err) == 'asset_delta_path_invalid' else changed_files)
+                    self._archive_changes.defer(retry)
                 self._collected_loading = False
+                self._set_index_run(None)
                 pending = self._collected_pending
                 self._collected_pending = None
                 if pending is not None and not self._disposed:
-                    self._refresh_collected(*pending)
+                    self._refresh_collected(*pending[:3], rebuild=pending[3], directories=pending[4],
+                                            entry_path=pending[5])
+                elif not self._disposed:
+                    self._set_batch_enabled(self._view_mode == "entries" and not self._collected_view_error)
 
-        run_bg(work, done)
+        try:
+            run_bg(work, done)
+        except RuntimeError:
+            done(None, "asset_index_start_failed")
 
-    def _status_match(self, it, status) -> bool:
-        """条目是否符合「状态」筛选（列表加载与下载后即时归类共用同一口径）。"""
-        if status == "未下载":
-            # 排除「不可下载」标记（纯文本自动/手动）：它们永远不会有
-            # 媒体文件，混在未下载里会把可重试条目淹没（实测 1700+ 条
-            # 微博纯文本常驻此筛选，批量下载时也只是被跳过）
-            return (not it.get("media_files")
-                    and not self._no_dl_flagged(self._dl_key(it)))
-        if status == "已下载":
-            return bool(it.get("media_files"))
-        if status == "下载不完整":
-            # 与批量下载跳过判定同口径（_item_media_complete）：只有「本地已有
-            # 媒体、但仍没下全」才算不完整——一张都没有的属于「未下载」；
-            # 视频条目有视频+封面即完整。
-            return bool(it.get("media_files")) and not self._item_media_complete(it)
-        return True
+    def _review(self, item):
+        """复用本次扫描的归档判断。回执或手动标记只需失效对应行。"""
+        key = id(item)
+        if key not in self._archive_reviews:
+            self._archive_reviews[key] = asset_review.assess(
+                item, manual=self._dl_key(item) in self._no_dl["manual"])
+        return self._archive_reviews[key]
 
     def _apply_item_filters(self, items, plat, status, desc, kw) -> list:
-        """平台/状态/关键词筛选 + 时间排序（全量加载与下载后即时归类共用）。"""
-        items = [it for it in items if plat == "全部" or it["platform"] == plat]
-        if status != "全部状态":
-            items = [it for it in items if self._status_match(it, status)]
-        # 关键词过滤（标题/作者/视频ID/正文，大小写不敏感）
-        if kw:
-            items = [it for it in items
-                     if kw in (it.get("title") or "").lower()
-                     or kw in (it.get("author") or "").lower()
-                     or kw in (it.get("video_id") or "").lower()
-                     or kw in (it.get("description") or "").lower()]
-        # 时间排序（正序/倒序；按发布日期+时间，无发布时间回退文件名日期，空值始终排最后）
-        placeholder = "00000000000000" if desc else "99999999999999"
+        author, kind = self.author_sel.currentData(), self.type_sel.currentText()
+        selected = [it for it in items
+                    if (not plat or it["platform"] == plat)
+                    and (not author or it.get("author") == author)
+                    and (kind == "全部类型" or self._review(it).kind == kind)
+                    and self._review(it).matches(status) and asset_review.matches_text(it, kw)]
+        return asset_review.date_order(selected, desc)
 
-        def _sort_key(it):
-            # 发布时间数字位（分钟级 12 位 / 带秒 14 位 / 纯日期 8 位）右补零
-            # 对齐 14 位——此前要求恰好 14 位，分钟级 "2026-10-01 23:18"
-            # 只有 12 位全部判失败回退纯日期，时间序从未生效
-            t = re.sub(r"\D", "", it.get("publish_time") or "")
-            if len(t) >= 8:
-                return (t + "0" * 14)[:14]
-            d = it.get("date_part") or ""
-            return (d + "0" * 14)[:14] if d else placeholder
-        return sorted(items, key=_sort_key, reverse=desc)
+    def _archive_summary_text(self, items):
+        count = len(items)
+        pending = sum(self._review(it).needs_review for it in items)
+        copies = sum(self._review(it).copies for it in items)
+        selected = sum(self._selection_key(it) in self._checked_keys for it in items)
+        loose = sum(not it.get("archive_package") and not str(it.get("file_path") or "").lower().endswith(".json")
+                    for it in items)
+        parts = [f"当前 {count} / {len(self._disk_items)} 条", f"待整理 {pending} 条"]
+        if loose:
+            parts.append(f"无记录媒体 {loose} 组")
+        if copies:
+            parts.append(f"已收起 {copies} 份副本")
+        parts.append(f"已选 {selected} 条")
+        return "  ·  ".join(parts)
 
-
-    def _backfill_bili_covers(self):
+    def _backfill_bili_covers(self, entries=None):
         """只对当前作品清单补图，完成时按视频路径更新仍在列表中的卡片。"""
         if (self._view_mode != "entries" or self._cover_paused
                 or self._collected_view_error or self._cover_cancel is not None):
             return
-        requests = missing_covers(self._collected_all_items)
+        candidates = [it for it in (self._collected_all_items if entries is None else entries) if self._review(it).missing_covers
+                      and self._dl_key(it) not in self._archive_reserved
+                      and self._dl_state.get(self._dl_key(it)) != "downloading"]
+        requests = missing_covers(candidates)
         if not requests:
             return
         cancel = self._cover_cancel = threading.Event()
+        targets = {r.video for r in requests}
+        self._cover_busy = {self._dl_key(it) for it in candidates
+                            if any(Path(m["path"]) in targets for m in it["media_files"])}
 
         def done(completed, err):
+            self._cover_busy.clear()
             self._cover_cancel = None
             if completed:
                 self._apply_video_covers(completed)
             if cancel.is_set() and not getattr(self, "_collected_loading", False):
-                self._backfill_bili_covers()
+                keys = {self._selection_key(it) for it in candidates}
+                self._backfill_bili_covers([it for it in self._disk_items if self._selection_key(it) in keys])
 
         run_bg(lambda: backfill_covers(requests, cancelled=cancel.is_set), done)
 
@@ -3918,12 +4072,15 @@ class AssetPage(BasePage):
         """自动补图与手动生成共用回执，避免把改前的行号用于新筛选结果。"""
         if self._view_mode != "entries":
             return
+        self._acknowledge_archive_files(completed.values())
         for item in self._disk_items:
             covers = [completed[video] for m in item.get("media_files") or []
                       if m.get("type") == "video" and (video := Path(m["path"])) in completed]
             if covers:
                 item["media_files"] = merge_asset_media(item, [(str(p), "封面") for p in covers])
                 self._refresh_item_row(item)
+        if completed:
+            self._persist_collected_view()
 
     def _render_skeleton(self, n):
         """扫描期间渲染 n 条骨架占位行（与真实行同构的灰色块）。"""
@@ -3933,7 +4090,7 @@ class AssetPage(BasePage):
         for _ in range(n):
             lay.addWidget(self._make_skeleton_row())
         tip = QLabel("正在读取目录文件..." if getattr(self, "_view_mode", "entries") == "files"
-                     else "正在扫描已获取数据...")
+                     else "正在加载资源清单…")
         tip.setStyleSheet("color: palette(placeholder-text);")
         tip.setContentsMargins(8, 10, 8, 10)
         lay.addWidget(tip)
@@ -4010,11 +4167,16 @@ class AssetPage(BasePage):
         items = self._collected_all_items
         self._sync_select_all()
         if not items:
-            if not self._disk_items:
+            if self._collected_view_error == "asset_index_missing":
+                tip = "尚无可用归档索引，请在上方刷新菜单中选择「完整重建索引」"
+            elif self._collected_view_error == "cancelled":
+                tip = "已取消建立索引，点击上方刷新重新核对"
+            elif self._collected_view_error:
+                tip = "归档读取失败，请点击上方刷新重试"
+            elif not self._disk_items:
                 tip = "（download/已获取数据/ 目录为空）"
             else:
-                tip = (f"（当前筛选无结果：共 {len(self._disk_items)} 条数据，"
-                       f"可切回「全部」平台 / 已获取数据）")
+                tip = f"没有匹配的作品，可点击「清空筛选」查看全部 {len(self._disk_items)} 条"
             lbl = QLabel(tip)
             lbl.setStyleSheet("color: palette(placeholder-text);")
             lbl.setContentsMargins(8, 10, 8, 10)
@@ -4712,11 +4874,17 @@ class AssetPage(BasePage):
             box_v = QVBoxLayout(box)
             box_v.setContentsMargins(16, 14, 16, 14)
             box_v.setSpacing(4)
-            if getattr(self, "_collected_view_error", ""):
+            if self._collected_view_error == "cancelled":
+                title = QLabel("已取消建立索引")
+                hint = QLabel("点击上方「刷新」重新核对目录。")
+            elif self._collected_view_error:
                 title = QLabel("目录读取失败")
                 title.setStyleSheet(
                     f"color: {theme.color('danger')}; font-size: 14px; font-weight: bold;")
                 hint = QLabel("请点击上方「刷新」重试；若仍失败，请检查目录权限或文件是否被占用。")
+            elif self._loaded_view_items:
+                title = QLabel("没有匹配的条目")
+                hint = QLabel("试试其它文件类型或关键词，或点击「清空筛选」。")
             else:
                 empty_title, empty_hint = _EMPTY_DIR_TEXT.get(
                     cat, ("该目录暂无归档文件", "当前目录：{path}\n采集或导出后点击刷新即可显示。"))
@@ -4759,11 +4927,6 @@ class AssetPage(BasePage):
         page = min(max(1, self._collected_page), total_pages)
         self._collected_page = page
         start = (page - 1) * BATCH
-        if getattr(self, "_dir_group_truncated", False):
-            warn = QLabel("目录文件超过 20000 个，仅显示前 20000 个")
-            warn.setStyleSheet("color: palette(link); padding: 2px 8px;")
-            warn.setToolTip("先在文件管理器里清理/归档一部分文件，或缩小到子目录再看")
-            lay.addWidget(warn)
         visible = groups[start:min(start + BATCH, len(groups))]
         if layout_kind == "grid":
             avail = self._grid_available_width()
@@ -5553,7 +5716,9 @@ class AssetPage(BasePage):
         win.exec()
 
     def _set_batch_enabled(self, enabled: bool):
-        """文件清单视图下，批量勾选/下载（面向 JSON 条目）无意义 → 置灰。"""
+        """核对中的清单和普通目录不允许发起作品批处理。"""
+        enabled = (enabled and self._view_mode == "entries" and not self._collected_view_error
+                   and not getattr(self, "_collected_loading", False))
         for w in (getattr(self, "select_all_cb", None),
                   getattr(self, "batch_thread_sel", None),
                   getattr(self, "batch_cover_btn", None),
@@ -5563,9 +5728,9 @@ class AssetPage(BasePage):
         for button in (self.batch_check_btn, self.batch_upload_btn):
             button.setEnabled(enabled and not self._tcdoc_preparing)
         if not enabled and getattr(self, "select_all_cb", None) is not None:
-            self.select_all_cb.setToolTip("请切到作品清单后再勾选、核验、上传或下载")
+            self.select_all_cb.setToolTip("请等清单核对完成后再勾选")
         elif getattr(self, "select_all_cb", None) is not None:
-            self.select_all_cb.setToolTip("")
+            self.select_all_cb.setToolTip("选择当前筛选结果中的所有分页")
 
     def _make_pager(self, total, page, total_pages):
         """页码导航条（浏览器式）：⏮ ◀ 第N/M页(跳页输入) ▶ ⏭ + 总数。"""
@@ -5617,7 +5782,7 @@ class AssetPage(BasePage):
         self._render_collected_batch()
 
     def _render_collected_row(self, it, index):
-        """渲染一行到列表布局（点击弹详情窗，双击缩略图播放本地视频）。"""
+        """点击正文打开作品详情，双击缩略图播放本地视频。"""
         self.collected_layout.addWidget(self._make_collected_row(it, index))
 
     def _make_collected_row(self, it, index) -> "QWidget":
@@ -5630,7 +5795,7 @@ class AssetPage(BasePage):
         h.setSpacing(12)
         key = self._dl_key(it)
         row._asset_key = key
-        no_dl = self._no_dl_flagged(key)
+        review = self._review(it)
         cb = QCheckBox()
         row._asset_check = cb
         selection = row._selection_key = self._selection_key(it)
@@ -5643,8 +5808,9 @@ class AssetPage(BasePage):
         thumb.setAlignment(Qt.AlignCenter)
         thumb.setObjectName("assetThumbnail")
         thumb.setToolTip("双击播放视频")
-        local_imgs = [m["path"] for m in it.get("media_files", [])
-                      if m["type"] == "image" and os.path.exists(m["path"])]
+        # 卡片与状态共用最近一次核对的快照。媒体实际打开时仍通过各自的安全读取入口。
+        existing_media = it.get("media_files") or []
+        local_imgs = [m["path"] for m in existing_media if m["type"] == "image"]
         local_img = next(
             (path for path in local_imgs
              if os.path.splitext(os.path.basename(path))[0].endswith("_封面")),
@@ -5652,8 +5818,9 @@ class AssetPage(BasePage):
         if local_img is None and local_imgs:
             local_img = local_imgs[0]
         if local_img:
+            row._asset_cover = Path(local_img)
             self._fill_local_thumb(thumb, local_img, 96, 64)
-        elif it["cover_url"]:
+        elif it["cover_url"] and not review.blocked:
             self._fill_net_thumb(thumb, it["cover_url"], 96, 64)
         else:
             thumb.setText("无封面")
@@ -5662,71 +5829,106 @@ class AssetPage(BasePage):
         info = QVBoxLayout()
         info.setSpacing(4)
         full_title = it["title"] or "-"
-        title_label = _asset_label(full_title, "assetRowTitle", elide=True)
+        title_label = _ArchiveTitle(full_title)
         src_dir = (it.get("src_dir") or "").strip()
         title_label.setToolTip(f"{full_title}\n\n{src_dir or '(根目录)'}\n{os.path.basename(it['file_path'])}")
-        info.addWidget(title_label)
-        plat = platform_cn(it["platform"])
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        header.addWidget(title_label)
+        badge = _asset_label(review.status, "assetBadge")
+        tone = ("ok" if review.status == "已完整" else "conflict" if review.blocked else
+                "gap" if review.needs_review else "plain")
+        badge.setProperty("reviewTone", tone)
+        badge.setToolTip(review.reason or review.kind)
+        badge.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        header.addWidget(badge, 0, Qt.AlignVCenter)
+        header.addStretch(1)
+        info.addLayout(header)
+        plat = asset_archive.platform_label(it["platform"])
         if it["platform"] == "bilibili" and "is_dynamic" in it:
             plat += " · 动态" if it["is_dynamic"] else " · 视频"
         author = (it.get("author") or "").strip() or "-"
-        author_line = QHBoxLayout()
-        author_line.setSpacing(8)
         row._asset_index_suffix = f"  ·  {plat}  ·  @{author}"
+        if it.get("video_id"):
+            row._asset_index_suffix += f"  ·  {it['video_id']}"
+        elif it.get("archive_conflict"):
+            row._asset_index_suffix += "  ·  独立媒体组"
         row._asset_index_label = _asset_label(f"#{index}" + row._asset_index_suffix, elide=True)
-        author_line.addWidget(row._asset_index_label, 1)
-        if no_dl:
-            flag = _asset_label("不可下载 · 右键可解除")
-            flag.setProperty("assetTone", "danger")
-            author_line.addWidget(flag)
-        info.addLayout(author_line)
-        existing_media = [m for m in it.get("media_files", [])
-                          if isinstance(m, dict) and m.get("path") and os.path.isfile(m["path"])]
+        info.addWidget(row._asset_index_label)
         imgs = sum(1 for media in existing_media if media["type"] == "image")
         vids = sum(1 for media in existing_media if media["type"] == "video")
         media_parts = []
-        if imgs:
+        if imgs or review.missing_covers:
             media_parts.append(f"图片 {imgs}")
-        if vids:
+        if vids or review.status == "缺少视频":
             media_parts.append(f"视频 {vids}")
-        media_text = "  ·  " + " / ".join(media_parts) if media_parts else ""
-        info.addWidget(_asset_label(f"播放 {_fmt(it['play_count'])}  ·  获赞 {_fmt(it['like_count'])}{media_text}", elide=True))
-        fname = os.path.basename(it["file_path"])
-        date = it["date_part"] if it["date_part"] else "-"
-        location = f"日期 {date}  ·  {src_dir + ' / ' if src_dir else ''}{fname}"
-        info.addWidget(_asset_label(location, elide=True))
+        if review.status == "图片不完整":
+            media_parts = [review.reason]
+        facts = (review.reason or review.kind) if review.blocked else (
+            f"播放 {_fmt(it['play_count'])}  ·  获赞 {_fmt(it['like_count'])}")
+        if media_parts:
+            facts += "  ·  " + " / ".join(media_parts)
+        info.addWidget(_asset_label(facts, elide=True))
+        day = it.get("date_part") or ""
+        date = f"{day[:4]}-{day[4:6]}-{day[6:]}" if day else "日期未知"
+        paths = {m["path"] for m in existing_media}
+        paths.update(m["path"] for m in it.get("archive_copies") or ())
+        paths.update(it.get("archive_records") or ())
+        if it.get("file_path"):
+            paths.add(it["file_path"])
+        dirs = len({Path(path).parent for path in paths})
+        location = f"{date}  ·  {dirs} 个目录 / {len(paths)} 个文件"
+        if review.copies:
+            location += f"（含 {review.copies} 份副本）"
+        location += f"  ·  {src_dir or '根目录'}"
+        location_label = _asset_label(location, elide=True)
+        location_label.setToolTip(f"{location}\n单击查看作品详情，右键查看文件操作")
+        info.addWidget(location_label)
         h.addLayout(info, 1)
+        h.addLayout(self._archive_row_actions(it, review))
+        return row
 
+    def _archive_row_actions(self, it, review):
+        """第一排只放当前下载动作，第二排始终保留上传和删除的位置。"""
         actions = QVBoxLayout()
         actions.setSpacing(6)
-        has_media = bool(existing_media)
-        dl_btn = _asset_action("重新下载" if has_media else "下载资源",
-                               lambda _=False, e=it: self._download_for_item(e, force=True),
-                               tip="重新下载（忽略已下载状态）" if has_media
-                               else "下载该条目的图片 / 视频资源")
-        if no_dl:
-            dl_btn.setEnabled(False)
-            dl_btn.setToolTip("已标记不可下载（纯文本无媒体），右键行可解除限制")
-        if vids and video_cover_inventory(existing_media)[1]:
-            video_actions = QHBoxLayout()
-            video_actions.setSpacing(8)
-            video_actions.addWidget(dl_btn, 1)
-            video_actions.addWidget(_asset_action(
-                "补封面", lambda _=False, e=it: self._open_cover_review(e),
-                tip="仅复核这条作品的本地视频，按封面制作页的样式生成缺失封面"))
-            actions.addLayout(video_actions)
+        repair = review.repair_label
+        has_media = bool(it.get("media_files"))
+        if review.missing_covers:
+            download = _asset_action(repair, lambda: self._open_cover_review(it),
+                                     tip="复核并生成这条作品缺失的封面，保留本地视频")
         else:
-            actions.addWidget(dl_btn)
+            force = not repair and (has_media or review.status == "纯文本")
+            label = repair or ("重新下载" if has_media else "下载资源")
+            tip = ("下载缺失的视频" if repair == "补视频" else
+                   "补齐缺少的图片或实况视频，跳过已有文件" if repair else
+                   "重新下载该作品的资源" if has_media else "下载这条作品的图片或视频")
+            download = _asset_action(label, lambda: self._download_for_item(it, force=force), tip=tip)
+            if self._download_blocked(it):
+                download.setEnabled(False)
+                download.setToolTip(review.reason or "当前作品没有可下载的资源")
+        actions.addWidget(download)
         secondary_actions = QHBoxLayout()
         secondary_actions.setSpacing(12)
-        secondary_actions.addWidget(_asset_action(
-            "上传腾讯文档", lambda _=False, e=it: self._upload_item_to_tcdoc(e),
-            tip="核验官方动态，确认后上传并读回校验"))
-        secondary_actions.addWidget(_asset_action("删除", lambda _=False, e=it: self._delete_item(e),
-                                                  danger=True, tip="选择要删除的关联文件"))
+        upload = _asset_action("上传腾讯文档", lambda: self._upload_item_to_tcdoc(it),
+                               tip="核验官方动态，确认后上传并读回校验")
+        delete = _asset_action("删除", lambda: self._delete_item(it), danger=True,
+                               tip="选择要删除的关联文件")
+        if not asset_review.action_for(it, review, "上传"):
+            upload.setEnabled(False)
+            upload.setToolTip("当前平台不支持上传腾讯文档")
+        if review.blocked:
+            for button in (download, upload, delete):
+                button.setEnabled(False)
+                button.setToolTip(review.reason or "资源包仅供浏览")
+        secondary_actions.addWidget(upload)
+        secondary_actions.addWidget(delete)
         actions.addLayout(secondary_actions)
-        h.addLayout(actions)
-        return row
+        return actions
+
+    def _add_archive_redownload(self, menu, it):
+        if self._review(it).repair_label and not self._download_blocked(it):
+            menu.addAction("重新下载").triggered.connect(lambda: self._download_for_item(it, force=True))
 
     def _row_context_menu(self, it, global_pos):
         """行右键菜单：复制媒体/链接、打开本地数据文件（MD）/ 打开本地媒体文件——存在哪项才显示哪项。"""
@@ -5792,12 +5994,24 @@ class AssetPage(BasePage):
         if not shown:
             menu.addAction("（该条目没有本地 MD / 媒体文件）").setEnabled(False)
         menu.addSeparator()
-        menu.addAction("上传到腾讯文档（官方动态）").triggered.connect(
-            lambda _=False, e=it: self._upload_item_to_tcdoc(e))
-        # 下载限制：纯文本自动标记可解除；正常条目可手动标记为不可下载
+        menu.addAction("作品详情…").triggered.connect(lambda: self._show_detail(it))
+        refresh = menu.addAction("刷新此条")
+        refresh.setToolTip("重新核对本条记录、媒体和归属并保存索引，不下载资源")
+        key = self._dl_key(it)
+        refresh.setEnabled(not (self._collected_loading or self._collected_pending
+                                or key in self._archive_reserved or key in self._cover_busy
+                                or self._dl_state.get(key) == "downloading" or self._cover_scanning))
+        refresh.triggered.connect(lambda: self._refresh_archive_entry(it))
+        if self._review(it).blocked:
+            menu.exec(global_pos)
+            return
+        self._add_archive_redownload(menu, it)
+        if asset_review.action_for(it, self._review(it), "上传"):
+            menu.addAction("上传到腾讯文档（官方动态）").triggered.connect(
+                lambda _=False, e=it: self._upload_item_to_tcdoc(e))
         menu.addSeparator()
         key = self._dl_key(it)
-        if self._no_dl_flagged(key):
+        if self._download_blocked(it):
             menu.addAction("解除下载限制（允许下载）").triggered.connect(
                 lambda _=False, k=key: self._unset_no_dl(k))
         else:
@@ -5805,24 +6019,57 @@ class AssetPage(BasePage):
                 lambda _=False, k=key: self._set_no_dl_manual(k))
         menu.exec(global_pos)
 
-    def _upload_item_to_tcdoc(self, it):
-        self._review_tcdoc([it], single=True)
-
-    def _batch_tcdoc_checked(self, *, check_only=False):
-        if self._view_mode != "entries":
+    def _refresh_archive_entry(self, item):
+        if not self._archive_ready():
             return
+        key = self._dl_key(item)
+        if (key in self._archive_reserved or key in self._cover_busy or self._cover_scanning
+                or self._dl_state.get(key) == "downloading"):
+            self.app.toast("此条仍在下载或补图，完成后可刷新", "info")
+            return
+        self._refresh_collected(keep_page=True, entry_path=item["file_path"])
+
+    def _archive_ready(self):
         if self._search_timer.isActive():
             self._search_timer.stop()
             self._apply_search()
-        if getattr(self, "_collected_loading", False) and (
-                self._collected_pending or self._loaded_view_scope != self._collected_request_scope):
-            self.app.toast("资产列表正在后台刷新，请等刷新完成后再操作；已下载文件不受影响", "info")
-            return
-        items = [it for it in self._collected_all_items if self._selection_key(it) in self._checked_keys]
+        ready = (self._view_mode == "entries" and not self._collected_view_error
+                 and not getattr(self, "_collected_loading", False)
+                 and not getattr(self, "_collected_pending", None)
+                 and self._loaded_view_scope == self._collected_scope())
+        if not ready:
+            self.app.toast("请等当前目录核对完成后再操作", "info")
+        return ready
+
+    def _archive_plan(self, operation, single=None):
+        if not self._archive_ready():
+            return [], []
+        items = [it for it in self._collected_all_items
+                 if (it is single if single is not None else self._selection_key(it) in self._checked_keys)]
         if not items:
-            self.app.toast("请先勾选当前列表里的作品", "info")
-            return
-        self._review_tcdoc(items, check_only=check_only)
+            self.app.toast("请先勾选当前筛选结果中的作品", "info")
+            return [], []
+        busy = {k for k, v in self._dl_state.items() if v == "downloading"}
+        busy.update(self._archive_reserved)
+        return asset_review.selection_plan(items, operation, self._review, busy, self._cover_busy)
+
+    def _archive_targets(self, operation, single=None):
+        todo, skipped = self._archive_plan(operation, single)
+        if skipped:
+            reasons = Counter(reason for _, reason in skipped)
+            summary = "，".join(f"{k} {v} 条" for k, v in reasons.most_common(3))
+            self.app.toast(f"可{operation} {len(todo)} 条，跳过 {len(skipped)} 条（{summary}）", "info")
+        return [it for it, _ in todo]
+
+    def _upload_item_to_tcdoc(self, it):
+        items = self._archive_targets("上传", it)
+        if items:
+            self._review_tcdoc(items, single=True)
+
+    def _batch_tcdoc_checked(self, *, check_only=False):
+        items = self._archive_targets("核验" if check_only else "上传")
+        if items:
+            self._review_tcdoc(items, check_only=check_only)
 
     def _batch_cover_checked(self):
         self._open_cover_review()
@@ -5831,22 +6078,8 @@ class AssetPage(BasePage):
         """单条与批量共用复核窗口。点击卡片只处理当前作品，不改动批量勾选。"""
         if self._view_mode != "entries" or self._cover_scanning:
             return
-        if self._search_timer.isActive():
-            self._search_timer.stop()
-            self._apply_search()
-        if getattr(self, "_collected_loading", False) and (
-                self._collected_pending or self._loaded_view_scope != self._collected_request_scope):
-            self.app.toast("资产列表正在后台刷新，请等刷新完成后再操作；已下载文件不受影响", "info")
-            return
-        if single is not None:
-            if not any(it is single for it in self._collected_all_items):
-                return
-            items = [single]
-        else:
-            items = [it for it in self._collected_all_items
-                     if self._selection_key(it) in self._checked_keys]
+        items = self._archive_targets("补封面", single)
         if not items:
-            self.app.toast("请先勾选要补封面的作品", "info")
             return
         existing = getattr(self, "_cover_dialog", None)
         if existing is not None:
@@ -5904,6 +6137,8 @@ class AssetPage(BasePage):
         # 固定点击时的筛选结果与媒体清单，后续切页、刷新或重新勾选都不扩大提交范围。
         entries = [dict(it) for it in items]
         for entry in entries:
+            entry.pop("archive_copies", None)
+            entry.pop("archive_records", None)
             if isinstance(entry.get("media_files"), list):
                 entry["media_files"] = [dict(m) if isinstance(m, dict) else m for m in entry["media_files"]]
         self._tcdoc_preparing = True
@@ -6101,48 +6336,6 @@ class AssetPage(BasePage):
             return {}
         return raw if isinstance(raw, dict) else {}
 
-    def _item_media_complete(self, it) -> bool:
-        """本地媒体是否已完整（批量下载跳过判定）。
-
-        视频条目核对视频和可补的封面，B站同一作品的多个视频分别检查；
-        图文条目本地图片数达到 raw json 里的预期图数即完整
-        （live 图视频计入媒体但不参与图片计数，缺图时下载会自动跳过已有文件只补缺）；
-        纯文本/独立媒体条目本身已有文件，视为完整。
-        """
-        mfs = [m for m in (it.get("media_files") or [])
-               if os.path.exists(m.get("path", ""))]
-        vid = str(it.get("video_id") or "")
-        plat = it.get("platform", "")
-        dtype = self._bili_dynamic_type(it) if plat == "bilibili" else ""
-        expected = int(it.get("expected_imgs") or 0)
-        # 抖音图集 note 的「视频ID」是作品 id（不是视频源），raw 里是 images 列表、
-        # 下载也走 note 图片分支（download_videos=False）→ 不能按「有无本地视频」
-        # 判定，否则图集已下全仍被判不完整（批量下载每次重下、筛选误报）。
-        is_video_item = (
-            (plat == "douyin" and bool(vid) and expected == 0)
-            or (plat == "bilibili" and bool(vid) and not vid.startswith("dyn_"))
-            or dtype == "av"
-            or (plat not in ("douyin", "bilibili") and self._item_known_video(it))
-        )
-        if is_video_item:
-            if not any(m["type"] == "video" for m in mfs):
-                return False
-            if plat == "bilibili" and missing_covers([{**it, "media_files": mfs}]):
-                return False
-            # 封面同样要求本地已落（资产页缩略图本地优先，网络封面会过期/403）；
-            # 无封面源（cover_url 空）的视频条目只看视频本体。
-            # 已有 B站视频只缺封面时，批量下载直接走补图流程。
-            if not (it.get("cover_url") or "").strip():
-                return True
-            return any(m["type"] == "image" for m in mfs)
-        n_imgs = sum(1 for m in mfs if m["type"] == "image")
-        if expected:
-            return n_imgs >= expected
-        # 预期图数未知：有可下载源（图/视频链接）但一张都没有 → 不完整
-        if it.get("video_url") or it.get("cover_url"):
-            return n_imgs > 0 or any(m["type"] == "video" for m in mfs)
-        return True
-
     def _item_is_text_only(self, it) -> bool:
         """纯文本条目：无任何可下载媒体源（无视频源、无图片/live、本地无媒体文件）。
 
@@ -6156,8 +6349,7 @@ class AssetPage(BasePage):
         plat = it.get("platform", "")
         if plat == "douyin" and vid:
             return False
-        if plat == "bilibili" and (vid and not vid.startswith("dyn_")
-                                  or self._bili_dynamic_type(it) == "av"):
+        if plat == "bilibili" and ((vid and not it.get("is_dynamic")) or it.get("_archive_av")):
             return False
         if self._item_has_video(it):
             return False
@@ -6174,9 +6366,11 @@ class AssetPage(BasePage):
             pics, lives = [], []
         return not pics and not lives
 
-    def _no_dl_flagged(self, key) -> bool:
-        """该条目是否被标记为不可下载（auto 纯文本自动 / manual 用户手动）。"""
-        return key in self._no_dl["auto"] or key in self._no_dl["manual"]
+    def _download_blocked(self, item):
+        review = self._review(item)
+        return (review.blocked or review.status == "手动不可下载"
+                or item.get("platform") not in asset_review.MEDIA_PLATFORM_NAMES
+                or (review.status == "纯文本" and self._dl_key(item) not in self._no_dl["allow"]))
 
     def _dl_threads(self, quiet: bool) -> int:
         """单条下载的线程数：批量模式条目间已并发（每条内部单流防请求风暴）；
@@ -6195,19 +6389,20 @@ class AssetPage(BasePage):
         quiet=True（批量）：sub_bridge 上报当前文件进度给总进度条，cancel_ev 联动取消。
         """
         key = self._dl_key(it)
-        if self._no_dl_flagged(key):
-            self.app.toast("该条目已标记为不可下载（纯文本无媒体），右键行可解除限制", "warning")
+        if self._download_blocked(it) or ((force or not quiet) and (not self._archive_ready()
+                or not any(row is it for row in self._collected_all_items))):
+            self.app.toast("当前作品没有可用的下载任务", "warning")
             if on_finished:
                 on_finished()
             return
         state = self._dl_state.get(key)
-        if state == "downloading":
-            self.app.toast("文件下载中，请稍后再试", "warning")
+        if state == "downloading" or key in self._archive_reserved or key in self._cover_busy:
+            self.app.toast("该作品正在排队、下载或补封面，请稍后再试", "warning")
             if on_finished:
                 on_finished()
             return
         # 旧的完成标记只说明下载过。缺图不重下视频，也不改变单条「重新下载」。
-        if not force and it.get("platform") == "bilibili" and not it.get("is_dynamic"):
+        if not force and self._review(it).missing_covers:
             files = [m for m in it.get("media_files") or [] if os.path.isfile(m["path"])]
             requests = missing_covers([{**it, "media_files": files}])
             if requests:
@@ -6224,14 +6419,22 @@ class AssetPage(BasePage):
                 cancelled = cancel_ev.is_set if cancel_ev is not None else None
                 run_bg(lambda: backfill_covers(requests, cancelled=cancelled), covers_done)
                 return
-        if state == "done" and not force:
-            self.app.toast("文件已下载完毕，请勿重复点击", "info")
+            # 视频已移动或封面来源失效时，绝不把只补图的任务切换为下载视频。
+            self._dl_state[key] = None
+            if on_finished:
+                on_finished()
+            return
+        if not force and not asset_review.action_for(it, self._review(it), "下载"):
             if on_finished:
                 on_finished()
             return
         self._dl_state[key] = "downloading"
         plat = it.get("platform", "")
-        if plat == "bilibili":
+        # 已知图集缺项时沿用原图与实况清单，避免按平台或笔记链接误入视频下载。
+        if not force and self._review(it).status == "图片不完整":
+            self._download_images_for_item(it, on_finished=on_finished, quiet=quiet, force=False,
+                                           sub_bridge=sub_bridge, cancel_ev=cancel_ev)
+        elif plat == "bilibili":
             self._download_bilibili_item(it, on_finished=on_finished, quiet=quiet, force=force,
                                          sub_bridge=sub_bridge, cancel_ev=cancel_ev)
         elif plat == "douyin" or (plat not in ("bilibili",) and self._item_has_video(it)):
@@ -6247,6 +6450,8 @@ class AssetPage(BasePage):
         """下载回执只更新对应条目，空产出也不回退到全盘扫描。"""
         if getattr(self, "_view_mode", "entries") != "entries":
             return
+        if new_paths:
+            self._acknowledge_archive_files(path for path, _ in new_paths)
         by_key = {self._dl_key(it): it for it in self._disk_items}
         for item in items:
             target = by_key.get(self._dl_key(item))
@@ -6254,6 +6459,17 @@ class AssetPage(BasePage):
                 continue  # 已换来源或条目已删除，不刷新无关页面。
             target["media_files"] = merge_asset_media(target, new_paths)
             self._refresh_item_row(target)
+        self._persist_collected_view()
+
+    def _persist_collected_view(self):
+        """回执同步保存完整清单，启动直接读库时也能恢复已完成的局部更新。"""
+        scope = self._loaded_view_scope
+        if (self._collected_loading or self._collected_view_error or not scope
+                or not scope[1].startswith("entries:") or scope != self._collected_scope()):
+            return
+        self._loaded_view_items = self._disk_items
+        if not asset_index.save_view(scope[0], self._disk_items, scope[1], self._loaded_view_metadata):
+            self.app.toast("索引保存失败，本次变更尚未保存，请点击刷新重试", "error")
 
     def _refresh_item_row(self, it) -> bool:
         """单条下载完成后的行级刷新：只换这一张卡片，不整页重渲染（滚动不跳底）。
@@ -6266,21 +6482,23 @@ class AssetPage(BasePage):
             return False
         if not any(x is it for x in self._disk_items):
             return False
-        plat = _CN2EN.get(self.plat_sel.currentText(), self.plat_sel.currentText())
+        self._archive_reviews.pop(id(it), None)
+        plat = self.plat_sel.currentData()
         status = self.status_sel.currentText()
         desc = self._time_desc
-        kw = (self._search_var or "").strip().lower()
+        kw = (self._search_var or "").strip().casefold()
         matches = bool(self._apply_item_filters([it], plat, status, desc, kw))
         idx = next((i for i, x in enumerate(self._collected_all_items) if x is it), None)
         if idx is None:
             if not matches:
                 return True
-            # 原来被筛掉、下载后应出现（如「已下载」筛选）：重算清单，保滚动位置
+            # 下载或补图后首次符合筛选，重算清单并保留滚动位置。
             self._collected_all_items = self._apply_item_filters(
                 self._disk_items, plat, status, desc, kw)
             self._sync_collected_rows(changed_keys={self._dl_key(it)})
             return True
         if matches:
+            self._sync_select_all()
             self._replace_collected_row(idx, it)
             return True
         del self._collected_all_items[idx]
@@ -6376,6 +6594,11 @@ class AssetPage(BasePage):
 
     def _sync_select_all(self):
         items = self._collected_all_items
+        if self._view_mode == "entries":
+            text = self._archive_summary_text(items)
+            self.archive_summary.setText(text)
+            self.archive_summary.setToolTip(text)
+            self.review_btn.setText("全部状态" if self.status_sel.currentText() == "待整理" else "待整理")
         checked = (bool(items) and len(self._checked_keys) >= len(items)
                    and all(self._selection_key(it) in self._checked_keys for it in items))
         blocked = self.select_all_cb.blockSignals(True)
@@ -6391,10 +6614,14 @@ class AssetPage(BasePage):
 
     def _toggle_select_all(self, state):
         """全选/取消：对所有筛选后的条目生效（含懒加载未渲染的）。"""
+        if not self._archive_ready():
+            self._sync_select_all()
+            return
+        keys = {self._selection_key(it) for it in self._collected_all_items}
         if bool(state):
-            self._checked_keys = {self._selection_key(it) for it in self._collected_all_items}
+            self._checked_keys.update(keys)
         else:
-            self._checked_keys.clear()
+            self._checked_keys.difference_update(keys)
         self._sync_select_all()
         for index in range(self.collected_layout.count()):
             row = self.collected_layout.itemAt(index).widget()
@@ -6408,33 +6635,9 @@ class AssetPage(BasePage):
         """并发批量下载所有勾选条目（线程数下拉）：仅初次下载（本地无媒体）或
         媒体不完整的才下载；已完整的直接跳过；部分图片缺失时下载内部会自动
         跳过已存在文件只补缺。进度走全局下载浮窗（每条目一个进度槽）。"""
-        items = [it for it in self._collected_all_items
-                 if self._selection_key(it) in self._checked_keys]
-        if not items:
-            self.app.toast("请先勾选要下载的条目", "info")
-            return
-        todo, skip, skip_no_dl = [], 0, 0
-        for it in items:
-            key = self._dl_key(it)
-            if self._no_dl_flagged(key):  # 不可下载标记（纯文本/手动）→ 跳过
-                skip_no_dl += 1
-                continue
-            if self._dl_state.get(key) == "downloading":
-                skip += 1
-                continue
-            if self._item_media_complete(it):  # 已有图/文且完整 → 跳过
-                skip += 1
-                self._dl_state[key] = "done"
-                continue
-            todo.append(it)
+        todo = self._archive_targets("下载")
         n = len(todo)
-        if skip and skip_no_dl:
-            self.app.toast(f"跳过 {skip} 条已完整、{skip_no_dl} 条不可下载，开始下载 {n} 条", "info")
-        elif skip:
-            self.app.toast(f"跳过 {skip} 条（已下载完整），开始下载 {n} 条", "info")
-        elif skip_no_dl:
-            self.app.toast(f"跳过 {skip_no_dl} 条不可下载（纯文本），开始下载 {n} 条", "info")
-        if not todo:
+        if not n:
             return
         try:
             threads = max(1, min(int(self.batch_thread_sel.currentText()), n))
@@ -6448,16 +6651,23 @@ class AssetPage(BasePage):
 
         # 调度器（全部在主线程跑：_launch 由按钮触发，_one_done 由 run_bg 的
         # done 回调触发，_download_for_item 的同步短路路径也在主线程）
-        st = {"active": 0, "done": 0, "next": 0, "finished": False}
+        self._archive_reserved.update(self._dl_key(it) for it in todo)
+        st = {"active": 0, "done": 0, "next": 0, "finished": False, "ok": 0}
         bridges = {}  # name -> _ProgressBridge（防 GC + 完成后释放）
 
         def _launch():
+            if st["finished"]:
+                return
+            if cancel_ev.is_set() and not st["active"]:
+                _all_done()
+                return
             while (not cancel_ev.is_set() and st["active"] < threads
                    and st["next"] < n):
                 it = todo[st["next"]]
                 i = st["next"] + 1
                 st["next"] += 1
                 key = self._dl_key(it)
+                self._archive_reserved.discard(key)
                 title = (it.get("title") or it.get("date_part") or "")[:32]
                 name = f"{i}. {title}" if title else f"条目 {i}"
                 bridge = _ProgressBridge()
@@ -6474,28 +6684,43 @@ class AssetPage(BasePage):
                     st["active"] -= 1
                     st["done"] += 1
                     # 下载链 done() 在回调前已写 _dl_state：done=成功，None=失败/取消
-                    card.handle_event("done", nm, self._dl_state.get(k) == "done")
+                    ok = self._dl_state.get(k) == "done"
+                    st["ok"] += int(ok)
+                    card.handle_event("done", nm, ok)
                     if cancel_ev.is_set() or st["done"] >= n:
-                        _all_done()
-                    else:
+                        if not st["active"]:
+                            _all_done()
+                    elif not st.get("starting"):
+                        # 同步回调由外层循环继续，避免连续跳过时递归。
                         _launch()
 
                 st["active"] += 1
                 card.handle_event("start", name)
-                self._download_for_item(it, force=False, on_finished=_one_done,
-                                        quiet=True, sub_bridge=bridge,
-                                        cancel_ev=cancel_ev)
+                st["starting"] = True
+                try:
+                    self._download_for_item(it, force=False, on_finished=_one_done,
+                                            quiet=True, sub_bridge=bridge,
+                                            cancel_ev=cancel_ev)
+                except Exception:
+                    if name in bridges:
+                        self._dl_state[key] = None
+                        _one_done()
+                    else:
+                        raise
+                finally:
+                    st["starting"] = False
 
         def _all_done():
             if st["finished"]:
                 return  # 取消时每个在途条目都会走到这：只汇总一次，防重复 toast/刷新
             st["finished"] = True
+            self._archive_reserved.difference_update(self._dl_key(it) for it in todo[st["next"]:])
             if cancel_ev.is_set():
-                card.finish(f"已取消（完成 {st['done']}/{n}）")
-                self.app.toast(f"批量下载已取消（完成 {st['done']}/{n}）", "warning")
+                message = f"已取消，成功 {st['ok']} / {n} 条"
             else:
-                card.finish(f"批量下载完成 {st['done']} 条")
-                self.app.toast(f"批量下载完成 {st['done']} 条", "success")
+                message = f"批量下载成功 {st['ok']} 条，未完成 {n - st['ok']} 条"
+            card.finish(message)
+            self.app.toast(message, "success" if st["ok"] == n else "warning")
         _launch()
 
     def _download_bilibili_item(self, it, on_finished=None, quiet=False, force=False,
@@ -6709,6 +6934,9 @@ class AssetPage(BasePage):
 
     def _delete_item(self, it):
         """删除当前资产：按类别选择（图片/视频/文本/全部）。"""
+        if (not self._archive_ready() or not any(row is it for row in self._collected_all_items)
+                or self._review(it).blocked):
+            return
         files = collect_asset_files(it)
         doc_files = files["docs"]
         img_files = files["images"]
@@ -6842,6 +7070,7 @@ class AssetPage(BasePage):
         """按删除回执修补关联条目和当前页，不重新扫描导出目录。"""
         if not deleted_paths:
             return
+        self._acknowledge_archive_files(deleted_paths)
         removed = set()
         changed = set()
         for item in self._disk_items:
@@ -6870,16 +7099,24 @@ class AssetPage(BasePage):
             self._disk_items = [it for it in self._disk_items if id(it) not in removed]
         if self._loaded_view_scope and self._loaded_view_scope[1].startswith("entries:"):
             self._loaded_view_items = self._disk_items
+            self._persist_collected_view()
         if getattr(self, "_view_mode", "entries") != "entries":
             return
-        plat = _CN2EN.get(self.plat_sel.currentText(), self.plat_sel.currentText())
+        self._archive_reviews.clear()
+        self._rebuild_archive_authors()
         self._collected_all_items = self._apply_item_filters(
-            self._disk_items, plat, self.status_sel.currentText(),
-            self._time_desc, (self._search_var or "").strip().lower())
+            self._disk_items, self.plat_sel.currentData(), self.status_sel.currentText(),
+            self._time_desc, (self._search_var or "").strip().casefold())
         self._sync_collected_rows(changed_keys=changed)
 
     def _extract_pic_urls(self, it) -> tuple:
-        return extract_pic_urls(it)
+        try:
+            raw = CollectedRecordReader().read(it["file_path"][:-5] + "_raw.json")
+        except FileNotFoundError:
+            raw = self._ensure_raw(it)
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+            return [], []
+        return pic_urls_from_data(raw)
 
     def _download_images_for_item(self, it, on_finished=None, quiet=False, force=False,
                                   sub_bridge=None, cancel_ev=None):
@@ -6897,7 +7134,9 @@ class AssetPage(BasePage):
             if it["platform"] != "weibo" or not pics:
                 pics.insert(0, cover)  # 封面优先下载（列表里预览的就是它）
         if not pics and not lives:
-            self.app.toast("此条目无可下载图片（raw json 无 pics 且无封面）", "warning")
+            self._dl_state[self._dl_key(it)] = None
+            if not quiet:
+                self.app.toast("此条目无可下载图片（raw json 无 pics 且无封面）", "warning")
             if on_finished:
                 on_finished()
             return
@@ -7077,16 +7316,19 @@ class AssetPage(BasePage):
 
     def on_show(self):
         self._cover_paused = False
+        self._archive_visible = True
         self._ov_page_visible = True
         if self._ov_event_view_active():
             self._ov_ensure_events()
         if not getattr(self, "_collected_loading", False):
-            if time.monotonic() - getattr(self, "_collected_refreshed_at", 0) > 30:
+            if self._loaded_view_scope != self._collected_scope():
                 self._refresh_collected(keep_page=True,
                                         show_loading=not hasattr(self, "_collected_refreshed_at"),
-                                        refresh_disk=hasattr(self, "_collected_refreshed_at"))
+                                        refresh_disk=False)
             else:
-                self._backfill_bili_covers()
+                if self._view_mode == "entries" and self._archive_changes is None:
+                    self._watch_archive(self._loaded_view_scope)
+        self._resume_archive_sync()
         # 首次显示归档时优先核对清单。切入采集记录本来就会刷新，
         # 仅在该页可见时才需要额外处理离开资产库后再返回的情况。
         if (self.tabs.tabText(self.tabs.currentIndex()) == "采集记录"

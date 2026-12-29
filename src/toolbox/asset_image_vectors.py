@@ -5,7 +5,8 @@
 owner：仅本模块写入；readers 为 L3 asset_image_search。
 primary/derived：派生缓存，可由本地图片 + 图识别模型随时重建，无需备份。
 去重键：规范化绝对路径（os.path.normcase + abspath）。
-保留/清理：不自动删除；文件或模型变化按文件戳/模型标识失效，可手动 clear()。
+保留/清理：通知精确失效替换/删除路径；目录补查复用未变文件戳，手动 clear() 保留。
+局部接口遇到未知 schema 拒绝，不清空其它特征；schema 仍为 1，无存储迁移。
 schema 版本：1；版本不符时丢弃派生缓存并重建。
 会被后台线程调用，每次短连接（WAL + busy timeout），禁止共享连接。
 """
@@ -18,7 +19,10 @@ import threading
 import time
 from pathlib import Path
 
-import numpy as np
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import numpy as np
 
 SCHEMA_VERSION = 1
 
@@ -53,7 +57,7 @@ def _key(path) -> str:
     return os.path.normcase(os.path.abspath(str(path)))
 
 
-def _connect():
+def _connect(*, reset=True):
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=15.0)
@@ -67,6 +71,9 @@ def _connect():
                      (str(SCHEMA_VERSION),))
         conn.commit()
     elif str(row[0]) != str(SCHEMA_VERSION):
+        if not reset:
+            conn.close()
+            raise ValueError('asset_image_cache_version')
         # 派生缓存可安全丢弃重建，不迁移旧特征
         conn.execute("DELETE FROM vectors")
         conn.execute("UPDATE meta SET value=? WHERE key='schema_version'",
@@ -77,6 +84,7 @@ def _connect():
 
 def fetch_many(items, model: str) -> dict[str, np.ndarray]:
     """按 [(路径, mtime, size)] 取有效特征，返回 {规范化路径: 向量}。"""
+    import numpy as np
     rows = [(_key(path), float(mtime), int(size)) for path, mtime, size in items]
     out: dict[str, np.ndarray] = {}
     if not rows:
@@ -114,6 +122,7 @@ def upsert_many(rows) -> None:
     """写入特征：[(路径, mtime, size, model, dim, float32 向量)]。"""
     if not rows:
         return
+    import numpy as np
     now = time.time()
     data = []
     for path, mtime, size, model, dim, vector in rows:
@@ -154,6 +163,46 @@ def count(model: str = "") -> int:
                 conn.close()
     except Exception:  # noqa: BLE001
         return 0
+
+
+def discard_paths(paths) -> bool:
+    """只失效明确路径，缺失缓存无需创建；同名替换即使保留文件戳也会失效。"""
+    keys = {_key(p) for p in paths}
+    if not keys or not db_path().is_file():
+        return True
+    try:
+        with _lock:
+            conn = _connect(reset=False)
+            try:
+                conn.executemany("DELETE FROM vectors WHERE path=?", [(p,) for p in keys])
+                conn.commit()
+            finally:
+                conn.close()
+        return True
+    except Exception:
+        return False
+
+
+def changed_paths(items):
+    """已核验文件戳中没有有效缓存的精确路径；失败拒绝，不能误判为无需更新。"""
+    stamps = {_key(p): (float(mt), int(size)) for p, mt, size in items}
+    if not stamps or not db_path().is_file():
+        return set(stamps)
+    stale = set(stamps)
+    with _lock:
+        conn = _connect(reset=False)
+        try:
+            keys = list(stamps)
+            for start in range(0, len(keys), 400):
+                batch = keys[start:start + 400]
+                marks = ','.join('?' for _ in batch)
+                for p, mt, size in conn.execute(
+                        f'SELECT path,mtime,size FROM vectors WHERE path IN ({marks})', batch):
+                    if (mt, size) == stamps[p]:
+                        stale.discard(p)
+        finally:
+            conn.close()
+    return stale
 
 
 def clear() -> bool:

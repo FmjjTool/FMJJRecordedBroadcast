@@ -11,7 +11,7 @@ from uuid import uuid4
 from toolbox.config_manager import get_config_dir_readonly
 from toolbox.durable_io import atomic_write_json, exclusive_file_lock
 
-from .contracts import ProofreadError, RULES, normalize_row_policy
+from .contracts import ProofreadError, RULES, normalize_row_policy, normalize_account_filter
 
 _ID = re.compile(r"^[0-9a-f]{32}$")
 _FILE = "tcdoc_proofreading_plans.json"
@@ -58,6 +58,8 @@ def _normalized(plan):
     for item in plan.get("bindings") or []:
         binding = {key: str(item.get(key) or "") for key in ("source", "target", "argument")}
         binding["rule"] = str(item.get("rule") or "original")
+        if binding["rule"] == "regex_replace":
+            binding["replacement"] = str(item.get("replacement") or "")
         if not binding["source"].startswith("/") or not binding["target"] or binding["rule"] not in RULES:
             raise ProofreadError("字段对应或处理规则不完整，请核对后保存")
         bindings.append(binding)
@@ -65,6 +67,7 @@ def _normalized(plan):
         raise ProofreadError("请设置字段对应与目标行匹配键后保存")
     result["bindings"] = bindings
     result["row_policy"] = normalize_row_policy(plan.get("row_policy"))
+    result["account_filter"] = normalize_account_filter(plan.get("account_filter"))
     return result
 
 

@@ -334,7 +334,7 @@ def _write_text(stream, file_format, info, rows):
 
 
 def write_document(directory, platform, conv_uid, file_format, *, start, end, include_images,
-                   expected_owner, pdf_renderer, progress, cancel_event):
+                   pdf_renderer, progress, cancel_event):
     """Called with the platform output lock held and its registered directory."""
     if (file_format not in ("pdf", "txt", "csv") or type(file_format) is not str
             or type(include_images) is not bool or (include_images and file_format != "pdf")):
@@ -356,8 +356,6 @@ def write_document(directory, platform, conv_uid, file_format, *, start, end, in
     thumbnail = _thumbnails(directory.path, check) if include_images else None
     with store.document_messages(directory, platform, conv_uid, start_ms=first, end_ms=after) as snapshot:
         conv, me_uid, total, messages = snapshot
-        if expected_owner is not None and expected_owner != me_uid:
-            raise ChatExportError("storage", detail="本机记录所属账号已变化，请刷新记录后重新选择会话")
         if not total:
             raise ChatExportError("empty", detail="请调整日期范围或更新此会话后重试")
         title = _name(conv["name"]) or "未命名会话"

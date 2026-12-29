@@ -35,6 +35,8 @@ _LABELS = {"id": "编号", "title": "标题", "name": "名称",
            "data": "业务数据", "raw_data": "原始数据", "raw_json": "原始数据"}
 _CST = timezone(timedelta(hours=8))
 _TECHNICAL_FIELDS = frozenset({"_source_evidence"})
+_ACCOUNT_NAMES = frozenset({"account", "account_id", "account_name", "author_name", "author_id", "uid",
+    "账号", "账户", "账号名称", "账号归档名称", "作者", "作者名称", "昵称", "发布账号", "直播账户", "group_no"})
 
 
 def _check(cancel):
@@ -96,9 +98,89 @@ def delete_plan(identifier, *, root=None):
     return store.delete_plan(identifier, root=root)
 
 
-def load_source(source_id, *, roots=None, cancel=None, progress=None):
+def load_file(path, *, text_mode="auto", cancel=None, progress=None):
+    """Explicit local export selection; reuse bounded readers and stable content evidence."""
+    from . import readers, sources
+    _check(cancel)
+    candidate, root = readers._safe_path(path)
+    if candidate.suffix.lower() not in {".json", ".jsonl", ".ndjson", ".csv", ".tsv",
+            ".xlsx", ".xlsm", ".xltx", ".xltm", ".txt", ".md", ".markdown",
+            ".html", ".htm", ".docx", ".pdf", ".xml", ".bcc", ".srt", ".vtt"}:
+        raise ProofreadError("请选择 JSON、XLSX、TXT、CSV 或受支持的文档导出文件")
+    before = sources._stamp(candidate, root, cancel)
+    parsed = readers.read_file(candidate, root=root, cancel=cancel, progress=progress, text_mode=text_mode)
+    if sources._stamp(candidate, root, cancel) != before:
+        raise ProofreadError("导出文件在读取期间发生变化，请保存完成后重读")
+    if any(item.get("status") not in {"ready", "empty", "metadata"} for item in parsed):
+        item = next(item for item in parsed if item.get("status") not in {"ready", "empty", "metadata"})
+        raise ProofreadError(item.get("message") or "导出文件读取失败，未返回部分数据")
+    result = []
+    for item in parsed:
+        _check(cancel)
+        result.append({**item, "id": "local-file:" + item["key"],
+                       "source_id": "local-file", "source_name": "本地导出文件",
+                       "name": candidate.name + " / " + item["name"],
+                       "function_path": "手动选择导出文件",
+                       "rows": [_clean(row) for row in item["rows"]],
+                       "evidence": [deepcopy(before), *deepcopy(item.get("evidence") or [])]})
+    return result
+
+
+def account_choices(dataset, pointer, *, cancel=None):
+    """Exact scalar values from the chosen source field; never consult login/account storage."""
+    from .contracts import normalize_account_filter
+    normalize_account_filter({"field": pointer, "values": []})
+    _business_pointer(pointer)
+    found = OrderedDict()
+    for row in dataset.get("rows") or []:
+        _check(cancel)
+        value = value_at(row, pointer)
+        if isinstance(value, (dict, list)):
+            raise ProofreadError("账号筛选字段包含对象或数组，请改选具体的账号名称或编号字段")
+        key = _json(value)
+        if len(key) > 4096:
+            raise ProofreadError("所选字段的值过长，请改选账号名称或编号字段")
+        item = found.setdefault(key, {"key": key, "label": _text(value) or "（未标注账号）", "count": 0})
+        item["count"] += 1
+        if len(found) > 10000:
+            raise ProofreadError("所选字段超过 10000 个不同值，请改选账号名称或编号字段")
+    return list(found.values())
+
+
+def account_labels(selection):
+    """Readable selected values for the UI; persisted selectors remain exact JSON scalars."""
+    from .contracts import normalize_account_filter
+    selected = normalize_account_filter(selection)
+    return [_text(json.loads(value)) or "（未标注账号）" for value in selected.get("values") or []]
+
+
+def filter_dataset(dataset, selection=None, *, cancel=None):
+    from .contracts import normalize_account_filter
+    selection = normalize_account_filter(selection)
+    if not selection:
+        return dataset
+    pointer, wanted = selection["field"], set(selection["values"])
+    _business_pointer(pointer)
+    rows, present, missing = [], False, object()
+    for row in dataset.get("rows") or []:
+        _check(cancel)
+        value = value_at(row, pointer, missing=missing)
+        present = present or value is not missing
+        if value is missing:
+            value = None
+        if isinstance(value, (dict, list)):
+            raise ProofreadError("账号筛选字段已变成对象或数组，请重新选择")
+        if _json(value) in wanted:
+            rows.append(row)
+    if not present and dataset.get("rows"):
+        raise ProofreadError("账号筛选字段已缺失，请重新选择账号范围")
+    return {**dataset, "rows": rows}
+
+
+def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False, batch=None, reference=False):
     from . import sources
-    result = sources.load_source(source_id, roots=roots, cancel=cancel, progress=progress)
+    result = sources.load_source(source_id, roots=roots, cancel=cancel, progress=progress,
+                                 lazy=lazy, batch=batch, reference=reference)
     last_progress = 0.0
 
     def notify(message, *, force=False):
@@ -174,7 +256,23 @@ def _unescape(part):
     return part.replace("~2", "*").replace("~1", "/").replace("~0", "~")
 
 
-def value_at(row, pointer):
+def _business_pointer(pointer):
+    from .readers import _secret_key
+    if any(_secret_key(_unescape(part)) or _unescape(part) in _TECHNICAL_FIELDS
+           for part in pointer[1:].split("/")):
+        raise ProofreadError("此字段不能作为业务参考或账号筛选")
+
+
+def account_fields(available):
+    """UI-ready scalar candidates, with likely account/name fields first."""
+    result = [dict(f) for f in available if not f["key"].startswith("/原自动获取/")
+              and not any(kind in f.get("kind", "") for kind in ("对象", "数组"))]
+    for field in result:
+        field["account_candidate"] = _unescape(field["key"].rsplit("/", 1)[-1]).casefold() in _ACCOUNT_NAMES
+    return sorted(result, key=lambda f: not f["account_candidate"])
+
+
+def value_at(row, pointer, *, missing=None):
     """取嵌套值；数组投影保留顺序，不将不同数组做笛卡尔积。"""
     if not pointer:
         return row
@@ -187,10 +285,10 @@ def value_at(row, pointer):
         part, tail = parts[0], parts[1:]
         if part == "*":
             if not isinstance(node, list):
-                return None
+                return missing
             return [visit(child, tail) for child in node]
         key = _unescape(part)
-        return visit(node.get(key), tail) if isinstance(node, dict) and key in node else None
+        return visit(node.get(key), tail) if isinstance(node, dict) and key in node else missing
 
     return visit(row, pointer[1:].split("/"))
 
@@ -223,7 +321,7 @@ def fields(dataset, *, target=None, roots=None, mappings=None, cancel=None):
     """遍历全部记录发现字段；样例只影响显示，不限制可用字段数量。"""
     rows = _automatic_dataset(dataset, target=target, roots=roots, mappings=mappings, cancel=cancel).get("rows") or []
     found = OrderedDict()
-    for row in rows:
+    for row_no, row in enumerate(rows, 1):
         _check(cancel)
         present = set()
 
@@ -234,11 +332,14 @@ def fields(dataset, *, target=None, roots=None, mappings=None, cancel=None):
             if pointer:
                 item = found.setdefault(pointer, {"key": pointer, "label": " / ".join(labels),
                                                    "kinds": set(), "sample": "",
+                                                   "sample_row": 0,
                                                    "present": 0, "total": len(rows)})
                 item["kinds"].add(_kind(node))
                 if item["sample"] == "" and node is not None:
                     sample = _text(node)
                     item["sample"] = sample[:200] + ("…" if len(sample) > 200 else "")
+                    if sample:
+                        item["sample_row"] = row_no
                 if pointer not in present:
                     item["present"] += 1
                     present.add(pointer)
@@ -265,9 +366,16 @@ def fields(dataset, *, target=None, roots=None, mappings=None, cancel=None):
     return result
 
 
-def apply_rule(value, rule="original", argument=""):
+def apply_rule(value, rule="original", argument="", *, replacement="", cancel=None):
     if rule not in RULES:
         raise ProofreadError("处理规则已失效，请重新选择")
+    if rule in {"regex_extract", "regex_replace"}:
+        from .regex_rules import apply_many
+        result = apply_many([None if value is None else _text(value)], rule, argument,
+                            replacement, cancel=cancel)[0]
+        if result.get("error"):
+            raise ProofreadError(result["error"])
+        return result.get("value")
     if rule == "legacy_raw":
         from toolbox.tcdoc import field_maps
         return field_maps.raw_value({"value": value}, "@value")
@@ -406,12 +514,124 @@ def _fingerprint(payload):
     target = payload.get("target") or {}
     return _digest({key: payload.get(key) for key in ("schema_version", "headers", "rows",
                       "mapping", "key_col", "source_signature", "plan", "evidence", "errors")} | {
+        **({"reference_only": payload["reference_only"]} if "reference_only" in payload else {}),
         "target": {k: target.get(k) for k in ("doc_key", "tab_id", "columns")}})
+
+
+def _binding_value(value, binding, field, *, transformed=False, cancel=None):
+    """单字段参考与完整校对共用转换、目标类型校验和选项延期口径。"""
+    from toolbox.tcdoc import openapi
+    kind = int(field.get("fieldType") or 0)
+    if kind not in openapi.SUPPORTED_TYPES:
+        raise ProofreadError("目标列是只读或暂不支持的类型，请重新选择")
+    if not transformed:
+        value = apply_rule(value, binding.get("rule", "original"), str(binding.get("argument") or ""),
+                           replacement=str(binding.get("replacement") or ""), cancel=cancel)
+    if kind == 1 and isinstance(value, (dict, list)):
+        value = _json(value)
+    if kind not in {9, 17} or field.get("_options"):
+        ok, reason = openapi.encode_value(field, value)
+        if not ok:
+            raise ProofreadError(str(reason))
+    return value
+
+
+def field_reference(dataset, plan, target, source, *, row_no=1, roots=None, mappings=None, cancel=None):
+    """只读当前行的完整原值、规则值和目标快照参考；不生成交接许可。
+
+    唯一匹配复用中间层的字段编码与比较。没有唯一匹配时返回最多三个
+    列样例，并明确区分状态；不拿相似行或首行冒充当前行的已有值。
+    """
+    from toolbox.tcdoc import mapping_workflow as workflow, openapi
+    dataset = filter_dataset(dataset, plan.get("account_filter"), cancel=cancel)
+    rows = dataset.get("rows") or []
+    if isinstance(row_no, bool) or not isinstance(row_no, int) or not 1 <= row_no <= len(rows):
+        raise ProofreadError("参考行已失效，请重新选择来源记录")
+    if not isinstance(source, str) or not source.startswith("/"):
+        raise ProofreadError("请先选择来源字段")
+    _business_pointer(source)
+    _check(cancel)
+    data = _automatic_dataset({**dataset, "rows": [_clean(rows[row_no - 1])]},
+                              target=target, roots=roots, mappings=mappings, cancel=cancel)
+    original = data["rows"][0]
+    raw = value_at(original, source)
+    columns = {str(f.get("fieldID") or f.get("id")): f for f in target.get("columns") or []}
+    bindings = plan.get("bindings") or []
+    binding = next((b for b in bindings if b.get("source") == source), {})
+    field = columns.get(str(binding.get("target"))) or {}
+    if str(field.get("fieldTitle") or field.get("name") or "").casefold().replace("-", "_") in _SECRET_KEYS:
+        raise ProofreadError("此目标列不能作为业务参考")
+    result = {"row_no": row_no, "row_count": len(rows),
+              "row_name": _text(value_at(original, plan["row_name_source"]))
+                          if plan.get("row_name_source") else "",
+              "source": deepcopy(raw), "final": None, "error": "",
+              "target_state": "unconfigured", "target_values": [], "record_id": "",
+              "target_message": "先选择目标列和对应匹配字段，可查看该列已有样例",
+              "snapshot_at": str(target.get("fetched_at") or ""), "deferred": False}
+    if not field:
+        result["error"] = "请选择腾讯目标列，查看规则处理后的待录入值"
+        return result
+    try:
+        result["final"] = _binding_value(raw, binding, field, cancel=cancel)
+        result["deferred"] = int(field.get("fieldType") or 0) in {9, 17} and not field.get("_options")
+    except (ValueError, TypeError, OverflowError) as exc:
+        result["error"] = str(exc)
+    match_id = str(plan.get("match_field") or "")
+    matches = [b for b in bindings if str(b.get("target")) == match_id]
+    key_field = columns.get(match_id)
+    records = target.get("records") or []
+    record = None
+    if match_id and key_field and len(matches) == 1:
+        try:
+            key_value = _binding_value(value_at(original, matches[0]["source"]), matches[0], key_field, cancel=cancel)
+            title = str(key_field.get("fieldTitle") or "")
+            action = workflow.compare([title], [{title: key_value}], {title: match_id},
+                                      {match_id: key_field}, title, records)[0]
+            result["record_id"] = str(action.get("record_id") or "")
+            candidates = [r for r in records if result["record_id"]
+                          and str(r.get("recordID")) == result["record_id"]]
+            if len(candidates) > 1:
+                raise ProofreadError("目标快照记录编号重复，无法确认已有值")
+            record = candidates[0] if candidates else None
+            if record is not None:
+                result.update(target_state="matched", target_message="唯一匹配行的已有值")
+            elif action.get("op") == "新增":
+                result.update(target_state="unmatched", target_message="目标快照没有匹配行；下方仅为该列格式样例")
+            else:
+                message = str(action.get("message") or "匹配值无法确认")
+                result.update(target_state="ambiguous" if "多行相同标识" in message else "invalid",
+                              target_message=message + "；下方仅为该列格式样例")
+        except (ValueError, TypeError, OverflowError) as exc:
+            result.update(target_state="invalid", record_id="",
+                          target_message=str(exc) + "；下方仅为该列格式样例")
+    title = str(field.get("fieldTitle") or field.get("name") or "")
+    candidates = [record] if record is not None else records
+    for candidate in candidates:
+        _check(cancel)
+        value = openapi.display_value(field, _clean((candidate.get("values") or {}).get(title)))
+        if record is not None or (value and value not in result["target_values"]):
+            result["target_values"].append(value)
+        if len(result["target_values"]) >= 3:
+            break
+    return result
+
+
+def _regex_values(data, bindings, *, cancel=None):
+    from .regex_rules import apply_many
+    result = {}
+    for binding, _field, title in bindings:
+        if binding.get("rule") in {"regex_extract", "regex_replace"}:
+            values = [value_at(row, binding["source"]) for row in data.get("rows") or []]
+            result[title] = apply_many([None if v is None else _text(v) for v in values],
+                binding["rule"], str(binding.get("argument") or ""),
+                str(binding.get("replacement") or ""), cancel=cancel)
+    return result
 
 
 def preview(dataset, plan, target, *, roots=None, mappings=None, cancel=None, progress=None):
     from toolbox.tcdoc import mapping_workflow as workflow, openapi
-    data = _automatic_dataset(dataset, target=target, roots=roots, mappings=mappings, cancel=cancel)
+    catalogue = _automatic_dataset(dataset, target=target, roots=roots, mappings=mappings, cancel=cancel)
+    data = filter_dataset(catalogue, plan.get("account_filter"), cancel=cancel)
     plan = _clean(deepcopy(plan))
     plan["row_policy"] = normalize_row_policy(plan.get("row_policy"))
     target = deepcopy(target)
@@ -426,7 +646,10 @@ def preview(dataset, plan, target, *, roots=None, mappings=None, cancel=None, pr
         errors.append("方案的目标表已变化，请重新选择并校对")
     columns = target.get("columns") or []
     field_by_id = {str(f.get("fieldID")): f for f in columns if f.get("fieldID")}
-    all_fields = {f["key"] for f in fields(data, cancel=cancel)}
+    # A parameter can be absent in the selected account's rows yet still belong
+    # to this dataset (and accept a default-value rule). Validate its identity
+    # against all records, then convert only the rows in the selected range.
+    all_fields = {f["key"] for f in fields(catalogue, cancel=cancel)}
     headers, mapping, bindings = [], {}, []
     seen = set()
     for binding in plan.get("bindings") or []:
@@ -454,6 +677,7 @@ def preview(dataset, plan, target, *, roots=None, mappings=None, cancel=None, pr
     key_col = next((h for h, fid in mapping.items() if fid == plan.get("match_field")), "")
     if not key_col:
         errors.append("请选择已对应的唯一标识列，用于匹配目标行")
+    regex_values = _regex_values(data, bindings, cancel=cancel)
     rows, details = [], []
     for pos, original in enumerate(data.get("rows") or [], 1):
         _check(cancel)
@@ -462,17 +686,13 @@ def preview(dataset, plan, target, *, roots=None, mappings=None, cancel=None, pr
             value = value_at(original, binding["source"])
             raw_values[title] = deepcopy(value)
             try:
-                value = apply_rule(value, binding.get("rule", "original"), str(binding.get("argument") or ""))
-                # 文本字段保留对象/数组的完整 JSON，避免 Python repr 或原 API 的标量丢失。
-                if int(field.get("fieldType") or 0) == 1 and isinstance(value, (dict, list)):
-                    value = _json(value)
-                # 本地字段快照不含下拉选项；交接后由实时字段校验，不猜测选项。
-                deferred = int(field.get("fieldType") or 0) in {9, 17} and not field.get("_options")
-                if not deferred:
-                    ok, reason = openapi.encode_value(field, value)
-                    if not ok:
-                        raise ProofreadError(str(reason))
-                final[title] = value
+                transformed = title in regex_values
+                if transformed:
+                    converted = regex_values[title][pos - 1]
+                    if converted.get("error"):
+                        raise ProofreadError(converted["error"])
+                    value = converted.get("value")
+                final[title] = _binding_value(value, binding, field, transformed=transformed, cancel=cancel)
             except (ValueError, TypeError, OverflowError) as exc:
                 row_errors.append(f"「{title}」：{exc}")
         name_source = plan.get("row_name_source")
@@ -502,8 +722,33 @@ def preview(dataset, plan, target, *, roots=None, mappings=None, cancel=None, pr
               "target": target, "source_signature": _digest({"id": data.get("id"),
                        "rows": data.get("rows") or [], "evidence": data.get("evidence") or []}),
               "evidence": deepcopy(data.get("evidence") or [])}
+    if data.get("reference_only"):
+        result["reference_only"] = True
+        result["warnings"].append("仅测试参考样本；实际录入请在原页面选择数据")
     result["fingerprint"] = _fingerprint(result)
     return result
+
+
+def confirm_bindings(preview_result, *, dataset, plan, target, roots=None, mappings=None, cancel=None):
+    """确认测试通过且仍对应当前数据/规则的绑定；不保存、不录入。"""
+    _check(cancel)
+    if (preview_result.get("schema_version") != SCHEMA_VERSION or not preview_result.get("rows")
+            or preview_result.get("errors")
+            or preview_result.get("fingerprint") != _fingerprint(preview_result)):
+        raise ProofreadError("临时测试组未通过，请测试成功后再确认绑定")
+    expected = _clean(deepcopy(plan))
+    expected["row_policy"] = normalize_row_policy(expected.get("row_policy"))
+    if expected != preview_result.get("plan") or any(
+            (preview_result.get("target") or {}).get(key) != target.get(key)
+            for key in ("doc_key", "tab_id", "columns", "records")):
+        raise ProofreadError("测试后对应规则或目标已变化，请重新测试")
+    data = filter_dataset(_automatic_dataset(dataset, target=target, roots=roots, mappings=mappings,
+                                             cancel=cancel), expected.get("account_filter"), cancel=cancel)
+    signature = _digest({"id": data.get("id"), "rows": data.get("rows") or [],
+                         "evidence": data.get("evidence") or []})
+    if signature != preview_result.get("source_signature"):
+        raise ProofreadError("测试后参考数据已变化，请重新测试")
+    return deepcopy(expected.get("bindings") or [])
 
 
 def _verify_evidence_file(evidence, *, cancel=None, verify_content=True, journal=False):
@@ -551,6 +796,8 @@ def validate_handoff(payload, *, cancel=None, verify_content=True):
         raise ProofreadError("校对结果仍有错误，请修正后重新预览")
     if payload.get("fingerprint") != _fingerprint(payload):
         raise ProofreadError("校对结果或规则已变化，请重新预览并确认")
+    if payload.get("reference_only"):
+        raise ProofreadError("参考样本仅供配置测试，不能作为实际录入数据；请在原页面选择录入范围")
     for evidence in payload.get("evidence") or []:
         _check(cancel)
         if not isinstance(evidence, dict) or not evidence.get("path"):
@@ -629,7 +876,7 @@ def _automatic_dataset(dataset, *, target=None, roots=None, mappings=None, cance
                 if key not in session:
                     session[key] = row.get(chinese)
             context = row.get("_source_context") or {}
-            account = str(row.get("账号") or context.get("账号") or context.get("账户")
+            account = str(row.get("account") or row.get("账号") or context.get("账号") or context.get("账户")
                           or context.get("账号归档名称") or "")
             values = bridge._live_row(bridge._live_account_label(account, live_options), session)["values"]
         elif sid == "music_info" and row.get("歌曲名"):

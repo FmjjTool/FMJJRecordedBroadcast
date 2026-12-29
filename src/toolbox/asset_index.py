@@ -17,8 +17,10 @@
 - 关联的 *_raw.json 的 mtime/size 一并记录，raw 变了同样判失效
   （否则缓存的「预期图片数」会过期，影响「下载不完整」筛选与批量跳过判定）；
 - 原始数据（「原始数据」字段，占 json 体积 95%）不进缓存，按需现读。
-- 完成媒体匹配后的展示清单单独按来源目录入库；启动先显示上一份清单，
-  后台核对文件变化后按差异事务更新。数据库读取不依赖逐文件扫描。
+- 完成媒体匹配后的展示清单单独按来源目录入库；启动直接读取上一份完整清单，
+  通知/选定子目录由 asset_delta 局部核对，完整扫描只由明确重建触发。
+  局部记录变更和展示行在同一事务保存；未变行保留原排序键。
+  下载、补图及删除回执同步保存清单，数据库读取不依赖逐文件扫描。
 
 会被后台线程调用 → 每次操作短连接（开-关），禁止模块级共享连接。
 """
@@ -160,33 +162,32 @@ def fetch_view(root, kind="entries"):
 
 
 def _view_ordinals(old, payloads):
-    """保留相同前后缀的排序键，头部新增一条时不用改写后面的整份清单。"""
-    order = [key for key, _ in old]
-    if len(old) == len(payloads):
-        return order
-    prefix = suffix = 0
-    size = min(len(old), len(payloads))
-    while prefix < size and old[prefix][1] == payloads[prefix]:
-        prefix += 1
-    while suffix < size - prefix and old[-1 - suffix][1] == payloads[-1 - suffix]:
-        suffix += 1
-    count = len(payloads) - prefix - suffix
-    # 兼容旧库连续编号。中间插入没有空位时，仅重排较短的一侧。
-    if prefix and suffix and order[-suffix] - order[prefix - 1] <= count:
-        if prefix < suffix:
-            prefix = 0
-        else:
-            suffix = 0
-        count = len(payloads) - prefix - suffix
-    step = 1024
-    if prefix and suffix:
-        step = (order[-suffix] - order[prefix - 1]) // (count + 1)
-    start = order[prefix - 1] + step if prefix else (order[-suffix] - count * step if suffix else 0)
-    middle = list(range(start, start + count * step, step))
-    return order[:prefix] + middle + order[len(order) - suffix:]
+    """保留所有未变行的排序键；同数量的增删/改序也不改写中间整段。"""
+    from difflib import SequenceMatcher
+    matches = SequenceMatcher(None, [p for _, p in old], payloads, autojunk=False)
+    anchors = [(b + i, old[a + i][0]) for a, b, size in matches.get_matching_blocks()
+               for i in range(size)]
+    # 兼容旧库连续编号。空位不足时只释放紧邻锚点，直到局部有空位。
+    while True:
+        bounded = [(-1, None), *anchors, (len(payloads), None)]
+        crowded = next((i for i, (left, right) in enumerate(zip(bounded, bounded[1:]))
+                        if left[1] is not None and right[1] is not None
+                        and right[1] - left[1] < right[0] - left[0]), None)
+        if crowded is None:
+            break
+        anchors.pop(crowded)
+    order = []
+    for (li, lo), (ri, ro) in zip(bounded, bounded[1:]):
+        count = ri - li - 1
+        step = (ro - lo) // (count + 1) if lo is not None and ro is not None else 1024
+        start = lo + step if lo is not None else (ro - count * step if ro is not None else 0)
+        order.extend(range(start, start + count * step, step))
+        if ro is not None:
+            order.append(ro)
+    return order
 
 
-def save_view(root, items, kind="entries", metadata=None):
+def save_view(root, items, kind="entries", metadata=None, *, records=(), removed_records=()):
     """同一事务比较和更新展示清单；不变时保留版本时间，失败保留上一份清单。"""
     root = _key(os.path.abspath(root))
     try:
@@ -206,8 +207,18 @@ def save_view(root, items, kind="entries", metadata=None):
             changed = [(root, kind, key, payload) for key, payload in zip(order, payloads)
                        if previous.get(key) != payload]
             removed = list(previous.keys() - set(order))
-            if not changed and not removed and state == (VIEW_VER, len(payloads), meta):
+            if (not changed and not removed and not records and not removed_records
+                    and state == (VIEW_VER, len(payloads), meta)):
                 return True
+            if removed_records:
+                conn.executemany("DELETE FROM asset_json WHERE path=?",
+                                 [(_key(p),) for p in removed_records])
+            if records:
+                conn.executemany(
+                    "INSERT INTO asset_json(path,mtime,size,raw_mtime,raw_size,payload) VALUES(?,?,?,?,?,?) "
+                    "ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime,size=excluded.size,"
+                    "raw_mtime=excluded.raw_mtime,raw_size=excluded.raw_size,payload=excluded.payload",
+                    [(_key(p), m, s, rm, rs, pay) for p, m, s, rm, rs, pay in records])
             for i in range(0, len(removed), 400):
                 keys = removed[i:i + 400]
                 marks = ",".join("?" * len(keys))
@@ -246,6 +257,23 @@ def fetch_all() -> dict:
                 conn.close()
     except Exception:
         return {}
+    return out
+
+
+def fetch_paths(paths) -> dict:
+    """精确读取关联来源的解析行；局部核对不加载整张 JSON 缓存表。"""
+    keys = list({_key(p) for p in paths})
+    out = {}
+    if not keys:
+        return out
+    with _lock, closing(_connect()) as conn:
+        for start in range(0, len(keys), 400):
+            batch = keys[start:start + 400]
+            marks = ','.join('?' for _ in batch)
+            for path, *values in conn.execute(
+                    'SELECT path,mtime,size,raw_mtime,raw_size,payload FROM asset_json '
+                    f'WHERE path IN ({marks})', batch):
+                out[path] = tuple(values)
     return out
 
 

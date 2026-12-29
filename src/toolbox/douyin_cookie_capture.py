@@ -71,10 +71,20 @@ def replace_douyin_capture_jar(cookie_jar: dict[str, str], cookies) -> list[dict
             for name, value in captured.items()]
 
 
+class ConflictingLoginValue(ValueError):
+    """同一名称出现了不同的值。"""
+
+
+class LoginRecordLimit(ValueError):
+    """旧记录超过浏览器恢复限额。"""
+
+
 def browser_cookie_items(cookie_header: str) -> list[dict[str, str]]:
     """Parse one managed cookie header into bounded Douyin-only Playwright items."""
-    if not isinstance(cookie_header, str) or len(cookie_header) > 4 * 1024 * 1024:
+    if not isinstance(cookie_header, str):
         raise ValueError("登录数据格式不正确")
+    if len(cookie_header) > 4 * 1024 * 1024:
+        raise LoginRecordLimit("登录数据超出安全限额")
     values: dict[str, str] = {}
     for raw_pair in cookie_header.split(";"):
         pair = raw_pair.strip()
@@ -82,16 +92,16 @@ def browser_cookie_items(cookie_header: str) -> list[dict[str, str]]:
             continue
         name, sep, value = pair.partition("=")
         name, value = name.strip(), value.strip()
-        if (not sep or not _COOKIE_NAME.fullmatch(name) or len(name) > 256
-                or not value or len(value) > 8192
-                or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)):
+        if not sep or not _COOKIE_NAME.fullmatch(name) or re.search(r"[\x00-\x1f\x7f]", value):
             raise ValueError("登录数据格式不正确")
+        if len(name) > 256 or len(value) > 8192:
+            raise LoginRecordLimit("登录数据超出安全限额")
         previous = values.get(name)
         if previous is not None and previous != value:
-            raise ValueError("登录数据存在冲突，已停止验证")
+            raise ConflictingLoginValue("登录数据存在冲突，已停止验证")
         values[name] = value
         if len(values) > 500:
-            raise ValueError("登录数据超出安全限额")
+            raise LoginRecordLimit("登录数据超出安全限额")
     if not values:
         raise ValueError("登录数据格式不正确")
     return [{"name": name, "value": value, "domain": ".douyin.com", "path": "/"}

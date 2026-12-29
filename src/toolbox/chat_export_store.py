@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 from collections.abc import Callable
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -21,6 +22,7 @@ from .chat_export_douyin_source import safe_pictures, storage_message
 DB_NAME = "chat_export.db"
 SCHEMA_VERSION = 1
 MAX_DB_BYTES = 512 * 1024 * 1024
+AVATAR_LOOKBACK = 512
 
 
 class StoreError(RuntimeError):
@@ -29,6 +31,10 @@ class StoreError(RuntimeError):
 
 class StoreNotFound(StoreError):
     """Requested conversation does not exist in the local store."""
+
+
+class StoreCancelled(StoreError):
+    """A superseded viewer read was cancelled without changing stored data."""
 
 
 def _connect(path: Path, *, write: bool = False) -> sqlite3.Connection:
@@ -477,29 +483,34 @@ def conversation_avatar_fallbacks(out_dir: Path, platform: str,
             pass
 
 
-def _sender_avatar_index(conn: sqlite3.Connection, conv_uid: str) -> dict:
-    """Build sender -> most common local avatar index for one conversation."""
+def _sender_avatar_index(conn: sqlite3.Connection, conv_uid: str, *,
+                         before_seq: int | None = None) -> dict:
+    """Build fallback avatars from a bounded window near the requested page.
+
+    Never scan the whole history before returning the first visible messages.
+    Older pages provide their own window; the viewer merges these fallbacks.
+    """
     from_counts: dict[str, dict[str, int]] = {}
     name_counts: dict[str, dict[str, int]] = {}
+    cursor = " AND seq < ?" if before_seq is not None else ""
+    params = ((conv_uid, before_seq, AVATAR_LOOKBACK) if before_seq is not None
+              else (conv_uid, AVATAR_LOOKBACK))
     rows = conn.execute(
-        "SELECT json_extract(data_json, '$.from') AS sender,"
-        " json_extract(data_json, '$.fromName') AS sender_name,"
-        " json_extract(data_json, '$.avatar') AS avatar"
-        " FROM messages"
-        " WHERE conv_uid = ?"
-        " AND json_extract(data_json, '$.direction') != 'outgoing'"
-        " AND data_json LIKE '%\"avatar\":\"avatars/%'",
-        (conv_uid,),
+        "SELECT data_json FROM messages WHERE conv_uid = ?" + cursor
+        + " ORDER BY seq DESC LIMIT ?", params,
     ).fetchall()
     for row in rows:
-        avatar = str(row["avatar"] or "")
-        if not avatar.startswith("avatars/"):
+        message = json.loads(row["data_json"])
+        if not isinstance(message, dict):
+            raise StoreError("本地聊天记录数据库结构不合法")
+        avatar = str(message.get("avatar") or "")
+        if message.get("direction") == "outgoing" or not avatar.startswith("avatars/"):
             continue
-        sender = str(row["sender"] or "")
+        sender = str(message.get("from") or "")
         if sender:
             bucket = from_counts.setdefault(sender, {})
             bucket[avatar] = bucket.get(avatar, 0) + 1
-        sender_name = str(row["sender_name"] or "")
+        sender_name = str(message.get("fromName") or "")
         if sender_name:
             bucket = name_counts.setdefault(sender_name, {})
             bucket[avatar] = bucket.get(avatar, 0) + 1
@@ -515,15 +526,38 @@ def _sender_avatar_index(conn: sqlite3.Connection, conv_uid: str) -> dict:
 
 def load_messages(out_dir: Path, platform: str, conv_uid: str, *,
                   limit: int, search: str = "", max_results: int = 200,
-                  before_seq: int | None = None) -> dict:
+                  before_seq: int | None = None,
+                  cancel_event: threading.Event | None = None) -> dict:
     """Read one conversation's message window, optionally filtered by keyword.
 
     ``before_seq`` pages older messages by conversation sequence number.
     """
+    if (type(conv_uid) is not str or not conv_uid or len(conv_uid) > 200
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in conv_uid)):
+        raise StoreError("会话 ID 格式不正确")
+    if (type(limit) is not int or not 1 <= limit <= 2000
+            or type(max_results) is not int or not 1 <= max_results <= 2000):
+        raise StoreError("消息读取数量格式不正确")
+    if (type(search) is not str or len(search) > 200
+            or any(ord(ch) < 32 and ch != "\t" or ord(ch) == 127 for ch in search)):
+        raise StoreError("搜索关键词格式不正确")
     if before_seq is not None and (type(before_seq) is not int or before_seq < 0):
         raise StoreError("消息分页位置格式不正确")
+    if cancel_event is not None and not isinstance(cancel_event, threading.Event):
+        raise StoreError("消息读取参数格式不正确")
+
+    def check_cancelled():
+        if cancel_event is not None and cancel_event.is_set():
+            raise StoreCancelled("消息读取已取消")
+
+    check_cancelled()
     conn = _open_read(out_dir)
     try:
+        if cancel_event is not None:
+            conn.set_progress_handler(lambda: int(cancel_event.is_set()), 1000)
+        check_cancelled()
+        # Count, rows and cursor must refer to the same export snapshot.
+        conn.execute("BEGIN")
         _read_meta(conn, platform)
         row = conn.execute(
             "SELECT count FROM conversations WHERE uid = ?", (conv_uid,)
@@ -563,13 +597,13 @@ def load_messages(out_dir: Path, platform: str, conv_uid: str, *,
             rows = list(reversed(rows))
             if rows:
                 oldest_seq = int(rows[0]["seq"])
-                remaining = int(conn.execute(
-                    "SELECT COUNT(*) FROM messages WHERE conv_uid = ? AND seq < ?",
-                    (conv_uid, oldest_seq),
-                ).fetchone()[0] or 0)
+                # The sole writer replaces each conversation atomically and
+                # assigns dense, zero-based seq values. No history COUNT needed.
+                remaining = oldest_seq
             truncated = False
         messages: list[dict] = []
         for item in rows:
+            check_cancelled()
             try:
                 value = json.loads(item["data_json"])
             except (TypeError, ValueError, UnicodeError):
@@ -577,7 +611,8 @@ def load_messages(out_dir: Path, platform: str, conv_uid: str, *,
             if not isinstance(value, dict):
                 raise StoreError("本地聊天记录数据库结构不合法")
             messages.append(value)
-        avatar_index = _sender_avatar_index(conn, conv_uid) if before_seq is None else {}
+        avatar_index = _sender_avatar_index(conn, conv_uid, before_seq=before_seq) if messages else {}
+        check_cancelled()
         return {
             "messages": messages,
             "total": total,
@@ -589,7 +624,10 @@ def load_messages(out_dir: Path, platform: str, conv_uid: str, *,
         }
     except StoreError:
         raise
+    except (ValueError, TypeError, UnicodeError, RecursionError):
+        raise StoreError("本地聊天记录数据库结构不合法") from None
     except sqlite3.Error:
+        check_cancelled()
         raise StoreError("本地聊天记录数据库无法读取") from None
     finally:
         try:

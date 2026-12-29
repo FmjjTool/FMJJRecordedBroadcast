@@ -90,7 +90,9 @@ def check_rows(platform, rows):
                 or item.get("partitionKey") or item.get("partitionKeyOpaque")
                 or item.get("path") != "/" or item.get("value") == ""):
             continue
-        row = checked_login_row(item)
+        row = checked_login_row(item, browser=True)
+        if row is None:
+            continue
         if row.get("expires", -1) != -1 and row["expires"] <= now:
             continue
         remaining -= len(row["name"]) + len(row["value"].encode("utf-8")) + 3

@@ -11,7 +11,9 @@ _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".heic
 def merge_asset_media(item: dict, new_paths=None) -> list[dict]:
     """只核对条目已有关联和下载回执路径，不枚举资源目录。"""
     media = []
-    known = set()
+    # 已核实的副本只参与展示，下载回执不得把它重新加入删除或上传候选。
+    known = {os.path.normcase(os.path.abspath(m["path"]))
+             for m in item.get("archive_copies") or [] if m.get("path")}
     for record in item.get("media_files") or []:
         path = record.get("path") or ""
         key = os.path.normcase(os.path.abspath(path)) if path else ""
@@ -36,6 +38,9 @@ def entry_after_file_deletion(item: dict, deleted_paths: set[str]) -> dict | Non
     """按实际删除回执更新一个条目；文本消失但媒体尚在时保留媒体条目。"""
     result = dict(item)
     result["media_files"] = merge_asset_media(item)
+    remaining = {m["path"] for m in result["media_files"]}
+    if "archive_copies" in result:
+        result["archive_copies"] = [m for m in result["archive_copies"] if m["primary"] in remaining]
     source = str(item.get("file_path") or "")
     source_deleted = os.path.normcase(os.path.abspath(source)) in deleted_paths if source else False
     if not source_deleted:

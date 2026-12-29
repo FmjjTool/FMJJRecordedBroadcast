@@ -37,6 +37,7 @@ from .chat_export_douyin_http import DouyinChatHTTP, MEDIA_SUFFIXES
 from .chat_export_douyin_stickers import (
     STICKER_TYPES, StickerBatch, has_sticker_url, missing_sticker, sticker_body,
 )
+from .chat_export_douyin_videos import VideoBatch, is_video_message, missing_video, public_video_url
 
 CHAT_URL = "https://www.douyin.com/chat?isPopup=1"
 CHAT_FALLBACK_URL = "https://www.douyin.com/chat"
@@ -457,7 +458,7 @@ def _media_url(resource, *keys: str) -> str:
 def _parse_content(message: dict, media_message: dict | None = None) -> dict:
     """Both IM transports supply content_json and a separate type_code."""
     raw = message.get("content_json") or message.get("content") or ""
-    text = audio = ""
+    text = audio = video = ""
     pics: list[str] = []
     media_kind = "text"
     awe_type = -1
@@ -526,8 +527,7 @@ def _parse_content(message: dict, media_message: dict | None = None) -> dict:
         voice_duration = cj.get("duration")
         if isinstance(voice_resource, dict) and voice_duration in (None, ""):
             voice_duration = voice_resource.get("duration")
-        is_video = isinstance(cj.get("video"), dict) and (
-            cj["video"].get("vid") or (awe_type == 30 and isinstance(cj.get("poster"), dict)))
+        is_video = isinstance(cj.get("video"), dict) and (awe_type == 30 or cj["video"].get("vid"))
         sticker = _nested_object(media.get("sticker") or media.get("emoji"))
         if sticker and (not is_visible(sticker) or is_recalled(sticker)):
             sticker = {}
@@ -577,6 +577,7 @@ def _parse_content(message: dict, media_message: dict | None = None) -> dict:
             text = text or _readable_text(cj)
         elif is_video:
             media_kind = "video"
+            video = public_video_url(media_message or message)
             try:
                 dur_sec = round(float(cj.get("duration") or 0))
             except (TypeError, ValueError, OverflowError):
@@ -614,7 +615,7 @@ def _parse_content(message: dict, media_message: dict | None = None) -> dict:
         text = ""
     if not text:
         text = f"[消息类型 {awe_type}]" if awe_type > 0 else "[消息内容缺失]"
-    return {"text": text, "pics": pics, "audio": audio}
+    return {"text": text, "pics": pics, "audio": audio, "video": video}
 
 
 def _viewer_content(source: dict, media_message: dict | None = None) -> dict:
@@ -692,7 +693,8 @@ def _pending_history(old: list[dict], limit: int, stickers: StickerBatch, out_di
                 missing.add(str(message["id"]))
         elif not _has_body(message.get(SOURCE)):
             other.add(str(message["id"]))
-    return missing or stickers.pending(recent, out_dir, _replay) or other
+    videos = {str(m["id"]) for m in recent if m.get("id") and missing_video(m, out_dir)}
+    return missing or (stickers.pending(recent, out_dir, _replay) | videos) or other
 
 
 def _fill_content(original: dict, parsed: dict) -> dict:
@@ -700,7 +702,7 @@ def _fill_content(original: dict, parsed: dict) -> dict:
     result = dict(original)
     if _needs_content(original) and not _placeholder(parsed["text"]):
         result["text"] = parsed["text"]
-    for key in ("pics", "audio"):
+    for key in ("pics", "audio", "video"):
         if not original.get(key) and parsed.get(key):
             result[key] = parsed[key]
     return result
@@ -716,7 +718,8 @@ def _replay(message: dict) -> dict:
         # A redacted signed URL has no local replay value. Check for a
         # remaining public URL before sanitizing a complete historic body.
         raw = source.get("content_json") or source.get("content")
-        if (isinstance(raw, str) and "//" not in raw) or not missing_sticker(message):
+        if (isinstance(raw, str) and "//" not in raw) or not (
+                missing_sticker(message) or (not message.get("video") and is_video_message(message))):
             return message
     checked = message_source(source)
     if not checked:
@@ -1933,6 +1936,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
     conversations: dict[str, dict] = {}
     exported = 0
     stickers = StickerBatch()
+    videos = VideoBatch()
     repaired_total = unresolved_total = preserved_total = 0
     last_error: ChatExportError | None = None
 
@@ -1944,9 +1948,6 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
     with _chat_session(cookie, api_js, log, progress, should_stop, identity_check, selected_ids) as session:
         page, context, prepared, captured = session
         me = prepared["me"]
-        owner = str((baseline.get("me") or {}).get("uid") or "")
-        if use_previous and owner and owner != str(me.get("uid") or ""):
-            raise ChatExportError("identity", detail="当前抖音账号与本机聊天记录不一致，已保留原有记录")
         users = prepared["users"]
         direct_convs = prepared["direct_convs"]
         convs = prepared["convs"]
@@ -2173,6 +2174,7 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
                     old, fetched, hidden, conv_item, me, users,
                     max_total=MAX_MESSAGES_PER_CONV if max_messages > 0 else 0)
                 stickers.collect(messages, fetched, hidden)
+                videos.collect(messages, fetched, out_dir)
                 conv_item["messages"] = messages
                 repaired_total += repaired
                 unresolved_total += unresolved
@@ -2290,6 +2292,11 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
         check_identity()
     if not conversations:
         raise ChatExportError("parse", detail="本次没有成功导出任何会话，原有导出文件未更改")
+    if videos.jobs:
+        with DouyinChatHTTP(cookie, user_agent=UA, should_stop=should_stop,
+                            identity_check=identity_check) as media_api:
+            videos.download(out_dir, media_api.video_urls, should_stop=should_stop,
+                            identity_check=identity_check, log=log, progress=progress)
     stickers.download(out_dir, should_stop, check_identity, log, progress)
     if (stickers.missing and selected_ids and use_previous and max_messages > 0
             and any(len(conversations[uid]["messages"]) > max_messages for uid in selected_ids if uid in conversations)):
@@ -2306,4 +2313,6 @@ def export(out_dir: Path, *, cookie: str, mode: str = "incremental", only: str =
     payload["preserved"] = preserved_total
     payload["stickers_saved"] = stickers.saved
     payload["stickers_missing"] = stickers.missing
+    payload["videos_saved"] = videos.saved
+    payload["videos_missing"] = videos.missing
     return payload

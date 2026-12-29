@@ -64,20 +64,22 @@ def _entry_key(entry):
     return author, title
 
 
-def attach_unmatched_videos(entries, media_map, root):
+def attach_unmatched_videos(entries, media_map, root, *, on_progress=None):
     """常规匹配后补关联，再统一核对已关联及仍落单的视频，供详情、补图和清单共用。"""
-    _attach_bili_videos(entries, media_map, root)
-    fold_video_copies(entries, media_map, root)
+    _attach_bili_videos(entries, media_map, root, on_progress=on_progress)
+    fold_video_copies(entries, media_map, root, on_progress=on_progress)
 
 
-def _attach_bili_videos(entries, media_map, root):
+def _attach_bili_videos(entries, media_map, root, *, on_progress=None):
     """常规匹配后只收回有明确归属的 B站视频和随附封面，不合并两条采集记录。"""
     groups = [key for key in media_map if key[2] == "bilibili" and key[0]]
     if not groups:
         return
     by_id, by_name, matched = {}, {}, {}
     for entry in entries:
-        if entry.get("platform") != "bilibili" or entry.get("is_dynamic"):
+        if (entry.get("platform") != "bilibili" or entry.get("is_dynamic")
+                or entry.get("archive_conflict") or entry.get("archive_metadata_issue")
+                or not entry.get("video_id")):
             continue
         vid = str(entry.get("video_id") or "")
         if vid.startswith("dyn_"):
@@ -114,9 +116,11 @@ def _attach_bili_videos(entries, media_map, root):
         return durations[video]
 
     checked = {}
-    for key in groups:
+    for index, key in enumerate(groups):
+        if on_progress:
+            on_progress("跨日核对", index, len(groups))
         for media in media_map[key]:
-            if media["type"] != "video" or media.get("pkg"):
+            if media["type"] != "video" or media.get("pkg") or media.get("archive_issue"):
                 continue
             try:
                 video = Path(media["path"])
@@ -141,12 +145,17 @@ def _attach_bili_videos(entries, media_map, root):
             except (OSError, TypeError, ValueError):
                 continue
 
+    if on_progress:
+        on_progress("跨日核对", len(groups), len(groups))
     if not matched:
         return
     # 同一短键中可能还有别的作者、长标题或图片，逐个主名分派，不整桶移动。
     for key in groups:
         remaining = []
         for media in media_map[key]:
+            if media.get("archive_issue"):
+                remaining.append(media)
+                continue
             path = Path(media["path"])
             entry = matched.get(path.with_suffix(""))
             if entry is None and media["type"] == "image":
@@ -157,6 +166,7 @@ def _attach_bili_videos(entries, media_map, root):
             if entry is None:
                 remaining.append(media)
             else:
+                media["archive_match"] = "跨日核对"
                 entry["media_files"].append(media)
         if remaining:
             media_map[key] = remaining
@@ -174,9 +184,16 @@ class CoverRequest:
     expected_key: tuple[str, str] | None = None
 
 
+def is_live_attachment(media):
+    """实况照片的伴随视频不单独要求视频封面。"""
+    return (media.get("type") == "video" and not media.get("archive_literal_title")
+            and bool(re.search(r"_live\d*$", Path(media["path"]).stem, re.I)))
+
+
 def video_cover_inventory(files):
     """按主名识别视频附图与缺图视频。只用本条清单，复核窗口仍会核对磁盘。"""
-    videos = [Path(m["path"]) for m in files if m.get("type") == "video" and not m.get("pkg")]
+    videos = [Path(m["path"]) for m in files if m.get("type") == "video" and not m.get("pkg")
+              and not is_live_attachment(m)]
     if not videos:
         return {}, []
     images = {p.with_suffix(""): p for m in files if m.get("type") == "image"
@@ -200,13 +217,15 @@ def scan_archive_covers(entries):
     root = configured_export_root()
     videos, images = {}, set()
     for entry in entries:
+        if entry.get("archive_conflict") or entry.get("archive_metadata_issue"):
+            continue
         date = entry.get("date_part")
         for media in entry.get("media_files") or []:
             if not isinstance(media, dict) or not media.get("path"):
                 continue
             if media.get("type") == "image":
                 images.add(Path(media["path"]))
-            if media.get("type") != "video":
+            if media.get("type") != "video" or is_live_attachment(media):
                 continue
             try:
                 # 保留原路径，交给 scan_paths 逐层拒绝链接，不先解析到链接目标。
@@ -247,7 +266,8 @@ def missing_covers(entries):
     """按每个视频核对清单。只传不可变快照给后台，不在主线程逐文件读盘。"""
     requests = {}
     for entry in entries:
-        if (entry.get("platform") != "bilibili"
+        if (entry.get("platform") != "bilibili" or entry.get("archive_conflict")
+                or entry.get("archive_metadata_issue")
                 or not str(entry.get("file_path") or "").lower().endswith(".json")):
             continue
         sources, missing = video_cover_inventory(entry.get("media_files") or [])

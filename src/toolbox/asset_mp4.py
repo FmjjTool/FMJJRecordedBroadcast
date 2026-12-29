@@ -153,7 +153,7 @@ def _chunks(stream, track):
     return kind, duration, hashlib.sha256(kind + desc[12:16] + tkhd[-44:] + raw), chunks
 
 
-def track_digest(stream, size):
+def track_digest(stream, size, *, on_progress=None):
     """按文件顺序只读一次载荷，分别核对一条视频与可选音轨的样本边界和完整数据。"""
     try:
         boxes = _layout(stream, size)
@@ -170,6 +170,9 @@ def track_digest(stream, size):
         if b"vide" not in digests:
             return None
         stream.seek(start)
+        consumed = last_report = 0
+        if on_progress:
+            on_progress(0, length)
         for offset, n, kind in sorted(chunks):
             if offset != stream.tell() or offset + n > start + length:
                 return None  # 不允许空洞、重叠、越界和未归属的字节。
@@ -179,6 +182,10 @@ def track_digest(stream, size):
                     return None
                 digests[kind].update(data)
                 n -= len(data)
+                consumed += len(data)
+                if on_progress and (consumed - last_report >= 1024 * 1024 or consumed == length):
+                    on_progress(consumed, length)
+                    last_report = consumed
         if stream.tell() != start + length:
             return None
         payload = digests[b"vide"].digest()

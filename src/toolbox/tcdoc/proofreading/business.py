@@ -292,6 +292,8 @@ def local_preview(request, plan, *, attachment_targets=None, cancel=None):
     from .contracts import RULES, SCHEMA_VERSION
     _validate_request(request, cancel)
     target, plan = deepcopy(request["target"]), service._clean(deepcopy(plan or {}))
+    if plan.get("account_filter"):
+        raise ProofreadError("本次业务记录已冻结；请回原来源重新选择账号和记录后再校对")
     plan["row_policy"] = normalize_row_policy(plan.get("row_policy"), add_only=True)
     dataset = request["dataset"]
     errors, warnings, headers, mapping, bindings = [], [], [], {}, []
@@ -326,6 +328,7 @@ def local_preview(request, plan, *, attachment_targets=None, cancel=None):
     key_col = next((title for title, fid in mapping.items() if fid == plan.get("match_field")), "")
     if not bindings or not key_col:
         errors.append("请选择字段对应和已对应的唯一标识列")
+    regex_values = service._regex_values(dataset, bindings, cancel=cancel)
     rows, details = [], []
     for index, original in enumerate(dataset.get("rows") or [], 1):
         _check(cancel)
@@ -334,7 +337,14 @@ def local_preview(request, plan, *, attachment_targets=None, cancel=None):
             raw = service.value_at(original, binding["source"])
             raw_values[title] = deepcopy(raw)
             try:
-                value = service.apply_rule(raw, binding.get("rule", "original"), str(binding.get("argument") or ""))
+                if title in regex_values:
+                    converted = regex_values[title][index - 1]
+                    if converted.get("error"):
+                        raise ProofreadError(converted["error"])
+                    value = converted.get("value")
+                else:
+                    value = service.apply_rule(raw, binding.get("rule", "original"),
+                        str(binding.get("argument") or ""), cancel=cancel)
                 if field["fieldType"] == 1 and isinstance(value, (dict, list)):
                     value = _json(value)
                 _encoded, missing = _encode(field, value, request["profile"])

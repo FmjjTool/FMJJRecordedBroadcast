@@ -76,7 +76,11 @@ def extract_date(text) -> str:
     t = text or ""
 
     def _ok(y, m, d):
-        return 1 <= int(m) <= 12 and 1 <= int(d) <= 31
+        try:
+            datetime(int(y), int(m), int(d))
+            return True
+        except ValueError:
+            return False
 
     m = re.match(r"^(20\d{2})(\d{2})(\d{2})(?!\d)", t)
     if m and _ok(*m.groups()):

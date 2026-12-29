@@ -52,6 +52,8 @@ _DOCUMENTS = {".txt", ".md", ".markdown", ".html", ".htm", ".docx", ".pdf", ".xm
 _SECRET_KEYS = {"cookie", "cookies", "authorization", "accesstoken", "refreshtoken", "idtoken",
                 "clientsecret", "password", "passwd", "apikey", "secretkey", "sessionkey",
                 "storagestate", "loginstate", "browserstorage", "tcdocstate"}
+# Exact platform metadata flag; its value must be a boolean, never credential text.
+_BUSINESS_BOOLEAN_KEYS = frozenset({"is_audio_url_with_cookie"})
 _SENSITIVE_NAMES = {"config.json", "cookies.json", "cookie.txt", "tcdoc_state.json", "storage_state.json",
                     "credentials.json", "login_state.json", "localstorage", "sessionstorage", "browser",
                     "browser_profile", "browser_profiles", "profiles", "user data", "login data", "web data"}
@@ -63,8 +65,14 @@ class ReaderError(ValueError):
 
 
 def _secret_key(value):
+    if value in _BUSINESS_BOOLEAN_KEYS:
+        return False
     normalized = re.sub(r"[^a-z0-9]", "", str(value).lower())
     return normalized in _SECRET_KEYS or "cookie" in normalized or normalized.endswith(("accesstoken", "refreshtoken", "clientsecret"))
+
+
+def _protected_field(key, value):
+    return _secret_key(key) or key in _BUSINESS_BOOLEAN_KEYS and type(value) is not bool
 
 
 def _sensitive_component(value):
@@ -157,7 +165,7 @@ def _tree(value, check):
             if len(current) > MAX_COLUMNS:
                 raise ReaderError("单条记录字段数量超过安全上限")
             for key, child in current.items():
-                if _secret_key(key):
+                if _protected_field(key, child):
                     raise ReaderError("检测到认证或凭据字段，已阻止读取该文件")
                 if len(str(key)) > 4096:
                     raise ReaderError("字段名称超过安全上限")
@@ -685,7 +693,7 @@ def _finish(result, check):
 
 
 def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=None,
-              allow_missing_tables=False):
+              allow_missing_tables=False, text_mode="auto"):
     """Return complete datasets or an explicit failure; only cancellation raises.
 
     allowed_tables optionally narrows a SQLite read to registered business tables.
@@ -709,6 +717,8 @@ def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=Non
     try:
         check()
         path, root = _safe_path(path, root)
+        if text_mode not in {"auto", "lines", "table"}:
+            raise ReaderError("文本读取方式无效，请重新选择")
         suffix = path.suffix.lower()
         fmt = suffix.lstrip(".").upper() or "UNKNOWN"
         before = _stamp(path)
@@ -743,12 +753,24 @@ def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=Non
             elif suffix in (".csv", ".tsv"):
                 result = _csv(data, suffix, check)
             elif suffix in _DOCUMENTS:
-                if suffix == ".txt":
+                if suffix == ".txt" and text_mode == "auto":
                     lines = [line for line in decode_text(data).splitlines() if line.strip()]
                     is_jsonl = len(lines) > 1 and all(line.lstrip().startswith(("{", "[")) for line in lines)
                 else:
                     is_jsonl = False
-                if is_jsonl:
+                if suffix == ".txt" and text_mode == "table":
+                    result = _csv(data, suffix, check)
+                elif suffix == ".txt" and text_mode == "lines":
+                    rows = []
+                    for number, line in enumerate(io.StringIO(decode_text(data)), 1):
+                        check()
+                        line = line.rstrip("\r\n")
+                        if line.strip():
+                            if len(rows) >= MAX_ROWS:
+                                raise ReaderError("逐行文本记录超过安全上限，未返回部分数据")
+                            rows.append({"line_no": number, "text": line})
+                    result = [dataset("lines", "逐行文本", "TXT", rows)]
+                elif is_jsonl:
                     result = _json_lines(data, check)
                 else:
                     if suffix == ".docx":

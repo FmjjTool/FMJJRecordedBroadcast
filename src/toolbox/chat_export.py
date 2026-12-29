@@ -355,7 +355,8 @@ def set_conversation_pinned(platform: str, conv_uid: str, pinned: bool) -> dict:
 
 def load_conversation_messages(platform: str, conv_uid: str, *, limit: int = 120,
                                search: str = "", max_results: int = 200,
-                               before_seq: int | None = None) -> dict:
+                               before_seq: int | None = None,
+                               cancel_event: threading.Event | None = None) -> dict:
     """Read one conversation's visible message window from the SQLite store."""
     _platform(platform)
     if (type(conv_uid) is not str or not conv_uid or len(conv_uid) > 200
@@ -370,6 +371,10 @@ def load_conversation_messages(platform: str, conv_uid: str, *, limit: int = 120
         raise ChatExportError("input", detail="搜索关键词格式不正确")
     if type(max_results) is not int or not (1 <= max_results <= 2000):
         raise ChatExportError("input")
+    if cancel_event is not None and not isinstance(cancel_event, threading.Event):
+        raise ChatExportError("input")
+    if cancel_event is not None and cancel_event.is_set():
+        raise ChatExportError("cancelled", detail="消息读取已取消")
     out_dir = export_dir(platform, create=False)
     try:
         if not ensure_store(out_dir, platform):
@@ -378,11 +383,14 @@ def load_conversation_messages(platform: str, conv_uid: str, *, limit: int = 120
             out_dir, platform, conv_uid, limit=limit,
             search=search.strip(), max_results=max_results,
             before_seq=before_seq,
+            cancel_event=cancel_event,
         )
         if platform == "douyin":
             from platforms.chat_export_douyin import local_message
             page["messages"] = [local_message(m) for m in page["messages"]]
         return page
+    except _store.StoreCancelled:
+        raise ChatExportError("cancelled", detail="消息读取已取消") from None
     except _store.StoreNotFound as exc:
         raise ChatExportError("input", detail=str(exc)) from None
     except _store.StoreError as exc:
@@ -392,7 +400,7 @@ def load_conversation_messages(platform: str, conv_uid: str, *, limit: int = 120
 def export_conversation_document(platform: str, conv_uid: str, file_format: str, *,
                                  start: date | None = None, end: date | None = None,
                                  include_images: bool = False, pdf_renderer=None,
-                                 expected_owner: str | None = None, progress=None, cancel_event=None) -> dict:
+                                 progress=None, cancel_event=None) -> dict:
     """Export one local conversation. Never fetch, migrate or rewrite its store."""
     from .chat_export_documents import write_document
     from .native_media_directory import locked_directory
@@ -407,7 +415,7 @@ def export_conversation_document(platform: str, conv_uid: str, file_format: str,
         with locked_directory(export_dir(platform, create=False)) as directory:
             return write_document(directory, platform, conv_uid, file_format,
                                   start=start, end=end, include_images=include_images,
-                                  expected_owner=expected_owner, pdf_renderer=pdf_renderer,
+                                  pdf_renderer=pdf_renderer,
                                   progress=progress, cancel_event=cancel_event)
     except ChatExportError:
         raise

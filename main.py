@@ -32,6 +32,7 @@ _EARLY_ENTRY_SELECTORS = (
     "--migrate-compare-worker",
     "--tcdoc-image-probe-worker",
     "--tcdoc-audio-probe-worker",
+    "--tcdoc-proofread-regex-worker",
     "--tcdoc-job-worker",
     "--webui-isolated-worker",
     "--wechat-unified-capture-worker",
@@ -101,6 +102,12 @@ if "--tcdoc-audio-probe-worker" in sys.argv:
     from toolbox.tcdoc.audio_probe import worker_main as _audio_probe_main
 
     sys.exit(_audio_probe_main())
+
+# 校对正则只接收父进程的文本批次，早于普通应用初始化分流。
+if "--tcdoc-proofread-regex-worker" in sys.argv:
+    from toolbox.tcdoc.proofreading.regex_rules import worker_main as _proofread_regex_main
+
+    sys.exit(_proofread_regex_main())
 
 # 三类采集 Job 的自有工作进程早于 Qt 分流；不代表全部腾讯操作隔离。
 if "--tcdoc-job-worker" in sys.argv:
