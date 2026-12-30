@@ -8,15 +8,15 @@
         h('option', { value: 'custom' }, '自定义多行导入'), h('option', { value: 'catalog' }, '按群号订阅官方目录'));
       mode.value = saved.batchMode || 'custom';
       var input = h('textarea', { class: 'textarea', rows: 4, 'aria-label': 'QQ群批量内容',
-        placeholder: '每行一个群号或群资料分享链接，每批最多 100 条', style: 'width:100%;min-width:0;resize:vertical' });
-      input.value = saved.batchText || '';
+        placeholder: '每行一条完整群资料分享链接（免登录）或群号（需登录），每批最多 100 条', style: 'width:100%;min-width:0;resize:vertical' });
+      input.autocomplete = 'off';
       var preview = h('button', { class: 'btn primary', type: 'button' }, '预览批量订阅');
       var status = h('div', { class: 'small', role: 'status', style: 'margin-top:8px;overflow-wrap:anywhere' });
       var jobs = h('div', { style: 'margin-top:8px' }), receipts = h('div', { style: 'margin-top:8px;min-width:0' });
       var card = h('div', { class: 'card', style: 'margin-bottom:12px;min-width:0' },
         h('div', { class: 'row-title' }, 'QQ群批量导入与订阅'),
         h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' }, mode, preview), input,
-        h('div', { class: 'muted small', style: 'margin-top:6px' }, '服务器先核对完整范围，再确认执行；已有分享链接不会被目录群号覆盖。取消保留已完成记录。'), status, jobs, receipts);
+        h('div', { class: 'muted small', style: 'margin-top:6px' }, '每个群需各自一条完整资料分享链接，分享链接免登录、群号需登录；已有分享链接不会被目录群号覆盖。取消保留已完成记录。'), status, jobs, receipts);
       root.appendChild(card);
       function busy() { return !!saved.activity; }
       function signature() { return JSON.stringify({ mode: mode.value, text: mode.value === 'custom' ? input.value : '' }); }
@@ -25,6 +25,7 @@
         mode.disabled = busy(); input.disabled = busy() || mode.value !== 'custom';
         input.style.display = mode.value === 'custom' ? '' : 'none'; preview.disabled = busy();
         controls.forEach(function (entry) { entry.control.disabled = busy() || !!(entry.disabled && entry.disabled()); });
+        root.querySelectorAll('[data-fg-action]').forEach(function (button) { button.disabled = busy(); });
         if (saved.error) status.textContent = saved.error;
       }
       function renderReceipt(job, kind) {
@@ -61,11 +62,12 @@
       function attach(op) {
         if (!current()) { if (saved.actionView && saved.actionView.attach !== attach) saved.actionView.attach(op); return; }
         if (saved.activity !== op || !op.job) return;
-        ctx.watchJob(jobs, op.job, null, { cancelable: true, clearPollErrorOnSuccess: true,
+        var jobHost = (op.kind === 'profile' || op.kind === 'edit') && root.querySelector('.fg-profile-job');
+        ctx.watchJob(jobHost || jobs, op.job, null, { cancelable: true, clearPollErrorOnSuccess: true,
           preserveCancelledProgress: true, preserveErrorProgress: true,
           onPollError: function () {
             if (!current() || saved.activity !== op) return;
-            status.replaceChildren('任务状态读取失败；操作不会重新提交。', h('button', { class: 'btn mini', type: 'button',
+            (jobHost || status).replaceChildren('任务状态读取失败；操作不会重新提交。', h('button', { class: 'btn mini', type: 'button',
               onclick: function () { if (current() && saved.activity === op) { status.textContent = '正在读取同一任务…'; attach(op); } } }, '重新读取群任务'));
           },
           onSettled: function (job) {
@@ -86,6 +88,7 @@
         if (saved.activity !== op) return;
         saved.error = (op.phase === 'submitting' ? '提交结果未核实，请先刷新核对，勿直接重试。' : '') + error.message;
         saved.activity = null; sync();
+        if (callbacks.failure) callbacks.failure(op.kind, saved.error);
       }
       function run(kind, url, payload) {
         if (!current() || busy()) return;
@@ -99,7 +102,7 @@
             h('div', null, '将在服务器逐条查询并订阅 ' + plan.total + ' 条记录。'), h('div', { class: 'small', style: 'margin-top:8px' }, plan.note || ''));
           var actions = { subscribe: '新增订阅', update: '更新订阅', skip: '跳过重复 / 保留已有分享' };
           (plan.items || []).forEach(function (row) { body.appendChild(h('div', { class: 'small', style: 'margin-top:8px' },
-            row.index + '. ' + (row.name || 'QQ群') + ' · ' + row.no + ' · ' + (actions[row.action] || '未知，需重新预览') + ' · ' + (row.source === 'share' ? '分享链接' : '群号'))); });
+            row.index + '. ' + (row.name || 'QQ群') + ' · ' + row.no + ' · ' + (actions[row.action] || '未知，需重新预览') + ' · ' + (row.source === 'share' ? '分享链接（免登录）' : '群号（需登录）'))); });
           var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
           var accept = h('button', { class: 'btn primary', type: 'button' }, '确认批量订阅');
           var closed = false, observer;
@@ -118,7 +121,7 @@
       function startPreview(nextMode, text) {
         if (!current() || busy()) return;
         if (nextMode) { mode.value = nextMode; input.value = text || ''; }
-        saved.batchMode = mode.value; saved.batchText = input.value;
+        saved.batchMode = mode.value;
         var request = mode.value === 'custom' ? { mode: 'custom', text: input.value } : { mode: 'catalog' };
         var captured = signature(), op = { kind: 'batch', phase: 'preview', job: '' }; saved.activity = op; saved.error = ''; sync();
         status.textContent = '正在核对完整订阅范围…';
@@ -137,7 +140,7 @@
         });
       }
       mode.addEventListener('change', function () { saved.batchMode = mode.value; sync(); });
-      input.addEventListener('input', function () { saved.batchText = input.value; }); preview.addEventListener('click', function () { startPreview(); });
+      preview.addEventListener('click', function () { startPreview(); });
       return { busy: busy, sync: sync, run: run, preview: startPreview,
         request: function (kind, url, payload) {
           if (!current() || busy()) return;

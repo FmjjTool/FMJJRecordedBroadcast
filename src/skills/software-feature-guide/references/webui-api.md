@@ -458,7 +458,9 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 | POST | /api/tasks/uninstall |
 | POST | /api/tasks/run |
 
-任务结果读取随 `GET /api/tasks` 的每行 `last_result` 返回：状态（success / partial / failed / skipped / cancelled / busy / running / stale）、摘要、成功 / 失败计数、失败对象与原因、开始 / 结束时间；只保留每类最新一条。运行中记录在启动进程已退出或旧版无 PID 记录超过宽限期时返回 stale（未完成），不继续冒充执行中。`POST /api/tasks/run` 接受 `{"id":"<十类任务之一>","confirmed":true,"mode":"full|quick"}`；`mode` 省略等同 `full`，`quick` 仅允许腾讯文档监控（只同步表格、不补图片、不生成采集版本），缺少确认、未知任务、未知模式或其它任务使用 `quick` 均在提交前拒绝；返回 `{"job":"..."}`，通过既有任务接口查询进度与结果。执行入口与 Windows 计划任务相同（不是 schtasks /Run），执行期间由任务锁防重入，不修改已安装计划。结果文件损坏时只显示无有效记录，不覆盖。
+在 `GET /api/tasks` 返回的每一行中，`last_result` 包含状态（success / partial / failed / skipped / cancelled / busy / running / stale）、摘要、成功和失败计数、失败对象与原因、开始与结束时间。每类任务只保留最新一条结果。若启动进程已退出，或旧记录缺少 PID 且已超过宽限期，运行中记录会标为 stale（未完成）。结果文件损坏时只显示无有效记录，保留原文件。
+
+`POST /api/tasks/run` 接受 `{"id":"<十类任务之一>","confirmed":true,"mode":"full"}`。省略 `mode` 时按 `full` 执行。若提供该字段，只接受 `"full"`。缺少确认、未知任务、无效模式或额外字段都会在提交前被拒绝。成功提交后返回 `{"job":"..."}`，可通过后台任务接口查询进度与结果。测试与 Windows 计划任务共用执行入口和任务锁，不调用 `schtasks /Run`，也不修改已安装的计划。
 
 ### 腾讯文档（tcdoc）
 

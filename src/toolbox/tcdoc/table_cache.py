@@ -1,6 +1,6 @@
-"""Bounded credential-free legacy tables.db views in schema-2 native workers.
+"""Bounded credential-free legacy tables.db views in native workers.
 
-tables/images remain the only writers; their known legacy/schema-2 layouts are
+tables/images remain the only writers; their known legacy/schema-3 layouts are
 read without initialization, migration or mkdir. A stamp binds selected-document
 version, not an account. Only requested rows are decoded. Observed DB/WAL
 changes trigger document revalidation; they do not version unrelated documents.
@@ -220,7 +220,7 @@ def _same_database(before, after):
 def _schema(conn):
     from . import tables, storage_guard as guard
     version = conn.execute('PRAGMA user_version').fetchone()[0]
-    if type(version) is not int or version not in (0, 1, 2):
+    if type(version) is not int or version not in (0, 1, 2, 3):
         _reject()
     bound = conn.execute("SELECT COUNT(*),COALESCE(MAX(length(CAST(sql AS BLOB))),0),COALESCE(SUM(length(CAST(sql AS BLOB))),0) FROM sqlite_master WHERE name NOT GLOB 'sqlite_autoindex_*' AND name!='sqlite_sequence'").fetchone()
     if not bound or bound[0] > 32 or bound[1] > 65536 or bound[2] > 262144:
@@ -231,8 +231,10 @@ def _schema(conn):
     actual = {(r[0], r[1]): (r[2], guard._normalize(r[3])) for r in rows}
     if not actual and version == 0:
         return False, False, False
-    variants = tuple(tables._SCHEMA + capture + images for capture in ('', guard.CAPTURE_SCHEMA)
-                     for images in ('', tables._IMAGE_SCHEMA))
+    variants = tuple(tables._SCHEMA + capture + images + ordering
+                     for capture in ('', guard.CAPTURE_SCHEMA)
+                     for images in ('', tables._IMAGE_SCHEMA)
+                     for ordering in ('', tables._ORDER_SCHEMA))
     if not any(actual == guard._template(script) for script in variants):
         _reject()
     return True, ('table', 'images') in actual, ('table', '_tcdoc_capture_state') in actual
@@ -381,6 +383,28 @@ def _read_sheets(conn, doc_key, tab_id=None):
     return sheets
 
 
+def _read_sheet_order(conn, doc_key):
+    """Read only bounded source evidence from the current SQLite snapshot."""
+    exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='_tcdoc_sheet_order'").fetchone()
+    if not exists:
+        return None
+    result, ids = [], set()
+    for tab_id, position in _records(conn, '_tcdoc_sheet_order', ('tab_id', 'position'),
+            doc_key, MAX_SHEETS, {'tab_id': 256}, integer=('position',), order='position,tab_id'):
+        if (not _text(tab_id, 256, empty=False) or re.fullmatch(r'[A-Za-z0-9_-]{1,256}', tab_id) is None
+                or tab_id in ids or position != len(result) + 1):
+            _reject()
+        result.append((tab_id, position))
+        ids.add(tab_id)
+    orphan = conn.execute(
+        'SELECT 1 FROM _tcdoc_sheet_order AS ordering LEFT JOIN sheets AS sheet '
+        'ON sheet.doc_key=ordering.doc_key AND sheet.tab_id=ordering.tab_id '
+        'WHERE ordering.doc_key=? AND sheet.tab_id IS NULL LIMIT 1', (doc_key,)).fetchone()
+    if orphan:
+        _reject()
+    return result
+
+
 def _read_changes(conn, doc_key, limit):
     changes = []
     for row in _records(conn,'changes',('id','ts','tab_id','tab_name','kind','record_id','summary'), doc_key, MAX_CHANGES,
@@ -412,7 +436,11 @@ def _version_stamp(conn, doc_key, has_capture):
     def feed(table, row):
         digest.update(json.dumps((table,row),ensure_ascii=True,separators=(',',':')).encode('ascii'))
         digest.update(b'\n')
-    feed('version',('table-view-v3',doc_key))
+    feed('version',('table-view-v4',doc_key))
+    source_order = _read_sheet_order(conn, doc_key)
+    feed('sheet_order',(source_order is not None,))
+    for item in source_order or ():
+        feed('sheet_order',item)
     sources = (
         ('sheets',('tab_id','tab_name','kind','cols_json','n_rows','skipped','fetched_at'),MAX_SHEETS,
          {'tab_id':256,'tab_name':2048,'kind':256,'cols_json':MAX_JSON_BYTES,'fetched_at':256},
@@ -561,7 +589,9 @@ def _sorted_ids(conn, doc_key, sheet, options, offset, total):
 def _scoped_view(conn, operation, doc_key, selector, options, has_images):
     if operation == 'local_table_overview':
         from .sheet_order import order_sheets
-        sheets = order_sheets(doc_key,_read_sheets(conn,doc_key))
+        source_order = _read_sheet_order(conn, doc_key)
+        sheets = order_sheets(doc_key, _read_sheets(conn,doc_key),
+                             source_order=[tab for tab, _position in source_order] if source_order else None)
         return dict(sheets=sheets,stats=dict(sheets=sum(not s['skipped'] for s in sheets),
             rows=_row_count(conn,doc_key),last=max((s['fetched_at'] for s in sheets),default='')))
     if operation == 'local_table_changes':
@@ -593,7 +623,7 @@ def local_view(operation, selector, options):
     before = _files(path, allow_wal=True)
     observed = _observed_version(before)
     try:
-        empty_stamp = hashlib.sha256(json.dumps(['table-view-v3','empty',doc_key],ensure_ascii=True,separators=(',',':')).encode('ascii')).hexdigest()
+        empty_stamp = hashlib.sha256(json.dumps(['table-view-v4','empty',doc_key],ensure_ascii=True,separators=(',',':')).encode('ascii')).hexdigest()
         stamp = empty_stamp
         value = (dict(sheets=[],stats=dict(sheets=0,rows=0,last='')) if operation == 'local_table_overview'
                  else dict(rows=[]) if operation == 'local_table_changes' else

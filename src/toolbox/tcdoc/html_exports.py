@@ -155,6 +155,9 @@ def _selection(pages, title, doc_key, cache_stamp, check):
         _text(page_title, 2048, check)
         if len(page_title) > 512:
             _invalid()
+        level = page.get('level', 0)
+        if type(level) is not int or not 0 <= level <= 32:
+            _invalid()
         text = page.get('text', '')
         text_bytes += _text(text, body_preview.MAX_PAGE_BYTES, check, multiline=True)
         if text_bytes > body_preview.MAX_PAGE_TEXT_BYTES:
@@ -192,7 +195,7 @@ def _selection(pages, title, doc_key, cache_stamp, check):
                 _invalid()
             checked_images.append({'key': key, 'status': status, 'name': name})
             downloaded += status == 'downloaded'
-        selected.append({'id': page_id, 'title': page_title, 'text': text, 'html': fragment,
+        selected.append({'id': page_id, 'title': page_title, 'level': level, 'text': text, 'html': fragment,
                          'error': error, 'images': checked_images})
     if downloaded and not _HEX.fullmatch(cache_stamp):
         raise HtmlExportError('本地图片存档标记缺失，请刷新文档后导出')
@@ -254,10 +257,28 @@ def document_for_pages(pages, title, *, doc_key, cache_stamp, check=None):
                       + escape(title, quote=True) + '</h1></header>')
         if len(selected) > 1:
             output.append('<nav aria-label="目录"><ol>')
+            levels = []
             for page in selected:
                 batch.check()
+                level = page['level']
+                if levels and level > levels[-1]:
+                    output.append('<ol>')
+                else:
+                    while levels and level <= levels[-1]:
+                        output.append('</li>')
+                        levels.pop()
+                        if levels and level <= levels[-1]:
+                            output.append('</ol>')
+                # Only selected ancestors create list levels; partial selections
+                # and skipped source levels never invent empty parent items.
                 output.append('<li><a href="#' + anchors[page['id']] + '">'
-                              + escape(page['title'] or '未命名页面', quote=True) + '</a></li>')
+                              + escape(page['title'] or '未命名页面', quote=True) + '</a>')
+                levels.append(level)
+            while levels:
+                output.append('</li>')
+                levels.pop()
+                if levels:
+                    output.append('</ol>')
             output.append('</ol></nav>')
         for page in selected:
             batch.check()

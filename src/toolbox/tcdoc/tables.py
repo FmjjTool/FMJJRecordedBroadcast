@@ -43,6 +43,8 @@ PAGE_TIMEOUT = 90_000
 BATCH = 5000          # 单次请求行数上限，超大表靠分段拉全（截断会导致假删除）
 SYNC_KINDS = ("sheet", "smartsheet")
 TABLE_KINDS = SYNC_KINDS + ("grid",)
+MAX_TAB_ORDER = 2000
+MAX_SOURCE_RECORDS = 300_000
 CST = timezone(timedelta(hours=8))
 
 FIELD_TYPES = {1: "文本", 2: "数字", 3: "复选框", 4: "日期", 5: "图片", 6: "附件",
@@ -289,6 +291,91 @@ CREATE INDEX IF NOT EXISTS idx_rows_page ON rows (doc_key, tab_id, row_no);
 CREATE INDEX IF NOT EXISTS idx_changes_doc ON changes (doc_key, ts);
 """
 
+# tables is the sole writer. Source directory order is primary capture metadata;
+# previews, exports and immutable versions consume it without reordering data.
+# Keep the legacy tables intact; schema 3 adds only this bounded index.
+_ORDER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS _tcdoc_sheet_order (
+    doc_key TEXT NOT NULL, tab_id TEXT NOT NULL, position INTEGER NOT NULL,
+    PRIMARY KEY (doc_key, tab_id));
+"""
+_CURRENT_SCHEMA = _SCHEMA + guard.CAPTURE_SCHEMA + _ORDER_SCHEMA
+
+
+def _validate_tab_order(value):
+    if (type(value) is not list or not value or len(value) > MAX_TAB_ORDER
+            or any(type(tab) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,256}", tab) is None
+                   for tab in value) or len(set(value)) != len(value)):
+        raise ValueError("工作表来源顺序无效，未保存")
+    return value
+
+
+def _ordered_tab_ids(conn, doc_key):
+    """Read source order in the caller's transaction, with a legacy fallback.
+
+    An empty index means no source evidence yet; migration never invents it.
+    Retained sheets absent from a later source directory remain at the end.
+    """
+    bound = conn.execute(
+        "SELECT COUNT(*),COALESCE(MAX(length(CAST(tab_id AS BLOB))),0),"
+        "COALESCE(MAX(length(CAST(tab_name AS BLOB))),0),"
+        "COALESCE(SUM(typeof(tab_id)!='text' OR typeof(tab_name) NOT IN ('text','null')),0) "
+        "FROM (SELECT tab_id,tab_name FROM sheets WHERE doc_key=? LIMIT ?)",
+        (doc_key, MAX_TAB_ORDER + 1)).fetchone()
+    if bound[0] > MAX_TAB_ORDER or bound[1] > 256 or bound[2] > 8192 or bound[3]:
+        raise ValueError("本地工作表目录超出限制")
+    rows = conn.execute(
+        "SELECT tab_id,tab_name FROM sheets WHERE doc_key=? ORDER BY rowid LIMIT ?",
+        (doc_key, MAX_TAB_ORDER + 1)).fetchall()
+    if rows:
+        _validate_tab_order([row[0] for row in rows])
+    sheets = [{"tab_id": row[0], "tab_name": row[1]} for row in rows]
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_tcdoc_sheet_order'").fetchone()
+    if exists:
+        bound = conn.execute(
+            "SELECT COUNT(*),COALESCE(MAX(length(CAST(tab_id AS BLOB))),0),"
+            "COALESCE(SUM(typeof(tab_id)!='text' OR typeof(position)!='integer'),0) "
+            "FROM (SELECT tab_id,position FROM _tcdoc_sheet_order WHERE doc_key=? LIMIT ?)",
+            (doc_key, MAX_TAB_ORDER + 1)).fetchone()
+        if bound[0] > MAX_TAB_ORDER or bound[1] > 256 or bound[2]:
+            raise ValueError("本地工作表顺序索引超出限制")
+    positions = conn.execute(
+        "SELECT tab_id,position FROM _tcdoc_sheet_order WHERE doc_key=? "
+        "ORDER BY position LIMIT ?", (doc_key, MAX_TAB_ORDER + 1)).fetchall() if exists else []
+    if positions:
+        _validate_tab_order([row[0] for row in positions])
+        if ([row[1] for row in positions] != list(range(1, len(positions) + 1))
+                or any(type(row[1]) is not int for row in positions)
+                or not set(row[0] for row in positions) <= set(row[0] for row in rows)):
+            raise ValueError("本地工作表顺序索引无效")
+    from .sheet_order import order_sheets
+    return [sheet["tab_id"] for sheet in order_sheets(
+        doc_key, sheets, source_order=[row[0] for row in positions] or None)]
+
+
+def _save_tab_order(conn, doc_key, source_order):
+    retained = _ordered_tab_ids(conn, doc_key)
+    known = set(retained)
+    ordered = [tab for tab in source_order if tab in known]
+    present = set(ordered)
+    ordered.extend(tab for tab in retained if tab not in present)
+    previous = conn.execute(
+        "SELECT tab_id FROM _tcdoc_sheet_order WHERE doc_key=? ORDER BY position",
+        (doc_key,)).fetchall()
+    if [row[0] for row in previous] == ordered:
+        return False
+    conn.execute("DELETE FROM _tcdoc_sheet_order WHERE doc_key=?", (doc_key,))
+    for position, tab in enumerate(ordered, 1):
+        guard.check_active()
+        conn.execute("INSERT INTO _tcdoc_sheet_order VALUES (?,?,?)",
+                     (doc_key, tab, position))
+    # An interrupted/failed derived export must not leave an equal revision
+    # eligible for skip forever. Invalidate it atomically with the order change;
+    # the workflow restores it only after a successful complete Excel export.
+    conn.execute("UPDATE doc_meta SET rev='' WHERE doc_key=?", (doc_key,))
+    return True
+
 
 # ==================== 解码 ====================
 
@@ -511,12 +598,12 @@ def render_cell(cell, field, users) -> str:
 
 
 @_render_limited
-def parse_chunk(chunk, tab) -> dict:
+def parse_chunk(chunk, tab, *, include_order=False) -> dict:
     with _table_scope((_RENDER_TABLE.get(), tab["id"])):
-        return _parse_chunk(chunk, tab)
+        return _parse_chunk(chunk, tab, include_order=include_order)
 
 
-def _parse_chunk(chunk, tab) -> dict:
+def _parse_chunk(chunk, tab, *, include_order=False) -> dict:
     """一页数据 chunk → {tab_id, tab_name, columns[], rows[]}。"""
     fields, users, views = {}, {}, []
     records, rec_meta = {}, {}
@@ -532,14 +619,30 @@ def _parse_chunk(chunk, tab) -> dict:
         elif kind == "3028":
             records, rec_meta = parse_records_block({"c": body})
 
-    order = next((v["fieldOrder"] for v in views if v["fieldOrder"]), []) or list(fields)
+    # Both axes belong to one source view. Choosing their first nonempty lists
+    # independently can silently combine columns from one view with another's rows.
+    selected = next(((index, view) for index, view in enumerate(views)
+                     if view["fieldOrder"] or view["recordOrder"]), (None, {}))
+    view_index, view = selected
+    view_name = view.get("name") or ""
+    if type(view_name) is not str or len(view_name) > 2048:
+        raise ValueError("表格视图名称无效")
+    field_order = view.get("fieldOrder", [])
+    record_order = view.get("recordOrder", [])
+    for values, maximum in ((field_order, 2048), (record_order, MAX_SOURCE_RECORDS)):
+        if (type(values) is not list or len(values) > maximum
+                or any(type(value) is not str or not value or len(value) > 256
+                       for value in values) or len(set(values)) != len(values)):
+            raise ValueError("表格视图顺序无效")
+    order = field_order or list(fields)
     order = [fid for fid in order if fid in fields]
     for fid in fields:
         if fid not in order:
             order.append(fid)
-    rec_order = next((v["recordOrder"] for v in views if v["recordOrder"]), []) or list(records)
+    rec_order = record_order or list(records)
+    source_records = set(rec_order)
     rec_order = [rid for rid in rec_order if rid in records] + \
-                [rid for rid in records if rid not in rec_order]
+                [rid for rid in records if rid not in source_records]
 
     columns = [dict(fields[fid], index=i) for i, fid in enumerate(order)]
     rows = []
@@ -555,11 +658,16 @@ def _parse_chunk(chunk, tab) -> dict:
             "values": values,
             "updated_ts": (rec_meta.get(rid) or {}).get("updated_ts"),
         })
-    return {"tab_id": _render_text(tab["id"]), "tab_name": _render_text(tab.get("name") or tab["id"]),
+    result = {"tab_id": _render_text(tab["id"]), "tab_name": _render_text(tab.get("name") or tab["id"]),
             "kind": tab.get("type"),
             "columns": [{k: (_render_text(c[k]) if type(c[k]) is str else c[k])
                          for k in ("id", "name", "type", "typeName")} for c in columns],
             "rows": rows}
+    if include_order:
+        result["source_order"] = {"view_index": view_index,
+            "view_name": view_name,
+            "field_order": list(field_order), "record_order": list(record_order)}
+    return result
 
 
 @_render_limited
@@ -668,6 +776,24 @@ def _validate_storage_shape(result):
     mapping(result)
     if type(result.get("doc_key")) is not str:
         budget.reject()
+    guard.validate_capture_key(result["doc_key"])
+    if "tab_order" in result:
+        order = _validate_tab_order(result["tab_order"])
+        if result.get("ok") is not True:
+            raise ValueError("未成功采集的目录顺序不能保存")
+        claimed = []
+        for name in ("sheets", "skipped"):
+            items = result.get(name, [])
+            if type(items) is not list:
+                budget.reject()
+            for item in items:
+                mapping(item)
+                tab = item.get("tab_id")
+                if type(tab) is not str or tab not in order or tab in claimed:
+                    raise ValueError("工作表结果与来源目录不一致")
+                claimed.append(tab)
+        if result.get("unchanged") is True and result.get("sheets"):
+            raise ValueError("未变化采集不能附带替换数据")
     for name in ("sheets", "skipped"):
         if type(result.get(name, [])) is not list:
             budget.reject()
@@ -777,6 +903,10 @@ def validate_rendered_document(result):
         value = result.get(key)
         if value is not None:
             _render_text(value)
+    if "tab_order" in result:
+        for tab in _validate_tab_order(result["tab_order"]):
+            _RENDER_SCOPE.get().step()
+            _render_text(tab)
     for item in result.get("skipped", []):
         _RENDER_SCOPE.get().step()
         for key in ("tab_id", "name", "kind"):
@@ -892,9 +1022,10 @@ def init_db(path=None) -> Path:
     path = guard.checked_path(path or db_path())
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(guard.connect(path)) as conn:
-        guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2,
-                         legacy=(_SCHEMA,), optional=(_IMAGE_SCHEMA,),
-                         suffix=".pre-sec17-tables-storage.bak")
+        guard.initialize(conn, path, _CURRENT_SCHEMA, version=3,
+                         legacy=(_SCHEMA, _SCHEMA + guard.CAPTURE_SCHEMA),
+                         optional=(_IMAGE_SCHEMA,),
+                         suffix=".pre-source-order-v3.bak", versioned_backup=True)
     return path
 
 
@@ -917,7 +1048,7 @@ def assert_capture_ticket(doc_key: str, generation: int, path=None) -> None:
     path = guard.checked_path(path or db_path())
     with closing(guard.connect(path, readonly=True)) as conn:
         conn.execute("BEGIN")
-        guard.validate_schema(conn, (_SCHEMA + guard.CAPTURE_SCHEMA,), 2,
+        guard.validate_schema(conn, (_CURRENT_SCHEMA,), 3,
                               optional_scripts=(_IMAGE_SCHEMA,))
         guard.assert_ticket(conn, doc_key, generation)
         guard.check_active()
@@ -985,6 +1116,16 @@ def tab_ids_for(doc_key: str, names: list | None, path=None) -> set | None:
     return out
 
 
+def _upsert_sheet(conn, values):
+    # REPLACE deletes/reinserts and changes legacy rowid even for one-table refresh.
+    doc_key, tab_id, *metadata = values
+    cursor = conn.execute(
+        "UPDATE sheets SET tab_name=?,kind=?,cols_json=?,n_rows=?,skipped=?,fetched_at=? "
+        "WHERE doc_key=? AND tab_id=?", (*metadata, doc_key, tab_id))
+    if not cursor.rowcount:
+        conn.execute("INSERT INTO sheets VALUES (?,?,?,?,?,?,?,?)", values)
+
+
 @_render_limited
 @guard.serialized(db_path, 1)
 def save_doc(result: dict, path=None, tab_ids: set | None = None, *,
@@ -992,7 +1133,8 @@ def save_doc(result: dict, path=None, tab_ids: set | None = None, *,
     """落库并返回增量统计 {tab_name: (rows, added, updated, removed)}。
 
     tab_ids：只落这些子表（自动维护按勾选范围同步）；None = 全部子表。
-    未选中的子表既不写入也不删除，本地旧数据原样保留。
+    未选中的子表正文既不写入也不删除；已核验的完整来源目录可更新顺序索引。
+    unchanged 结果只保存目录顺序，不改表格正文或同步时间。
     """
     _validate_storage_shape(result)
     validate_rendered_document(result)
@@ -1006,6 +1148,12 @@ def save_doc(result: dict, path=None, tab_ids: set | None = None, *,
         guard.configure(conn)
         conn.execute("BEGIN IMMEDIATE")
         guard.assert_ticket(conn, doc_key, expected_generation)
+        if result.get("unchanged") is True:
+            changed = (_save_tab_order(conn, doc_key, result["tab_order"])
+                       if "tab_order" in result else False)
+            guard.commit(conn)
+            return {"doc_key": doc_key, "name": result.get("name"), "tabs": [],
+                    "order_changed": changed}
         for sheet in sheets:
             tab_id, tab_name = sheet["tab_id"], sheet["tab_name"]
             old = {row[0]: (row[1], row[2]) for row in conn.execute(
@@ -1067,8 +1215,7 @@ def save_doc(result: dict, path=None, tab_ids: set | None = None, *,
                     "summary,before_json,after_json) VALUES (?,?,?,?,?,?,?,?,?)",
                     (now, doc_key, tab_id, tab_name, "删除", rid,
                      row_summary(json.loads(before)), before, ""))
-            conn.execute(
-                "INSERT OR REPLACE INTO sheets VALUES (?,?,?,?,?,?,?,?)",
+            _upsert_sheet(conn,
                 (doc_key, tab_id, tab_name, sheet.get("kind") or "smartsheet",
                  json.dumps(sheet["columns"], ensure_ascii=False),
                  len(sheet["rows"]), 0, now))
@@ -1079,10 +1226,13 @@ def save_doc(result: dict, path=None, tab_ids: set | None = None, *,
 
         # 记录被跳过的非表格页（dashboard / smartcanvas），界面上给原因
         for item in result.get("skipped", []):
-            conn.execute(
-                "INSERT OR REPLACE INTO sheets VALUES (?,?,?,?,?,?,?,?)",
+            if tab_ids is not None and item["tab_id"] not in tab_ids:
+                continue
+            _upsert_sheet(conn,
                 (doc_key, item["tab_id"], item.get("name") or item["tab_id"],
                  item.get("kind") or "", "[]", 0, 1, now))
+        if "tab_order" in result:
+            _save_tab_order(conn, doc_key, result["tab_order"])
         guard.commit(conn)
     try:
         from . import images
@@ -1104,9 +1254,11 @@ def sheets_of(doc_key: str, path=None) -> list[dict]:
     """该文档的全部工作表（含被跳过的），按界面顺序返回。"""
     path = init_db(path)
     with closing(guard.connect(path)) as conn, conn:
+        conn.execute("BEGIN")
         rows = conn.execute(
             "SELECT tab_id, tab_name, kind, cols_json, n_rows, skipped, fetched_at "
             "FROM sheets WHERE doc_key=? ORDER BY rowid", (doc_key,)).fetchall()
+        order = _ordered_tab_ids(conn, doc_key)
     out = []
     for tab_id, name, kind, cols, n_rows, skipped, fetched in rows:
         try:
@@ -1116,7 +1268,8 @@ def sheets_of(doc_key: str, path=None) -> list[dict]:
         out.append({"tab_id": tab_id, "tab_name": name, "kind": kind,
                     "columns": columns, "n_rows": n_rows, "skipped": bool(skipped),
                     "fetched_at": fetched})
-    return out
+    by_id = {sheet["tab_id"]: sheet for sheet in out}
+    return [by_id[tab] for tab in order]
 
 
 
@@ -1163,6 +1316,7 @@ def clear_doc(doc_key: str, path=None) -> int:
         conn.execute("DELETE FROM sheets WHERE doc_key=?", (doc_key,))
         conn.execute("DELETE FROM changes WHERE doc_key=?", (doc_key,))
         conn.execute("DELETE FROM doc_meta WHERE doc_key=?", (doc_key,))
+        conn.execute("DELETE FROM _tcdoc_sheet_order WHERE doc_key=?", (doc_key,))
         guard.commit(conn)
     try:
         from . import images
@@ -1197,6 +1351,7 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None, *, on_stat
         raw_rows = conn.execute(
             "SELECT tab_id,row_no,data_json FROM rows WHERE doc_key=? ORDER BY tab_id,row_no",
             (doc_key,)).fetchall()
+        order = _ordered_tab_ids(conn, doc_key)
     sheets = []
     for tab_id, tab_name, kind, cols_json in sheet_rows:
         try:
@@ -1205,6 +1360,8 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None, *, on_stat
             columns = []
         sheets.append({"tab_id": tab_id, "tab_name": tab_name,
                        "kind": kind, "columns": columns})
+    by_id = {sheet["tab_id"]: sheet for sheet in sheets}
+    sheets = [by_id[tab] for tab in order if tab in by_id]
     rows_by_tab = {}
     for tab_id, row_no, payload in raw_rows:
         try:

@@ -118,8 +118,8 @@ def task_log_id() -> str:
 
 
 def _task_collection(request):
-    """只有定时采集和全清单轻量测试接收阶段进度和协作停止。"""
-    return (request["operation"] in {"run_scheduled", "sync_tables"}
+    """只有定时采集接收阶段进度和协作停止。"""
+    return (request["operation"] == "run_scheduled"
             and request["kwargs"].get("task_feedback") is True)
 
 
@@ -368,10 +368,9 @@ def _request(value):
     operation, options = value["operation"], value["kwargs"]
     if "task_feedback" in options:
         # 旧版父进程关闭 stdin 且只接受原计数。新协议须由任务入口显式选择。
-        if (options["task_feedback"] is not True or not _task_collection(value)
-                or (operation == "sync_tables" and options != {"light": True, "task_feedback": True})):
+        if not _task_collection(value):
             raise JobRuntimeError("input")
-        allowed = {"task_feedback", "light"} if operation == "sync_tables" else {"task_feedback"}
+        allowed = {"task_feedback"}
     elif operation == "sync_tables":
         allowed = {"docs", "tab_ids", "light"}
     elif operation in {"collect_all", "metrics_rebuild"}:
@@ -530,7 +529,7 @@ _SYNC_RESULT_FIELDS = frozenset({
     "skipped", "tables_error", "tables_unchanged", "tables_delta",
     "tables_partial", "tables_rows", "tables_excel",
     "tables_excel_error", "version", "version_error", "tabs_skipped",
-    "images", "images_error",
+    "tables_skipped_by_scope", "images", "images_error",
 })
 
 
@@ -543,9 +542,10 @@ def _sync_tables_summary(result):
         if type(item) is not dict:
             raise JobRuntimeError("protocol")
         summary = dict(item)
-        # The worker has already persisted these rows. The parent refreshes
-        # its view from that local store and never needs a second row payload.
+        # Rows and source directory order stay with the worker's local store.
+        # The parent refreshes both through its existing local readers.
         summary.pop("sheets", None)
+        summary.pop("tab_order", None)
         summaries.append(summary)
     return _validate_sync_tables_result(summaries)
 
@@ -568,7 +568,7 @@ def _validate_sync_tables_result(result):
                      "images_error"):
             if name in item and (type(item[name]) is not str or len(item[name]) > 32760):
                 raise JobRuntimeError("protocol")
-        for name in ("unchanged", "tables_unchanged"):
+        for name in ("unchanged", "tables_unchanged", "tables_skipped_by_scope"):
             if name in item and type(item[name]) is not bool:
                 raise JobRuntimeError("protocol")
         for name in ("tables_rows", "tabs_skipped"):
@@ -1120,6 +1120,8 @@ def _environment():
     result = {key: value for key, value in os.environ.items() if key.upper() in allowed}
     if os.environ.get("FMJJ_DOLT_CONFIG"):
         result["FMJJ_DOLT_CONFIG"] = os.environ["FMJJ_DOLT_CONFIG"]
+    if os.environ.get("FMJJ_DOLT_CHILD") == "1":
+        result["FMJJ_DOLT_CHILD"] = "1"
     result["PYTHONDONTWRITEBYTECODE"] = "1"
     return result
 

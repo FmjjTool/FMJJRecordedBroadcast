@@ -29,6 +29,8 @@ CANCEL_SECONDS = 2.0
 _KINDS = frozenset(('aio', 'doc', 'slide', 'form', 'pdf', 'mind'))
 _KEY = re.compile(r'[A-Za-z0-9_-]{1,256}\Z')
 _HEX = re.compile(r'[0-9a-f]{64}\Z')
+_INVALID_TEXT = re.compile(r'[\x00-\x1f\x7f\ud800-\udfff]')
+_INVALID_MULTILINE_TEXT = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]')
 _PAGE_ERROR = '页面未能完成读取，已保留旧存档，可重新抓取'
 _IMAGE_ERRORS = frozenset(('', '本次下载失败，保留已有图片', '图片为空或超过 20MB',
     '不支持的图片格式', '图片尺寸过大', '图片损坏或格式不支持', '图片校验超时',
@@ -154,10 +156,10 @@ def text_bytes(value, maximum, *, multiline=False):
     if type(value) is not str or len(value) > maximum:
         _fail()
     size = 0
+    invalid = _INVALID_MULTILINE_TEXT if multiline else _INVALID_TEXT
     for start in range(0, len(value), 4096):
         part = value[start:start + 4096]
-        if any(0xD800 <= ord(c) <= 0xDFFF or ord(c) == 127
-               or ord(c) < 32 and not (multiline and c in '\t\r\n') for c in part):
+        if invalid.search(part) is not None:
             _fail()
         size += len(part.encode('utf-8'))
         if size > maximum:

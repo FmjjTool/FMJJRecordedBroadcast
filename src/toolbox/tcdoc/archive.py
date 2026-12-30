@@ -164,7 +164,8 @@ def _keep_downloaded_images(images: list[dict], previous: str | None) -> list[di
 
 @guard.serialized(db_path, 4)
 def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
-                 path=None, *, expected_generation: int | None = None) -> dict:
+                 path=None, *, expected_generation: int | None = None,
+                 directory_order: bool = False) -> dict:
     """把本次预览的逐页正文落库，并返回增量统计 + 自动快照路径。"""
     _check_active()
     doc_key = str(doc.get("key") or "")
@@ -173,6 +174,24 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
     from . import body_preview as limits
     if type(pages) is not list or len(pages) > limits.MAX_PAGES:
         limits.quota()
+    if (type(directory_order) is not bool
+            or (directory_order and str(doc.get("kind") or "").lower() != "aio")):
+        limits._fail('input')
+    if directory_order:
+        # A fully read HTTP directory can establish order without authorizing
+        # deletion. Partial/cancelled browser windows never opt into this path.
+        directory_ids = set()
+        if not pages:
+            limits._fail('input')
+        for index, item in enumerate(pages, 1):
+            _check_active()
+            if (type(item) is not dict or type(item.get('id')) is not str
+                    or limits._KEY.fullmatch(item['id']) is None
+                    or item['id'] in directory_ids
+                    or type(item.get('order')) is not int or item['order'] != index
+                    or type(item.get('level')) is not int or not 0 <= item['level'] <= 32):
+                limits._fail('input')
+            directory_ids.add(item['id'])
     html_total = 0
     for item in pages:
         _check_active()
@@ -205,6 +224,8 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
                    "FROM pages WHERE doc_key=?", (doc_key,))}
         old_assets = {row[0]: row[1] for row in conn.execute(
             "SELECT page_id, images_json FROM page_assets WHERE doc_key=?", (doc_key,))}
+        if directory_order and len(set(old) | directory_ids) > limits.MAX_PAGES:
+            limits.quota()
         next_order = max((int(item.get("order") or 0) for item in old.values()), default=0) + 1
         seen: set[str] = set()
         for index, item in enumerate(pages, 1):
@@ -213,12 +234,20 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
             title = str(item.get("title") or f"第 {index} 篇")
             seen.add(page_id)
             if item.get("error"):
+                if directory_order and page_id in old:
+                    # Failed content stays intact; its validated directory
+                    # position is independent of the body download result.
+                    conn.execute(
+                        "UPDATE pages SET level=?, page_order=? WHERE doc_key=? AND page_id=?",
+                        (item['level'], index, doc_key, page_id))
                 stats["skipped"] += 1      # 本篇抓取失败：保留旧正文，不覆盖
                 continue
             content = str(item.get("text") or "")
             h = _hash(title, content)
             prev = old.get(page_id)
-            if not complete:
+            if directory_order:
+                page_order = index
+            elif not complete:
                 # 部分目录的序号只是当前窗口内的位置，不能覆盖已存全局顺序。
                 page_order = int(prev.get("order") or index) if prev else next_order
                 if prev is None:
@@ -282,6 +311,16 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
                 (doc_key, page_id, page_html))
             _check_active()
 
+        if directory_order:
+            # Pages missing from this directory remain archived after the
+            # current tree, in their previous relative order. No deletion
+            # receipt is implied by the directory's ordering evidence.
+            retained = sorted(set(old) - seen, key=lambda key: (old[key]['order'], key))
+            for index, page_id in enumerate(retained, len(pages) + 1):
+                _check_active()
+                conn.execute(
+                    "UPDATE pages SET page_order=? WHERE doc_key=? AND page_id=?",
+                    (index, doc_key, page_id))
         stats["retained"] = len(set(old) - seen) if not complete else 0
         if complete:
             for page_id, prev in old.items():

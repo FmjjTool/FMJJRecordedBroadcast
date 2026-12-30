@@ -1,6 +1,6 @@
 """快捷跳转页（PySide6 版）：外部软件 / 网站收藏夹启动器。
 
-- 功能 tab：右侧中部以加大圆形浮点按钮切换「网站 / 软件」（叠放内容区上层、不占布局列，按钮上方直接标注「网站」「软件」）
+- 功能 tab：右侧独立窄栏以圆形按钮切换「网站 / 软件」，不遮挡内容
   · 网站：多层收藏夹网格（类似苹果 Safari 个人收藏：文件夹进入 / 返回 / 面包屑 /
     全层级搜索 / 编辑改名移动删除 / 新建文件夹 / 添加网站 / 清空 / 导入浏览器收藏夹 HTML）；
     旧版设置页遗留的 http/https 链接会自动迁入收藏夹根层
@@ -78,14 +78,13 @@ QLabel#configEmpty { background: transparent; border: none; color: palette(place
 
 # 程序卡片图标浮动缩放区间：下限保证小窗口也清晰可见，上限防止大窗口溢出卡片
 ICON_MIN, ICON_MAX = 88, 168
-# 网站收藏夹卡片：图标随卡片尺寸自适应，铺设满收藏夹网格
-SITE_ICON_MIN, SITE_ICON_MAX = 48, 112
-SITE_TILE_MIN_WIDTH = 112
+# 网站收藏夹固定高度与图标尺寸；列宽均分可用空间，不留整条余量
+SITE_ICON_MIN, SITE_ICON_MAX = 48, 48
+SITE_TILE_WIDTH = 144
 SITE_TILE_HEIGHT = 118
 SITE_ICON_CACHE_LIMIT = 512
 SITE_ICON_FAIL_LIMIT = 512
 SITE_ICON_SCROLL_DELAY = 90
-SITE_COLUMNS_MIN, SITE_COLUMNS_MAX = 2, 6
 _LINKED_BLOCKED = threading.Event()
 _RETAINED_LINKED = []
 
@@ -405,13 +404,11 @@ class LauncherPage(BasePage):
         h.setSpacing(0)
 
         self.view_stack = QStackedWidget()
-        self.view_stack.installEventFilter(self)
         self.view_stack.addWidget(self._build_sites_view())
         self.view_stack.addWidget(self._build_apps_view())
         h.addWidget(self.view_stack, 1)
 
-        # 右侧固定浮点：不占布局列，叠放在内容区上层（右侧垂直居中），
-        # 网站与程序面板铺满整个宽度并延伸到圆点下方。
+        # 独立布局列给切换按钮留位，避免覆盖卡片和原生滚动条。
         rail = QWidget(w)
         rail.setObjectName("railDots")
         rail.setFixedWidth(32)
@@ -455,29 +452,9 @@ class LauncherPage(BasePage):
         self.rail_apps_btn.clicked.connect(lambda: self._set_mode("apps"))
         dots.addWidget(self.rail_apps_btn, 0, Qt.AlignHCenter)
         self.rail_sites_btn.setChecked(True)
-        w.installEventFilter(self)
-        rail.adjustSize()
-        rail.raise_()
+        h.setSpacing(8)
+        h.addWidget(rail, 0, Qt.AlignVCenter)
         return w
-
-    def _position_rail_overlay(self):
-        """把右侧圆点浮层贴到内容区最右侧并垂直居中，不占用网格布局空间。"""
-        rail = getattr(self, "rail_widget", None)
-        stack = getattr(self, "view_stack", None)
-        host = getattr(self, "_panel_host", None)
-        if rail is None or stack is None or host is None:
-            return
-        layout = host.layout()
-        if layout is not None:
-            layout.activate()
-        geo = stack.geometry()
-        if geo.width() <= 0 or geo.height() <= 0:
-            return
-        rail.adjustSize()
-        x = geo.x() + geo.width() - rail.width()
-        y = geo.y() + (geo.height() - rail.height()) // 2
-        rail.setGeometry(x, y, rail.width(), rail.height())
-        rail.raise_()
 
     def _build_sites_view(self):
         host = QWidget()
@@ -574,7 +551,7 @@ class LauncherPage(BasePage):
         self.sites_grid.setContentsMargins(2, 2, 2, 2)
         self.sites_grid.setHorizontalSpacing(8)
         self.sites_grid.setVerticalSpacing(8)
-        self.sites_grid.setAlignment(Qt.AlignTop)
+        self.sites_grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.sites_scroll.setWidget(self.sites_content)
         gv.addWidget(self.sites_scroll)
         v.addWidget(grid_host, 1)
@@ -693,10 +670,10 @@ class LauncherPage(BasePage):
 
     def _site_columns(self) -> int:
         vw = self.sites_scroll.viewport().width() if getattr(self, "sites_scroll", None) else 0
-        if vw < 240:
-            vw = max(480, self.width() - 340)
-        cols = max(1, (vw - 16) // (SITE_TILE_MIN_WIDTH + 8))
-        return max(SITE_COLUMNS_MIN, min(SITE_COLUMNS_MAX, cols))
+        margins = self.sites_grid.contentsMargins()
+        spacing = self.sites_grid.horizontalSpacing()
+        available = vw - margins.left() - margins.right()
+        return max(1, (available + spacing) // (SITE_TILE_WIDTH + spacing))
 
     def _clear_site_grid_widgets(self):
         while self.sites_grid.count():
@@ -823,7 +800,7 @@ class LauncherPage(BasePage):
 
         self._clear_site_grid_widgets()
         capacity = self._site_columns()
-        cols = min(capacity, len(entries)) if entries else capacity
+        cols = capacity
         self._site_cols = cols
 
         if not entries:
@@ -851,23 +828,22 @@ class LauncherPage(BasePage):
 
         rows = -(-len(entries) // cols)
         self._apply_site_grid_stretch(cols, rows)
-        self.sites_grid.setAlignment(Qt.AlignTop)
+        self.sites_grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         root_name = str(self._bookmark_state.get(
             "root_name", bookmark_data.DEFAULT_ROOT_NAME))
         for pos, entry in enumerate(entries):
             kind = entry["kind"]
             node = entry["node"]
-            cell = QWidget()
-            cell.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            cell.setMinimumHeight(SITE_TILE_HEIGHT + (18 if searching else 0))
+            cell = QWidget(self.sites_content)
+            cell.setFixedSize(SITE_TILE_WIDTH, SITE_TILE_HEIGHT + (18 if searching else 0))
             cv = QVBoxLayout(cell)
             cv.setContentsMargins(0, 0, 0, 0)
             cv.setSpacing(2)
-            card = _CardButton(min_width=SITE_TILE_MIN_WIDTH, min_height=SITE_TILE_HEIGHT,
+            card = _CardButton(cell, min_width=SITE_TILE_WIDTH, min_height=SITE_TILE_HEIGHT,
                                icon_min=SITE_ICON_MIN, icon_max=SITE_ICON_MAX)
             card.setObjectName("siteTile")
             card.setProperty("kind", "folder" if kind == "folder" else "link")
-            card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            card.setFixedSize(SITE_TILE_WIDTH, SITE_TILE_HEIGHT)
             card.setCursor(Qt.PointingHandCursor)
             if kind == "folder":
                 name = str(node.get("name", "")) or "未命名文件夹"
@@ -891,7 +867,9 @@ class LauncherPage(BasePage):
                 else:
                     self._apply_default_icon(card, "link", SITE_ICON_MAX, self._site_theme_icons)
                 tip = f"{name}\n{url}"
-            card.setText(name)
+            card.ensurePolished()
+            card.setText(card.fontMetrics().elidedText(name, Qt.ElideRight, SITE_TILE_WIDTH - 16))
+            card.setAccessibleName(name)
             card.setToolTip(tip)
             card.clicked.connect(lambda _c=False, e=entry: self._on_site_tile_clicked(e))
             cv.addWidget(card, 1)
@@ -899,16 +877,19 @@ class LauncherPage(BasePage):
                 path_parts = [root_name]
                 path_parts.extend(str(part) for part in entry["path"])
                 path_text = " / ".join(path_parts)
-                sub = QLabel(path_text)
+                sub = QLabel(cell)
                 sub.setObjectName("sitePath")
                 sub.setAlignment(Qt.AlignCenter)
                 sub.setToolTip(path_text)
                 sub.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
                 sub.setFixedHeight(16)
+                sub.ensurePolished()
+                sub.setText(sub.fontMetrics().elidedText(path_text, Qt.ElideMiddle, SITE_TILE_WIDTH))
                 cv.addWidget(sub)
             row, col = divmod(pos, cols)
             self.sites_grid.addWidget(cell, row, col)
             self._site_cells.append(cell)
+        self._resize_site_cells()
         if self._site_icon_targets:
             self._site_scroll_timer.start()
         if not keep_scroll:
@@ -1000,20 +981,40 @@ class LauncherPage(BasePage):
         self.site_crumb_widget.show()
 
     def _apply_site_grid_stretch(self, cols: int, rows: int):
-        """按当前列/行数均分宽高，让网站卡片铺满网格宿主，不留底部空白。"""
-        for c in range(SITE_COLUMNS_MAX):
-            self.sites_grid.setColumnStretch(c, 1 if c < cols else 0)
+        """固定行高，把横向余量均分到各列，剩余像素从左到右分配。"""
+        margins = self.sites_grid.contentsMargins()
+        available = self.sites_scroll.viewport().width() - margins.left() - margins.right()
+        content_width = max(cols * SITE_TILE_WIDTH,
+                            available - (cols - 1) * self.sites_grid.horizontalSpacing())
+        width, remainder = divmod(content_width, cols)
+        self._site_col_widths = [width + (c < remainder) for c in range(cols)]
+        for c in range(max(self.sites_grid.columnCount(), cols)):
+            self.sites_grid.setColumnStretch(c, 0)
+            self.sites_grid.setColumnMinimumWidth(c, self._site_col_widths[c] if c < cols else 0)
         for r in range(max(self._site_rows, rows)):
-            self.sites_grid.setRowStretch(r, 1 if r < rows else 0)
+            self.sites_grid.setRowStretch(r, 0)
         self._site_rows = rows
         self.sites_content.updateGeometry()
+
+    def _resize_site_cells(self):
+        for pos, cell in enumerate(self._site_cells):
+            width = self._site_col_widths[pos % self._site_cols]
+            cell.setFixedWidth(width)
+            card = cell.layout().itemAt(0).widget()
+            card.setFixedWidth(width)
+            card.setText(card.fontMetrics().elidedText(card.accessibleName(), Qt.ElideRight, width - 16))
+            if cell.layout().count() > 1:
+                sub = cell.layout().itemAt(1).widget()
+                sub.setText(sub.fontMetrics().elidedText(sub.toolTip(), Qt.ElideMiddle, width))
 
     def _relayout_site_grid(self):
         if not hasattr(self, "sites_grid"):
             return
         cols_capacity = self._site_columns()
-        cols = min(cols_capacity, len(self._site_cells)) if self._site_cells else cols_capacity
+        cols = cols_capacity
         if cols == self._site_cols:
+            self._apply_site_grid_stretch(cols, self._site_rows)
+            self._resize_site_cells()
             if self._mode == "sites" and self._site_icon_targets:
                 self._site_scroll_timer.start()
             return
@@ -1028,6 +1029,7 @@ class LauncherPage(BasePage):
                 self.sites_grid.addWidget(cell, row, col)
         elif self._site_empty_label is not None:
             self.sites_grid.addWidget(self._site_empty_label, 0, 0, 3, cols)
+        self._resize_site_cells()
         if self._mode == "sites" and self._site_icon_targets:
             self._site_scroll_timer.start()
 
@@ -1139,10 +1141,6 @@ class LauncherPage(BasePage):
             elif dy > 0:
                 self._goto_page(self._page - 1)
             return True
-        if (watched in (getattr(self, "_panel_host", None), getattr(self, "view_stack", None))
-                and event.type() in (QEvent.Resize, QEvent.Show)):
-            self._position_rail_overlay()
-            return False
         if (getattr(self, "sites_scroll", None) is not None
                 and watched is self.sites_scroll.viewport()
                 and event.type() == QEvent.Resize):

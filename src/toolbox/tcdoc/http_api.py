@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import base64
+import heapq
 import json
 import math
 import re
@@ -139,7 +140,9 @@ _READ_ENDPOINTS = frozenset({
     ("POST", "/api/permission/collaboration/get_count"),
     ("GET", "/cgi-bin/online_docs/browser_list"),
     ("POST", "/api/collaboratorsearch/list"),
+    ("POST", "/v2/privilege/get_user"),
     ("GET", "/dop-api/get/history"),
+    ("POST", "/api/smartdoc/get/snapshots"),
     ("GET", "/cgi-bin/online_docs/user_info"),
 })
 _JSON_TYPES = frozenset({
@@ -605,6 +608,41 @@ def _referer(doc: dict) -> str:
     return urlunsplit(("https", "docs.qq.com", url.path or "/", "", ""))
 
 
+def _validate_snapshot_target(target, payload, xsrf: str) -> None:
+    """智能文档历史仅接入固定的只读列表协议，不接入版本还原。"""
+    try:
+        pairs = parse_qsl(target.query, keep_blank_values=True, strict_parsing=True,
+                          max_num_fields=2, encoding="utf-8", errors="strict")
+        if (len(pairs) != 1 or pairs[0] != ("xsrf", xsrf)
+                or type(xsrf) is not str or not 0 < len(xsrf) <= 4096
+                or type(payload) is not dict or set(payload) != {"padId", "version"}
+                or type(payload["padId"]) is not str
+                or re.fullmatch(r"[0-9]{1,20}\$[A-Za-z0-9_-]{1,256}", payload["padId"]) is None
+                or type(payload["version"]) is not int
+                or not 0 <= payload["version"] <= 2**63 - 1):
+            raise ValueError
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
+        raise SessionStopped("智能文档修订请求参数不可用") from None
+
+
+def _validate_member_target(target, payload, xsrf: str) -> None:
+    """完整成员读取固定为文件权限 v2，禁止夹带权限修改参数。"""
+    try:
+        pairs = parse_qsl(target.query, keep_blank_values=True, strict_parsing=True,
+                          max_num_fields=2, encoding="utf-8", errors="strict")
+        if (len(pairs) != 1 or pairs[0] != ("xsrf", xsrf)
+                or type(xsrf) is not str or not 0 < len(xsrf) <= 4096
+                or type(payload) is not dict
+                or set(payload) != {"id", "type", "version", "xsrf"}
+                or type(payload["id"]) is not str
+                or re.fullmatch(r"[A-Za-z0-9_-]{1,256}", payload["id"]) is None
+                or type(payload["type"]) is not int or payload["type"] != 2
+                or payload["version"] != "v2" or payload["xsrf"] != xsrf):
+            raise ValueError
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
+        raise SessionStopped("成员名单请求参数不可用") from None
+
+
 class _SessionClient:
     """固定一次有效身份的只读 HTTP 会话，不暴露原生传输客户端。
 
@@ -755,6 +793,12 @@ class _SessionClient:
             is_self = target.path == _SELF_PATH
             if is_self:
                 _validate_self_target(target)
+            if target.path == "/api/smartdoc/get/snapshots":
+                _validate_snapshot_target(target, payload, _xsrf(
+                    session.parse_cookie_string(self._identity)))
+            if target.path == "/v2/privilege/get_user":
+                _validate_member_target(target, payload, _xsrf(
+                    session.parse_cookie_string(self._identity)))
             if method == "POST":
                 if type(payload) is not dict:
                     raise SessionStopped("请求参数不可用")
@@ -870,7 +914,7 @@ def _post_json(client: _SessionClient, url: str, doc: dict, payload: dict) -> di
     return client.request_json("POST", url, doc, payload)
 
 
-def _bounded_sheet_chunk(client: _SessionClient, chunk: dict) -> dict:
+def _bounded_sheet_chunk(client: _SessionClient, chunk: dict, *, metadata=None) -> dict:
     """先约束嵌套压缩与稠密单元格预算，再交给既有表格解码器。"""
     client.check()
     try:
@@ -900,6 +944,19 @@ def _bounded_sheet_chunk(client: _SessionClient, chunk: dict) -> dict:
         blocks = data[0] if type(data) is list and data and type(data[0]) is list else data
         if type(blocks) is not list:
             raise ValueError
+        # get/sheet only sends field/user/view definitions in the first range.
+        # A continuation containing records alone must use that same verified
+        # metadata before both work accounting and rendering. An explicitly
+        # returned metadata block is authoritative, including an empty one.
+        if metadata is not None:
+            if (type(metadata) is not list
+                    or any(type(block) is not dict or str(block.get('t')) != '3005'
+                           for block in metadata)):
+                raise ValueError
+            if not any(type(block) is dict and str(block.get('t')) == '3005'
+                       for block in blocks):
+                blocks = [*metadata, *blocks]
+                client._validate_tree(blocks)
         fields = records = 0
         field_order = record_order = 0
         for block in blocks:
@@ -1106,14 +1163,14 @@ def _fetch_grid_sheet(client: _SessionClient, doc: dict, tab: dict) -> dict:
     return sheet
 
 
-def _verify_grid_capture(client: _SessionClient, doc: dict, initial: dict) -> None:
-    """全量范围跨多次读取；发布前须属于同一文档版本和工作表清单。"""
+def _verify_table_capture(client: _SessionClient, doc: dict, initial: dict) -> None:
+    """分表读取发布前须属于同一版本和有序目录，不能仅核对工作表集合。"""
     key = doc.get("key") or t.doc_key_of(doc.get("url"))
     latest = doc_skeleton(client, doc)
 
     def signature(value):
-        return sorted((str(tab.get("id") or ""), str(tab.get("type") or ""))
-                      for tab in value["tabs"])
+        return [(str(tab.get("id") or ""), str(tab.get("type") or ""))
+                for tab in value["tabs"]]
 
     if (not initial.get("rev") or initial.get("doc_key") != key
             or latest.get("doc_key") != key
@@ -1123,6 +1180,89 @@ def _verify_grid_capture(client: _SessionClient, doc: dict, initial: dict) -> No
     client.check()
 
 
+def _source_order_rows(client: _SessionClient, merged: dict[str, dict],
+                       orders: list[list[str]]) -> list[dict]:
+    """合并分段源行序的先后约束；不以分块到达次序替代完整视图顺序。"""
+    limit = t.MAX_SOURCE_RECORDS
+    if (type(merged) is not dict or len(merged) > limit
+            or type(orders) is not list or len(orders) > 60):
+        raise HttpError("表格源顺序超过安全限制，本次同步未保存")
+    client.check()
+    first, incoming, outgoing = {}, {}, {}
+    steps = edges = 0
+
+    def checkpoint():
+        nonlocal steps
+        steps += 1
+        if steps > limit * 16:
+            raise HttpError("表格源顺序超过安全限制，本次同步未保存")
+        if steps % 128 == 0:
+            client.check()
+
+    def identifier(value):
+        return (type(value) is str and 1 <= len(value) <= 256
+                and re.fullmatch(r"[A-Za-z0-9_-]+", value) is not None)
+
+    for record_id, row in merged.items():
+        checkpoint()
+        if (not identifier(record_id) or type(row) is not dict
+                or row.get("record_id") != record_id):
+            raise HttpError("表格记录标识无效，本次同步未保存")
+    for order in orders:
+        if type(order) is not list or len(order) > limit:
+            raise HttpError("表格源顺序超过安全限制，本次同步未保存")
+        previous, seen = None, set()
+        for record_id in order:
+            checkpoint()
+            if not identifier(record_id) or record_id in seen:
+                raise HttpError("表格源行序无效，本次同步未保存")
+            seen.add(record_id)
+            if record_id not in first:
+                if len(first) >= limit:
+                    raise HttpError("表格源顺序超过安全限制，本次同步未保存")
+                first[record_id] = len(first)
+                incoming[record_id] = 0
+            if previous is not None:
+                targets = outgoing.setdefault(previous, set())
+                if record_id not in targets:
+                    edges += 1
+                    if edges > limit * 2:
+                        raise HttpError("表格源顺序超过安全限制，本次同步未保存")
+                    targets.add(record_id)
+                    incoming[record_id] += 1
+            previous = record_id
+
+    ready = []
+    for record_id, count in incoming.items():
+        checkpoint()
+        if count == 0:
+            heapq.heappush(ready, (first[record_id], record_id))
+    rows, visited = [], 0
+    while ready:
+        checkpoint()
+        _, record_id = heapq.heappop(ready)
+        visited += 1
+        if record_id in merged:
+            rows.append(merged[record_id])
+        for target in outgoing.get(record_id, ()):
+            checkpoint()
+            incoming[target] -= 1
+            if incoming[target] == 0:
+                heapq.heappush(ready, (first[target], target))
+    if visited != len(first):
+        raise HttpError("表格分段行序存在冲突，本次同步未保存")
+    # 无源排名的记录仍保留；只有这部分沿用首次收集的相对顺序。
+    for record_id, row in merged.items():
+        checkpoint()
+        if record_id not in first:
+            rows.append(row)
+    for position, row in enumerate(rows, start=1):
+        checkpoint()
+        row["row_no"] = position
+    client.check()
+    return rows
+
+
 @_response_boundary
 @t._render_limited
 def _fetch_sheet(client: _SessionClient, doc: dict, tab: dict) -> dict:
@@ -1130,9 +1270,12 @@ def _fetch_sheet(client: _SessionClient, doc: dict, tab: dict) -> dict:
     key = doc.get("key") or t.doc_key_of(doc.get("url"))
     base = t.API_BASE.format(key=quote(str(key or ""), safe=""))
     columns = None
+    view_identity = field_order = None
+    record_orders = []
     merged: dict[str, dict] = {}
     expected = None
     start = 0
+    metadata = None
     for _ in range(60):  # 60 批 × BATCH 行，足够兜住超大表
         url = f"{base}&{urlencode({'tab': tab['id'], 'startrow': start, 'endrow': start + t.BATCH})}"
         data = _get_json(client, url, doc)
@@ -1144,17 +1287,47 @@ def _fetch_sheet(client: _SessionClient, doc: dict, tab: dict) -> dict:
         if "smartsheet" not in chunk:
             raise SessionStopped("表格数据结构不可用")
         expected = _integer(chunk["max_row"])
-        chunk = _bounded_sheet_chunk(client, chunk)
+        chunk = _bounded_sheet_chunk(client, chunk, metadata=metadata)
+        metadata = [block for block in chunk['smartsheet']
+                    if type(block) is dict and str(block.get('t')) == '3005']
         try:
-            part = t.parse_chunk(chunk, tab)
+            part = t.parse_chunk(chunk, tab, include_order=True)
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             client._stop(SessionStopped, "表格数据结构不可用")
         client.check()
-        if columns is None:
+        source = part.get("source_order")
+        if (type(source) is not dict
+                or set(source) != {"view_index", "view_name", "field_order", "record_order"}
+                or (source["view_index"] is not None
+                    and (type(source["view_index"]) is not int
+                         or not 0 <= source["view_index"] < t.MAX_SOURCE_RECORDS))
+                or type(source["view_name"]) is not str
+                or type(source["field_order"]) is not list
+                or type(source["record_order"]) is not list
+                or type(part.get("columns")) is not list or type(part.get("rows")) is not list):
+            raise HttpError("表格视图或顺序信息无法核实，本次同步未保存")
+        if part["rows"] and not part["columns"]:
+            raise HttpError("表格字段缺失，无法完整读取记录，本次同步未保存")
+        if part["columns"]:
+            if columns and columns != part["columns"]:
+                raise HttpError("表格字段在分段读取期间变化，本次同步未保存")
             columns = part["columns"]
+        if source["view_index"] is not None or source["view_name"]:
+            identity = (source["view_index"], source["view_name"])
+            if view_identity is not None and view_identity != identity:
+                raise HttpError("表格视图在分段读取期间变化，本次同步未保存")
+            view_identity = identity
+        if source["field_order"]:
+            if field_order is not None and field_order != source["field_order"]:
+                raise HttpError("表格列序在分段读取期间变化，本次同步未保存")
+            field_order = source["field_order"]
+        record_orders.append(source["record_order"])
         for pos, row in enumerate(part["rows"]):
-            row["row_no"] = start + pos + 1   # 分段后行号要接上
+            if pos % 128 == 0:
+                client.check()
             merged[row["record_id"]] = row
+            if len(merged) > t.MAX_SOURCE_RECORDS:
+                raise HttpError("表格记录超过安全限制，本次同步未保存")
 
         max_row = chunk.get("max_row")
         last = chunk.get("end_row_index")
@@ -1166,7 +1339,7 @@ def _fetch_sheet(client: _SessionClient, doc: dict, tab: dict) -> dict:
             break
         start = int(last) + 1
 
-    rows = sorted(merged.values(), key=lambda r: r["row_no"])
+    rows = _source_order_rows(client, merged, record_orders)
     return {"tab_id": tab["id"], "tab_name": tab.get("name") or tab["id"],
             "kind": tab.get("type"), "columns": columns or [], "rows": rows,
             "expected_rows": expected}
@@ -1177,10 +1350,12 @@ def _fetch_sheet(client: _SessionClient, doc: dict, tab: dict) -> dict:
 def collect_tables(docs: list[dict], on_status=None,
                    known_revs: dict[str, str] | None = None,
                    force: bool = False,
-                   tab_ids: set[str] | None = None) -> list[dict]:
-    """纯 HTTP 采集智能表格和普通表格；known_revs 用于版本未变化时跳过。
+                   tab_ids: set[str] | None = None,
+                   known_tabs: dict[str, dict[str, str]] | None = None) -> list[dict]:
+    """纯 HTTP 采集智能表格和普通表格；版本与本地目录均匹配时跳过。
 
     tab_ids：只拉取这些子表；None = 文档内的全部可同步子表。
+    known_tabs：本地已有子表的类型；须覆盖全部当前源子表，才允许按版本跳过。
     """
     if not docs:
         raise RuntimeError("尚未配置任何腾讯文档")
@@ -1216,6 +1391,9 @@ def collect_tables(docs: list[dict], on_status=None,
                                          "（可能已删除 / 无权限 / 是旧版文档）",
                                 "sheets": [], "skipped": [], "rev": rev})
                 continue
+            # 局部同步也携带整份源目录；持久层不能从分开的 sheets/skipped
+            # 或 SQLite 插入顺序恢复跨类型、未选中子表的原有位置。
+            tab_order = [tab["id"] for tab in sk["tabs"]]
             tabs = sk["tabs"]
             if tab_ids is not None:
                 source_ids = {tab["id"] for tab in tabs}
@@ -1241,12 +1419,24 @@ def collect_tables(docs: list[dict], on_status=None,
                          "error": "文档没有返回可同步的表格", "rev": rev,
                          "sheets": [], "skipped": skipped})
                 continue
+            if not rev:
+                publish({"doc_key": key, "name": name, "ok": False,
+                         "error": "文档版本不可核实，本次全量读取未保存", "rev": rev,
+                         "sheets": [], "skipped": skipped})
+                continue
             prev = known_revs.get(key)
-            if not force and prev and rev and prev == rev:
+            known = known_tabs.get(key) if type(known_tabs) is dict else None
+            directory_known = (
+                type(known) is dict
+                and all(type(known.get(tab["id"])) is str
+                        and known.get(tab["id"]) == tab.get("type")
+                        for tab in sk["tabs"])
+            )
+            if not force and prev and rev and prev == rev and directory_known:
                 _emit(on_status, f"文档未变化（rev={rev}），跳过拉取")
                 publish({"doc_key": key, "name": name, "ok": True,
                          "rev": rev, "unchanged": True,
-                         "sheets": [], "skipped": skipped})
+                         "sheets": [], "skipped": skipped, "tab_order": tab_order})
                 continue
 
             sheets = []
@@ -1261,8 +1451,6 @@ def collect_tables(docs: list[dict], on_status=None,
                     _emit(on_status, f"读取表格 {tab.get('name')}（{index}/{total}）")
                 try:
                     if kind == "grid":
-                        if not rev:
-                            raise HttpError("文档版本不可核实，本次全量读取未保存")
                         sheet = _fetch_grid_sheet(client, doc, tab)
                     else:
                         sheet = _fetch_sheet(client, doc, tab)
@@ -1289,21 +1477,21 @@ def collect_tables(docs: list[dict], on_status=None,
                          "error": "表格采集结果与文档清单不完整一致，本次同步未保存",
                          "sheets": [], "skipped": skipped, "rev": rev})
                 continue
-            if any(sheet["kind"] == "grid" for sheet in sheets):
-                try:
-                    _verify_grid_capture(client, doc, sk)
-                except SessionStopped:
-                    raise
-                except HttpError as exc:
-                    publish({"doc_key": key, "name": name, "ok": False,
-                             "error": str(exc), "sheets": [], "skipped": [], "rev": rev})
-                    continue
+            try:
+                _verify_table_capture(client, doc, sk)
+            except SessionStopped:
+                raise
+            except HttpError as exc:
+                publish({"doc_key": key, "name": name, "ok": False,
+                         "error": str(exc), "sheets": [], "skipped": [], "rev": rev})
+                continue
 
             # 关联字段（类型 18/21）存的是对方 recordId，要等全部表到齐再翻译成名称
             t.resolve_links(sheets)
             client.check()
             publish({"doc_key": key, "name": name, "ok": True, "rev": rev,
-                            "unchanged": False, "sheets": sheets, "skipped": skipped})
+                            "unchanged": False, "sheets": sheets, "skipped": skipped,
+                            "tab_order": tab_order})
     client.check()
     return results
 

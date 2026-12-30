@@ -105,9 +105,9 @@ def init_db(path=None) -> Path:
     # accepted by its optional-schema contract, unknown layouts fail closed.
     path = tables_mod.init_db(path)
     with closing(guard.connect(path)) as conn:
-        guard.initialize(conn, path, tables_mod._SCHEMA + guard.CAPTURE_SCHEMA + _SCHEMA,
-                         version=2, legacy=(tables_mod._SCHEMA + guard.CAPTURE_SCHEMA,),
-                         suffix=".pre-sec17-image-storage.bak")
+        guard.initialize(conn, path, tables_mod._CURRENT_SCHEMA + _SCHEMA,
+                         version=3, legacy=(tables_mod._CURRENT_SCHEMA,),
+                         suffix=".pre-source-order-v3-images.bak", versioned_backup=True)
     return path
 
 

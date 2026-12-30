@@ -462,13 +462,19 @@ def capture_tables(doc: dict, *, path=None, complete: bool = True, on_status=Non
     with table_batch(key) as batch:
         assets = _Assets(batch=batch, on_status=on_status)
         with _read_database(Path(path or _data_root() / "tables.db")) as conn:
+            from . import tables
+            guard.validate_schema(conn, (tables._SCHEMA,), 3,
+                                  optional_scripts=(guard.CAPTURE_SCHEMA, tables._IMAGE_SCHEMA, tables._ORDER_SCHEMA))
             names = {r[0] for r in _records(conn, "SELECT name FROM sqlite_master WHERE type='table'")}
             if not {"sheets", "rows"} <= names:
                 raise VersionError("暂无可保存的本地表格")
             total = (conn.execute("SELECT COUNT(*) FROM images WHERE doc_key=?", (key,)).fetchone()[0]
                      if "images" in names else 0)
             progress = Steps(on_status, "核对版本图片", total)
-            for item in _records(conn, "SELECT * FROM sheets WHERE doc_key=? ORDER BY rowid", (key,)):
+            for tab_id in tables._ordered_tab_ids(conn, key):
+                item = conn.execute("SELECT * FROM sheets WHERE doc_key=? AND tab_id=?", (key, tab_id)).fetchone()
+                if item is None:
+                    raise VersionError("本地表格目录已变化")
                 sheet = {"tab_id": item["tab_id"], "tab_name": item["tab_name"],
                          "kind": item["kind"], "columns": _json_read(str(item["cols_json"] or "[]").encode()),
                          "skipped": bool(item["skipped"]), "fetched_at": item["fetched_at"], "rows": []}

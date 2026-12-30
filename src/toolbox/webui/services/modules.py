@@ -44,17 +44,14 @@ class ModuleService:
         task_id = payload.get("id")
         if type(task_id) is not str or task_id not in task_center.TASK_IDS:
             raise ValueError("未知的定时任务")
-        mode = payload.get("mode") or "full"
-        if mode not in ("full", "quick"):
+        if payload.get("mode", "full") != "full":
             raise ValueError("未知的测试模式")
-        if mode == "quick" and task_id != "tcdoc":
-            raise ValueError("该任务不支持快速测试")
-        job = self._jobs.submit("task_run", lambda task: self._run_task(task, task_id, mode))
+        job = self._jobs.submit("task_run", lambda task: self._run_task(task, task_id))
         return {"job": job.id}
 
-    def _run_task(self, job, task_id, mode="full"):
+    def _run_task(self, job, task_id):
         from toolbox import task_center
-        job.update("正在执行快速测试" if mode == "quick" else "正在执行定时任务", None)
+        job.update("正在执行定时任务", None)
 
         def progress(label, done, total):
             if job.cancel_requested:
@@ -65,8 +62,8 @@ class ModuleService:
                 job.progress = None
                 job.update(label)
 
-        run = task_center.run_task_quick if mode == "quick" else task_center.run_task
-        result = run(task_id, on_progress=progress, is_cancelled=lambda: bool(job.cancel_requested))
+        result = task_center.run_task(
+            task_id, on_progress=progress, is_cancelled=lambda: bool(job.cancel_requested))
         job.result = result
         if result.get("status") == "cancelled":
             raise JobCancelled("任务已取消，已保存的结果保留")

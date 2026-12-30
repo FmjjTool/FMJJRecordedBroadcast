@@ -613,6 +613,12 @@ def _fetch_custom(room: str, quality: str, referer: str = ""):
     url = _custom_url(room)
     if not url:
         return _info(status=None, error="无法识别直播源链接（请输入 http/https 网页地址或 HLS/FLV/TS 直链）")
+    # 四川观察分享页用公开详情接口查状态/新流；兼容辅助抓流保存的旧直链。
+    # 专站错误保留未知状态，不回退浏览器把暂时取流失败误判为下播。
+    from toolbox import sctv_live
+    page = sctv_live.source_page(url, referer)
+    if page:
+        return sctv_live.fetch(page, quality)
     probe_error = ""
     try:
         final_url, is_hls = _custom_probe(url, referer=referer)
@@ -682,7 +688,14 @@ def fetch(platform: str, room, quality: str = "", referer: str = "") -> dict:
 
 
 def fetch_status(platform: str, room, referer: str = "") -> dict:
-    if platform == "cctv":
+    sctv_page = ""
+    if platform == "custom":
+        from toolbox import sctv_live
+        sctv_page = sctv_live.source_page(room, referer)
+    if sctv_page:
+        # 四川观察监控只读官方状态；取流/重连另取当次最新地址。
+        info = sctv_live.fetch_status(sctv_page)
+    elif platform == "cctv":
         # 监控轮询只走央视网 HTTP 状态接口，不启动投屏 worker
         parsed = parse_room(platform, room)
         if not parsed:

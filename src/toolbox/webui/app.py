@@ -385,6 +385,15 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
                 lambda req: trackers.start_live_collect(dict(req.json or {})))
 
     server.get("/api/fangroups", lambda req: fangroups.overview())
+
+    def fangroup_qq_profile(req):
+        if set(req.query) != {"no"} or len(req.query["no"]) != 1:
+            raise ValueError("请选择一个 QQ 群")
+        return fangroups.qq_profile(req.q("no", strip=False))
+
+    server.get("/api/fangroups/qq/profile", fangroup_qq_profile)
+    server.post("/api/fangroups/qq/profile", lambda req: fangroups.start_qq_profile(req.json), max_body=1024)
+    server.post("/api/fangroups/qq/edit", lambda req: fangroups.start_qq_profile(req.json, editing=True), max_body=32768)
     server.get("/api/fangroups/history", lambda req: fangroups.history(
         req.q("no"), req.q_int("limit", 200, 1, 500)))
 

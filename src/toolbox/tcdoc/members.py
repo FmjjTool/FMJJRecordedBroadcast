@@ -1,28 +1,20 @@
-"""腾讯文档 · 文档成员名单（纯 HTTP，全量游标翻页）。
+"""腾讯文档成员名单：完整权限名单与人数交叉核验。
 
-2026-11-10 实测（Chrome 抓包 + Python 直连双验证）：
-
-- `POST https://docs.qq.com/api/collaboratorsearch/list?xsrf=TOK`
-  body `{docId: <local padId>, size: 100, keyword: "", pageCookie?: "<游标>"}`
-  → `result.total` / `result.page_cookie` / `result.collaborators[]`。
-- `page_cookie` 是字符串游标（形如 `{"page":1}`），原样回传直到为空；
-  每页最多 100 条，1707 条约 18 页。
-- 成员字段：`id`(uid)、`name`(昵称)、`avatar`、`role_id`、`is_creator`、
-  `uid_source`、`corp_name`、`is_org`、`type`、`permission_ids`。
-- role_id 权限等级映射（来自前端 `docs-component-permission-roles`）：
-  1=可查看、2=可编辑（收集表为可填写）、3=可填写、4=可使用、
-  5=可上传下载、6=仅下载、7=可标注、10=外部权限、12=可填写、13=可查看、
-  20=可继承、33=特殊权限、1024=可管理、2048=所有者。
-- 接口会返回同一 uid 的重复记录（实测 1707 条 → 1624 个唯一用户），
-  落库按 uid 去重；`total` 是记录数，跟界面「文档成员 · 1707」一致。
-- 需要文档所有者 / 可编辑权限；无权限的文档返回 `total=0`。
+2026-12-30 前端契约与只读实测：
+- POST /v2/privilege/get_user，以 local padId、type=2、version=v2 读取
+  result.admin 与 result.collaborator 的完整名单，无分页。
+- 合并后的原始记录数必须与同一身份、同一文档的 get_count 一致；
+  空值、缺字段或数量不一致不保存。
+- collaboratorsearch/list 是搜索索引，小名单可返回空，大名单也可能漏项，
+  不能作为完整名单或失败回退来源。
+- 同一 uid 可重复，人数核验使用原始记录数；落库去重并保留最高角色。
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import sqlite3
-import time
 from urllib.parse import urlencode
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -37,7 +29,8 @@ from .revision import (
 )
 
 CST = timezone(timedelta(hours=8))
-LIST_URL = "https://docs.qq.com/api/collaboratorsearch/list"
+PRIVILEGE_URL = "https://docs.qq.com/v2/privilege/get_user"
+_MEMBER_STRUCTURE_ERROR = "成员名单结构不可用，采集已停止"
 
 ROLE_LABELS = {
     0: "无权限", 1: "可查看", 2: "可编辑", 3: "可填写", 4: "可使用",
@@ -80,9 +73,53 @@ def _role_label(role_id: int, kind: str = "") -> str:
     return ROLE_LABELS.get(role_id, f"角色{role_id}")
 
 
+def _member_flag(value) -> bool:
+    if type(value) not in (bool, int) or value not in (0, 1):
+        raise http_api.SessionStopped(_MEMBER_STRUCTURE_ERROR)
+    return bool(value)
+
+
+def _member_record(raw: dict, kind: str) -> dict:
+    if type(raw) is not dict:
+        raise http_api.SessionStopped(_MEMBER_STRUCTURE_ERROR)
+    uid = raw.get("uid")
+    if (type(uid) is not str or not uid or uid != uid.strip() or len(uid) > 4096
+            or any(ord(char) < 32 or ord(char) == 127 for char in uid)):
+        raise http_api.SessionStopped(_MEMBER_STRUCTURE_ERROR)
+    role_id = http_api._integer(raw.get("roleID"))
+    uid_source = http_api._integer(raw.get("uidSource"))
+    name = raw.get("nick", "")
+    encoded = _member_flag(raw.get("Base64Nick", False))
+    avatars = raw.get("avatar", [])
+    corp_name = raw.get("corp_name", "")
+    permissions = raw.get("permission_ids", [])
+    if (type(name) is not str or len(name) > 64 * 1024
+            or type(avatars) is not list or any(type(value) is not str for value in avatars)
+            or type(corp_name) is not str or type(permissions) is not list):
+        raise http_api.SessionStopped(_MEMBER_STRUCTURE_ERROR)
+    if encoded:
+        try:
+            decoded = base64.b64decode(name + "=" * (-len(name) % 4), validate=True)
+        except (ValueError, UnicodeError):
+            raise http_api.SessionStopped(_MEMBER_STRUCTURE_ERROR) from None
+        try:
+            name = decoded.decode("utf-8")
+        except UnicodeDecodeError:
+            name = decoded.decode("latin-1")
+    return {
+        "uid": uid, "name": name, "role_id": role_id, "role": _role_label(role_id, kind),
+        "avatar": avatars[0] if avatars else "", "uid_source": uid_source,
+        "source": SOURCE_LABELS.get(uid_source, f"来源{uid_source}"),
+        "corp_name": corp_name, "is_org": _member_flag(raw.get("is_org", False)),
+        "is_creator": _member_flag(raw.get("is_creator", False)),
+        "type": http_api._integer(raw.get("type", 0)),
+        "permission_ids": permissions,
+    }
+
+
 @http_api._response_boundary
 def collect(doc: dict, on_status=None) -> dict:
-    """拉取文档全部成员（自动翻完游标），按 uid 去重。"""
+    """读取完整权限名单、交叉核对人数后按 uid 去重。"""
     jar, xsrf = http_api._login_fields()
     name = doc.get("name") or doc.get("key")
     key = str(doc.get("key") or t.doc_key_of(doc.get("url")) or "")
@@ -96,88 +133,63 @@ def collect(doc: dict, on_status=None) -> dict:
             raise RevisionError("文档骨架里没有 padId（可能无权限 / 文档已删除）")
         login_user = _login_user(client, doc, xsrf)
 
-        records: list[dict] = []
+        try:
+            data = http_api._post_json(
+                client, f"{PRIVILEGE_URL}?{urlencode({'xsrf': xsrf})}", doc,
+                {"id": pad_id, "type": 2, "version": "v2", "xsrf": xsrf})
+        except http_api.SessionStopped:
+            raise
+        except http_api.HttpError:
+            raise RevisionError("成员名单接口请求失败") from None
+        if type(data) is not dict:
+            raise http_api.SessionStopped(_MEMBER_STRUCTURE_ERROR)
+        for field in ("retcode", "cgicode"):
+            code = data.get(field, 0 if field == "cgicode" else None)
+            if type(code) is not int or not -(2 ** 31) <= code < 2 ** 31:
+                raise http_api.SessionStopped(_MEMBER_STRUCTURE_ERROR)
+            if code:
+                raise RevisionError(f"成员名单接口返回错误（代码 {code}）")
+        result = data.get("result")
+        if type(result) is not dict:
+            raise http_api.SessionStopped(_MEMBER_STRUCTURE_ERROR)
+        admins, collaborators = result.get("admin"), result.get("collaborator")
+        if type(admins) is not list or type(collaborators) is not list:
+            raise http_api.SessionStopped(_MEMBER_STRUCTURE_ERROR)
+        total = len(admins) + len(collaborators)
+        if not total:
+            raise RevisionError("未返回有效成员，已保留原有名单")
+        if total > _MAX_STORAGE_ROWS:
+            raise http_api.SessionStopped("成员记录数超出单次处理限制")
+        try:
+            expected = http_api._members(client, doc, pad_id, xsrf)
+        except http_api.SessionStopped:
+            raise
+        except http_api.HttpError:
+            raise RevisionError("成员人数核验请求失败，已保留原有名单") from None
+        if total != expected:
+            raise http_api.SessionStopped("成员名单与人数不一致，已保留原有名单")
         seen: dict[str, dict] = {}
-        total = 0
-        cookie = ""
-        pages = 0
-        complete = False
-        while pages < 100:
-            body = {"docId": pad_id, "size": 100, "keyword": "", "xsrf": xsrf}
-            if cookie:
-                body["pageCookie"] = cookie
-            try:
-                data = http_api._post_json(
-                    client, f"{LIST_URL}?{urlencode({'xsrf': xsrf})}", doc, body)
-            except http_api.SessionStopped:
-                raise
-            except http_api.HttpError:
-                raise RevisionError("成员名单接口请求失败") from None
-            if data.get("retcode") not in (0, None):
-                raise RevisionError("成员名单接口拒绝访问")
-            result = data["result"]
-            if type(result) is not dict:
-                raise http_api.SessionStopped("成员名单结构不可用")
-            total = http_api._integer(result["total"])
-            cols = result["collaborators"]
-            if type(cols) is not list or any(type(raw) is not dict for raw in cols):
-                raise http_api.SessionStopped("成员名单结构不可用")
-            pages += 1
-            records.extend(cols)
-            for raw in cols:
-                uid = str(raw.get("id") or "")
-                if not uid:
-                    continue
-                role_id = int(raw.get("role_id") or 0)
-                prev = seen.get(uid)
-                if prev is None or role_id > prev["role_id"]:
-                    seen[uid] = {
-                        "uid": uid,
-                        "name": str(raw.get("name") or ""),
-                        "role_id": role_id,
-                        "role": _role_label(role_id, kind),
-                        "avatar": str(raw.get("avatar") or ""),
-                        "uid_source": int(raw.get("uid_source") or 0),
-                        "source": SOURCE_LABELS.get(
-                            int(raw.get("uid_source") or 0),
-                            f"来源{raw.get('uid_source')}"),
-                        "corp_name": str(raw.get("corp_name") or ""),
-                        "is_org": bool(raw.get("is_org")),
-                        "is_creator": bool(raw.get("is_creator")),
-                        "type": int(raw.get("type") or 0),
-                        "permission_ids": raw.get("permission_ids") or [],
-                    }
-            cookie = result.get("page_cookie") or ""
-            if type(cookie) is not str or len(cookie) > 64 * 1024:
-                raise http_api.SessionStopped("成员分页结构不可用")
-            if len(records) < total and (not cols or not cookie):
-                raise http_api.SessionStopped("成员名单未完整返回，采集已停止")
-            if not cols or not cookie:
-                complete = True
-                break
-            if total and len(records) >= total:
-                complete = True
-                break
-            if pages % 5 == 0:
-                _emit(on_status, f"拉取成员名单 {len(records)}/{total or '?'} 条…")
-            time.sleep(0.05)
-        if not complete:
-            raise http_api.SessionStopped("成员名单超过分页限额，采集已停止")
+        for group in (admins, collaborators):
+            for raw in group:
+                _check_active()
+                user = _member_record(raw, kind)
+                prev = seen.get(user["uid"])
+                if prev is None or user["role_id"] > prev["role_id"]:
+                    seen[user["uid"]] = user
+        _emit(on_status, f"成员名单与人数核对完成：{total} 条记录")
 
     users = sorted(seen.values(), key=lambda u: (-u["role_id"], u["name"]))
     role_counts: dict[str, int] = {}
     for user in users:
         _check_active()
         role_counts[user["role"]] = role_counts.get(user["role"], 0) + 1
-    if not total:
-        _emit(on_status, f"「{name}」没有返回成员名单（可能无管理权限）")
     client.check()
     return {
         "doc_key": key, "name": name, "title": sk.get("title") or name,
         "pad_id": pad_id, "total_records": total,
         "unique_users": len(users), "users": users,
         "role_counts": role_counts, "login_user": login_user,
-        "pages": pages, "complete": complete,
+        "pages": 1, "complete": True,
         "fetched_at": datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S"),
     }
 

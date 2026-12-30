@@ -484,10 +484,10 @@ class _TaskProgress(QFrame):
         self.timer.timeout.connect(self._tick)
         self.hide()
 
-    def start(self, task, quick):
+    def start(self, task):
         name = task["label"]
         if task["id"] == "tcdoc":
-            name = "腾讯文档 · 快速测试" if quick else "腾讯文档 · 完整测试"
+            name = "腾讯文档 · 完整测试"
         self.mode.setText(name)
         self.bar.setAccessibleName(f"{name}当前阶段进度")
         self.started = time.monotonic()
@@ -581,7 +581,7 @@ class TasksPage(BasePage):
         table_columns.configure_table_columns(
             self.table,
             minimums={0: 115, 1: 80, 2: 190, 3: 78, 4: 105, 5: 110},
-            fixed={6: 280},
+            fixed={6: 216},
             auto_fit=True,
             allow_horizontal_scroll=False)
         # 排序后按任务 ID 重建按钮，避免复用已被 Qt 安排销毁的单元格控件。
@@ -593,7 +593,6 @@ class TasksPage(BasePage):
 
         self._tasks: list[dict] = []
         self._test_buttons: dict[str, QPushButton] = {}
-        self._quick_buttons: dict[str, QPushButton] = {}
         self._refreshed_at = 0.0
         self._watching = False
         self._schedule_refresh = QTimer(self)
@@ -693,7 +692,6 @@ class TasksPage(BasePage):
                 return table_sort.sort_key(cells[col])
             rows = table_sort.sort_records(rows, key, self._sorter.ascending)
         self._test_buttons.clear()
-        self._quick_buttons.clear()
         self.table.setRowCount(len(rows))
         for i, t in enumerate(rows):
             name_item = QTableWidgetItem(t["label"])
@@ -738,13 +736,6 @@ class TasksPage(BasePage):
         h.setSpacing(6)
         task_id = t["id"]
         testing = task_id in self._testing
-        if task_id == "tcdoc":
-            quick_btn = QPushButton("快速测试")
-            quick_btn.setToolTip("只同步腾讯文档表格，跳过图片和采集版本")
-            quick_btn.setEnabled(not testing)
-            quick_btn.clicked.connect(lambda _=False, task=t: self._test_task(task, quick=True))
-            self._quick_buttons[task_id] = quick_btn
-            h.addWidget(quick_btn)
         test_btn = QPushButton(self._test_text(task_id) if testing else "测试")
         test_btn.setToolTip("使用当前设置真实执行一次该定时任务；执行期间请勿重复点击")
         test_btn.setEnabled(not testing)
@@ -812,39 +803,30 @@ class TasksPage(BasePage):
         if self._progress_area.height() != height:
             self._progress_area.setFixedHeight(height)
 
-    def _test_task(self, task, quick=False):
+    def _test_task(self, task):
         task_id = task["id"]
         if task_id in self._testing:
             return
-        if quick:
-            message = (f"将执行一次「{task['label']}」快速测试：只同步表格，"
-                       "跳过图片和采集版本。\n\n"
-                       "不会改动已安装的 Windows 计划任务。是否继续？")
-        else:
-            message = (f"将使用当前设置真实执行一次「{task['label']}」，"
-                       "可能访问对应平台或备份目录并写入本地结果。\n\n"
-                       "执行与 Windows 计划任务使用同一入口，不改动现有计划。是否继续？")
-        if QMessageBox.question(self, "快速测试定时任务" if quick else "测试定时任务",
-                                message) != QMessageBox.Yes:
+        message = (f"将使用当前设置真实执行一次「{task['label']}」，"
+                   "可能访问对应平台或备份目录并写入本地结果。\n\n"
+                   "执行与 Windows 计划任务使用同一入口，不改动现有计划。是否继续？")
+        if QMessageBox.question(self, "测试定时任务", message) != QMessageBox.Yes:
             return
         if task_id in self._testing:
             return
         panel = self._testing[task_id] = _TaskProgress()
         self._progress_list.insertWidget(0, panel)
-        progress, cancelled = panel.start(task, quick)
+        progress, cancelled = panel.start(task)
         self._fit_progress()
         self._progress_area.verticalScrollBar().setValue(0)
-        for button_map in (self._quick_buttons, self._test_buttons):
-            button = button_map.get(task_id)
-            if button is not None:
-                button.setEnabled(False)
-                if task_id != "tcdoc":
-                    button.setText(self._test_text(task_id))
+        button = self._test_buttons.get(task_id)
+        if button is not None:
+            button.setEnabled(False)
+            button.setText(self._test_text(task_id))
 
         def work():
-            from toolbox.task_center import run_task, run_task_quick
-            run = run_task_quick if quick else run_task
-            return run(task_id, on_progress=progress, is_cancelled=cancelled)
+            from toolbox.task_center import run_task
+            return run_task(task_id, on_progress=progress, is_cancelled=cancelled)
 
         def done(result, err):
             self._testing.pop(task_id)
@@ -853,10 +835,6 @@ class TasksPage(BasePage):
             panel.deleteLater()
             self._fit_progress()
             self._refresh_after_test = getattr(self, "_refreshing", False)
-            quick_now = self._quick_buttons.get(task_id)
-            if quick_now is not None:
-                quick_now.setEnabled(True)
-                quick_now.setText("快速测试")
             button_now = self._test_buttons.get(task_id)
             if button_now is not None:
                 button_now.setEnabled(True)

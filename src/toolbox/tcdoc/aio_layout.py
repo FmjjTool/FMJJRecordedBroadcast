@@ -37,6 +37,7 @@ _SENSITIVE = re.compile(
     r'cookie|token|ticket|secret|auth|session|signature|credential|password|passwd|xsrf|csrf|bearer|jwt'
     r'|(?:^|[_-])(?:code|key|sig|skey|sid|uin)(?:$|[_-])', re.I)
 _FRAGMENT = re.compile(r'[A-Za-z][A-Za-z0-9_.:-]{0,127}\Z')
+_INVALID_TEXT = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]')
 
 
 class LayoutError(ValueError):
@@ -50,8 +51,7 @@ def _reject(reason='layout'):
 
 
 def _safe_text(value):
-    return (type(value) is str and not any(0xD800 <= ord(char) <= 0xDFFF
-            or ord(char) == 127 or ord(char) < 32 and char not in '\t\r\n' for char in value))
+    return type(value) is str and _INVALID_TEXT.search(value) is None
 
 
 def color(value):

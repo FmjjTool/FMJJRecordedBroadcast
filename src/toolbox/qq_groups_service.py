@@ -2,7 +2,7 @@
 
 数据源：
 - 免登录：QQ群资料分享页（qun.qq.com/universal-share），每个群需要各自的分享链接。
-- 登录查询（推荐）：QQ群登录态下按群号走群搜索接口，任意群（不要求已加入）都能取到
+- 登录查询：QQ群登录态下按群号走群搜索接口，任意群（不要求已加入）都能取到
   群名、当前人数与人数上限；qinfo 只作备用。
 
 存储：
@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+import hashlib
 from pathlib import Path
+import re
 
 from platforms import fan_groups as fg
 from toolbox import fan_groups_task as task
@@ -29,7 +31,7 @@ from toolbox import qq_groups_store as store
 class QQGroupRow:
     no: str
     name: str
-    share_url: str = ""     # 订阅输入：分享链接或群号
+    share_url: str = field(default="", repr=False)  # 订阅输入不进日志
     source: str = ""        # share=分享链接，login=登录按群号
     member_count: int | None = None
     fetched_at: str = ""
@@ -38,6 +40,11 @@ class QQGroupRow:
     avatar_path: str = ""
     change: int | None = None
     is_new: bool = False
+    member_limit: int | None = None
+
+    @property
+    def revision(self) -> str:
+        return _revision(self.share_url)
 
     @property
     def member_text(self) -> str:
@@ -52,6 +59,10 @@ class QQGroupRow:
         if self.change > 0:
             return f"+{self.change}"
         return str(self.change)
+
+
+def _revision(value: str) -> str:
+    return hashlib.sha256(value.encode('utf-8')).hexdigest() if value else ''
 
 
 def _qq_targets() -> dict[str, dict]:
@@ -101,6 +112,7 @@ def _row_from_target(no: str, default_name: str, target: dict | None,
             avatar_path = ""
     return QQGroupRow(no=no, name=name, share_url=share_url, source=source,
                       member_count=count if isinstance(count, int) else None,
+                      member_limit=(latest or {}).get('member_limit'),
                       fetched_at=fetched_at, status=status, avatar=avatar,
                       avatar_path=avatar_path)
 
@@ -151,7 +163,8 @@ def safe_catalog() -> list[QQGroupRow]:
         avatar_available=bool(read_avatar('qqgroup',no,metadata_only=True))
         rows.append(QQGroupRow(no=no,name=str(latest.get('name') or target.get('name') or names.get(no) or no),
             share_url=value,source=('share' if fg.is_qq_share_text(value) else 'login') if value else '',
-            member_count=latest.get('member_count'),fetched_at=str(latest.get('fetched_at') or ''),
+            member_count=latest.get('member_count'), member_limit=latest.get('member_limit'),
+            fetched_at=str(latest.get('fetched_at') or ''),
             status='已订阅' if value else '未订阅',avatar_path='available' if avatar_available else ''))
     return rows
 
@@ -172,34 +185,154 @@ def safe_history_all(limit=200):
         return []
 
 
+class QQProfileError(ValueError):
+    """只含可直接显示的固定提示，不携带链接、路径或远端响应。"""
+
+
+def _profile_target(no):
+    if type(no) is not str or not re.fullmatch(r'[0-9]{5,12}', no):
+        raise QQProfileError('请选择一个有效的 QQ 群')
+    with task.safe_target_session() as session:
+        matches = [row for row in session.items if row['platform'] == 'qqgroup'
+                   and fg.extract_qq_group_no(row['input']) == no]
+        if len(matches) > 1:
+            raise QQProfileError('同一群号有多条订阅，请先核对名单')
+        default = next((item['name'] for item in fg.qq_group_catalog() if item['no'] == no), '')
+        if not matches and not default:
+            raise QQProfileError('该群已不在列表中，请重新加载')
+        target = matches[0] if matches else {}
+        return target.get('input', ''), target.get('name') or default or no, session.binding
+
+
+def _checked_source(no, value):
+    if (type(value) is not str or not 0 < len(value) <= 8192
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)):
+        raise QQProfileError('请输入一条完整的群资料分享链接或当前群号')
+    value = value.strip()
+    if value == no:
+        return value
+    if value.isdecimal():
+        raise QQProfileError('群号与所选群不一致，请核对后重试')
+    try:
+        link = fg.qq_share_url(value)
+    except ValueError:
+        raise QQProfileError('请粘贴 QQ 群的完整资料分享链接，或输入当前群号') from None
+    if fg.extract_qq_group_no(link) != no:
+        raise QQProfileError('分享链接与所选群号不一致，请核对后重试')
+    return link
+
+
+def _fetch_profile(no, value, cancel):
+    from toolbox import fan_groups_http as net
+    from toolbox.fan_groups_store import safe_groups
+    from toolbox.output_privacy import public_payload
+    from .fan_groups_batch import _safe_error
+
+    value = _checked_source(no, value)
+    try:
+        with net.scope(cancel) as budget:
+            budget.check()
+            group = fg.fetch_qqgroup_any(value)
+            budget.check()
+            safe_groups('qqgroup', no, [group])
+            if (group.group_id != no or group.group_no != no or group.member_count is None
+                    or not group.name.strip()):
+                raise ValueError
+            created = group.raw.get('created')
+            return public_payload(dict(
+                no=no, name=group.name, members=group.member_count, limit=group.member_limit,
+                tags=group.tags, notice=group.notice, source='login' if value == no else 'share',
+                created=datetime.fromtimestamp(created).strftime('%Y-%m-%d') if created else '',
+                updated=datetime.now().strftime('%Y-%m-%d %H:%M:%S'), revision=_revision(value)))
+    except Exception as exc:
+        if cancel and cancel():
+            raise ValueError('已取消') from None
+        if value != no:
+            raise QQProfileError('未能核对该群的公开人数，请检查分享链接是否有效') from None
+        raise QQProfileError(_safe_error(exc)) from None
+
+
+def group_profile(no: str, *, refresh=False, cancel=None) -> dict:
+    """读取已有资料；用户主动刷新时只查该群，绝不订阅或改写快照。"""
+    from toolbox.output_privacy import public_payload
+    from toolbox.fan_groups_store import history_group, history_time
+
+    value, name, binding = _profile_target(no)
+    if type(refresh) is not bool:
+        raise ValueError('群资料查询选项无效')
+    if refresh and not value:
+        raise QQProfileError('该群未订阅，只能查看已有资料')
+    if value:
+        value = _checked_source(no, value)
+    history = safe_history(no, limit=200)
+    latest = history_group(history[0], 'qqgroup') if history else {}
+    data = dict(no=no, name=latest.get('name') or name, members=latest.get('member_count'),
+                limit=latest.get('member_limit'), tags='', notice='', created='',
+                source=('login' if value == no else 'share') if value else '',
+                updated=history_time(history[0]['fetched_at']) if history else '',
+                revision=_revision(value))
+    if refresh:
+        data = _fetch_profile(no, value, cancel)
+        if _profile_target(no)[2] != binding:
+            raise QQProfileError('订阅名单已变化，请重新加载列表后再查询')
+    if data['limit'] is None:
+        previous = next((row for row in history if row.get('member_limit') is not None), None)
+        if previous:
+            data['last_limit'] = history_group(previous, 'qqgroup')['member_limit']
+            data['limit_at'] = history_time(previous['fetched_at'])
+    return public_payload(data)
+
+
+def edit_source(no: str, value: str, *, revision: str, confirmed: bool, cancel=None) -> dict:
+    """Replace one existing source without recording a refresh or changing the catalog."""
+    if confirmed is not True or type(revision) is not str or not re.fullmatch('[a-f0-9]{64}', revision):
+        raise QQProfileError('请先选中已有订阅并确认更换来源')
+    current, _, binding = _profile_target(no)
+    if not current or _revision(current) != revision:
+        raise QQProfileError('该订阅已变化，请重新加载列表后再编辑')
+    value = _checked_source(no, value)
+    if current == value:
+        raise QQProfileError('订阅来源没有变化，请输入新链接或当前群号')
+    profile = _fetch_profile(no, value, cancel)
+    with task.safe_target_session(write=True) as session:
+        if session.binding != binding:
+            raise QQProfileError('订阅名单已变化，请重新加载列表后再编辑')
+        if cancel and cancel():
+            raise ValueError('已取消')
+        session.replace_qq_sources({no: value}, {no: current})
+    return profile
+
+
 def save_link(target_input: str, name: str = "") -> QQGroupRow:
-    """读取分享页或登录态群资料并写入/更新订阅；立即保存一次快照。"""
-    group = fg.fetch_qqgroup_any(target_input)
-    fg.download_group_avatar(group)
-    group_no = group.group_id
-    title = (name or "").strip() or group.name or group_no
-    target = _qq_targets().get(group_no)
-    if target:
-        task.update_target("qqgroup", str(target.get("input") or ""),
-                           target_input, title)
-    else:
-        task.add_target("qqgroup", target_input, title)
-    previous = store.latest_snapshot(group_no)
-    changes = fg.diff_members([group], previous)
-    store.record(group, source="share" if fg.is_qq_share_text(target_input) else "login")
-    change = changes.get(group_no)
+    """复用受控订阅用例；读取成功后才更新来源，分享查询不依赖登录。"""
+    from toolbox import fan_groups_batch as batch
+
+    if (type(target_input) is not str or not 0 < len(target_input) <= 8192
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in target_input)):
+        raise ValueError("请粘贴单条完整群资料分享链接或群号")
+    target_input = target_input.strip()
+    source = "share" if fg.is_qq_share_text(target_input) else "login"
+    if source == "share":
+        target_input = fg.qq_share_url(target_input)
+    plan = batch.preview({"mode": "custom", "text": target_input}, name=name)
+    if plan["total"] != 1:
+        raise ValueError("单条订阅只接受一个群号或完整群资料分享链接")
+    result = batch.execute({"plan_id": plan["plan_id"], "confirmed": True})
+    if result["ok"] != 1 or result["partial"]:
+        error = next((row.get("error") for row in result["receipts"]
+                      if row.get("error")), "群资料读取或订阅保存未完成，请刷新后核对")
+        raise ValueError(error)
+    row = result["results"][0]
     return QQGroupRow(
-        no=group_no,
-        name=title,
+        no=row["no"],
+        name=row["name"],
         share_url=target_input,
-        source="share" if fg.is_qq_share_text(target_input) else "login",
-        member_count=group.member_count,
+        source=source,
+        member_count=row["members"],
         fetched_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         status="已更新",
-        avatar=group.avatar,
-        avatar_path=group.avatar_path,
-        change=change if isinstance(change, int) else None,
-        is_new=previous is None or change is None,
+        change=row["delta"],
+        is_new=row["delta"] is None,
     )
 
 
@@ -211,68 +344,80 @@ def remove(group_no: str) -> bool:
     return task.remove_target("qqgroup", str(target.get("input") or ""))
 
 
-def refresh_all(progress=None, cancel=None) -> dict:
-    """刷新全部已订阅群；单个失败不阻断其他群。
+def refresh_one(no: str) -> QQGroupRow:
+    """Use the current subscription without putting its link back into the input box."""
+    if type(no) is not str or not re.fullmatch(r'[0-9]{5,12}', no):
+        raise ValueError('请先选择已订阅的群')
+    result = refresh_all(only_no=no)
+    if result['errors']:
+        raise ValueError(result['errors'][0][1])
+    if not result['results']:
+        raise ValueError('该群已取消订阅，请重新加载列表')
+    return result['results'][0]
 
-    登录态只读取一次；已有本地头像不再重复下载；成功结果一次批量入库。
-    """
-    targets = _qq_targets()
-    total = len(targets)
+
+def refresh_all(progress=None, cancel=None, *, only_no=None) -> dict:
+    """按固定订阅名单刷新；分享页不读取登录态，逐条安全保存成功结果。"""
+    from toolbox import fan_groups_http as net
+    from toolbox.fan_groups_store import read_avatar, safe_groups
+
     results: list[QQGroupRow] = []
     errors: list[tuple[str, str]] = []
-    pending = []
-    latest = store.latest_many(list(targets))
-    cookie = fg.qqgroup_cookie()
     cancelled = False
-    for index, (group_no, target) in enumerate(targets.items(), 1):
-        if cancel is not None and cancel.is_set():
-            cancelled = True
-            break
-        label = str(target.get("name") or "").strip() or group_no
-        if progress:
-            progress(index, total, label)
-        try:
-            _, groups = fg.fetch_groups("qqgroup", str(target.get("input") or ""),
-                                         cookie=cookie)
-            group = groups[0]
-            previous = latest.get(group.group_id)
-            previous_payload = None
-            if previous is not None:
-                previous_payload = {
-                    "platform": "qqgroup", "platform_label": "QQ群",
-                    "owner_id": group.group_id, "fetched_at": previous["fetched_at"],
-                    "note": "", "groups": [previous],
-                }
-            changes = fg.diff_members([group], previous_payload)
-            source = ("share" if fg.is_qq_share_text(
-                str(target.get("input") or "")) else "login")
-            cached_avatar = str((previous or {}).get("avatar_path") or "")
-            if cached_avatar and Path(cached_avatar).is_file():
-                group.avatar_path = cached_avatar
-            elif group.avatar:
-                fg.download_group_avatar(group)
-            pending.append((group, source))
-            change = changes.get(group.group_id)
-            results.append(QQGroupRow(
-                no=group.group_id,
-                name=group.name or label,
-                share_url=str(target.get("input") or ""),
-                source=source,
-                member_count=group.member_count,
-                fetched_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                status="已更新",
-                avatar=group.avatar,
-                avatar_path=group.avatar_path,
-                change=change if isinstance(change, int) else None,
-                is_new=previous is None or change is None,
-            ))
-        except Exception as exc:  # noqa: BLE001 - 单个群失败不影响其他群
-            errors.append((label, str(exc)))
-    if pending:
-        try:
-            store.record_many(pending)
-        except Exception as exc:  # noqa: BLE001 - 入库失败按整体错误返回
-            errors.append(("保存历史", str(exc)))
+    with net.scope(cancel.is_set if cancel is not None else None) as budget:
+        with task.safe_target_session() as session:
+            targets = {fg.extract_qq_group_no(row["input"]): row
+                       for row in session.items if row["platform"] == "qqgroup"}
+            if only_no is not None:
+                targets = {no: item for no, item in targets.items() if no == only_no}
+            total = len(targets)
+            for index, (group_no, target) in enumerate(targets.items(), 1):
+                try:
+                    budget.check()
+                except net.FanGroupCancelled:
+                    cancelled = True
+                    break
+                except net.FanGroupHTTPError as exc:
+                    errors.append(("刷新", str(exc)))
+                    break
+                label = str(target.get("name") or "").strip() or group_no
+                if progress:
+                    progress(index, total, label)
+                try:
+                    value = target["input"]
+                    _, groups = fg.fetch_groups("qqgroup", value)
+                    safe_groups("qqgroup", group_no, groups)
+                    group = groups[0]
+                    if group.group_id != group_no:
+                        raise ValueError("群资料编号不一致")
+                    source = "share" if fg.is_qq_share_text(value) else "login"
+                    if read_avatar("qqgroup", group_no, metadata_only=True):
+                        group.avatar_path = "available"
+                    elif group.avatar:
+                        fg.download_group_avatar(group)
+                    with store.safe_history_session(
+                            write=True, check=budget.check, reserve=net.reserve_output) as (history, _):
+                        previous = history.latest(group_no)
+                        history.record(group, source)
+                    old_count = (previous or {}).get("member_count")
+                    change = (group.member_count - old_count
+                              if type(group.member_count) is int and type(old_count) is int else None)
+                    results.append(QQGroupRow(
+                        no=group_no, name=group.name or label, share_url=value, source=source,
+                        member_count=group.member_count, member_limit=group.member_limit,
+                        fetched_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        status="已更新", avatar=group.avatar, avatar_path=group.avatar_path,
+                        change=change, is_new=change is None,
+                    ))
+                except net.FanGroupCancelled:
+                    cancelled = True
+                    break
+                except Exception as exc:  # 单个群失败不影响其他群；不透传路径或链接。
+                    from toolbox.fan_groups_batch import _safe_error
+                    errors.append((label, _safe_error(exc)))
+                    if hasattr(exc, "receipt"):
+                        errors[-1] = (label, "历史保存结果未能核对，请保留恢复备份并刷新检查")
+                        break
     return {"total": total, "ok": len(results), "errors": errors,
             "results": results, "cancelled": cancelled}
 

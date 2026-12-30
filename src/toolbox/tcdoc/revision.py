@@ -12,7 +12,9 @@
 - 需要登录 Cookie（TOK 作 xsrf）；修订记录的可见范围跟会员等级有关，
   接口返回的 `policy.view_days` 决定能看多少天。
 - 智能表格同样走这套接口；v6 的 `/api/v6/file/record/revision/get_list`
-  只对普通表格可用，这里统一用 dop-api 老接口。
+  只对普通表格可用。智能文档另走只读 `POST /api/smartdoc/get/snapshots`，
+  首页 version=0，后续取末项 displayVersion（缺失时取 version）为游标，
+  到第 1 版结束；实际 version 保持为稳定修订号，多位作者逐人保留。
 
 落盘：SQLite `修订记录/revisions.db`（按「修订号 + 子修订号 + 编辑人」去重）
 + 每文档一份 JSON（完整结构，含作者头像）+ Excel（时间 / 版本 / 编辑人 / 修订号）。
@@ -45,6 +47,7 @@ from . import tables as t
 
 CST = timezone(timedelta(hours=8))
 HISTORY_URL = "https://docs.qq.com/dop-api/get/history"
+AIO_HISTORY_URL = "https://docs.qq.com/api/smartdoc/get/snapshots"
 USER_INFO_URL = "https://docs.qq.com/cgi-bin/online_docs/user_info"
 REV_TYPES = {0: "编辑", 1: "保存版本", 2: "还原"}
 _MAX_EXPORT_BYTES = 128 * 1024 * 1024
@@ -453,8 +456,119 @@ def _fetch_page(client, doc: dict, global_pad: str, page: int, xsrf: str) -> dic
         raise RevisionError(f"第 {page} 页拉取失败") from None
     code = data.get("retcode")
     if code not in (0, None):
-        raise RevisionError(f"第 {page} 页接口拒绝访问")
+        code = http_api._integer(code, minimum=-(2 ** 31), maximum=2 ** 31 - 1)
+        raise RevisionError(f"第 {page} 页修订接口返回错误（代码 {code}）")
     return data
+
+
+def _aio_number(value, *, minimum=1, maximum=2 ** 53 - 1):
+    if type(value) is not int:
+        raise http_api.SessionStopped("智能文档修订记录数值不可用")
+    return http_api._integer(value, minimum=minimum, maximum=maximum)
+
+
+def _fetch_aio_page(client, doc: dict, global_pad: str, cursor: int,
+                    page: int, xsrf: str) -> tuple[list, dict]:
+    url = f"{AIO_HISTORY_URL}?{urlencode({'xsrf': xsrf})}"
+    try:
+        data = http_api._post_json(
+            client, url, doc, {"padId": global_pad, "version": cursor})
+    except http_api.SessionStopped:
+        raise
+    except http_api.HttpError:
+        raise RevisionError(f"智能文档修订记录第 {page} 页拉取失败") from None
+    code = data.get("retcode")
+    if type(code) is not int:
+        raise http_api.SessionStopped("智能文档修订记录状态不可用")
+    code = http_api._integer(code, minimum=-(2 ** 31), maximum=2 ** 31 - 1)
+    if code != 0:
+        raise RevisionError(f"智能文档修订接口第 {page} 页返回错误（代码 {code}）")
+    result = data.get("result")
+    if (type(result) is not dict or type(result.get("items")) is not list
+            or type(result.get("authors")) is not dict):
+        raise http_api.SessionStopped("智能文档修订记录结构不可用")
+    if (len(result["items"]) > _MAX_STORAGE_ROWS
+            or len(result["authors"]) > _MAX_STORAGE_ROWS):
+        raise RevisionError("智能文档修订记录数超出单次处理限制")
+    authors = {}
+    for uid, author in result["authors"].items():
+        _check_active()
+        if (type(uid) is not str or not uid or len(uid) > 512
+                or type(author) is not dict
+                or any(field in author and type(author[field]) is not str
+                       for field in ("name", "userPic"))):
+            raise http_api.SessionStopped("智能文档修订作者结构不可用")
+        authors[uid] = {field: author[field] for field in ("name", "userPic")
+                        if field in author}
+    return result["items"], authors
+
+
+def _collect_aio_pages(client, doc: dict, global_pad: str, xsrf: str,
+                       known: dict, last_ts: int, max_pages: int | None,
+                       on_status) -> tuple[int, list, dict, int]:
+    """快照游标分页先完整校验，再复用旧 DTO 与增量去重。"""
+    if (max_pages is not None
+            and (type(max_pages) is not int or not 1 <= max_pages <= http_api.MAX_REQUESTS)):
+        raise RevisionError("智能文档修订记录页数限制无效")
+    limit = max_pages if max_pages is not None else http_api.MAX_REQUESTS
+    page, cursor, row_count = 0, 0, 0
+    previous_rev = previous_version = None
+    seen_revisions = set()
+    items, authors = [], {}
+    while page < limit:
+        client.check()
+        page += 1
+        _emit(on_status, f"拉取智能文档修订记录第 {page} 页…")
+        raw_items, page_authors = _fetch_aio_page(
+            client, doc, global_pad, cursor, page, xsrf)
+        authors.update(page_authors)
+        if len(authors) > _MAX_STORAGE_ROWS:
+            raise RevisionError("智能文档修订作者数超出单次处理限制")
+        if not raw_items:
+            if page != 1:
+                raise RevisionError("智能文档修订记录尚未读完，接口返回空页")
+            return page, items, authors, 0
+        page_items = []
+        for item in raw_items:
+            client.check()
+            if type(item) is not dict:
+                raise http_api.SessionStopped("智能文档修订记录条目不可用")
+            rev = _aio_number(item["version"])
+            display_version = item.get("displayVersion")
+            version = _aio_number(rev if display_version is None else display_version)
+            ts_ms = _aio_number(item["time"], maximum=253402300799999)
+            author_ids = item["authors"]
+            if (type(author_ids) is not list
+                    or any(type(uid) is not str or not uid or len(uid) > 512
+                           for uid in author_ids)):
+                raise http_api.SessionStopped("智能文档修订作者列表不可用")
+            if len(set(author_ids)) != len(author_ids):
+                raise RevisionError("智能文档修订记录包含重复作者")
+            if (rev in seen_revisions or (previous_rev is not None and rev >= previous_rev)
+                    or (previous_version is not None and version >= previous_version)):
+                raise RevisionError("智能文档修订记录重复或顺序异常，采集已停止")
+            seen_revisions.add(rev)
+            previous_rev, previous_version = rev, version
+            row_count += max(1, len(author_ids))
+            if row_count > _MAX_STORAGE_ROWS:
+                raise RevisionError("智能文档修订记录数超出单次处理限制")
+            # 前端 revision=0 只是占位；实际 snapshot.version 才是稳定记录标识。
+            # 每名作者都建子项，沿用原有 (修订号, 编辑人) 去重键。
+            page_items.append({
+                "i": rev, "v": version, "t": ts_ms, "a": author_ids,
+                "l": [{"i": rev, "t": ts_ms, "a": uid}
+                      for uid in (author_ids or [""])],
+            })
+        cut = _cut_index(page_items, known, last_ts)
+        if cut is not None:
+            items.extend(page_items[:cut])
+            _emit(on_status, f"已到上次拉取位置（第 {page} 页），停止翻页")
+            return page, items, authors, page
+        items.extend(page_items)
+        if previous_version == 1:
+            return page, items, authors, 0
+        cursor = previous_version
+    raise RevisionError("智能文档修订记录尚未读完，已达到页数限制")
 
 
 def _login_user(client, doc: dict, xsrf: str) -> dict:
@@ -591,7 +705,7 @@ def collect(doc: dict, on_status=None, max_pages: int | None = None,
     incremental=True（默认）：先从本地库读上次拉取位置，从第 1 页开始翻，
       遇到「修订号 + 编辑人 + 时间」都一致的记录就停止继续翻页；同版本
       不同编辑人、同修订号不同编辑人都会保留。首次拉取或强制全量时翻完
-      history.pages 页。
+      history.pages 页；智能文档从快照游标 0 开始，到第 1 版结束。
     max_pages 仅用于调试/冒烟；正式拉取传 None。
     """
     jar, xsrf = http_api._login_fields()
@@ -619,51 +733,56 @@ def collect(doc: dict, on_status=None, max_pages: int | None = None,
         global_pad = f"{sk.get('domain_id') or '300000000'}${pad_id}"
         login_user = _login_user(client, doc, xsrf)
 
-        first = _fetch_page(client, doc, global_pad, 1, xsrf)
-        history = first["history"]
-        if type(history) is not dict or type(history.get("items")) is not list:
-            raise http_api.SessionStopped("修订记录结构不可用")
-        pages = http_api._integer(history["pages"], maximum=http_api.MAX_REQUESTS)
-        page_items = history["items"]
-        authors: dict[str, dict] = dict(first.get("authors") or {})
-        items: list[dict] = []
-        complete = True
-        stopped_at = 0
+        if str(doc.get("kind") or "").lower() == "aio":
+            pages, items, authors, stopped_at = _collect_aio_pages(
+                client, doc, global_pad, xsrf, known, last_ts, max_pages, on_status)
+            complete = True
+        else:
+            first = _fetch_page(client, doc, global_pad, 1, xsrf)
+            history = first["history"]
+            if type(history) is not dict or type(history.get("items")) is not list:
+                raise http_api.SessionStopped("修订记录结构不可用")
+            pages = http_api._integer(history["pages"], maximum=http_api.MAX_REQUESTS)
+            page_items = history["items"]
+            authors = dict(first.get("authors") or {})
+            items = []
+            complete = True
+            stopped_at = 0
 
-        if not pages and not page_items:
-            _emit(on_status, f"「{name}」没有修订记录（或当前账号无权查看）")
-        for page in range(1, pages + 1):
-            if max_pages and page > max_pages:
-                complete = False
-                break
-            if page > 1:
-                if page % 5 == 0 or page == pages:
-                    _emit(on_status, f"拉取修订记录 {page}/{pages} 页…")
-                last_err: Exception | None = None
-                page_items = []
-                for attempt in range(3):
-                    try:
-                        data = _fetch_page(client, doc, global_pad, page, xsrf)
-                        page_items = data["history"]["items"]
-                        if type(page_items) is not list:
-                            raise http_api.SessionStopped("修订记录结构不可用")
-                        authors.update(data.get("authors") or {})
-                        last_err = None
-                        break
-                    except RevisionError as exc:
-                        last_err = exc
-                        time.sleep(0.8 * (attempt + 1))
-                if last_err is not None:
-                    raise last_err
-                time.sleep(0.05)   # 222 页连发时稍微让一下，避免触发限流
+            if not pages and not page_items:
+                _emit(on_status, f"「{name}」没有修订记录（或当前账号无权查看）")
+            for page in range(1, pages + 1):
+                if max_pages and page > max_pages:
+                    complete = False
+                    break
+                if page > 1:
+                    if page % 5 == 0 or page == pages:
+                        _emit(on_status, f"拉取修订记录 {page}/{pages} 页…")
+                    last_err: Exception | None = None
+                    page_items = []
+                    for attempt in range(3):
+                        try:
+                            data = _fetch_page(client, doc, global_pad, page, xsrf)
+                            page_items = data["history"]["items"]
+                            if type(page_items) is not list:
+                                raise http_api.SessionStopped("修订记录结构不可用")
+                            authors.update(data.get("authors") or {})
+                            last_err = None
+                            break
+                        except RevisionError as exc:
+                            last_err = exc
+                            time.sleep(0.8 * (attempt + 1))
+                    if last_err is not None:
+                        raise last_err
+                    time.sleep(0.05)   # 222 页连发时稍微让一下，避免触发限流
 
-            cut = _cut_index(page_items, known, last_ts)
-            if cut is not None:
-                items.extend(page_items[:cut])
-                stopped_at = page
-                _emit(on_status, f"已到上次拉取位置（第 {page} 页），停止翻页")
-                break
-            items.extend(page_items)
+                cut = _cut_index(page_items, known, last_ts)
+                if cut is not None:
+                    items.extend(page_items[:cut])
+                    stopped_at = page
+                    _emit(on_status, f"已到上次拉取位置（第 {page} 页），停止翻页")
+                    break
+                items.extend(page_items)
 
     versions: list[dict] = []
     rows: list[dict] = []

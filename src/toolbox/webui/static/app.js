@@ -10752,18 +10752,16 @@
         overlay.addEventListener('click', function (event) { if (event.target === overlay) closeBox(); });
         close.focus();
       }
-      function startTaskTest(item, mode, button) {
+      function startTaskTest(item, button) {
         if (deletion.busy() || state.tasks.testing || !current()) return;
-        var description = mode === 'quick'
-          ? '执行一次快速测试，只同步表格，跳过图片和采集版本。'
-          : '使用当前设置真实执行一次，可能访问对应平台或备份目录并写入本地结果。';
+        var description = '使用当前设置真实执行一次，可能访问对应平台或备份目录并写入本地结果。';
         if (!window.confirm('「' + item.label + '」' + description + '\n\n不会改动已安装的 Windows 计划任务。是否继续？')) return;
-        var test = { id: item.id, job: '', label: item.label || '', mode: mode, started: Date.now() };
+        var test = { id: item.id, job: '', label: item.label || '', started: Date.now() };
         state.tasks.testing = test;
         state.tasks.deletionView.sync();
         if (test.id !== 'tcdoc') button.textContent = test.id === 'quark' ? '备份中…' : '采集中…';
         mountCollection(test);
-        post('/api/tasks/run', { id: item.id, confirmed: true, mode: mode }).then(function (result) {
+        post('/api/tasks/run', { id: item.id, confirmed: true, mode: 'full' }).then(function (result) {
           if (!result || !result.job) throw new Error('未取得任务标识');
           test.job = result.job;
           if (state.tasks.testing !== test) return;
@@ -10821,23 +10819,10 @@
         testBtn.disabled = !!state.tasks.testing;
         testBtn.title = '使用当前设置真实执行一次该定时任务';
         testBtn.addEventListener('click', function () {
-          startTaskTest(item, 'full', testBtn);
+          startTaskTest(item, testBtn);
         });
         deletion.register(testBtn);
-        var quickBtn = null;
-        if (item.id === 'tcdoc') {
-          quickBtn = h('button', { class: 'btn mini', type: 'button' }, '快速测试');
-          quickBtn.title = '只同步腾讯文档表格，跳过图片和采集版本';
-          quickBtn.disabled = !!state.tasks.testing;
-          quickBtn.addEventListener('click', function () {
-            startTaskTest(item, 'quick', quickBtn);
-          });
-          deletion.register(quickBtn);
-        }
-        var actionBar = h('span', { style: 'display:flex;flex-wrap:wrap;gap:6px' });
-        [quickBtn, testBtn, action].forEach(function (button) {
-          if (button) actionBar.appendChild(button);
-        });
+        var actionBar = h('span', { style: 'display:flex;flex-wrap:wrap;gap:6px' }, testBtn, action);
         var result = item.last_result || null;
         var resultCell = h('td', { 'data-label': '上次采集', class: 'small',
           style: 'overflow-wrap:anywhere' + (result ? ';cursor:pointer' : ''),
@@ -10861,7 +10846,7 @@
       var taskWidths = h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' });
       host.appendChild(h('div', { class: 'table-wrap' }, taskTable)); host.appendChild(taskWidths);
       columnTools(taskTable, taskWidths, [{ key: 'row_no', label: '' }].concat(columns, [{ key: 'action', label: '操作' }]), rows,
-        [0.4, 1, 1.2, 1, 0.7, 1, 1, 1.7]);
+        [0.4, 1, 1.2, 1, 0.7, 1, 1, 1.2]);
       host.appendChild(h('div', { class: 'muted small', style: 'margin-top:8px' },
         '安装 / 更新 / 删除会操作运行 WebUI 电脑上的 Windows 计划任务；'
         + '「测试」使用当前设置真实执行一次，与桌面端「任务」页共用结果记录。'));
@@ -11310,7 +11295,7 @@
     function mountCollection(test) {
       var backup = test.id === 'quark';
       var runCard = h('div', { class: 'card', style: 'margin:0 0 12px;min-width:0' });
-      var title = (test.mode === 'quick' ? '快速测试 · ' : (test.id === 'tcdoc' ? '完整测试 · ' : '测试 · ')) + test.label;
+      var title = (test.id === 'tcdoc' ? '完整测试 · ' : '测试 · ') + test.label;
       var heading = h('div', { class: 'row-title' }, title);
       runCard.appendChild(heading);
       var runHost = h('div', { style: 'margin-top:8px', role: 'status' },
@@ -12441,6 +12426,8 @@
         queryHost, queryJobHost, publicHistoryHost));
       var groups = data.groups || [];
       var tableHost = h('div');
+      var profileHost = h('div', { class: 'fg-profile-host' });
+      var profileView = null;
       var historyHost = h('div', { style: 'margin-top:12px' });
       var refreshListBtn = h('button', {
         class: 'btn', type: 'button'
@@ -12496,6 +12483,94 @@
       };
       qqRefreshBtn.addEventListener('click', function () { actions.run('refresh', '/api/tools/fangroups/qq/refresh', {}); });
 
+      function openProfile(row, editing) {
+        if (actions.busy() || !currentFanGroups() || profileView) return;
+        var dialog = h('dialog', { class: 'card fg-profile', 'aria-label': editing ? '编辑订阅' : '群资料' });
+        var title = h('div', { class: 'row-title' }, row.name + ' · ' + row.no);
+        var body = h('div', { class: 'fg-profile-fields' });
+        var note = h('div', { class: 'muted small', role: 'status' }, '正在读取已有资料…');
+        var jobHost = h('div', { class: 'fg-profile-job' });
+        var close = h('button', { class: 'btn', type: 'button', 'data-fg-action': 'close' }, editing ? '取消' : '关闭');
+        var submit = h('button', { class: 'btn primary', type: 'button', disabled: true }, editing ? '保存' : '刷新资料');
+        var field = editing ? h('input', { class: 'input grow', type: 'password', autocomplete: 'new-password',
+          'aria-label': '新订阅来源', placeholder: '该群完整资料分享链接，或原群号（需登录）', required: true }) : null;
+        var revision = '';
+        function active() { return currentFanGroups() && profileView === view && dialog.open; }
+        function dismiss(force) {
+          if (!force && (actions.busy() || (field && field.value && !window.confirm('放弃未保存的新来源？')))) return;
+          if (field) field.value = '';
+          dialog.close(); dialog.remove(); profileView = null;
+        }
+        function show(info, fresh) {
+          if (!info || info.no !== row.no) throw new Error('群号不一致，请刷新列表');
+          var source = { share: '分享链接', login: '登录查询' }[info.source] || '未订阅';
+          title.textContent = info.name + ' · ' + info.no;
+          revision = info.revision || '';
+          var limit = info.limit;
+          if (limit == null && info.last_limit != null) limit = info.last_limit + '（历史记录：' + info.limit_at + '）';
+          var fields = editing ? [['当前来源', source]] : [['群号', info.no], ['人数', info.members], ['人数上限', limit],
+            ['建群时间', info.created], ['群标签', info.tags], ['来源', source], [fresh ? '查询时间' : '最近记录', info.updated], ['群简介', info.notice]];
+          body.replaceChildren();
+          fields.forEach(function (pair) {
+            body.appendChild(h('span', { class: 'muted' }, pair[0]));
+            body.appendChild(h('span', null, pair[1] == null || pair[1] === '' ? '暂无资料' : pair[1]));
+          });
+          submit.disabled = !info.source || !revision;
+          note.textContent = !info.source ? '未订阅，仅展示已有资料。' : (editing ? '只替换此群的查询来源，保留群名和人数历史。' :
+            (fresh ? '已刷新群资料，未新增人数记录。' : '当前显示本地记录，刷新资料不会新增人数记录。'));
+          if (field) { field.disabled = submit.disabled; if (!field.disabled) field.focus(); }
+        }
+        function failed(message) {
+          if (!active()) return;
+          note.textContent = message;
+          submit.disabled = !revision;
+          if (field) { field.disabled = !revision; field.focus(); }
+        }
+        var view = profileView = { no: row.no, show: show, fail: failed, close: dismiss };
+        dialog.addEventListener('cancel', function (event) { event.preventDefault(); dismiss(false); });
+        close.addEventListener('click', function () { dismiss(false); });
+        submit.addEventListener('click', function () {
+          if (!active() || actions.busy() || !revision) return;
+          var payload = { no: row.no }, kind = editing ? 'edit' : 'profile';
+          if (editing) {
+            if (!field.value.trim()) { failed('请输入该群的新来源'); return; }
+            if (!window.confirm('确认更换群 ' + row.no + ' 的订阅来源？已有历史保留。')) return;
+            payload.value = field.value.trim(); payload.revision = revision; payload.confirmed = true;
+            field.disabled = true;
+          }
+          submit.disabled = true;
+          note.textContent = '正在核对群资料…';
+          actions.run(kind, '/api/fangroups/qq/' + kind, payload);
+        });
+        dialog.appendChild(title); dialog.appendChild(body);
+        if (field) dialog.appendChild(h('label', { class: 'toolbar' }, '新来源 *', field));
+        dialog.appendChild(note); dialog.appendChild(jobHost);
+        dialog.appendChild(h('div', { class: 'toolbar', style: 'justify-content:flex-end' }, close, submit));
+        profileHost.replaceChildren(dialog); dialog.showModal();
+        api('/api/fangroups/qq/profile?no=' + encodeURIComponent(row.no)).then(function (info) {
+          if (active()) show(info, false);
+        }).catch(function (error) { failed(error.message); });
+      }
+      fanCallbacks.failure = function (kind, message) {
+        if (profileView && (kind === 'profile' || kind === 'edit')) profileView.fail(message);
+      };
+      fanCallbacks.profile = fanCallbacks.edit = function (job) {
+        var jobHost = profileHost.querySelector('.fg-profile-job');
+        if (jobHost) jobHost.replaceChildren();
+        var result = job.result;
+        if (!result || !result.no || (profileView && profileView.no !== result.no)) {
+          if (profileView) profileView.fail(job.status === 'cancelled' ? '已取消' :
+            ((result && result.summary) || job.error || '未取得结果，请刷新列表核对'));
+          return;
+        }
+        if (state.fangroups.lastActionKind === 'edit') {
+          if (profileView) profileView.close(true);
+          var item = groups.find(function (row) { return row.no === result.no; });
+          if (item) item.source = result.source === 'share' ? '分享链接' : '群号';
+          draw(); toast('已更换群 ' + result.no + ' 的订阅来源，人数历史已保留', 'success');
+        } else if (profileView) profileView.show(result, true);
+      };
+
       function draw() {
         var subscribedGroups = groups.filter(function (row) { return row.subscribed; });
         qqRefreshBtn.disabled = actions.busy() || subscribedGroups.length === 0;
@@ -12506,7 +12581,7 @@
         }
         if (!groups.length) {
           tableHost.replaceChildren(empty(
-            '暂无已订阅 QQ 群。桌面端「订阅列表」添加群号或分享链接后刷新。'));
+            '暂无已订阅 QQ 群，可粘贴完整群资料分享链接（免登录）或群号（需登录）订阅。'));
           return;
         }
         var tableRows = groups.map(function (row) {
@@ -12550,9 +12625,16 @@
               } },
             { key: 'status', label: '状态', extra: true, width: 150 },
             { key: 'source', label: '来源', extra: true, width: 90 },
-            { key: '', label: '操作', width: 88,
+            { key: '', label: '操作', width: 245,
               render: function (row) {
                 var rowActions = h('div', { class: 'fg-row-actions' });
+                function profileButton(label, editing) {
+                  return h('button', { class: 'btn mini', type: 'button', 'data-fg-action': label,
+                    disabled: actions.busy(), title: label + '：' + row.name,
+                    onclick: function () { openProfile(row, editing); } }, label);
+                }
+                rowActions.appendChild(profileButton('资料', false));
+                if (row.subscribed) rowActions.appendChild(profileButton('编辑', true));
                 var active = state.fangroups.open === row.no;
                 rowActions.appendChild(h('button', {
                   class: 'btn mini', type: 'button',
@@ -12576,7 +12658,8 @@
                   'aria-label': '取消订阅',
                   title: '取消「' + (row.name || row.no) + '」订阅；保留人数历史和头像'
                 }, '取消订阅');
-                actions.register(button);
+                button.dataset.fgAction = 'unsubscribe';
+                button.disabled = actions.busy();
                 button.addEventListener('click', function () {
                   if (actions.busy() || !currentFanGroups()) return;
                   if (!window.confirm('取消订阅「' + (row.name || row.no)
@@ -12625,8 +12708,8 @@
       }
 
       var qqInput = h('input', {
-        class: 'input grow',
-        placeholder: '粘贴 QQ 群号或群资料分享链接', 'aria-label': '单个QQ群号或分享链接'
+        class: 'input grow', type: 'password', autocomplete: 'new-password',
+        placeholder: '完整群资料分享链接（免登录）或群号（需登录）', 'aria-label': '单个QQ群资料分享链接或群号'
       });
       var queryBtn = h('button', { class: 'btn primary', type: 'button' },
         '查询 / 订阅');
@@ -12638,7 +12721,7 @@
       actions.register(qqInput); actions.register(queryBtn); actions.register(avatarsBtn); actions.register(exportBtn);
 
       queryBtn.addEventListener('click', function () {
-        if (!qqInput.value.trim()) { toast('请粘贴群号或分享链接', 'warning'); return; }
+        if (!qqInput.value.trim()) { toast('请粘贴完整群资料分享链接或群号', 'warning'); return; }
         actions.preview('custom', qqInput.value);
       });
       exportBtn.addEventListener('click', function () { actions.download('/api/tools/fangroups/qq/export', {}, 'QQ群人数.xlsx'); });
@@ -12654,7 +12737,7 @@
           exportBtn, avatarsBtn,
           h('span', { style: 'flex:1' }), refreshListBtn),
         h('div', { class: 'muted small', style: 'margin-top:6px' },
-          '分享链接与群号均先由服务器预览核对。导出为桌面同格式 Excel，'
+          '完整群资料分享链接免登录，群号查询需登录。导出为桌面同格式 Excel，'
           + '头像按群目录保存、已有文件复用。'),
         qqJobHost));
       root.appendChild(h('div', { class: 'card fg-qq-actions' },
@@ -12665,6 +12748,7 @@
         h('div', { class: 'muted small' },
           '刷新人数会为全部已订阅群保存新记录；取消订阅会保留既有人数历史和头像。'),
         qqRefreshJobHost, qqRefreshErrorsHost));
+      root.appendChild(profileHost);
       root.appendChild(tableHost);
       root.appendChild(historyHost);
       draw();
@@ -18992,7 +19076,8 @@ function renderMusicTag(root) {
             pageSelect.replaceChildren(h('option', { value: 'all' },
               '全部（' + pages.length + ' 篇）'));
             pages.forEach(function (page) {
-              pageSelect.appendChild(h('option', { value: page.id }, page.title || '未命名页面'));
+              var level = Number.isInteger(page.level) && page.level >= 0 && page.level <= 32 ? page.level : 0;
+              pageSelect.appendChild(h('option', { value: page.id }, '　'.repeat(level) + (page.title || '未命名页面')));
             });
             if (pages.some(function (page) { return page.id === selected; })) pageSelect.value = selected;
             pageSelect.disabled = pages.length < 2;

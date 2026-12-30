@@ -88,6 +88,7 @@ def _wire_pages(doc, pages):
 
 
 def _owner_pages(doc, pages):
+    """Project wire pages; validate_cache checks the full owner contract next."""
     limits = _limits()
     if type(pages) is not list or len(pages) > limits.MAX_PAGES:
         _reject('resources')
@@ -118,7 +119,6 @@ def _owner_pages(doc, pages):
                            ('key', 'name', 'status', 'error', 'width', 'height')} | {'path': path})
         result.append({name: page[name] for name in limits._PAGE_FIELDS - {'images'}}
                       | {'images': images})
-    _guarded(limits._pages, doc, result)
     return result
 
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from toolbox import fan_groups_history, webui_fangroups
+from toolbox import fan_groups_history, qq_groups_service, webui_fangroups
 from toolbox.webui.jobs import JobCancelled
 
 
@@ -15,6 +15,41 @@ class FanGroupService:
 
     def history(self, group_no: str, limit: int = 200) -> dict:
         return webui_fangroups.history(group_no, limit)
+
+    def qq_profile(self, no: str) -> dict:
+        return qq_groups_service.group_profile(no)
+
+    def start_qq_profile(self, payload: dict, *, editing=False) -> dict:
+        fields = {'no', 'value', 'revision', 'confirmed'} if editing else {'no'}
+        if (self.jobs is None or type(payload) is not dict or set(payload) != fields
+                or type(payload['no']) is not str or not 5 <= len(payload['no']) <= 12
+                or not payload['no'].isascii() or not payload['no'].isdecimal()):
+            raise ValueError('群资料请求格式无效')
+        if editing and (payload['confirmed'] is not True or type(payload['value']) is not str
+                        or not 0 < len(payload['value']) <= 8192 or type(payload['revision']) is not str
+                        or len(payload['revision']) != 64):
+            raise ValueError('请提供新来源并确认更换订阅')
+
+        def run(task):
+            task.update('正在核对群资料…', 0.1)
+            def cancelled():
+                return bool(task.cancel_requested)
+            try:
+                if editing:
+                    result = qq_groups_service.edit_source(**payload, cancel=cancelled)
+                else:
+                    result = qq_groups_service.group_profile(payload['no'], refresh=True, cancel=cancelled)
+            except ValueError as exc:
+                if cancelled():
+                    raise JobCancelled('已取消查询') from None
+                if isinstance(exc, qq_groups_service.QQProfileError):
+                    task.result = {'summary': str(exc)}
+                raise
+            task.result = dict(result, summary='已更换订阅来源' if editing else '已刷新群资料')
+            task.update(task.result['summary'], 1.0)
+
+        job = self.jobs.submit('fangroups_qq_edit' if editing else 'fangroups_qq_profile', run)
+        return {'job': job.id}
 
     def public_history(self, platform: str, text: str, limit: int = 200) -> dict:
         owner_id = fan_groups_history.resolve_owner(platform, text)

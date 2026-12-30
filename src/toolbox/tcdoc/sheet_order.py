@@ -1,6 +1,6 @@
-"""Read-only sheet order from the user's 2026-12-30 reference screenshot.
+"""Read-only source sheet order with a legacy reference fallback.
 
-This is the supplied display standard, not a live Tencent document order.
+The supplied 2026-12-30 screenshot is only used without saved source evidence.
 It performs no I/O and grants no additional reading or writing capability.
 """
 
@@ -27,8 +27,17 @@ _BY_ID = {tab_id: index for index, (tab_id, _name) in enumerate(_STANDARD)}
 _BY_NAME = {name: index for index, (_tab_id, name) in enumerate(_STANDARD)}
 
 
-def order_sheets(doc_key: str, sheets: Iterable[dict]) -> list[dict]:
-    """Return the reference order; preserve unknown and other-document order."""
+def order_sheets(doc_key: str, sheets: Iterable[dict], *,
+                 source_order: Iterable[str] | None = None) -> list[dict]:
+    """Use validated source IDs first; absent sheets keep their input order.
+
+    Callers validate and bound persisted source IDs before using this pure
+    helper. An empty source list has no evidence and uses the legacy fallback.
+    """
+    source = list(source_order) if source_order is not None else []
+    if source:
+        positions = {tab_id: index for index, tab_id in enumerate(source)}
+        return sorted(sheets, key=lambda sheet: positions.get(sheet.get("tab_id"), len(source)))
     if doc_key != _DOCUMENT_KEY:
         return list(sheets)
 

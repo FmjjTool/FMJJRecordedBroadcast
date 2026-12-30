@@ -193,20 +193,83 @@ def extract_qq_group_no(text: str) -> str:
 
 def qq_share_url(text: str) -> str:
     """校验并规范化 QQ 群资料分享链接（只允许 qun.qq.com 的 universal-share）。"""
+    if (type(text) is not str or not 0 < len(text) <= 8192
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in text)):
+        raise ValueError("请粘贴完整有效的 QQ 群资料分享链接")
     raw = html.unescape((text or "").strip())
     if raw.startswith("http://"):
         raw = "https://" + raw[len("http://"):]
-    parsed = urlparse(raw)
+    try:
+        parsed = urlparse(raw)
+        port = parsed.port
+    except ValueError:
+        raise ValueError("QQ 群资料分享链接格式无效，请重新复制完整链接") from None
     if parsed.scheme != "https":
         raise ValueError("QQ 群分享链接必须以 https:// 开头")
     if (parsed.hostname or "").lower() not in ("qun.qq.com", "www.qun.qq.com"):
         raise ValueError("请粘贴 qun.qq.com 的 QQ 群资料分享链接")
     if parsed.path.rstrip("/") != "/universal-share/share":
         raise ValueError("请粘贴 qun.qq.com/universal-share/share 形式的分享链接")
+    if (parsed.username is not None or parsed.password is not None
+            or port not in (None, 443) or parsed.fragment or "#" in raw
+            or "\\" in raw):
+        raise ValueError("QQ 群资料分享链接格式无效，请重新复制完整链接")
+    # Classifying/saving a link uses the same exact HTTPS routes as network I/O.
+    _http.target(raw, "GET")
     query = parse_qs(parsed.query)
     if not (query.get("busi_data") or query.get("data")):
         raise ValueError("分享链接缺少群资料参数，请重新复制完整链接")
+    try:
+        numbers = [n for key in ("group_code", "groupCode", "gc", "group_id")
+                   for n in query.get(key, [])]
+        if any(len(query.get(key, [])) > 1 for key in ("busi_data", "data", "authKey")):
+            raise ValueError
+        if query.get("busi_data"):
+            payload = json.loads(_b64decode_any(query["busi_data"][0]).decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError
+            numbers.extend(str(payload[k]) for k in ("groupCode", "group_code", "gc") if k in payload)
+        if len(set(numbers)) != 1 or not re.fullmatch(r"[0-9]{5,12}", numbers[0]):
+            raise ValueError
+    except (ValueError, RecursionError):
+        raise ValueError("分享链接中的群号缺失或不一致，请重新复制完整链接") from None
     return raw
+
+
+def _share_page_info(body: str) -> dict:
+    """QQ 的 Nuxt 页面用数组下标引用数据，只取群资料字段，不执行脚本。"""
+    script = re.search(r'''<script\b[^>]*\bid=["']__NUXT_DATA__["'][^>]*>''', body, re.I)
+    if not script:
+        return {}
+    end = body.find("</script>", script.end())
+    try:
+        if not 0 < end - script.end() <= 512 * 1024:
+            raise ValueError
+        values = json.loads(body[script.end():end])
+        if not isinstance(values, list) or len(values) > 20000:
+            raise ValueError
+        groups = [item for item in values if isinstance(item, dict)
+                  and 'groupcode' in item and 'memberCnt' in item]
+        if not groups:
+            return {}
+        info, = groups
+
+        def value(key):
+            pos = info.get(key)
+            return values[pos] if type(pos) is int and 0 <= pos < len(values) else None
+
+        no, count = str(value('groupcode')), value('memberCnt')
+        if not re.fullmatch(r'[0-9]{5,12}', no) or type(count) is not int or not 0 <= count < 2**53:
+            raise ValueError
+        desc = value('description') or value('memo')
+        limit = value('maxMemberCnt')
+        created = value('createtime')
+        return {'no': no, 'count': count,
+                'description': desc if isinstance(desc, str) else '',
+                'limit': limit if type(limit) is int and count <= limit < 2**53 else None,
+                'created': created if type(created) is int and 0 < created < 2**32 else None}
+    except (ValueError, RecursionError):
+        raise ValueError('群资料结构无法核对，请重新复制分享链接') from None
 
 
 def fetch_qqgroup(text: str, timeout: float = 20.0) -> "FanGroup":
@@ -221,38 +284,47 @@ def fetch_qqgroup(text: str, timeout: float = 20.0) -> "FanGroup":
             allow_redirects=False,
         )
     except requests.RequestException as exc:
-        raise ValueError(f"读取 QQ 群分享页失败：{type(exc).__name__}") from exc
+        raise ValueError(f"读取 QQ 群分享页失败：{type(exc).__name__}") from None
     if response.status_code != 200:
         raise ValueError(f"QQ 群分享页 HTTP {response.status_code}（链接可能已失效）")
     final = urlparse(getattr(response, "url", "") or url)
     if (final.hostname or "").lower() not in ("qun.qq.com", "www.qun.qq.com"):
         raise ValueError("QQ 群分享页跳转到了非预期域名，已停止解析")
-    body = (response.content or b"")[:2_000_000].decode("utf-8", "ignore")
+    content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type not in ("text/html", "application/xhtml+xml"):
+        raise ValueError("QQ 群分享页未返回有效网页，请核对完整资料分享链接")
+    content = response.content
+    if type(content) is not bytes or len(content) > _http.MAX_BODY:
+        raise ValueError("QQ 群分享页超过大小预算或格式无效")
+    body = content.decode("utf-8", "ignore")
+    info = _share_page_info(body)
     name_match = re.search(
         r'<div[^>]*class="[^"]*group-name[^"]*"[^>]*>(.*?)</div>', body, re.S)
     count_match = re.search(
         r'<span[^>]*class="[^"]*member-count[^"]*"[^>]*>\s*([\d,]+)\s*人', body)
-    if not count_match:
+    if not count_match and not info and '__NUXT_DATA__' not in body:
         count_match = re.search(r'"memberCnt"\s*:\s*(\d+)', body)
-    if not name_match or not count_match:
+    if not name_match or not (count_match or info):
         raise ValueError("分享链接已失效，或该群未公开人数")
     name = html.unescape(re.sub(r"<[^>]+>", "", name_match.group(1))).strip()
     try:
-        member_count = int(count_match.group(1).replace(",", ""))
+        member_count = int(count_match.group(1).replace(",", "")) if count_match else info['count']
     except (TypeError, ValueError):
         raise ValueError("分享页人数格式无法识别") from None
     page_no_match = re.search(r"群号[:：]\s*(\d{5,12})", body)
     if not page_no_match:
         page_no_match = re.search(r'"groupcode"\s*:\s*"(\d{5,12})"', body)
     page_no = page_no_match.group(1) if page_no_match else group_no
-    if page_no and group_no and page_no != group_no:
+    if page_no != group_no or info.get('no', group_no) != group_no:
         raise ValueError("分享页群号与链接不一致")
+    if info.get('count', member_count) != member_count:
+        raise ValueError("分享页人数不一致，请重新查询")
     avatar_match = re.search(
         r'<img[^>]*class="[^"]*avatar[^"]*"[^>]*src="([^"]+)"', body)
     avatar = html.unescape(avatar_match.group(1)) if avatar_match else ""
-    description = ""
+    description = info.get('description', '')
     desc_match = re.search(r'"description":"((?:\\.|[^"\\])*)"', body)
-    if desc_match:
+    if desc_match and not info:
         try:
             description = json.loads('"' + desc_match.group(1) + '"')
         except (ValueError, json.JSONDecodeError):
@@ -262,16 +334,17 @@ def fetch_qqgroup(text: str, timeout: float = 20.0) -> "FanGroup":
         group_id=page_no or group_no,
         name=name,
         member_count=member_count,
-        member_limit=None,
+        member_limit=info.get('limit'),
         group_no=page_no or group_no,
         owner_uid="",
         avatar="" if avatar.startswith("data:") else avatar,
         avatar_path="",
         entry_limit="分享链接",
-        tags="",
+        tags="、".join(dict.fromkeys(_clean_qq_text(tag) for tag in re.findall(
+            r'<[^>]*class="[^\"]*\bgroup-tag-item\b[^\"]*"[^>]*>([^<]{1,120})<', body)[:32])),
         notice=description,
         url="",
-        raw={},
+        raw={'created': info.get('created')},
     )
 
 
@@ -525,8 +598,10 @@ def fetch_qqgroup_by_cookie(group_no: str, timeout: float = 20.0, *,
 
 def fetch_qqgroup_any(text: str, timeout: float = 20.0, *,
                       cookie: str | None = None) -> "FanGroup":
-    """分享链接优先；群号/加群链接走 QQ 群登录态兜底。"""
-    if is_qq_share_text(text):
+    """完整分享链接仅走匿名请求；无效/失效分享不回退登录查询。"""
+    if type(text) is not str:
+        raise ValueError("请粘贴完整群资料分享链接或群号")
+    if "universal-share" in text.lower() or is_qq_share_text(text):
         return fetch_qqgroup(text, timeout=timeout)
     group_no = extract_qq_group_no(text)
     return fetch_qqgroup_by_cookie(group_no, timeout=timeout, cookie=cookie)

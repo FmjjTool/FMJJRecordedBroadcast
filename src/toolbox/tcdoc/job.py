@@ -275,9 +275,9 @@ def _store_tables_locked(item: dict, info: dict, on_status=None, *, tab_ids: set
     """把表格同步结果落库并导出 Excel（失败只记录，不影响历史采集）。
 
     tab_ids：本次只保存这些子表；None = 全部可同步子表。
-    use_auto_selection：仅定时任务与快速测试按自动维护勾选范围保存。
-    light：按上传目标定向刷新时只更新目标子表，不导出整篇 Excel、不更新文档版本号、
-    不下载表格图片，避免一次上传顺带做完全部维护工作。
+    use_auto_selection：定时任务按自动维护勾选范围保存。
+    light：按上传目标定向刷新时只更新目标子表，不导出整篇 Excel、不确认已同步版本、
+    不下载表格图片；来源目录变更仍使旧跳过版本失效，留待下次完整同步更新导出。
     """
     http_api.check_job_identity()
     if not info.get("ok"):
@@ -306,9 +306,27 @@ def _store_tables_locked(item: dict, info: dict, on_status=None, *, tab_ids: set
         log(f"[{item['name']}] 未勾选同步子表，跳过保存与补图（本地数据保留）")
         return
     if info.get("unchanged"):
+        # The directory may have moved even when the content revision did not.
+        # Keep the same capture ticket/lock and update metadata without touching rows.
+        ordered = {}
+        if "tab_order" in info:
+            ordered = _identity_call(tables.save_doc, dict(info), tab_ids=tab_ids,
+                                     expected_generation=generation)
         item["tables_unchanged"] = True
         log(f"[{item['name']}] 文档未变化（rev={info.get('rev') or '-'}），跳过拉取")
         if not light:
+            if ordered.get("order_changed"):
+                try:
+                    item["tables_excel"] = str(_identity_call(
+                        tables.export_excel, item["doc_key"], item["name"],
+                        on_status=on_status if isinstance(on_status, Reporter) else None))
+                    if complete_scope and info.get("rev"):
+                        _identity_call(tables.set_rev, item["doc_key"], info["rev"])
+                except (http_api.SessionStopped, job_runtime.JobCancelled):
+                    raise
+                except Exception:
+                    item["tables_excel_error"] = "目录顺序已保存，表格 Excel 更新失败"
+                    log(f"[{item['name']}] {item['tables_excel_error']}")
             _capture_table_assets(item, on_status, tab_ids, complete=complete_scope)
         return
     try:
@@ -334,7 +352,7 @@ def _store_tables_locked(item: dict, info: dict, on_status=None, *, tab_ids: set
             f"新增 {added} 修改 {updated} 删除 {removed}｜{detail}")
         item["tables_rows"] = sum(t["rows"] for t in stats["tabs"])
         if light:
-            # 定向刷新只服务当前上传目标：不导出整篇 Excel、不动版本号、不下载图片。
+            # 定向刷新不确认整篇版本；目录变更的失效状态留待完整同步恢复。
             return
         if isinstance(on_status, Reporter):
             on_status.stage("导出表格")
@@ -510,14 +528,12 @@ def _known_revs(docs: list[dict]) -> dict[str, str]:
 @http_api.job_identity
 @job_runtime.supervised("sync_tables")
 def sync_tables(docs: list[dict] | None = None, on_status=None, cancel=None, *,
-                tab_ids: list[str] | None = None, light: bool = False,
-                task_feedback: bool = False) -> list[dict]:
+                tab_ids: list[str] | None = None, light: bool = False) -> list[dict]:
     """只同步表格数据（不动浏览量）。公开文档不需要登录态也能读。
 
     tab_ids：只拉取这些子表（上传前按当前目标定向刷新）；None = 全部可同步子表。
     light：定向刷新模式，只保存目标子表数据，不导出 Excel / 不更新版本号 / 不下载图片。
     """
-    quick = task_feedback and light and docs is None and tab_ids is None
     if docs is None:
         docs = [d for d in _identity_call(cfg_mod.load_docs)
                 if (d.get("kind") or "").lower() in tables.SYNC_KINDS]
@@ -531,9 +547,6 @@ def sync_tables(docs: list[dict] | None = None, on_status=None, cancel=None, *,
         if not wanted:
             raise RuntimeError("未指定要同步的子表")
     log(f"开始同步表格，共 {len(docs)} 个文档（纯 HTTP）")
-    if quick:
-        on_status = Reporter(on_status, cancel, len(docs))
-        on_status.stage("读取表格", 0, len(docs))
     keys = [str(doc.get("key") or tables.doc_key_of(doc.get("url")) or "") for doc in docs]
     if not all(keys) or len(set(keys)) != len(keys):
         raise storage_guard.StaleCaptureError("表格采集目标清单无效，未执行")
@@ -553,13 +566,7 @@ def sync_tables(docs: list[dict] | None = None, on_status=None, cancel=None, *,
         if key not in generations:
             raise storage_guard.StaleCaptureError("表格采集目标不一致，未保存")
         captured.append(_TableCapture(result, generations[key]))
-    results = _store_table_results(captured, on_status=on_status, tab_ids=wanted, light=light,
-                                    use_auto_selection=quick)
-    if quick:
-        on_status.stage("汇总结果")
-    return results
-
-
+    return _store_table_results(captured, on_status=on_status, tab_ids=wanted, light=light)
 
 
 def rebuild_reports(*, docs=None) -> int:
@@ -603,7 +610,14 @@ def _fetch_table_one(doc: dict, rev: str = "") -> dict:
         key = doc.get("key") or tables.doc_key_of(doc.get("url"))
         generation = _identity_call(tables.capture_ticket, key)
         known = {key: rev} if key and rev else {}
-        items = _identity_call(http_api.collect_tables, [doc], known_revs=known)
+        # A stable content revision alone does not prove a stable directory.
+        # Reuse only tabs whose captured ID and kind still match the source.
+        known_tabs = {}
+        if known:
+            local_tabs = _identity_call(tables.sheets_of, key)
+            known_tabs[key] = {tab["tab_id"]: tab.get("kind") for tab in local_tabs}
+        items = _identity_call(http_api.collect_tables, [doc], known_revs=known,
+                               known_tabs=known_tabs)
         if len(items) == 1:
             if items[0].get("doc_key") != key:
                 raise storage_guard.StaleCaptureError("表格采集目标不一致，未保存")
@@ -805,28 +819,6 @@ def _run_task(label, collect, on_progress, is_cancelled):
         return result
     finally:
         trace.finish(result)
-
-
-def run_quick_once(*, on_progress=None, is_cancelled=None) -> dict:
-    """只同步腾讯文档表格（不补图片、不生成采集版本），用于快速验证。"""
-    return _run_task("快速测试", _quick_result, on_progress, is_cancelled)
-
-
-def _quick_result(on_progress, is_cancelled):
-    results = sync_tables(light=True, task_feedback=True, on_status=receiver(on_progress),
-                          cancel=is_cancelled)
-    failures = [{"name": str(item.get("name") or "表格文档"),
-                 "reason": _failure_reason(item, "表格采集或存档失败")}
-                for item in results if not _stored_ok(item)]
-    ok = len(results) - len(failures)
-    status = "success" if not failures else ("partial" if ok else "failed")
-    summary = f"腾讯文档快速测试：表格 {ok}/{len(results)}"
-    log(summary)
-    return {
-        "status": status, "ok": status == "success", "summary": summary,
-        "total": len(results), "succeeded": ok, "failed": len(failures),
-        "skipped": 0, "failures": failures,
-    }
 
 
 def run_once(*, on_progress=None, is_cancelled=None) -> dict:

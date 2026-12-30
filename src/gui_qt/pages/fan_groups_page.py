@@ -20,7 +20,7 @@ import os
 import time
 from io import StringIO
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu,
@@ -30,6 +30,8 @@ from PySide6.QtWidgets import (
 from gui_qt import table_sort
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
+from gui_qt.pages.fan_group_sort import GroupTableSort
+from gui_qt.table_columns import configure_table_columns
 from gui_qt.safe_image import ImageSafetyError, qimage_from_raster
 from platforms import fan_groups as fg
 from toolbox.config_manager import load_convert_config, save_convert_config
@@ -46,15 +48,14 @@ _HINTS = {
     "douyin": "需要抖音登录态。可查该账号全部公开粉丝群（含 VIP 群）与人数。",
     "weibo": "需要微博登录态。可查该账号全部公开粉丝群（群号 / 人数 / 上限）。",
     "bilibili": "需要 B站登录态。网页端只列出当前账号已加入的应援团，无法列出 UP 全部群；人数按应援团成员列表统计。",
-    "qqgroup": "可粘贴群号（需先完成 QQ 群登录）或群资料分享链接（免登录）；"
-               "登录后可在「订阅列表 → 更多 → 按群号订阅全部」批量订阅预置的 8 个官方群。",
+    "qqgroup": "「获取更新」按下拉选择刷新已订阅群。添加订阅时，每个群需单独的完整资料分享链接（免登录）或群号（需登录）。",
 }
 
 _PLACEHOLDERS = {
     "douyin": "https://www.douyin.com/user/MS4wLjABAAAA...（或 sec_uid）",
     "weibo": "https://weibo.com/u/3056354293（或 UID）",
     "bilibili": "https://space.bilibili.com/1467772（或 UID）",
-    "qqgroup": "粘贴 QQ 群号或分享链接（群号需先完成 QQ 群登录）",
+    "qqgroup": "完整群资料分享链接（免登录）或群号（需登录）",
 }
 
 _COLUMNS = ["头像", "群名", "群ID", "群号", "人数", "变化", "进群条件"]
@@ -145,17 +146,19 @@ class FanGroupsPage(BasePage):
         row.addWidget(self.subscription_box)
 
         self.input_edit = QLineEdit()
-        self.input_edit.setPlaceholderText(_PLACEHOLDERS["douyin"])
-        self.input_edit.setText(_default_owner_url(self._platform))
-        self.input_edit.returnPressed.connect(self._do_query)
+        self.input_edit.returnPressed.connect(self._on_input_return)
         row.addWidget(self.input_edit, 1)
+
+        self.add_qq_btn = QPushButton("添加订阅")
+        self.add_qq_btn.setToolTip("仅使用输入框中的完整分享链接或群号添加订阅")
+        self.add_qq_btn.clicked.connect(self._add_qq_target)
+        row.addWidget(self.add_qq_btn)
 
         self.qq_btn = QPushButton("订阅列表")
         self.qq_btn.setToolTip(
-            "打开 QQ群订阅列表，支持批量导入分享链接、删除订阅和导出")
+            "打开 QQ群订阅列表，支持批量导入分享链接、用 SnowLuma 生成分享链接、删除订阅和导出")
         self.qq_btn.setVisible(False)
         self.qq_btn.clicked.connect(self._open_qq_groups)
-        row.addWidget(self.qq_btn)
 
         self.history_btn = QPushButton("查看历史")
         self.history_btn.setToolTip("查看输入账号的本地历史；未输入时查看当前结果，无需重新查询")
@@ -200,6 +203,11 @@ class FanGroupsPage(BasePage):
         self.clear_btn = QPushButton("清空")
         self.clear_btn.clicked.connect(self._on_clear_clicked)
         row2.addWidget(self.clear_btn)
+        self.profile_btn = QPushButton("查看资料")
+        self.profile_btn.hide()
+        self.profile_btn.clicked.connect(self._open_qq_profile)
+        row2.addWidget(self.profile_btn)
+        row2.addWidget(self.qq_btn)
         row2.addStretch(1)
         tv.addLayout(row2)
         tv.addWidget(self.hint_label)
@@ -231,7 +239,7 @@ class FanGroupsPage(BasePage):
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_table_menu)
         # 表头点击排序（首列头像不参与）；行号与 self._groups 下标一致，走记录模式
-        self._sorter = table_sort.install(self.table, skip_columns=(0,))
+        self._sorter = GroupTableSort(self.table, 2, skip_columns=(0,))
         layout.addWidget(self.table, 1)
 
         self.detail = QTextEdit()
@@ -241,9 +249,14 @@ class FanGroupsPage(BasePage):
         layout.addWidget(self.detail)
 
         self.status_label = QLabel("选平台 → 粘贴主页链接 → 查询")
+        self.status_label.setTextFormat(Qt.PlainText)
+        self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet("color: palette(placeholder-text);")
         layout.addWidget(self.status_label)
-        self._apply_saved_platform()
+        if self._saved_platform:
+            with QSignalBlocker(self.platform_box):
+                self.platform_box.setCurrentIndex(self.platform_box.findData(self._saved_platform))
+        self._apply_platform_controls()
         self._reload_subscription_box()
 
     # ---------- 状态 ----------
@@ -251,8 +264,9 @@ class FanGroupsPage(BasePage):
         try:
             from toolbox import fan_groups_task as fgt
             targets = fgt.load_targets()
-        except Exception:  # noqa: BLE001 - 读不到订阅名单时按未订阅显示
-            targets = []
+        except Exception:
+            self.task_label.setText("订阅名单暂时无法读取，请重新加载列表")
+            return
         qq_count = sum(1 for t in targets if t.get("platform") == "qqgroup")
         account_count = len(targets) - qq_count
         parts, hints = [], []
@@ -266,7 +280,7 @@ class FanGroupsPage(BasePage):
             f"定时快照：已订阅 {'、'.join(parts)}（{'；'.join(hints)}；"
             "时间到「任务 → 粉丝群快照」设置）"
             if parts else
-            "定时快照：查询成功后账号自动加入订阅名单；QQ 群请在平台下拉选「QQ群」后粘贴群号（需先完成 QQ 群登录）或分享链接")
+            "定时快照：查询成功后账号自动加入订阅名单；QQ 群支持完整资料分享链接（免登录）或群号（需登录）")
 
     def _open_qq_groups(self):
         if self._qq_dialog is None:
@@ -275,6 +289,14 @@ class FanGroupsPage(BasePage):
         self._qq_dialog.show()
         self._qq_dialog.raise_()
         self._qq_dialog.activateWindow()
+
+    def _open_qq_profile(self):
+        group = self._selected()
+        if not group or group.platform != 'qqgroup':
+            self.status_label.setText('请先选择一个 QQ 群')
+            return
+        from gui_qt.pages.qq_groups_dialog import QQProfileDialog
+        QQProfileDialog(self, group.group_id).show()
 
     def _apply_columns(self):
         if self._platform == "qqgroup":
@@ -291,8 +313,22 @@ class FanGroupsPage(BasePage):
             self.table.horizontalHeader().setSectionResizeMode(
                 index, QHeaderView.Interactive)
             self.table.setColumnWidth(index, width)
+        configure_table_columns(self.table, fixed={0: _AVATAR_SIZE + 14}, stretch=(1,),
+                                minimums={1: 118, 2: 86, 3: 60, 4: 50, 5: 105, 6: 76}
+                                if self._platform == 'qqgroup' else {1: 118, 2: 100, 6: 100})
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_controls()
+
+    def _fit_controls(self):
+        compact = self._platform == 'qqgroup' and self.width() < 820
+        self.subscription_box.setMinimumWidth(118 if compact else 170)
+        self.input_edit.setPlaceholderText('分享链接或群号' if compact else _PLACEHOLDERS[self._platform])
+        self.detail.setFixedHeight(92 if self.height() < 600 else 150)
 
     def _load_qq_groups(self):
+        selected = self._sorter.selected_number()
         try:
             from toolbox import qq_groups_service as qgs
             rows = qgs.catalog()
@@ -301,6 +337,7 @@ class FanGroupsPage(BasePage):
             return
         self._qq_configured = {row.no for row in rows if row.share_url}
         self._qq_sources = {row.no: row.source for row in rows}
+        self._reload_subscription_box(rows)
         self._owner_id = "all"
         self._prev_at = ""
         self._groups = []
@@ -308,7 +345,7 @@ class FanGroupsPage(BasePage):
         for row in rows:
             self._groups.append(fg.FanGroup(
                 platform="qqgroup", group_id=row.no, name=row.name,
-                member_count=row.member_count, group_no=row.no,
+                member_count=row.member_count, member_limit=row.member_limit, group_no=row.no,
                 avatar=row.avatar, avatar_path=row.avatar_path,
                 entry_limit=row.status))
             if row.is_new:
@@ -316,8 +353,8 @@ class FanGroupsPage(BasePage):
             elif row.change is not None:
                 self._changes[row.no] = row.change
         self._fill_qq_table()
-        if self._groups:
-            self.table.selectRow(0)
+        self._sorter.select_number(selected, fallback=True)
+        self._on_select()
         self.export_btn.setEnabled(bool(self._groups))
         self.dir_btn.setEnabled(bool(self._groups))
         self.avatar_btn.setEnabled(bool(self._groups))
@@ -325,8 +362,8 @@ class FanGroupsPage(BasePage):
         self._cache_loaded_at = time.monotonic()
         self._save_view_prefs("qqgroup")
         self.status_label.setText(
-            f"QQ群：共 {len(rows)} 个，已配置群号/分享链接 "
-            f"{len(self._qq_configured)} 个；粘贴群号或分享链接可添加或更新")
+            f"QQ群：共 {len(rows)} 个，已配置分享链接/群号 "
+            f"{len(self._qq_configured)} 个；完整资料分享链接免登录，群号需登录")
 
     def _refresh_qq_view(self):
         if self._platform == "qqgroup" and not self._busy:
@@ -364,21 +401,18 @@ class FanGroupsPage(BasePage):
         except Exception:  # noqa: BLE001 - 记录上次视图失败不影响查询
             pass
 
-    def _apply_saved_platform(self):
-        if not self._saved_platform:
-            return
-        index = self.platform_box.findData(self._saved_platform)
-        if index < 0:
-            return
-        self.platform_box.blockSignals(True)
-        self.platform_box.setCurrentIndex(index)
-        self.platform_box.blockSignals(False)
-        self._platform = self._saved_platform
-        self._apply_columns()
-        self.input_edit.setPlaceholderText(_PLACEHOLDERS[self._platform])
-        self.hint_label.setText(_HINTS[self._platform])
-
     # ---------- 进入页面自动恢复本地快照 ----------
+    def session_restored(self):
+        # 页面回收后，通用恢复器会屏蔽切换信号并可能带回旧版输入框的内容。
+        platform = self.platform_box.currentData()
+        if platform != self._platform:
+            self._clear()
+            self._apply_platform_controls()
+            self._reload_subscription_box()
+            self._restored_last = False
+        if platform == "qqgroup":
+            self.input_edit.clear()
+
     def on_show(self):
         if self._busy:
             return
@@ -418,7 +452,7 @@ class FanGroupsPage(BasePage):
             return {"payload": payload, "previous": previous}
 
         def done(result, err):
-            if serial != self._cache_serial:
+            if serial != self._cache_serial or platform != self._platform:
                 return
             self._cache_loaded_at = time.monotonic()
             if err:
@@ -431,19 +465,8 @@ class FanGroupsPage(BasePage):
                 return
             payload = result.get("payload") or {}
             got_platform = str(payload.get("platform") or "")
-            if got_platform not in dict(_PLATFORMS):
+            if got_platform != platform:
                 return
-            if got_platform != self._platform:
-                index = self.platform_box.findData(got_platform)
-                if index >= 0:
-                    self.platform_box.blockSignals(True)
-                    self.platform_box.setCurrentIndex(index)
-                    self.platform_box.blockSignals(False)
-                    self._platform = got_platform
-                    self._apply_columns()
-                    self.input_edit.setPlaceholderText(_PLACEHOLDERS[got_platform])
-                    self.hint_label.setText(_HINTS[got_platform])
-                    self._reload_subscription_box()
             self._apply_cached_payload(payload, previous=result.get("previous"))
 
         run_bg(work, done, owner=self)
@@ -486,6 +509,10 @@ class FanGroupsPage(BasePage):
         self.subscription_box.setEnabled(not busy)
         self.query_btn.setEnabled(not busy)
         self.qq_btn.setEnabled(not busy)
+        self.add_qq_btn.setEnabled(not busy)
+        self.input_edit.setEnabled(not busy)
+        self.profile_btn.setEnabled(not busy and bool(self._selected()))
+        self.clear_btn.setEnabled(not busy)
         self.history_btn.setEnabled(not busy)
         self.export_btn.setEnabled((not busy) and bool(self._groups))
         self.avatar_btn.setEnabled((not busy) and bool(self._groups))
@@ -494,7 +521,8 @@ class FanGroupsPage(BasePage):
             self.status_label.setText(text)
 
     def _selected(self) -> fg.FanGroup | None:
-        row = self.table.currentRow()
+        rows = self.table.selectionModel().selectedRows()
+        row = rows[0].row() if len(rows) == 1 else -1
         if 0 <= row < len(self._groups):
             return self._groups[row]
         return None
@@ -507,13 +535,22 @@ class FanGroupsPage(BasePage):
         except Exception:  # noqa: BLE001 - 订阅列表读取失败不阻断页面
             return []
 
-    def _reload_subscription_box(self):
+    def _reload_subscription_box(self, qq_rows=None):
         current = self.subscription_box.currentData()
+        if self._platform == 'qqgroup':
+            if qq_rows is None:
+                return  # 等目录完整读回后再替换选择项，不把加载失败误报为 0 个群。
+            subscribed = [row for row in qq_rows if row.share_url]
+            with QSignalBlocker(self.subscription_box):
+                self.subscription_box.clear()
+                self.subscription_box.addItem(f"全部群（{len(subscribed)}）", "")
+                for row in subscribed:
+                    self.subscription_box.addItem(row.name or row.no, row.no)
+                self.subscription_box.setCurrentIndex(max(0, self.subscription_box.findData(current)))
+            return
         self.subscription_box.blockSignals(True)
         self.subscription_box.clear()
         targets = self._subscription_targets()
-        if self._platform == "qqgroup":
-            self.subscription_box.addItem(f"全部群（{len(targets)}）", "")
         if not targets:
             self.subscription_box.addItem("暂无订阅", "")
         for item in targets:
@@ -528,31 +565,38 @@ class FanGroupsPage(BasePage):
 
     def _on_subscription_change(self, _index):
         value = str(self.subscription_box.currentData() or "")
-        if value:
+        if self._platform != "qqgroup" and value:
             self.input_edit.setText(value)
-        elif self._platform == "qqgroup":
-            self.input_edit.clear()
+
+    def _apply_platform_controls(self):
+        """启动恢复与手动切换必须使用相同的输入框、按钮和表头。"""
+        self._cache_serial += 1
+        self._platform = self.platform_box.currentData() or "douyin"
+        qq = self._platform == 'qqgroup'
+        self._sorter.col, self._sorter.ascending = -1, True
+        self.table.horizontalHeader().setSortIndicatorShown(False)
+        self._apply_columns()
+        self.input_edit.clear()
+        self.input_edit.setEchoMode(QLineEdit.Password if qq else QLineEdit.Normal)
+        self.input_edit.setPlaceholderText(_PLACEHOLDERS[self._platform])
+        self.input_edit.setClearButtonEnabled(qq)
+        for button in (self.qq_btn, self.profile_btn, self.add_qq_btn):
+            button.setVisible(qq)
+        self.profile_btn.setEnabled(False)
+        self.clear_btn.setText("重载列表" if qq else "清空")
+        self.avatar_btn.setToolTip("更新当前列表的群头像；内容变化时旧头像备份为原文件名bak.扩展名")
+        self.history_btn.setToolTip("按下拉选择查看本地人数历史" if qq else "查看输入账号的本地历史；未输入时查看当前结果，无需重新查询")
+        if qq:
+            with QSignalBlocker(self.subscription_box):
+                self.subscription_box.clear()
+                self.subscription_box.addItem("正在读取订阅…", "")
+        else:
+            self.input_edit.setText(_default_owner_url(self._platform))
+        self.hint_label.setText(_HINTS[self._platform])
+        self._fit_controls()
 
     def _on_platform_change(self):
-        self._platform = self.platform_box.currentData() or "douyin"
-        self._apply_columns()
-        self.input_edit.setPlaceholderText(_PLACEHOLDERS[self._platform])
-        if self._platform == "qqgroup":
-            self.qq_btn.setVisible(True)
-            self.input_edit.clear()
-            self.avatar_btn.setText("获取头像")
-            self.avatar_btn.setToolTip("更新 QQ 群头像；内容变化时旧头像备份为原文件名bak.扩展名")
-            self.qq_avatar_btn.setVisible(False)
-            self.clear_btn.setText("重载列表")
-        else:
-            self.qq_btn.setVisible(False)
-            self.input_edit.setText(_default_owner_url(self._platform))
-            self.avatar_btn.setText("获取头像")
-            self.avatar_btn.setToolTip(
-                "更新当前列表的群头像；内容变化时旧头像备份为原文件名bak.扩展名")
-            self.qq_avatar_btn.setVisible(False)
-            self.clear_btn.setText("清空")
-        self.hint_label.setText(_HINTS[self._platform])
+        self._apply_platform_controls()
         self._reload_subscription_box()
         self._clear()
         self._save_view_prefs(self._platform)
@@ -565,25 +609,38 @@ class FanGroupsPage(BasePage):
         if self._platform == "qqgroup":
             if not self._busy:
                 self._load_qq_groups()
+                self._refresh_task_label()
         else:
             self._clear()
 
     # ---------- 查询 ----------
+    def _on_input_return(self):
+        if self._platform == "qqgroup" and self.input_edit.text().strip():
+            self._add_qq_target()
+        else:
+            self._do_query()
+
+    def _add_qq_target(self):
+        if self._busy or self._platform != "qqgroup":
+            return
+        text = self.input_edit.text().strip()
+        if not text:
+            self.status_label.setText("请输入完整群资料分享链接或群号，再点「添加订阅」")
+            self.input_edit.setFocus()
+            return
+        self._do_qq_query(text)
+
     def _do_query(self):
         if self._busy:
             return
-        text = self.input_edit.text().strip()
         selected = str(self.subscription_box.currentData() or "")
         if self._platform == "qqgroup":
-            if text:
-                self._do_qq_query(text)
-                return
-            target = str(self.subscription_box.currentData() or "")
-            if target:
-                self._do_qq_query(target)
+            if selected:
+                self._do_qq_query(selected, subscribed=True)
                 return
             self._do_refresh_qq_counts()
             return
+        text = self.input_edit.text().strip()
         target = text if text and text != selected else (selected or text)
         if not target:
             targets = self._subscription_targets()
@@ -650,18 +707,19 @@ class FanGroupsPage(BasePage):
 
         run_bg(work, done)
 
-    def _do_qq_query(self, text: str):
+    def _do_qq_query(self, text: str, *, subscribed=False):
         from toolbox import qq_groups_service as qgs
 
-        self._set_busy(True, "正在读取 QQ 群分享链接...")
+        self._set_busy(True, "正在读取 QQ 群资料...")
 
         def done(row, err):
             self._set_busy(False)
             if err:
-                self.status_label.setText(f"保存失败：{err}")
+                self.status_label.setText(f"刷新失败：{err}" if subscribed else f"添加失败：{err}")
                 self.app.toast(str(err)[:80], "warning")
                 return
-            self.input_edit.clear()
+            if not subscribed:
+                self.input_edit.clear()
             self._load_qq_groups()
             if row.is_new:
                 self._changes[row.no] = None
@@ -673,12 +731,11 @@ class FanGroupsPage(BasePage):
                     break
             self._fill_qq_table()
             self._refresh_task_label()
-            self.status_label.setText(
-                f"已保存并订阅：{row.name}（{row.member_text} 人）；"
-                "可在「订阅列表」批量管理")
+            action = "已刷新" if subscribed else "已保存并订阅"
+            self.status_label.setText(f"{action}：{row.name}（{row.member_text} 人）")
             self.app.toast(f"已更新 {row.name}", "success")
 
-        run_bg(lambda: qgs.save_link(text), done)
+        run_bg(lambda: qgs.refresh_one(text) if subscribed else qgs.save_link(text), done, owner=self)
 
     @staticmethod
     def _avatar_key(path: str):
@@ -842,13 +899,13 @@ class FanGroupsPage(BasePage):
             source = self._qq_sources.get(g.group_id, "")
             if source == "share":
                 link_text = "分享链接"
-                tip = "已保存该群的资料分享链接（不显示链接内容）"
+                tip = "已保存完整群资料分享链接，刷新无需登录（不显示链接内容）"
             elif source == "login":
                 link_text = "登录查询"
-                tip = "已按群号订阅，刷新时使用 QQ 群登录态读取群资料"
+                tip = "已按群号订阅，刷新需要登录"
             else:
                 link_text = "未配置"
-                tip = "粘贴该群群号（需登录）或资料分享链接"
+                tip = "粘贴该群完整资料分享链接（免登录）或群号（需登录）"
             link = _center(link_text)
             link.setToolTip(tip)
             self.table.setItem(r, 6, link)
@@ -882,15 +939,9 @@ class FanGroupsPage(BasePage):
         if self._platform == "qqgroup":
             if from_selection and group is not None:
                 owner_id = group.group_id
-            elif text:
-                try:
-                    owner_id = history.resolve_owner("qqgroup", text)
-                except ValueError:
-                    self.status_label.setText("输入内容无法识别，请检查群号后再查看历史")
-                    return
-                default_group = owner_id
             else:
-                owner_id = "all"
+                owner_id = str(self.subscription_box.currentData() or "all")
+                default_group = "" if owner_id == "all" else owner_id
         else:
             owner_id = self._owner_id
             if not from_selection and text:
@@ -923,13 +974,16 @@ class FanGroupsPage(BasePage):
 
     def _on_select(self):
         g = self._selected()
+        self.profile_btn.setEnabled(bool(g) and not self._busy)
         if not g:
+            self.detail.clear()
             return
         lines = [
             f"平台：{fg.PLATFORM_LABELS.get(g.platform, g.platform)}",
             f"群名：{g.name or '-'}",
-            f"群ID：{g.group_id or '-'}",
         ]
+        if g.platform != "qqgroup":
+            lines.append(f"群ID：{g.group_id or '-'}")
         if g.group_no:
             lines.append(f"群号：{g.group_no}")
         lines.append(f"人数：{g.member_text}")
@@ -1039,7 +1093,7 @@ class FanGroupsPage(BasePage):
             return
         if not self._qq_configured:
             self.status_label.setText(
-                "还没有配置群号或分享链接；可登录后点「订阅列表 → 按群号订阅全部」。")
+                "还没有订阅的群，可粘贴完整资料分享链接（免登录）或群号（需登录）订阅。")
             return
         from toolbox import qq_groups_service as qgs
 
@@ -1067,7 +1121,7 @@ class FanGroupsPage(BasePage):
             else:
                 self.status_label.setText(
                     f"QQ群人数已刷新：{result['ok']}/{result['total']}")
-            self.app.toast("QQ群人数已刷新", "success")
+            self.app.toast(self.status_label.text(), "warning" if errors else "success")
 
         run_bg(lambda: qgs.refresh_all(progress=progress), done, owner=self)
 

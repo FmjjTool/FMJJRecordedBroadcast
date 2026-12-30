@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 
@@ -20,7 +21,45 @@ from toolbox import task_scheduler as _scheduler
 from toolbox.task_file_log import append_line, clean_message
 
 
-def _validate_targets(value):
+_SHARE_PREFIX = 'dpapi:fmjj-qq-share:v1:'
+_SHARE_CONTEXT = b'FMJJRecordedBroadcast/fan_groups_targets/qqgroup/v1'
+
+
+def _share_inputs(items, *, opening, existing=None):
+    """Only the target owner handles the Windows user envelope. Read old URLs as is."""
+    from platforms import fan_groups as fg
+
+    result = []
+    for item in items:
+        row = dict(item)
+        value = row['input']
+        if row['platform'] == 'qqgroup':
+            try:
+                if opening and value.startswith('dpapi:'):
+                    import win32crypt
+                    if not value.startswith(_SHARE_PREFIX) or len(value) > 16384:
+                        raise ValueError
+                    blob = base64.b64decode(value[len(_SHARE_PREFIX):], validate=True)
+                    _, raw = win32crypt.CryptUnprotectData(blob, _SHARE_CONTEXT, None, None, 1)
+                    row['input'] = fg.qq_share_url(raw.decode('utf-8'))
+                elif not opening and not value.isdecimal():
+                    if existing and value in existing:
+                        row['input'] = existing[value]
+                        result.append(row)
+                        continue
+                    import win32crypt
+                    raw = fg.qq_share_url(value).encode('utf-8')
+                    blob = win32crypt.CryptProtectData(raw, None, _SHARE_CONTEXT, None, None, 1)
+                    row['input'] = _SHARE_PREFIX + base64.b64encode(blob).decode('ascii')
+                    if len(row['input']) > 16384:
+                        raise ValueError
+            except Exception:
+                raise ValueError('无法安全读取或保存群资料链接，请核对 Windows 用户与订阅名单') from None
+        result.append(row)
+    return result
+
+
+def _validate_targets(value, *, stored=False):
     """Strict bounded validation for the new batch path; legacy readers unchanged."""
     from toolbox.fan_groups_store import encoded
     if type(value) is not list or len(value) > 2000:
@@ -29,7 +68,8 @@ def _validate_targets(value):
     for row in value:
         if (type(row) is not dict or set(row)-{'platform','input','name'}
                 or row.get('platform') not in {'douyin','weibo','bilibili','qqgroup'}
-                or type(row.get('input')) is not str or not 0<len(row['input'])<=8192
+                or type(row.get('input')) is not str or not 0 < len(row['input']) <= (
+                    16384 if stored and row['platform'] == 'qqgroup' and row['input'].startswith(_SHARE_PREFIX) else 8192)
                 or type(row.get('name','')) is not str or len(row.get('name',''))>300
                 or any(ord(ch)<32 for ch in row['input']+row.get('name',''))):
             raise ValueError('粉丝群订阅名单含未知或无效条目，已保留原文件')
@@ -50,13 +90,17 @@ class TargetSession:
         self.owner=owner
         self.reserve=None
         self.snapshot=owner.snapshot('fan_groups_targets.json',missing_ok=True)
-        self.items=(_validate_targets(decode(owner.read('fan_groups_targets.json',2*1024**2)))
-                    if self.snapshot is not None else [])
+        raw = decode(owner.read('fan_groups_targets.json', 2*1024**2)) if self.snapshot else []
+        self.items = _validate_targets(_share_inputs(_validate_targets(raw, stored=True), opening=True))
+        self._envelopes = {item['input']: stored['input'] for item, stored in zip(self.items, raw)
+                           if item['platform'] == 'qqgroup' and stored['input'].startswith(_SHARE_PREFIX)}
         self.binding={'configuration':config_hash,'directory':owner.identity,
                       'targets':hashlib.sha256(encoded(self.items)).hexdigest()}
 
     def upsert_qq(self, no, value, name):
         from platforms.fan_groups import extract_qq_group_no
+        if extract_qq_group_no(value) != no:
+            raise ValueError('群资料与目标群号不一致')
         items=[dict(row) for row in self.items]
         existing=next((row for row in items if row['platform']=='qqgroup'
                        and extract_qq_group_no(row['input'])==no),None)
@@ -65,6 +109,31 @@ class TargetSession:
             items.append(row)
         else:
             existing.clear();existing.update(row)
+        return self._commit(items)
+
+    def replace_qq_sources(self, changes, expected):
+        """一次发布已核对的来源；只允许替换已有且唯一的同群记录。"""
+        from platforms.fan_groups import extract_qq_group_no, qq_share_url
+        if (type(changes) is not dict or not 1 <= len(changes) <= 100
+                or type(expected) is not dict or changes.keys() != expected.keys()):
+            raise ValueError('请选择要编辑的已有订阅')
+        items = [dict(row) for row in self.items]
+        found = set()
+        for row in items:
+            if row['platform'] != 'qqgroup':
+                continue
+            no = extract_qq_group_no(row['input'])
+            if no not in changes:
+                continue
+            if no in found or row['input'] != expected[no]:
+                raise ValueError('群订阅已变化或重复，请重新加载列表')
+            value = changes[no]
+            if value != no and extract_qq_group_no(qq_share_url(value)) != no:
+                raise ValueError('新链接与所选群号不一致')
+            row['input'] = value
+            found.add(no)
+        if found != changes.keys():
+            raise ValueError('该群已取消订阅，请重新加载列表')
         return self._commit(items)
 
     def upsert_profile(self, platform, value, name=''):
@@ -89,13 +158,16 @@ class TargetSession:
     def _commit(self,items):
         from toolbox.fan_groups_store import encoded
         _validate_targets(items)
-        data=encoded(items)
+        stored = _share_inputs(items, opening=False, existing=self._envelopes)
+        data = encoded(_validate_targets(stored, stored=True))
+        if _share_inputs(stored, opening=True) != items:
+            raise ValueError('群资料链接保存前核对失败')
         if self.reserve:self.reserve(len(data))
         receipt=self.owner.backup_replace('fan_groups_targets.json',data,self.snapshot)
         # Re-read through the published native object, not a Python in-memory list.
         try:
             self.snapshot=self.owner.snapshot('fan_groups_targets.json')
-            if self.owner.read('fan_groups_targets.json',2*1024**2)!=encoded(items):
+            if self.owner.read('fan_groups_targets.json',2*1024**2)!=data:
                 raise ValueError
         except Exception:
             from toolbox.recording_file_store import RecordingPartialError
@@ -161,7 +233,7 @@ def load_targets() -> list[dict]:
         if name:
             record["name"] = name
         out.append(record)
-    return out
+    return _share_inputs(out, opening=True)
 
 
 def add_target(platform: str, owner_input: str, name: str = "") -> bool:
@@ -180,7 +252,7 @@ def add_target(platform: str, owner_input: str, name: str = "") -> bool:
         record["name"] = name
     items.append(record)
     from toolbox.durable_io import atomic_write_json
-    atomic_write_json(_targets_path(), items)
+    atomic_write_json(_targets_path(), _share_inputs(items, opening=False))
     return True
 
 
@@ -207,7 +279,7 @@ def update_target(platform: str, old_input: str, new_input: str = "",
     elif "name" in hit:
         hit.pop("name", None)
     from toolbox.durable_io import atomic_write_json
-    atomic_write_json(_targets_path(), items)
+    atomic_write_json(_targets_path(), _share_inputs(items, opening=False))
     return True
 
 
@@ -218,7 +290,7 @@ def remove_target(platform: str, owner_input: str) -> bool:
     if len(kept) == len(items):
         return False
     from toolbox.durable_io import atomic_write_json
-    atomic_write_json(_targets_path(), kept)
+    atomic_write_json(_targets_path(), _share_inputs(kept, opening=False))
     return True
 
 

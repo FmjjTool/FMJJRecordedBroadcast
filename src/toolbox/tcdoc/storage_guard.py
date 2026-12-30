@@ -287,6 +287,44 @@ def _logical_digest(conn):
     return digest.hexdigest()
 
 
+def _backup_snapshot(conn, backup):
+    """保留源读快照的自增状态；兼容导出后仍须通过完整摘要校验。"""
+    # Dolt 的 backup 会吞掉 progress 的普通异常；原生 SQLite 又忽略
+    # 回调返回值。仅在这次调用内跨过该吞异常边界，随后重抛原停止原因。
+    class Interrupted(BaseException):
+        pass
+
+    def progress(*_):
+        try:
+            check_active()
+        except Exception as exc:
+            raise Interrupted() from exc
+
+    check_active()
+    try:
+        conn.backup(backup, pages=64, progress=progress)
+    except Interrupted as exc:
+        raise exc.__cause__
+    check_active()
+    # 兼容层只导出用户表，目标 AUTOINCREMENT 会按现存行重建序列，
+    # 丢失源库高水位或空序列。只修临时备份，不改源库，也不放宽摘要。
+    present = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+    ).fetchone()
+    if present:
+        backup.execute('DELETE FROM sqlite_sequence')
+        with closing(conn.execute('SELECT name,seq FROM sqlite_sequence')) as cursor:
+            while True:
+                check_active()
+                rows = cursor.fetchmany(256)
+                if not rows:
+                    break
+                backup.executemany('INSERT INTO sqlite_sequence(name,seq) VALUES (?,?)', rows)
+        check_active()
+        backup.commit()
+    check_active()
+
+
 def migration_backup(conn, path, suffix, validate, *, versioned=False):
     """与源库一致才采用；显式允许时为合法历史备份另存新版本。"""
     path = checked_path(path)
@@ -326,7 +364,7 @@ def migration_backup(conn, path, suffix, validate, *, versioned=False):
         fd = None
         with closing(connect(temporary)) as backup:
             configure(backup)
-            conn.backup(backup, pages=64, progress=lambda *_: check_active())
+            _backup_snapshot(conn, backup)
         verify(temporary)
         with open(temporary, 'r+b') as stream:
             os.fsync(stream.fileno())

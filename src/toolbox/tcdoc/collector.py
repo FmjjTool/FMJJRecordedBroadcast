@@ -984,7 +984,8 @@ def _save_cancelled_pages(doc: dict, exc, pages: list[dict], on_status=None,
 
 @browser_step
 def _finish_preview(doc: dict, page, text: str, pages: list[dict],
-                    complete: bool, *, expected_generation: int | None = None) -> dict:
+                    complete: bool, *, expected_generation: int | None = None,
+                    directory_order: bool = False) -> dict:
     """组装预览结果，并自动存档（落库 + Markdown 快照）；存档失败不影响预览。"""
     current_scope()
     result = {"ok": True, "title": doc.get("name") or (page.title() if page is not None else doc['key']),
@@ -994,7 +995,8 @@ def _finish_preview(doc: dict, page, text: str, pages: list[dict],
     try:
         from . import archive
         result["save"] = archive.save_preview(doc, pages, text, complete=complete,
-                                              expected_generation=expected_generation)
+                                              expected_generation=expected_generation,
+                                              directory_order=directory_order)
         check_active()
     except (SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
         raise
@@ -1038,58 +1040,191 @@ def preview(doc: dict, on_status=None, is_cancelled=None) -> dict:
     return body_preview(doc, on_status=on_status, is_cancelled=is_cancelled)
 
 
-def _aio_http_page_order(pages, top_ids, records):
-    """Restore the document's child order without loading its sidebar UI."""
+def _aio_http_page_order(pages, top_ids, records, directory, *, check=None):
+    """Resolve page ownership before ordering its bounded directory tree."""
     from . import aio_http, body_preview
     if (type(pages) is not list or len(pages) > aio_http.MAX_PAGES
             or type(top_ids) not in (list, tuple) or len(top_ids) > aio_http.MAX_PAGES
-            or type(records) is not dict):
+            or type(directory) is not list or len(directory) > aio_http.MAX_PAGES
+            or type(records) is not dict or set(records) - {'block', 'collection', 'collectionview'}
+            or check is not None and not callable(check)):
         current_scope().stop()
-    by_id = {item['id']: item for item in pages}
     blocks, collections = records.get('block', {}), records.get('collection', {})
-    if type(blocks) is not dict or type(collections) is not dict:
+    if (any(type(rows) is not dict for rows in records.values())
+            or sum(len(rows) for rows in records.values()) > aio_http.MAX_RECORDS):
         current_scope().stop()
-    ordered, visited = [], set()
-    roots = list(top_ids) + list(by_id)
-    stack = [(key, 0, 0) for key in reversed(roots)]
-    while stack:
+    steps = child_edges = 0
+    spaces, metadata, by_id, directory_index = set(), {}, {}, {}
+    parents, values, first = {}, {}, {}
+    def checkpoint():
+        nonlocal steps
         check_active()
-        block_id, level, depth = stack.pop()
-        if type(block_id) is not str or not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', block_id):
-            current_scope().stop()
-        if block_id in visited:
-            continue
-        if len(visited) >= aio_http.MAX_RECORDS or level > 32 or depth > 128:
+        if check is not None:
+            check()
+        steps += 1
+        if steps > aio_http.MAX_RECORDS * 16:
             body_preview.quota()
-        visited.add(block_id)
-        item = by_id.get(block_id)
-        if item is not None:
-            item['level'] = level
-            ordered.append(item)
-        row = blocks.get(block_id, {})
-        value = row.get('value', {}) if type(row) is dict else None
-        if type(value) is not dict:
+    def identifier(value):
+        if type(value) is not str or re.fullmatch(r'[A-Za-z0-9_-]{1,256}', value) is None:
             current_scope().stop()
-        children = value.get('children', [])
+        return value
+    def parent_pair(table, key):
+        if table == 'space':
+            if type(key) is not str or re.fullmatch(r'[0-9]{1,12}\$[A-Za-z0-9_-]{1,256}', key) is None:
+                current_scope().stop()
+            spaces.add(key)
+            if len(spaces) > 1:
+                current_scope().stop()
+        elif table in ('block', 'collection'):
+            identifier(key)
+        else:
+            current_scope().stop()
+        return table, key
+    def child_ids(children):
+        nonlocal child_edges
+        checkpoint()
         if type(children) is not list or len(children) > aio_http.MAX_CHILDREN:
             current_scope().stop()
-        children = list(children)
-        if value.get('type') == 'smartsheet':
-            props = value.get('props', {})
-            if type(props) is not dict or type(props.get('collectionId')) is not str:
+        child_edges += len(children)
+        if child_edges > aio_http.MAX_RECORDS * 4:
+            body_preview.quota()
+        seen = set()
+        for key in children:
+            checkpoint()
+            identifier(key)
+            if key in seen:
                 current_scope().stop()
-            collection = collections.get(props['collectionId'], {})
-            collection = collection.get('value', {}) if type(collection) is dict else None
-            row_map = collection.get('rowMap', {}) if type(collection) is dict else None
-            if type(row_map) is not dict or len(row_map) > aio_http.MAX_PAGES:
+            seen.add(key)
+        return children
+    for index, item in enumerate(directory):
+        checkpoint()
+        if type(item) is not dict or set(item) != {'id', 'title', 'parent_id', 'parent_table', 'children'}:
+            current_scope().stop()
+        key = identifier(item['id'])
+        if key in metadata:
+            current_scope().stop()
+        parent_pair(item['parent_table'], item['parent_id'])
+        child_ids(item['children'])
+        metadata[key] = item
+        directory_index[key] = index
+    for item in pages:
+        checkpoint()
+        if type(item) is not dict:
+            current_scope().stop()
+        key = identifier(item.get('id'))
+        if key in by_id or key not in metadata:
+            current_scope().stop()
+        by_id[key] = item
+    top_order = {}
+    for index, key in enumerate(top_ids):
+        checkpoint()
+        identifier(key)
+        if key in top_order or key not in metadata:
+            current_scope().stop()
+        top_order[key] = index
+    def record(node):
+        if node not in values:
+            checkpoint()
+            table, key = node
+            row = (blocks if table == 'block' else collections).get(key)
+            value = {} if row is None else row.get('value') if type(row) is dict else None
+            if type(value) is not dict or row is not None and value.get('id') != key:
                 current_scope().stop()
-            for child in row_map.values():
-                if type(child) is not str:
-                    current_scope().stop()
-                if child in by_id:
-                    children.append(child)
-        child_level = level + (1 if item is not None else 0)
-        stack.extend((child, child_level, depth + 1) for child in reversed(children))
+            values[node] = value
+        return values[node]
+    collection_hosts = None
+    def parent(node):
+        nonlocal collection_hosts
+        value = record(node)
+        if value.get('enabled') is False:
+            current_scope().stop()
+        table, key = node
+        item = metadata.get(key) if table == 'block' else None
+        explicit = None
+        if 'parentId' in value or 'parentTable' in value:
+            explicit = parent_pair(value.get('parentTable'), value.get('parentId'))
+        if item is not None:
+            selected = parent_pair(item['parent_table'], item['parent_id'])
+            if explicit is not None and explicit != selected:
+                current_scope().stop()
+            return selected
+        if explicit is not None:
+            return explicit
+        if table == 'collection':
+            if collection_hosts is None:
+                collection_hosts = {}
+                for block_id in blocks:
+                    checkpoint()
+                    identifier(block_id)
+                    block = record(('block', block_id))
+                    if block.get('enabled') is False or block.get('type') != 'smartsheet':
+                        continue
+                    props = block.get('props')
+                    if type(props) is not dict:
+                        current_scope().stop()
+                    collection_id = identifier(props.get('collectionId'))
+                    collection_hosts.setdefault(collection_id, []).append(block_id)
+            hosts = collection_hosts.get(key, [])
+            if len(hosts) == 1:
+                return 'block', hosts[0]
+        # Unknown ancestry cannot safely be published as a root page.
+        current_scope().stop()
+    for key in by_id:
+        index = directory_index[key]
+        node, path = ('block', key), set()
+        while node[0] != 'space':
+            checkpoint()
+            if node in path:
+                current_scope().stop()
+            if len(path) > 128:
+                body_preview.quota()
+            path.add(node)
+            first[node] = min(first.get(node, index), index)
+            if node not in parents:
+                if len(parents) >= aio_http.MAX_RECORDS:
+                    body_preview.quota()
+                parents[node] = parent(node)
+            node = parents[node]
+    children = {}
+    for node, owner in parents.items():
+        checkpoint()
+        children.setdefault(owner, []).append(node)
+    def siblings(owner):
+        checkpoint()
+        selected = children.get(owner, [])
+        positions = {}
+        if owner[0] == 'space':
+            positions = {('block', key): index for key, index in top_order.items()}
+        else:
+            item = metadata.get(owner[1]) if owner[0] == 'block' else None
+            groups = ([item['children']] if item is not None else [])
+            groups.append(child_ids(record(owner).get('children', [])))
+            for group in groups:
+                for key in group:
+                    checkpoint()
+                    child = ('block', key)
+                    # Extra references do not establish ownership or levels.
+                    if parents.get(child) == owner and child not in positions:
+                        positions[child] = len(positions)
+        return sorted(selected, key=lambda node:(positions.get(node, aio_http.MAX_CHILDREN), first[node]))
+    ordered, seen = [], set()
+    roots = siblings(('space', next(iter(spaces)))) if spaces else []
+    stack = [(node, 0, 0) for node in reversed(roots)]
+    while stack:
+        checkpoint()
+        node, level, depth = stack.pop()
+        if node in seen:
+            current_scope().stop()
+        if level > 32 or depth > 128:
+            body_preview.quota()
+        seen.add(node)
+        is_page = node[0] == 'block' and node[1] in metadata
+        if is_page and node[1] in by_id:
+            ordered.append(dict(by_id[node[1]], level=level))
+        child_level = level + int(is_page)
+        stack.extend((child, child_level, depth + 1) for child in reversed(siblings(node)))
+    if len(ordered) != len(by_id):
+        current_scope().stop()
     for index, item in enumerate(ordered, 1):
         item['order'] = index
     return ordered
@@ -1121,7 +1256,7 @@ def _aio_image_layout(parsed, images, check):
 def _read_aio_http(doc, on_status, is_cancelled, generation):
     """Read every selected-document page using bounded HTTP and block parsing."""
     from . import aio_blocks, aio_http, body_preview
-    completed, all_records, top_ids = [], {}, ()
+    completed, all_records, top_ids, directory = [], {}, (), []
     text_bytes = html_bytes = image_count = 0
     warned = 0
     class PageIncomplete(ValueError):
@@ -1185,17 +1320,18 @@ def _read_aio_http(doc, on_status, is_cancelled, generation):
                 completed.append({'id': item['id'], 'title': item['title'], 'level': 0,
                     'order': index, 'text': text, 'html': html, 'images': images, 'error': error})
             checkpoint()
-            completed = _aio_http_page_order(completed, top_ids, all_records)
+            completed = _aio_http_page_order(completed, top_ids, all_records, directory, check=checkpoint)
         failed = sum(bool(item['error']) for item in completed)
         note = f'，其中 {warned} 篇含排版或跳转兼容说明' if warned else ''
         _emit(on_status, f'已读取 {total - failed}/{total} 篇{note}，正在核对并保存存档……')
         # The endpoint does not supply a deletion-safe global snapshot receipt.
         # Preserve historical pages even after all returned IDs were processed.
         return _finish_preview(doc, None, join_pages(completed), completed,
-                               complete=False, expected_generation=generation)
+                               complete=False, expected_generation=generation,
+                               directory_order=True)
     except body_images.BodyImagesCancelled as exc:
         if completed:
-            completed = _aio_http_page_order(completed, top_ids, all_records)
+            completed = _aio_http_page_order(completed, top_ids, all_records, directory)
         exc.completed_pages = list(completed)
         _save_cancelled_pages(doc, exc, completed, on_status, expected_generation=generation)
         raise
