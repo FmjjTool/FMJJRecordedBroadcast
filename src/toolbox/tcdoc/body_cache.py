@@ -239,9 +239,7 @@ def read_asset(doc_key, page_id, image_key, *, expected_stamp, batch):
         batch.check()
         remaining = batch.deadline - time.monotonic()
         if remaining <= 0:
-            batch.cancel()
-            batch.check()
-            _reject('timeout')
+            batch.stop('timeout')
         value = local_access.call('local_body_asset_chunk', selector,
             {'expected_stamp': expected_stamp, 'offset': offset, 'limit': MAX_ASSET_CHUNK},
             check=batch.check, timeout=min(60.0, remaining))['result']
@@ -255,8 +253,7 @@ def read_asset(doc_key, page_id, image_key, *, expected_stamp, batch):
         # replenishes it. DeliveryBatch additionally shares its transfer cap.
         batch.body_transferred += len(data)
         if batch.body_transferred > MAX_TRANSFER_BYTES:
-            batch.cancel()
-            batch.check()
+            batch.stop('resources')
         consume = getattr(batch, 'consume', None)
         if callable(consume):
             consume(len(data))

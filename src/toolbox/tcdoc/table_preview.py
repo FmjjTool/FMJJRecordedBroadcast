@@ -37,6 +37,8 @@ def date_column(sheet: dict, rows: list[dict]) -> str:
 
 
 def sort_newest_first(rows: list[dict], sheet: dict) -> list[dict]:
+    if sheet.get("kind") == "grid":
+        return list(rows)
     column = date_column(sheet, rows)
     if not column:
         return list(reversed(rows))

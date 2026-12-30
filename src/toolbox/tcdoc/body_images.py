@@ -404,6 +404,8 @@ def capture_page_responses(page) -> ImageCapture:
 
 def _identity(source: dict) -> str:
     url = str(source.get("src") or "")
+    if re.fullmatch(r'tcdoc-generated:/[0-9a-f]{64}', url):
+        return _sha('generated:' + url.rsplit('/', 1)[1])
     try:
         parsed = urlsplit(url)
     except ValueError:
@@ -418,6 +420,28 @@ def _identity(source: dict) -> str:
     return _sha("embedded:" + str(source.get("node") or ""))
 
 
+def _generated_content(source):
+    """Accept only bounded, content-bound raster output from the canvas parser.
+
+    The bytes still pass the normal isolated image decoder before publication;
+    this private scheme can never become a network or filesystem target.
+    """
+    from .aio_canvas import MAX_PNG_BYTES, MAX_SIDE, MAX_PIXELS
+    import struct
+    value = source.get('content')
+    url = source.get('src')
+    if (type(url) is not str or not re.fullmatch(r'tcdoc-generated:/[0-9a-f]{64}', url)
+            or type(value) is not bytes or not 33 <= len(value) <= min(MAX_BYTES, MAX_PNG_BYTES)
+            or not value.startswith(b'\x89PNG\r\n\x1a\n')
+            or value[8:16] != b'\0\0\0\rIHDR'
+            or _sha(value) != url.rsplit('/', 1)[1]):
+        raise ValueError('正文图片来源无效')
+    width, height = struct.unpack('>II', value[16:24])
+    if not 0 < width <= MAX_SIDE or not 0 < height <= MAX_SIDE or width * height > MAX_PIXELS:
+        raise ValueError('正文图片来源无效')
+    return value
+
+
 def _http_image(url: str, is_cancelled=None, *, check=None, deadline=None, on_bytes=None) -> bytes:
     deadline = min(time.monotonic() + 30, deadline if deadline is not None else float("inf"))
     def checkpoint():
@@ -426,7 +450,8 @@ def _http_image(url: str, is_cancelled=None, *, check=None, deadline=None, on_by
             check()
         if time.monotonic() >= deadline:
             raise ValueError("图片下载超时")
-    headers = {"Accept": "image/*", "User-Agent": "Mozilla/5.0", "Accept-Encoding": "identity"}
+    headers = {"Accept": "image/*", "User-Agent": "Mozilla/5.0", "Accept-Encoding": "identity",
+               "Referer": "https://docs.qq.com/"}
     for redirect in range(MAX_REDIRECTS + 1):
         checkpoint()
         if not _allowed_url(url):
@@ -447,11 +472,8 @@ def _http_image(url: str, is_cancelled=None, *, check=None, deadline=None, on_by
                         "GET", url, headers=headers, timeout=remaining,
                         follow_redirects=False, trust_env=False))
                 checkpoint()
-                if response.status_code == 401 and scope is not None:
-                    from .http_api import IdentityChanged
-                    scope.stop(IdentityChanged)
-                if response.status_code == 403 and scope is not None:
-                    scope.stop(SessionStopped)
+                # 此链路每跳都匿名；图床拒绝不构成原账户身份失效的证据。
+                # 非 200 仅失败当前图片，任务身份仍由 checkpoint 独立核验。
                 if response.status_code in (301, 302, 303, 307, 308):
                     if redirect == MAX_REDIRECTS:
                         raise ValueError("图片重定向次数过多")
@@ -633,7 +655,9 @@ _SOURCES_JS = r"""({selectors, max, position, sourceLimit}) => {
              parent = parent.parentElement, depth++) explicit = imageBlock(parent);
         if (element.tagName === 'IMG') {
             const lazy = element.getAttribute('data-src') || element.getAttribute('data-original') || element.getAttribute('data-lazy-src') || '';
-            let src = element.currentSrc || element.src || lazy;
+            const declared = (element.getAttribute('src') || '').trim();
+            // 空 src 的 DOM 属性会解析成当前文档 URL，不能当作图片下载。
+            let src = element.currentSrc || (declared ? element.src : '') || lazy;
             if (lazy && (!src || decorativeUrl(src) || (element.naturalWidth <= 2 && element.naturalHeight <= 2))) src = lazy;
             if (!src || decorativeUrl(src)) continue;
             const width = element.naturalWidth || rect.width, height = element.naturalHeight || rect.height;
@@ -855,7 +879,7 @@ def _atomic_write_reserved(target, content, *, replace, check):
 
 @browser_identity.browser_task(safe_errors=(BodyImagesCancelled,))
 def collect_page_images(page, doc: dict, page_id, on_status=None, is_cancelled=None,
-                        capture=None) -> list[dict]:
+                        capture=None, *, sources=None) -> list[dict]:
     """抓取一页正文图片；单图失败返回占位，取消直接传播，文字不被替换。"""
     deadline = time.monotonic() + 120
     from .resource_guard import ResourceLimitError
@@ -875,7 +899,45 @@ def collect_page_images(page, doc: dict, page_id, on_status=None, is_cancelled=N
         if not isinstance(capture, ImageCapture):
             browser_identity.current_scope().stop()
         capture._check_scope()
-    sources = _page_sources(page, doc, is_cancelled, check=check_page_budget, deadline=deadline)
+    if sources is None:
+        sources = _page_sources(page, doc, is_cancelled, check=check_page_budget, deadline=deadline)
+    else:
+        # HTTP body blocks supply explicit image references, never page-script
+        # blobs or account headers. Validate again at the download boundary.
+        from .body_preview import validate_doc
+        validate_doc(doc)
+        if (page is not None or capture is not None or type(page_id) is not str
+                or not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', page_id)
+                or type(sources) is not list or len(sources) > MAX_IMAGES):
+            raise ValueError("正文图片来源无效")
+        checked_sources, identities, generated_bytes = [], set(), 0
+        from .aio_blocks import MAX_GENERATED_BYTES
+        for source in sources:
+            check_page_budget()
+            if (type(source) is not dict or type(source.get('src')) is not str
+                    or not 0 < len(source['src']) <= 4096):
+                raise ValueError("非受支持的腾讯图床地址")
+            generated = source['src'].startswith('tcdoc-generated:/')
+            if generated:
+                content = _generated_content(source)
+                generated_bytes += len(content)
+                if generated_bytes > min(MAX_PAGE_BYTES, MAX_GENERATED_BYTES):
+                    raise ValueError('已达到单页图片采集限额')
+            elif not _allowed_url(source['src']) or 'content' in source:
+                raise ValueError("非受支持的腾讯图床地址")
+            node = source.get('node', '')
+            if type(node) is not str or len(node) > 256 or any(ord(c) < 32 for c in node):
+                raise ValueError("正文图片来源无效")
+            selected = {'src': source['src'], 'node': node, 'classification': 'body-image-v2'}
+            if generated:
+                selected['content'] = content
+            identity = _identity(selected)
+            if identity not in identities:
+                identities.add(identity)
+                checked_sources.append(selected)
+        sources = checked_sources
+        if not sources:
+            return []
     check_page_budget()
     root = _data_root().absolute()
     folder = root / "正文图片" / _sha(str(doc.get("key") or doc.get("url") or "document")) / _sha(str(page_id))
@@ -917,8 +979,13 @@ def collect_page_images(page, doc: dict, page_id, on_status=None, is_cancelled=N
                     check_page_budget()
             check_page_budget(before_read=True)
             url = str(source.get("src") or "")
-            content = capture.get(url, is_cancelled, check=check_page_budget,
-                                  on_bytes=consume_page_bytes) if capture is not None else None
+            content = None
+            if url.startswith('tcdoc-generated:/'):
+                content = _generated_content(source)
+                _consume_bytes(len(content), on_bytes=consume_page_bytes)
+            elif capture is not None:
+                content = capture.get(url, is_cancelled, check=check_page_budget,
+                                      on_bytes=consume_page_bytes)
             if content is None:
                 check_page_budget(before_read=True)
                 content = (_embedded_image(page, url, is_cancelled, check=check_page_budget,

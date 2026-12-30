@@ -11,7 +11,8 @@ import json
 MAX_DOCUMENTS = 20_000
 MAX_TABS = 2000
 MAX_RESULT_BYTES = 16 * 1024 * 1024
-_FIELDS = frozenset(("source_state", "config_stamp", "docs", "page_size", "auto", "selected_tabs"))
+_FIELDS = frozenset(("source_state", "config_stamp", "docs", "page_size", "auto",
+                     "selected_tabs", "table_selections"))
 
 
 def _access():
@@ -66,7 +67,8 @@ def validate_view(value, *, operation=None):
             or not access._int(value["page_size"], 20, 200)
             or type(value["auto"]) is not bool
             or type(value["docs"]) is not list or len(value["docs"]) > MAX_DOCUMENTS
-            or type(value["selected_tabs"]) is not dict):
+            or type(value["selected_tabs"]) is not dict
+            or type(value["table_selections"]) is not dict):
         _reject()
     seen = set()
     for doc in value["docs"]:
@@ -76,8 +78,21 @@ def validate_view(value, *, operation=None):
         if doc["key"] in seen:
             _reject()
         seen.add(doc["key"])
-    if set(value["selected_tabs"]) != seen:
+    if set(value["selected_tabs"]) != seen or set(value["table_selections"]) != seen:
         _reject()
+    from . import table_scope
+    for key, selection in value["table_selections"].items():
+        if (type(selection) is not dict or set(selection) != {"value", "missing", "revision"}
+                or type(selection["missing"]) is not bool
+                or selection["missing"] and selection["value"] is not None):
+            _reject()
+        try:
+            mapping = {} if selection["missing"] else {key: selection["value"]}
+            expected = table_scope.read_selection(key, settings={"tcdoc_sync_tabs": mapping})
+            if selection != expected or value["selected_tabs"][key] != table_scope.selection_names(selection["value"]):
+                _reject()
+        except ValueError:
+            _reject()
     for tabs in value["selected_tabs"].values():
         if operation is not None:
             operation.step()
@@ -133,12 +148,14 @@ def local_view(options, *, settings, source_state):
             docs.append(doc)
         page_size = max(20, min(200, int(convert.get("tcdoc_table_page", 200) or 200)))
         auto = bool(convert.get("tcdoc_auto_enabled", True))
-        mapping = convert.get("tcdoc_sync_tabs") or {}
-        selected = {}
+        from . import table_scope
+        selected, selections = {}, {}
         for doc in docs:
             operation.step()
             key = doc["key"]
-            tabs = mapping.get(key) if type(mapping) is dict else None
+            selection = table_scope.read_selection(key, settings=convert)
+            selections[key] = selection
+            tabs = table_scope.selection_names(selection["value"])
             if type(tabs) is list:
                 if len(tabs) > MAX_TABS:
                     _reject("resources")
@@ -152,7 +169,7 @@ def local_view(options, *, settings, source_state):
             else:
                 selected[key] = None
         value = {"source_state": source_state, "docs": docs, "page_size": page_size,
-                 "auto": auto, "selected_tabs": selected}
+                 "auto": auto, "selected_tabs": selected, "table_selections": selections}
         access.bounded_tree(value, max_nodes=access.MAX_NODES)
         value["config_stamp"] = _stamp(value, operation)
         validate_view(value, operation=operation)

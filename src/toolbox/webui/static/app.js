@@ -17908,9 +17908,28 @@ function renderMusicTag(root) {
             watchJob(jobHost, job.job, function (completedJob) {
               collectBtn.disabled = false;
               syncBtn.disabled = false;
-              var versionFailures = (completedJob.result || {}).version_failures || 0;
-              toast(versionFailures ? label + '已保存，但有 ' + versionFailures
-                + ' 篇采集版本保存失败，请检查空间后重试' : label + '完成', versionFailures ? 'warning' : 'success');
+              var result = completedJob.result || {};
+              if (url === '/api/tcdoc/sync') {
+                var count = result.count, succeeded = result.succeeded;
+                var failed = result.failed, partial = result.partial;
+                var confirmed = [count, succeeded, failed, partial].every(function (value) {
+                  return Number.isSafeInteger(value) && value >= 0;
+                }) && count > 0 && succeeded + failed + partial === count;
+                if (!confirmed) {
+                  toast(label + '结果未确认，请查看任务日志并刷新核对', 'warning');
+                } else if (failed === count) {
+                  toast(label + '失败：' + failed + '/' + count + ' 篇文档未同步，请查看任务日志', 'error');
+                } else if (failed || partial) {
+                  toast(label + '未全部完成：成功 ' + succeeded + '，部分 ' + partial
+                    + '，失败 ' + failed + ' 篇，请查看任务日志', 'warning');
+                } else {
+                  toast(label + '已完成：成功 ' + succeeded + '/' + count + ' 篇', 'success');
+                }
+              } else {
+                var versionFailures = result.version_failures || 0;
+                toast(versionFailures ? label + '已保存，但有 ' + versionFailures
+                  + ' 篇采集版本保存失败，请检查空间后重试' : label + '完成', versionFailures ? 'warning' : 'success');
+              }
               renderTcdoc(root);
             }, {
               cancelable: true,
@@ -17939,7 +17958,7 @@ function renderMusicTag(root) {
           ['bridge', '中间层同步'], ['sync', isTableDoc ? '表格同步' : '正文预览'],
           ['daily', '指标历史'], ['snapshot', '采集明细'],
           ['revision', '修订记录'], ['members', '成员名单'],
-          ['docs', '文档管理'], ['writeback', '映射回写'],
+          ['docs', '文档管理'], ['writeback', '云端回写'],
           ['edit', '修改 / 删除'], ['promo', '宣传图追加']
         ];
         TABS.forEach(function (item) {
@@ -18685,6 +18704,8 @@ function renderMusicTag(root) {
           var docKey = state.tcdoc.docKey;
           var pages = [];
           var cacheStamp = '';
+          var bodyLayouts = new Map();
+          var bodyAnchors = new Map();
           var bodyRequest = 0;
           var busy = false;
           var pageSelect = h('select', { class: 'select grow', 'aria-label': '正文页面' });
@@ -18712,8 +18733,206 @@ function renderMusicTag(root) {
               + '&expected_stamp=' + encodeURIComponent(cacheStamp));
           }
 
+          // The owner supplies a bounded portable fragment, never remote HTML.
+          // Parse as inert XML, validate it in full, then build fresh HTML nodes.
+          function parseBodyLayout(page) {
+            var fragment = page.html;
+            if (!fragment) return null;
+            function reject() { throw new Error('body layout rejected'); }
+            function safeText(value) {
+              for (var character of value) {
+                var code = character.codePointAt(0);
+                if (code < 32 && code !== 9 && code !== 10 && code !== 13
+                    || code === 127 || code >= 0xd800 && code <= 0xdfff) return false;
+              }
+              return true;
+            }
+            function externalLink(value) {
+              if (!value || value.length > 4096 || value.indexOf(String.fromCharCode(92)) >= 0
+                  || Array.from(value).some(function (character) { return character.codePointAt(0) <= 32; })) return false;
+              var parsed;
+              try { parsed = new URL(value); } catch (error) { return false; }
+              if (!/^https?:$/.test(parsed.protocol) || !/^[A-Za-z0-9.-]+$/.test(parsed.hostname)
+                  || parsed.username || parsed.password || parsed.port) return false;
+              var fields = Array.from(parsed.searchParams);
+              var sensitive = /cookie|token|ticket|secret|auth|session|signature|credential|password|passwd|xsrf|csrf|bearer|jwt|(?:^|[_-])(?:code|key|sig|skey|sid|uin)(?:$|[_-])/i;
+              if (fields.length > 32 || fields.some(function (entry) {
+                return !/^(tab|page|lang|hl|v|p|t|bvid|aid)$/.test(entry[0])
+                  || sensitive.test(entry[0]) || sensitive.test(entry[1]) || entry[1].length > 256;
+              })) return false;
+              return !parsed.hash || /^[A-Za-z][A-Za-z0-9_.:-]{0,127}$/.test(parsed.hash.slice(1))
+                && !sensitive.test(parsed.hash.slice(1));
+            }
+            function validStyle(name, value) {
+              if (/^(color|background-color|border-color)$/.test(name)) return /^(#[0-9a-f]{3}(?:[0-9a-f]{3})?|transparent)$/.test(value);
+              if (name === 'font-size') return /^([0-9]{1,2}(?:\.[0-9]{1,2})?)px$/.test(value) && parseFloat(value) >= 8 && parseFloat(value) <= 72;
+              if (name === 'text-align') return /^(left|center|right|justify)$/.test(value);
+              if (name === 'vertical-align') return /^(top|middle|bottom)$/.test(value);
+              if (name === 'font-weight') return /^(normal|bold)$/.test(value);
+              if (name === 'font-style') return /^(normal|italic)$/.test(value);
+              if (name === 'text-decoration') return /^(none|underline|line-through)$/.test(value);
+              if (name === 'white-space') return /^(normal|pre|pre-wrap)$/.test(value);
+              if (name === 'border-collapse') return value === 'collapse';
+              if (/^(padding|padding-left|margin|margin-left|text-indent)$/.test(name)) return /^(?:[0-9]|[1-4][0-9]|50)px$/.test(value);
+              if (name === 'border') return /^(0|1px solid #[0-9a-f]{6})$/.test(value);
+              return name === 'width' && /^(?:[1-9][0-9]?|100)%$/.test(value);
+            }
+            try {
+              if (typeof fragment !== 'string' || fragment.length > 1024 * 1024
+                  || !safeText(fragment) || new TextEncoder().encode(fragment).length > 1024 * 1024
+                  || /<!|<\?|\/>/.test(fragment)) reject();
+              var xml = new DOMParser().parseFromString('<portable>' + fragment.replace(
+                /<(br|img|hr)(\s[^<>]*?)?>/g, '<$1$2/>') + '</portable>', 'application/xml');
+              if (xml.getElementsByTagName('parsererror').length || xml.documentElement.tagName !== 'portable') reject();
+              var ids = new Set();
+              var count = 0;
+              var localLinks = [];
+              function validate(node, depth, inLink) {
+                if (++count > 100000 || depth > 192) reject();
+                if (node.nodeType === Node.TEXT_NODE) {
+                  if (!safeText(node.nodeValue)) reject();
+                  return;
+                }
+                var tag = node.tagName;
+                if (node.nodeType !== Node.ELEMENT_NODE || node.namespaceURI
+                    || !/^(p|div|span|br|strong|em|u|s|code|pre|h[1-6]|blockquote|ul|ol|li|table|tbody|tr|td|th|a|img|hr)$/.test(tag)
+                    || tag === 'a' && inLink) reject();
+                Array.from(node.attributes).forEach(function (attr) {
+                  var name = attr.name, value = attr.value;
+                  if (!safeText(value) || attr.namespaceURI) reject();
+                  if (name === 'id') {
+                    if (!/^block-[A-Za-z0-9_-]{1,256}$/.test(value) || ids.has(value)) reject();
+                    ids.add(value);
+                  } else if (name === 'style') {
+                    var seen = new Set();
+                    value.split(';').forEach(function (entry) {
+                      var pair = entry.split(':');
+                      if (pair.length !== 2 || seen.has(pair[0]) || !validStyle(pair[0], pair[1])) reject();
+                      seen.add(pair[0]);
+                    });
+                  } else if (tag === 'img' && name === 'src') {
+                    if (!/^tcdoc-body-image:\/[0-9]{1,6}$/.test(value) || Number(value.split('/')[1]) >= (page.images || []).length) reject();
+                  } else if (tag === 'img' && name === 'alt') {
+                    if (value.length > 2048) reject();
+                  } else if (tag === 'img' && /^(width|height)$/.test(name)) {
+                    if (!(name === 'width' && /^(?:[1-9][0-9]?|100)%$/.test(value))
+                        && (!/^[1-9][0-9]{0,4}$/.test(value) || Number(value) > 32768)) reject();
+                  } else if (tag === 'img' && name === 'data-fit') {
+                    if (!/^(cover|contain)$/.test(value)) reject();
+                  } else if (tag === 'img' && name === 'data-position') {
+                    if (!/^(?:[0-9]|[1-9][0-9]|100)$/.test(value)) reject();
+                  } else if (tag === 'a' && name === 'href') {
+                    var target = /^tcdoc-page:\/([A-Za-z0-9_-]{1,256})(?:#(block-[A-Za-z0-9_-]{1,256}))?$/.exec(value);
+                    if (target) localLinks.push(target);
+                    else if (!externalLink(value)) reject();
+                  } else if ((tag === 'td' || tag === 'table') && name === 'width') {
+                    if (!validStyle('width', value)) reject();
+                  } else if (tag === 'ol' && name === 'start') {
+                    if (!/^[1-9][0-9]{0,5}$/.test(value)) reject();
+                  } else if (tag === 'table' && /^(cellpadding|cellspacing|border)$/.test(name)) {
+                    if (!/^(?:[0-9]|1[0-2])$/.test(value)) reject();
+                  } else reject();
+                });
+                if (tag === 'a' && !node.hasAttribute('href') || tag === 'img' && !node.hasAttribute('src')
+                    || /^(br|img|hr)$/.test(tag) && node.childNodes.length) reject();
+                Array.from(node.childNodes).forEach(function (child) { validate(child, depth + 1, inLink || tag === 'a'); });
+              }
+              Array.from(xml.documentElement.childNodes).forEach(function (node) { validate(node, 1, false); });
+              localLinks.forEach(function (link) { if (link[1] === page.id && link[2] && !ids.has(link[2])) reject(); });
+              return { root: xml.documentElement, ids: ids };
+            } catch (error) { return { rejected: true }; }
+          }
+
+          function bodyImage(page, index, layout, inLink) {
+            var item = (page.images || [])[index];
+            var label = layout && layout.getAttribute('alt') || item.name || ('图片 ' + (index + 1));
+            if (item.status !== 'downloaded') return h('span', { class: 'error' },
+              label + '：' + (item.error || '图片下载失败，请重新抓取后重试'));
+            var url = imageUrl(page.id, item.key);
+            var picture = h('img', { src: url, alt: label, loading: 'lazy', decoding: 'async',
+              referrerpolicy: 'no-referrer', style: 'max-width:100%;height:auto;vertical-align:middle' });
+            if (layout) {
+              if (layout.hasAttribute('width')) picture.style.width = layout.getAttribute('width').replace(/^([0-9]+)$/, '$1px');
+              if (layout.getAttribute('data-fit') === 'cover') {
+                picture.style.objectFit = 'cover';
+                picture.style.objectPosition = '50% ' + (layout.getAttribute('data-position') || '50') + '%';
+                if (layout.hasAttribute('height')) picture.style.height = layout.getAttribute('height') + 'px';
+              }
+            }
+            var original = inLink ? picture : h('a', { href: url, target: '_blank',
+              rel: 'noopener noreferrer', referrerpolicy: 'no-referrer', title: '打开原图' }, picture);
+            picture.addEventListener('error', function () {
+              original.replaceWith(h('span', { class: 'error' },
+                label + '：本地图片不可用或存档已更新，请刷新文档后重试。'));
+            });
+            if (layout && item.error) return h('span', null, original, h('span', { class: 'muted small' },
+              '本次图片更新失败，已保留上次图片：' + item.error));
+            return original;
+          }
+
+          function bodyLayout(page, parsed, used) {
+            var missing = false;
+            function copy(node, inLink) {
+              if (node.nodeType === Node.TEXT_NODE) return document.createTextNode(node.nodeValue);
+              var tag = node.tagName;
+              if (tag === 'img') {
+                var index = Number(node.getAttribute('src').split('/')[1]);
+                used.add(index);
+                return bodyImage(page, index, node, inLink);
+              }
+              var target = tag === 'a' && /^tcdoc-page:\/([^#]+)(?:#(.+))?$/.exec(node.getAttribute('href'));
+              var selected = target && bodyLayouts.get(target[1]);
+              var validTarget = target && bodyLayouts.has(target[1])
+                && (!target[2] || selected && selected.ids && selected.ids.has(target[2]));
+              var element = h(tag === 'a' && target && !validTarget ? 'span' : tag);
+              Array.from(node.attributes).forEach(function (attr) {
+                if (attr.name === 'id') bodyAnchors.set(page.id + '#' + attr.value, element);
+                else if (attr.name !== 'href') element.setAttribute(attr.name, attr.value);
+              });
+              if (tag === 'a') {
+                if (target) {
+                  if (validTarget) {
+                    element.href = '#';
+                    element.addEventListener('click', function (event) {
+                      event.preventDefault();
+                      if (pageSelect.value !== 'all' && pageSelect.value !== target[1]) {
+                        pageSelect.value = target[1]; draw();
+                      }
+                      var anchor = bodyAnchors.get(target[1] + (target[2] ? '#' + target[2] : ''));
+                      if (anchor) anchor.scrollIntoView({ block: 'start' });
+                    });
+                  } else missing = true;
+                } else {
+                  element.href = node.getAttribute('href'); element.target = '_blank';
+                  element.rel = 'noopener noreferrer'; element.referrerPolicy = 'no-referrer';
+                }
+                if (!element.style.color) element.style.color = '#285ebc';
+              }
+              if (tag === 'pre') { element.style.maxWidth = '100%'; element.style.overflow = 'auto'; }
+              if (tag === 'code') { element.style.background = 'transparent'; element.style.color = 'inherit'; }
+              if ((tag === 'tr' || tag === 'th') && !element.style.backgroundColor) element.style.backgroundColor = 'transparent';
+              if (tag === 'th') { element.style.color = 'inherit'; element.style.fontSize = 'inherit'; }
+              if (tag === 'table') {
+                element.style.tableLayout = 'fixed'; element.style.maxWidth = '100%';
+                element.style.minWidth = '0'; element.style.color = 'inherit';
+              }
+              Array.from(node.childNodes).forEach(function (child) {
+                element.appendChild(copy(child, inLink || tag === 'a' && (!target || validTarget)));
+              });
+              return element;
+            }
+            // Document paper keeps the original default ink and card colors in
+            // both UI themes, as does the desktop document preview.
+            var result = h('div', { style: 'overflow-wrap:anywhere;color:#263449;background:#fff;padding:12px' });
+            Array.from(parsed.root.childNodes).forEach(function (node) { result.appendChild(copy(node, false)); });
+            if (missing) result.appendChild(h('p', { class: 'small' },
+              '部分引用目标不在本次存档，已保留文字并停用跳转。'));
+            return result;
+          }
+
           function draw() {
             content.replaceChildren();
+            bodyAnchors.clear();
             var visible = currentPages();
             if (!visible.length) {
               content.appendChild(empty('本地暂无正文存档，点「抓取正文」保存文字与图片。'));
@@ -18721,32 +18940,31 @@ function renderMusicTag(root) {
             }
             visible.forEach(function (page) {
               var section = h('section', { style: 'margin-bottom:16px' });
-              if (pages.length > 1) section.appendChild(h('div', {
+              var parsed = bodyLayouts.get(page.id);
+              var rich = parsed && !parsed.rejected;
+              var used = new Set();
+              bodyAnchors.set(page.id, section);
+              if (pages.length > 1 && !(rich && parsed.root.querySelector('h1'))) section.appendChild(h('div', {
                 class: 'row-title', style: 'margin-bottom:8px'
               }, page.title || '未命名页面'));
-              if (page.text || !(page.images || []).length) {
+              if (page.error) section.appendChild(h('div', { class: 'error' }, page.error));
+              if (rich) section.appendChild(bodyLayout(page, parsed, used));
+              else if (page.text || !(page.images || []).length) {
                 section.appendChild(h('div', {
                   style: 'white-space:pre-wrap;overflow-wrap:anywhere'
                 }, page.text || '（空白页）'));
               }
+              if (parsed && parsed.rejected) section.appendChild(h('p', { class: 'muted small' },
+                '本页排版未通过本地校验，已显示文字与图片。'));
               if (!page.images_captured) section.appendChild(h('div', {
                 class: 'muted small', style: 'margin-top:8px'
               }, '旧存档仅含文字，点「重新抓取」补齐正文图片。'));
               (page.images || []).forEach(function (item, index) {
+                if (used.has(index)) return;
                 var label = item.name || ('图片 ' + (index + 1));
                 var figure = h('figure', { style: 'margin:12px 0' });
                 if (item.status === 'downloaded') {
-                  var url = imageUrl(page.id, item.key);
-                  var picture = h('img', { src: url, alt: label, loading: 'lazy',
-                    decoding: 'async', referrerpolicy: 'no-referrer',
-                    style: 'display:block;max-width:100%;height:auto' });
-                  var original = h('a', { href: url, target: '_blank',
-                    rel: 'noopener noreferrer', title: '打开原图' }, picture);
-                  picture.addEventListener('error', function () {
-                    original.replaceWith(h('div', { class: 'error' },
-                      label + '：本地图片不可用或存档已更新，请刷新文档后重试。'));
-                  });
-                  figure.appendChild(original);
+                  figure.appendChild(bodyImage(page, index, null, false));
                   if (item.error) figure.appendChild(h('div', {
                     class: 'muted small', style: 'margin-top:4px'
                   }, '本次图片更新失败，已保留上次图片：' + item.error));
@@ -18768,6 +18986,8 @@ function renderMusicTag(root) {
             if (state.tcdoc.docKey !== docKey || !toolbar.isConnected) return;
             cacheStamp = result.cache_stamp || '';
             pages = result.pages || [];
+            bodyLayouts.clear();
+            pages.forEach(function (page) { bodyLayouts.set(page.id, parseBodyLayout(page)); });
             var selected = pageSelect.value;
             pageSelect.replaceChildren(h('option', { value: 'all' },
               '全部（' + pages.length + ' 篇）'));
@@ -18843,7 +19063,7 @@ function renderMusicTag(root) {
                 if (job.status === 'cancelled') {
                   note.textContent = '已取消，已下载的图片保留；可重新抓取继续。';
                 } else if (job.status === 'error') {
-                  note.textContent = '抓取失败：' + (job.error || '请稍后重试');
+                  note.textContent = '本轮抓取失败，继续显示原存档：' + (job.error || '请稍后重试');
                 }
               } });
             }).catch(function (error) {
@@ -18852,19 +19072,18 @@ function renderMusicTag(root) {
               fetchBody.disabled = false;
               exportText.disabled = !pages.length;
               fetchBody.textContent = pages.length ? '重新抓取' : '抓取正文';
-              note.textContent = '抓取失败：' + error.message;
+              note.textContent = '本轮抓取失败，继续显示原存档：' + error.message;
             });
           });
           loadBody();
         }
 
         function renderSyncTab() {
-          var sheets = (data.tables.sheets || []).filter(function (sheet) {
-            return !sheet.skipped;
-          });
+          var sheets = data.tables.sheets || [];
           var docKey = data.selected;
           var cacheStamp = (data.tables || {}).cache_stamp || '';
           var rowsRequest = 0;
+          var rowsPageSize = 0;
           var changesOverlay = null;
           var widths = [];
           var sheetSelect = h('select', { class: 'select' });
@@ -18876,7 +19095,7 @@ function renderMusicTag(root) {
             sheetSelect.appendChild(h('option', {
               value: sheet.tab_id,
               selected: state.tcdoc.rowsTab === sheet.tab_id
-            }, sheet.tab_name || sheet.tab_id));
+            }, (sheet.tab_name || sheet.tab_id) + (sheet.skipped ? '（未采集）' : '')));
           });
           if (!sheets.some(function (sheet) { return sheet.tab_id === state.tcdoc.rowsTab; })) {
             state.tcdoc.rowsTab = '';
@@ -18884,8 +19103,9 @@ function renderMusicTag(root) {
             state.tcdoc.rowsSort = { order: '', asc: true };
           }
           if (!state.tcdoc.rowsTab && sheets.length) {
-            state.tcdoc.rowsTab = sheets[0].tab_id;
-            sheetSelect.value = sheets[0].tab_id;
+            var firstSheet = sheets.find(function (sheet) { return !sheet.skipped; }) || sheets[0];
+            state.tcdoc.rowsTab = firstSheet.tab_id;
+            sheetSelect.value = firstSheet.tab_id;
           }
           var newest = h('input', { type: 'checkbox', checked: state.tcdoc.rowsNewest });
           var changesBtn = h('button', { class: 'btn', type: 'button',
@@ -18912,6 +19132,24 @@ function renderMusicTag(root) {
             loadRows();
           });
           changesBtn.addEventListener('click', openChanges);
+          var resizeFrame = null;
+          function visiblePageSize() {
+            // Leave room for the sheet summary, header, column tools and pager.
+            var room = window.innerHeight - Math.max(0, rowsHost.getBoundingClientRect().top) - 160;
+            return Math.max(1, Math.min(200, Math.floor(room / 38)));
+          }
+          function rowsResized() {
+            if (!rowsHost.isConnected) {
+              window.removeEventListener('resize', rowsResized);
+              return;
+            }
+            if (resizeFrame !== null) cancelAnimationFrame(resizeFrame);
+            resizeFrame = requestAnimationFrame(function () {
+              resizeFrame = null;
+              if (rowsHost.isConnected && visiblePageSize() !== rowsPageSize) loadRows();
+            });
+          }
+          window.addEventListener('resize', rowsResized);
 
           function sortableHeader(label, key, order, redraw) {
             var active = order.order === key;
@@ -19030,14 +19268,36 @@ function renderMusicTag(root) {
               pagerHost.replaceChildren();
               return;
             }
+            var selectedSheet = sheets.find(function (sheet) { return sheet.tab_id === tabId; });
+            var isGrid = !!(selectedSheet && (selectedSheet.kind || '').toLowerCase() === 'grid');
+            newest.disabled = !!(selectedSheet && selectedSheet.skipped) || isGrid;
+            newest.checked = !isGrid && state.tcdoc.rowsNewest;
+            newest.title = isGrid ? '普通表格默认按源坐标行序显示；可点击表头排序。'
+              : '按日期倒序显示；无日期列时按原行序倒序。取消勾选恢复原顺序。';
+            if (selectedSheet && selectedSheet.skipped) {
+              var skippedKind = (selectedSheet.kind || '').toLowerCase();
+              var skippedNote = skippedKind === 'grid'
+                ? '尚未采集，请更新本地表格快照。可用顶部「同步表格数据」重新采集。'
+                : '未采集内容。' + ({ dashboard: '图表页', smartcanvas: '文章页' }[skippedKind] || '此类型页面')
+                  + '内容暂不支持同步，可用顶部「打开链接」查看线上页面。';
+              rowsHost.replaceChildren(empty(
+                (selectedSheet.tab_name || tabId) + '：' + skippedNote));
+              pagerHost.replaceChildren();
+              return;
+            }
+            var pageSize = visiblePageSize();
+            if (rowsPageSize && pageSize !== rowsPageSize) {
+              state.tcdoc.rowsPage = Math.floor((state.tcdoc.rowsPage - 1) * rowsPageSize / pageSize) + 1;
+            }
+            rowsPageSize = pageSize;
             var order = state.tcdoc.rowsSort;
             pagerHost.replaceChildren();
             setLoading(rowsHost, '正在读取表格行…');
             api('/api/tcdoc/table-rows?doc_key='
               + encodeURIComponent(docKey)
               + '&tab_id=' + encodeURIComponent(tabId)
-              + '&page=' + state.tcdoc.rowsPage + '&page_size=200'
-              + '&newest=' + (state.tcdoc.rowsNewest ? '1' : '0')
+              + '&page=' + state.tcdoc.rowsPage + '&page_size=' + pageSize
+              + '&newest=' + (newest.checked ? '1' : '0')
               + '&sort_column=' + encodeURIComponent(order.order)
               + '&direction=' + (order.order ? (order.asc ? 'asc' : 'desc') : '')
               + '&expected_stamp=' + encodeURIComponent(cacheStamp))
@@ -19715,9 +19975,9 @@ function renderMusicTag(root) {
 
   function renderTcdocWriteback(host) {
     var body = h('div');
-    var mode = state.tcdoc.mappingMode || 'local';
+    var mode = state.tcdoc.mappingMode === 'collected' ? 'collected' : 'cloud';
     var tabs = h('div', { class: 'tabs', style: 'margin-bottom:12px' });
-    [['local', '本地表格比对'], ['collected', '本地采集记录']].forEach(function (item) {
+    [['cloud', '云端记录'], ['collected', '本地采集记录']].forEach(function (item) {
       tabs.appendChild(h('button', { class: 'tab' + (mode === item[0] ? ' active' : ''),
         type: 'button', onclick: function () { state.tcdoc.mappingMode = item[0]; renderTcdocWriteback(host); } }, item[1]));
     });

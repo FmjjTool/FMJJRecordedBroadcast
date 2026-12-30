@@ -27,6 +27,8 @@
 
 import json
 import os
+from pathlib import Path
+import secrets
 import sqlite3
 import threading
 import time
@@ -38,6 +40,8 @@ _lock = threading.Lock()
 # v2：新增 _bili_bvid（B站动态指向的投稿 bvid，用于列表去重）
 VER = 2
 VIEW_VER = 1
+SOURCE_EVENT_VER = 1
+_SOURCE_EVENT_LIMIT = 50000
 
 _db_path = None
 
@@ -131,6 +135,101 @@ def prune_media_dirs(keep_dirs, root=None, *, cached=None):
 def _key(path):
     """路径归一化为缓存键（Windows 大小写不敏感）。"""
     return os.path.normcase(str(path))
+
+
+def _source_schema(conn):
+    """可重建的发布路径日志；旧索引表不改动，版本不匹配拒绝。"""
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS asset_source_state ('
+        'root TEXT PRIMARY KEY, version INTEGER, epoch TEXT, seq INTEGER, floor INTEGER)')
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS asset_source_event ('
+        'root TEXT, seq INTEGER, path TEXT, published_ns INTEGER, PRIMARY KEY(root, seq))')
+
+
+def _source_root(root):
+    path = Path(root)
+    from .media_file_guard import valid_name
+    if (not path.is_absolute() or len(str(path)) > 16000 or len(path.parts) > 64
+            or not all(valid_name(p) for p in path.parts[1:])):
+        raise ValueError('asset_delta_path_invalid')
+    return _key(path)
+
+
+def _source_state(conn, root):
+    state = conn.execute(
+        'SELECT version, epoch, seq, floor FROM asset_source_state WHERE root=?', (root,)).fetchone()
+    if state is None:
+        state = (SOURCE_EVENT_VER, secrets.token_hex(16), 0, 0)
+        conn.execute('INSERT INTO asset_source_state VALUES(?,?,?,?,?)', (root, *state))
+    if (state[0] != SOURCE_EVENT_VER or type(state[1]) is not str or len(state[1]) != 32
+            or any(c not in '0123456789abcdef' for c in state[1])
+            or type(state[2]) is not int or type(state[3]) is not int
+            or not 0 <= state[3] <= state[2] < 2**63 - 1):
+        raise ValueError('asset_delta_recent_gap')
+    return state
+
+
+def append_source_event(root, relative_path, published_ns):
+    """派生日志唯一写入入口；仅相对路径，事务序号，不保存正文。失败向上传递。"""
+    root = _source_root(root)
+    rel = Path(relative_path)
+    from .media_file_guard import valid_name
+    if (type(relative_path) is not str or rel.anchor or not rel.parts
+            or len(relative_path) > 16000 or len(rel.parts) > 64
+            or not all(valid_name(p) for p in rel.parts)
+            or type(published_ns) is not int or not 0 <= published_ns < 2**63):
+        raise ValueError('asset_delta_path_invalid')
+    with _lock, closing(_connect()) as conn:
+        _source_schema(conn)
+        conn.execute('BEGIN IMMEDIATE')
+        _, _, seq, floor = _source_state(conn, root)
+        seq += 1
+        conn.execute('INSERT INTO asset_source_event VALUES(?,?,?,?)',
+                     (root, seq, os.path.normcase(rel.as_posix()).replace('\\', '/'), published_ns))
+        floor = max(floor, seq - _SOURCE_EVENT_LIMIT)
+        conn.execute('DELETE FROM asset_source_event WHERE root=? AND seq<=?', (root, floor))
+        conn.execute('UPDATE asset_source_state SET seq=?, floor=? WHERE root=?', (seq, floor, root))
+        conn.commit()
+
+
+def read_source_events(root, marker=None, *, since_ns=0, limit=4097):
+    """同一事务读取有界去重路径及位置；读取不消费日志，位置由展示事务保存。"""
+    root = _source_root(root)
+    if (type(since_ns) is not int or not 0 <= since_ns < 2**63
+            or type(limit) is not int or not 1 <= limit <= 4097):
+        raise ValueError('asset_delta_scope_changed')
+    if marker is not None and (type(marker) is not dict or set(marker) != {'version', 'epoch', 'seq'}
+            or marker.get('version') != SOURCE_EVENT_VER or type(marker.get('version')) is not int
+            or type(marker.get('epoch')) is not str or len(marker['epoch']) != 32
+            or any(c not in '0123456789abcdef' for c in marker['epoch'])
+            or type(marker.get('seq')) is not int or not 0 <= marker['seq'] < 2**63):
+        raise ValueError('asset_delta_recent_gap')
+    with _lock, closing(_connect()) as conn:
+        _source_schema(conn)
+        conn.execute('BEGIN IMMEDIATE')
+        version, epoch, seq, floor = _source_state(conn, root)
+        after = 0 if marker is None else marker['seq']
+        if (marker is not None and marker['epoch'] != epoch) or not floor <= after <= seq:
+            raise ValueError('asset_delta_recent_gap')
+        rows = conn.execute(
+            'SELECT path, MAX(seq) FROM asset_source_event '
+            'WHERE root=? AND seq>? AND seq<=? AND published_ns>=? '
+            'GROUP BY path ORDER BY MAX(seq) LIMIT ?',
+            (root, after, seq, since_ns, limit)).fetchall()
+        conn.commit()
+    return rows, {'version': version, 'epoch': epoch, 'seq': seq}
+
+
+def source_cursor(root):
+    """读取当前位置，不读取事件、不受裁剪缺口阻塞；用于完整核对开始时。"""
+    root = _source_root(root)
+    with _lock, closing(_connect()) as conn:
+        _source_schema(conn)
+        conn.execute('BEGIN IMMEDIATE')
+        version, epoch, seq, _ = _source_state(conn, root)
+        conn.commit()
+    return {'version': version, 'epoch': epoch, 'seq': seq}
 
 
 def fetch_view(root, kind="entries"):

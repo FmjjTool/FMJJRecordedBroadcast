@@ -15,11 +15,11 @@ from pathlib import Path
 from . import asset_archive, asset_index, asset_review
 from .asset_catalog_paths import _bases, _key, _sources, _target, _within
 from .asset_catalog_records import build_entry
-from .asset_related import comment_source_stem
 from .asset_scan import SCAN_SKIP_DIRS, _pinned_scan_directory, _scan_file_info
+from .asset_source_changes import source_record as _record
 from .config_manager import configured_export_root, export_category_path
 from .media_file_guard import valid_name
-from .utils import _STEM_OWNER_FILE
+from .utils import MEDIA_DIR_SUFFIX, _STEM_OWNER_FILE
 
 IMAGE_EXTS = asset_archive.IMAGE_EXTENSIONS
 VIDEO_EXTS = asset_archive.MEDIA_EXTENSIONS - IMAGE_EXTS
@@ -90,15 +90,6 @@ def _identity(entry):
     return asset_archive.work_key(entry) or ('path', _key(entry['file_path']))
 
 
-def _record(path, root):
-    parts = path.relative_to(root).parts
-    stem = path.stem[:-4] if path.stem.endswith('_raw') else path.stem
-    return (path.suffix.lower() == '.json' and len(parts) in (1, 2)
-            and (len(parts) == 1 or asset_archive.archive_platform(parts[0]))
-            and not path.name.startswith('.') and not comment_source_stem(stem)
-            and not stem.endswith('_raw'))
-
-
 @dataclass
 class Delta:
     items: list
@@ -158,9 +149,17 @@ def update_catalog(export_root, kind, current, paths, metadata, *, progress=None
         from .asset_entry_refresh import entry_paths
         paths = entry_paths(export_root, current, entry_path, progress=report)
     rematch = discover and metadata.get('archive_match_schema') != asset_archive.MATCH_SCHEMA
+    from .asset_source_changes import current_cursor, latest_paths
+    source_cursor, recent_paths = None, None
+    if recent:
+        recent_paths, source_cursor = latest_paths(
+            export_root, metadata.get('source_cursor'), progress=report)
+    elif discover:
+        # 只确认扫描开始前已发布的回执；扫描中新增的留给下一次最新刷新。
+        source_cursor = current_cursor(export_root)
     result = reconcile(export_root, current, paths, progress=report, discover=discover, recent=recent,
                        file_signatures=metadata.get('file_signatures'),
-                       single=entry_path is not None, rematch=rematch)
+                       single=entry_path is not None, rematch=rematch, recent_paths=recent_paths)
     if busy_entries:
         previous = {_identity(it): it for it in busy_entries}
         updated = {_identity(it): it for it in result.items if _identity(it) in previous}
@@ -184,8 +183,10 @@ def update_catalog(export_root, kind, current, paths, metadata, *, progress=None
         metadata['archive_match_schema'] = asset_archive.MATCH_SCHEMA
     if result.file_signatures is not None:
         metadata['file_signatures'] = result.file_signatures
+    if source_cursor is not None:
+        metadata['source_cursor'] = source_cursor
     if recent and not changed and metadata == previous_metadata:
-        report('没有更新的本地文件')
+        report('没有更新的采集记录')
         return result, metadata
     report('保存局部索引')
     if saving:
@@ -197,10 +198,13 @@ def update_catalog(export_root, kind, current, paths, metadata, *, progress=None
 
 
 def reconcile(export_root, current, paths, *, progress=None, discover=False, recent=False, file_signatures=None,
-              single=False, rematch=False, _round=0, _started=None, _cutoff=None):
+              single=False, rematch=False, recent_paths=None, _round=0, _started=None, _cutoff=None):
     """只读源文件；返回可事务保存的变更。失败/取消不发布部分清单，不全库兜底。"""
     root = configured_export_root()
     if type(recent) is not bool or (recent and (discover or single or rematch)):
+        raise ValueError('asset_delta_scope_changed')
+    if recent_paths is not None and (not recent or type(recent_paths) not in (list, tuple, set)
+                                     or len(recent_paths) > 4096):
         raise ValueError('asset_delta_scope_changed')
     if _round > 8:
         raise ValueError('asset_delta_limit')
@@ -212,11 +216,12 @@ def reconcile(export_root, current, paths, *, progress=None, discover=False, rec
     cutoff = time.time_ns() - 24 * 60 * 60 * 1000000000 if _cutoff is None else _cutoff
     report = progress or (lambda *args: None)
     count = 0
+    enumerated = 0
 
-    def check(stage='核对变动文件'):
+    def check(stage='核对变动文件', unit='files'):
         nonlocal count
         count += 1
-        report(stage, count)
+        report(stage, count, 0, unit)
         if count > 100000 or time.monotonic() - started > 60:
             raise ValueError('asset_delta_limit')
 
@@ -238,6 +243,11 @@ def reconcile(export_root, current, paths, *, progress=None, discover=False, rec
     if len(scopes) > 4096:
         raise ValueError('asset_delta_limit')
     requested = set(scopes)
+    if recent_paths is not None and not recent_paths and not scopes:
+        forward('没有更新的采集记录')
+        if configured_export_root() != root:
+            raise ValueError('asset_delta_scope_changed')
+        return Delta(current, [], set(), set(), set(), {}, set(), file_signatures)
     previous = None
     if file_signatures is not None:
         if type(file_signatures) is not dict or len(file_signatures) > 100000:
@@ -245,7 +255,7 @@ def reconcile(export_root, current, paths, *, progress=None, discover=False, rec
         previous = {}
         for index, (name, stamp) in enumerate(file_signatures.items()):
             if index % 128 == 0:
-                forward('读取变动基线', index, len(file_signatures))
+                forward('读取变动基线', index, len(file_signatures), 'entries')
             if type(name) is not str:
                 raise ValueError('asset_delta_snapshot_invalid')
             rel = Path(name)
@@ -258,6 +268,16 @@ def reconcile(export_root, current, paths, *, progress=None, discover=False, rec
             previous[root / rel] = tuple(stamp)
     found, inventory, latest_files = {}, {}, {}
 
+    def source_file(path):
+        if path.suffix.lower() != '.json':
+            return False
+        return path.is_relative_to(video_root) and _record(path, video_root)
+
+    if recent_paths is not None:
+        recent_paths = {target(p) for p in recent_paths}
+        if any(not source_file(p) for p in recent_paths):
+            raise ValueError('asset_delta_path_invalid')
+
     def parent_directory(path, parent):
         if parent is not None:
             if parent.path != path:
@@ -267,7 +287,8 @@ def reconcile(export_root, current, paths, *, progress=None, discover=False, rec
         return _pinned_scan_directory(path)
 
     def inspect(path, depth=0, parent=None, *, recent_only=False, file_only=False):
-        check('查找近24小时文件' if recent_only else '核对变动文件')
+        nonlocal enumerated
+        check('核对近24小时采集记录' if recent_only else '核对变动文件')
         if depth > 64:
             raise ValueError('asset_delta_limit')
         try:
@@ -282,15 +303,30 @@ def reconcile(export_root, current, paths, *, progress=None, discover=False, rec
                     raise ValueError('asset_scan_directory_modified')
             return
         if stat.S_ISDIR(info.st_mode):
-            if file_only:
+            if file_only or (recent_only and source_file(path)):
                 raise ValueError('asset_delta_file_unsafe')
             if path.name.lower() in SCAN_SKIP_DIRS:
                 return
             with _pinned_scan_directory(path, parent=parent) as (_, pinned):
                 with os.scandir(path) as entries:
                     for entry in entries:
+                        enumerated += 1
+                        if enumerated > 100000:
+                            raise ValueError('asset_delta_limit')
+                        if enumerated % 128 == 0:
+                            forward('读取采集记录目录' if recent_only else '核对变动文件', enumerated, 0, 'names')
                         if not valid_name(entry.name):
                             raise ValueError('asset_delta_path_invalid')
+                        if recent_only:
+                            child = path / entry.name
+                            # 最新发现只检查源记录的两层布局。媒体及作者目录不递归，
+                            # 也不逐个 stat；真正变动的记录随后定向定位关联媒体。
+                            platform = (depth == 0 and asset_archive.archive_platform(entry.name)
+                                        and not entry.name.casefold().endswith(MEDIA_DIR_SUFFIX.casefold()))
+                            if not source_file(child) and not platform:
+                                continue
+                            if platform and not entry.is_dir(follow_symlinks=False):
+                                continue
                         inspect(path / entry.name, depth + 1, pinned, recent_only=recent_only)
         else:
             if recent_only:
@@ -299,8 +335,7 @@ def reconcile(export_root, current, paths, *, progress=None, discover=False, rec
                 created = getattr(info, 'st_birthtime_ns', info.st_ctime_ns)
                 if max(info.st_mtime_ns, created) < cutoff:
                     return
-                record = path.is_relative_to(video_root) and _record(path, video_root)
-                if path.suffix.lower() not in _MEDIA and not record and path.name != _STEM_OWNER_FILE:
+                if not source_file(path):
                     return
                 if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                         or getattr(info, 'st_file_attributes', 0) & 0x400):
@@ -311,7 +346,7 @@ def reconcile(export_root, current, paths, *, progress=None, discover=False, rec
                 info = _scan_file_info(path)
                 if info is None:
                     raise ValueError('asset_delta_file_unsafe')
-                record = path.is_relative_to(video_root) and _record(path, video_root)
+                record = source_file(path)
                 if path.suffix.lower() in _MEDIA or record or path.name == _STEM_OWNER_FILE:
                     # NTFS 的路径 stat 仍可能给出创建时间，句柄 fstat 提供 ChangeTime。
                     # 只取元数据，不读取文件正文，并沿用普通单链接文件保护。
@@ -326,14 +361,16 @@ def reconcile(export_root, current, paths, *, progress=None, discover=False, rec
                     if path.suffix.lower() in _MEDIA or record:
                         found[path] = (info.st_mtime, info.st_size)
 
-    # 手动刷新主动发现漏报及软件关闭期间的变化。仅枚举受控分类的文件元数据，
-    # 随后的源记录读取、媒体归属和图片特征更新仍限定在差异闭包内。
-    for path in (bases if discover or recent else scopes):
-        inspect(path, recent_only=recent)
+    # 软件最新刷新只接收已发布的源记录回执。旧的只读核对入口仍可显式浅查，
+    # 但桌面最新用例不再枚举历史采集目录。全库补查只属于刷新变动。
+    for path in ((recent_paths if recent_paths is not None else [video_root]) if recent
+                 else bases if discover else scopes):
+        inspect(path, recent_only=recent, file_only=recent_paths is not None)
     window = set()
     if recent:
         forward('比对库内外最新时间')
-        latest_inside = max((max(stamp[:2]) for stamp in (previous or {}).values()), default=0)
+        latest_inside = max((max(stamp[:2]) for p, stamp in (previous or {}).items()
+                             if source_file(p)), default=0)
         latest_outside = max((max(stamp[:2]) for stamp in latest_files.values()), default=0)
         # 最大时间是快速水位；同时核对路径/大小/身份，避免同时间新文件、
         # 延迟落盘及未来时间戳让真实新增永远落在水位之后。
@@ -342,13 +379,15 @@ def reconcile(export_root, current, paths, *, progress=None, discover=False, rec
                       or (stamp[0], *stamp[2:]) != (previous[p][0], *previous[p][2:])
                       or max(stamp[:2]) > latest_inside}
         # 仅复核基线中近24小时的缺失路径；窗口外旧条目继续保留。
-        window = {p for p, stamp in (previous or {}).items() if max(stamp[:2]) >= cutoff}
+        window = {p for p, stamp in (previous or {}).items()
+                  if source_file(p) and max(stamp[:2]) >= cutoff
+                  and (recent_paths is None or p in recent_paths)}
         missing = window - latest_files.keys()
         if len(candidates | missing) > 4096:
             raise ValueError('asset_delta_recent_limit')
         inventory.update({p: previous[p] for p in latest_files if p not in candidates})
         if latest_outside <= latest_inside and not candidates and not missing:
-            forward('没有更新的本地文件')
+            forward('没有更新的采集记录')
         for path in sorted(candidates | missing):
             inspect(target(path), file_only=True)
         for path in scopes:
@@ -411,7 +450,7 @@ def reconcile(export_root, current, paths, *, progress=None, discover=False, rec
     old_by_id = {_identity(it): it for it in current}
     source_owner, media_owner, media_paths, old_media = {}, {}, set(), {}
     for item in current:
-        check('定位关联作品')
+        check('定位关联作品', 'records')
         for path in _sources(item):
             source_owner[Path(path)] = item
         for media in [*item.get('media_files', ()), *item.get('archive_copies', ())]:
@@ -483,6 +522,26 @@ def reconcile(export_root, current, paths, *, progress=None, discover=False, rec
             fresh.append((path, *sig, json.dumps(entry, ensure_ascii=False)))
         records.append(entry)
     records = asset_archive.dedupe_entries(records)
+    if recent and signatures:
+        # 源记录确认发生变动后，才枚举该平台/作者中本作品的候选媒体。
+        # 不把目录加入变动 scopes，不重新核对整位作者或其它资源包。
+        from .asset_entry_refresh import related_paths
+        seeds = []
+        for it in records:
+            if any(p in signatures for p in _sources(it)):
+                old = old_by_id.get(_identity(it), {})
+                seeds.append({**it, 'media_files': old.get('media_files', ()),
+                              'archive_copies': old.get('archive_copies', ())})
+        related = set(related_paths(root, seeds, progress=forward)) - set(found)
+        if len(related) > 4096:
+            raise ValueError('asset_delta_recent_limit')
+        for path in sorted(related):
+            inspect(target(path), file_only=True)
+        scopes = _compact_scopes([*scopes, *related])
+        scope_names.update(os.path.normcase(str(p)) for p in related)
+        touched_name.cache_clear()
+        media_paths = {p for p in media_paths if not touched(p)}
+        media_paths.update(p for p in found if p.suffix.lower() in _MEDIA)
     # 所有文件名重新分组只在内存中进行，磁盘归属核对只接收闭包内的媒体。
     groups = {}
     for base in bases:
@@ -534,7 +593,7 @@ def reconcile(export_root, current, paths, *, progress=None, discover=False, rec
         trial = [{**it, 'media_files': []} for it in records]
         pending = {k: [dict(m) for m in groups[k]] for k in selected}
         if pending:
-            asset_archive.match_media(trial, pending, on_progress=lambda n, total: forward('核对媒体归属', n, total))
+            asset_archive.match_media(trial, pending, on_progress=lambda n, total: forward('核对媒体归属', n, total, 'records'))
             _attach_bili_videos(trial, pending, video_root, on_progress=forward)
         expanded = affected | {_identity(it) for it in trial if it['media_files'] or it.get('archive_conflict')}
         more = {key for p, key in path_group.items() if media_owner.get(p) in expanded or p.parent in copy_folders}
@@ -549,7 +608,8 @@ def reconcile(export_root, current, paths, *, progress=None, discover=False, rec
         # 极旧缓存可能缺少折叠来源的解析行。只重读关联作品的这些确定文件。
         return reconcile(root, current, [*requested, *scopes, *needed], progress=progress,
                          discover=discover, recent=recent, file_signatures=file_signatures,
-                         single=single, rematch=rematch, _round=_round + 1, _started=started, _cutoff=cutoff)
+                         single=single, rematch=rematch, recent_paths=recent_paths,
+                         _round=_round + 1, _started=started, _cutoff=cutoff)
     from .asset_media_copies import fold_video_copies
     fold_video_copies(trial, pending, video_root, on_progress=forward, partial=True)
     result = [it if _identity(it) in affected or _identity(it) not in old_by_id else old_by_id[_identity(it)]

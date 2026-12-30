@@ -267,7 +267,7 @@ class TcDocVersionsDialog(QDialog):
         layout.addWidget(status_panel)
 
         self.stack = QStackedWidget()
-        self.empty = QLabel("还没有采集版本，请先同步表格或抓取正文，再点「刷新」")
+        self.empty = QLabel("正在读取采集版本…")
         self.empty.setObjectName("tcdocVersionsEmpty")
         self.empty.setStyleSheet(
             "QLabel#tcdocVersionsEmpty { background: palette(base); "
@@ -389,6 +389,10 @@ class TcDocVersionsDialog(QDialog):
         self.version_combo.setEnabled(not value)
         self.open_btn.setEnabled(not value and bool(self._selected_id()))
 
+    def _show_empty(self, message):
+        self.empty.setText(message)
+        self.stack.setCurrentWidget(self.empty)
+
     def _cancel_view(self):
         self._view_cancel.set()
         self._view_cancel = threading.Event()
@@ -409,7 +413,7 @@ class TcDocVersionsDialog(QDialog):
         for button in (self.first_btn, self.prev_btn, self.next_btn, self.last_btn):
             button.setEnabled(False)
 
-    def _begin_request(self):
+    def _begin_request(self, message):
         self._request_cancel.set()
         self._request_cancel = threading.Event()
         self._request += 1
@@ -418,7 +422,7 @@ class TcDocVersionsDialog(QDialog):
         self._content = {}
         self.sheet_combo.clear()
         self.page_combo.clear()
-        self.stack.setCurrentWidget(self.empty)
+        self._show_empty(message)
         return self._request, _checkpoint(self._request_cancel, time.monotonic() + 60)
 
     def _view_alive(self, request, view_request):
@@ -426,7 +430,7 @@ class TcDocVersionsDialog(QDialog):
 
     def refresh(self):
         keep = self._selected_id()
-        request, check = self._begin_request()
+        request, check = self._begin_request("正在读取采集版本…")
         doc_key = self._doc["key"]
         self.version_combo.clear()
         self._busy(True)
@@ -465,7 +469,9 @@ class TcDocVersionsDialog(QDialog):
                 return
             self._busy(False)
             if error:
-                self.status.setText(_failure("读取采集版本", error))
+                message = _failure("读取采集版本", error)
+                self.status.setText(message)
+                self._show_empty(message)
                 return
             self.version_combo.blockSignals(True)
             self.version_combo.clear()
@@ -479,8 +485,9 @@ class TcDocVersionsDialog(QDialog):
             self._selection_changed()
             if rows:
                 self.status.setText(f"共 {len(rows)} 个采集版本，选择后点「打开版本」")
+                self._show_empty(f"已找到 {len(rows)} 个采集版本，请从上方选择后点「打开版本」查看")
             else:
-                self.stack.setCurrentWidget(self.empty)
+                self._show_empty("还没有采集版本，请先同步表格或抓取正文，再点「刷新」")
                 self.status.setText("当前文档还没有采集版本，完成一次采集后可在此打开")
 
         _run_preview(work, done)
@@ -490,7 +497,7 @@ class TcDocVersionsDialog(QDialog):
         if not version:
             self.status.setText("请从列表选择采集版本后再打开")
             return
-        request, check = self._begin_request()
+        request, check = self._begin_request("正在打开采集版本…")
         doc_key = self._doc["key"]
         self._busy(True)
         self.status.setText("正在打开采集版本…")
@@ -500,13 +507,15 @@ class TcDocVersionsDialog(QDialog):
                 return
             self._busy(False)
             if error:
-                self.status.setText(_failure("打开采集版本", error))
+                message = _failure("打开采集版本", error)
+                self.status.setText(message)
+                self._show_empty(message)
                 return
             self._version = version
             self._content = content
             self._package_stamp = content["package_stamp"]
             meta = content.get("meta") or {}
-            state = "部分采集，含此前保留内容" if meta.get("complete") is False else "采集已完成"
+            state = "部分采集，可能含此前保留内容" if meta.get("complete") is False else "采集已完成"
             missing = int(meta.get("missing_images") or 0)
             self._history_status = (f"历史只读 · {meta.get('label') or version} · {state}"
                                     + (f" · 缺图 {missing} 张" if missing else ""))
@@ -525,8 +534,7 @@ class TcDocVersionsDialog(QDialog):
                 self.stack.setCurrentWidget(self.body_panel)
                 self._show_body()
             else:
-                self.empty.setText("该次采集没有可预览的表格或正文，请选择其他版本")
-                self.stack.setCurrentWidget(self.empty)
+                self._show_empty("该次采集没有可预览的表格或正文，请选择其他版本")
 
         def work():
             check()

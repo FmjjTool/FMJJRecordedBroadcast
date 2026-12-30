@@ -7,8 +7,9 @@
 - 内容哈希变化 = 修改；本地有、本次完整抓取里没有 = 删除；
 - 页面树没展开全 / 单页回退等不完整抓取，绝不删除本地历史，避免误删。
 
-本模块是 pages.db 的唯一写入方；schema v2 追加 page_assets，不改旧正文表。
+本模块是 pages.db 的唯一写入方；schema v3 追加 page_formats，不改旧正文表。
 page_assets 是当前页面的图片清单（派生文件在正文图片/），不是历史版本库。
+page_formats 是按文档/页面主键保存的已验证惰性 HTML 排版片段；历史版本仍由 versions 写入。
 旧正文没有图片清单时仍可读取，重新抓取后才补图；旧图片文件不自动删除。
 """
 
@@ -46,6 +47,12 @@ CREATE TABLE IF NOT EXISTS page_assets (
     PRIMARY KEY (doc_key, page_id));
 CREATE TABLE IF NOT EXISTS archive_meta (key TEXT PRIMARY KEY, value TEXT);
 """
+_SCHEMA_V2 = _SCHEMA
+_SCHEMA += """
+CREATE TABLE IF NOT EXISTS page_formats (
+    doc_key TEXT NOT NULL, page_id TEXT NOT NULL, html TEXT NOT NULL,
+    PRIMARY KEY (doc_key, page_id));
+"""
 
 
 def now_str() -> str:
@@ -67,9 +74,9 @@ def init_db(path=None) -> Path:
     path = guard.checked_path(path or db_path())
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(guard.connect(path)) as conn:
-        guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2,
-            legacy=(_SCHEMA, *_legacy_schemas()),
-            suffix=".pre-sec17-body-images.bak", meta_version=True)
+        guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=3,
+            legacy=(_SCHEMA, _SCHEMA_V2, _SCHEMA_V2 + guard.CAPTURE_SCHEMA, *_legacy_schemas()),
+            suffix=".pre-body-layout-v3.bak", meta_version=True, versioned_backup=True)
     _check_active()
     return path
 
@@ -163,6 +170,18 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
     doc_key = str(doc.get("key") or "")
     if not doc_key:
         raise ValueError("文档缺少 key，无法存档")
+    from . import body_preview as limits
+    if type(pages) is not list or len(pages) > limits.MAX_PAGES:
+        limits.quota()
+    html_total = 0
+    for item in pages:
+        _check_active()
+        if type(item) is not dict:
+            limits._fail()
+        html_total += limits.html_bytes(item.get('html', ''),
+            image_count=len(item.get('images') or []), check=_check_active)
+        if html_total > limits.MAX_HTML_BYTES:
+            limits.quota()
     # AIO 页面树可折叠、可虚拟化；DOM 中未返回的页不能据此判定云端已删除。
     # 在存储边界再次保护，避免旧采集器误报 complete=True 导致批量丢页。
     complete = bool(complete and str(doc.get("kind") or "").lower() != "aio")
@@ -178,7 +197,7 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
         guard.configure(conn)
         conn.execute("BEGIN IMMEDIATE")
         guard.assert_ticket(conn, doc_key, expected_generation)
-        _preview_read_limits(conn, doc_key)
+        old_formats = _preview_read_limits(conn, doc_key)
         old = {row[0]: {"title": row[1], "level": row[2], "order": row[3],
                         "content": row[4], "hash": row[5]}
                for row in conn.execute(
@@ -211,6 +230,8 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
                                item.get("images") or [], previous_images))
                            if "images" in item else previous_images)
             images_changed = images_json != previous_images
+            page_html = item.get('html', '')
+            format_changed = page_html != old_formats.get(page_id, '')
             _check_active()
             if prev is None:
                 stats["added"] += 1
@@ -223,14 +244,16 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
                     "summary,before_text,after_text) VALUES (?,?,?,?,?,?,?,?)",
                     (now, doc_key, page_id, title, "新增",
                      _first_line(content), "", _clip(content)))
-            elif prev["hash"] != h or images_changed:
+            elif prev["hash"] != h or images_changed or format_changed:
                 stats["updated"] += 1
                 if prev["title"] != title:
                     summary = f"标题变更：{prev['title']} → {title}"[:120]
                 elif prev["hash"] != h:
                     summary = f"正文 {len(prev['content'])} → {len(content)} 字"
-                else:
+                elif images_changed:
                     summary = "正文图片清单变更"
+                else:
+                    summary = "正文排版变更"
                 conn.execute(
                     "UPDATE pages SET title=?, level=?, page_order=?, page_url=?, "
                     "content=?, content_hash=?, fetched_at=? "
@@ -253,6 +276,10 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
                     "INSERT INTO page_assets VALUES (?,?,?) "
                     "ON CONFLICT(doc_key,page_id) DO UPDATE SET images_json=excluded.images_json",
                     (doc_key, page_id, images_json))
+            conn.execute(
+                "INSERT INTO page_formats VALUES (?,?,?) "
+                "ON CONFLICT(doc_key,page_id) DO UPDATE SET html=excluded.html",
+                (doc_key, page_id, page_html))
             _check_active()
 
         stats["retained"] = len(set(old) - seen) if not complete else 0
@@ -266,11 +293,14 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
                              (doc_key, page_id))
                 conn.execute("DELETE FROM page_assets WHERE doc_key=? AND page_id=?",
                              (doc_key, page_id))
+                conn.execute("DELETE FROM page_formats WHERE doc_key=? AND page_id=?",
+                             (doc_key, page_id))
                 conn.execute(
                     "INSERT INTO page_changes (ts,doc_key,page_id,page_title,kind,"
                     "summary,before_text,after_text) VALUES (?,?,?,?,?,?,?,?)",
                     (now, doc_key, page_id, prev["title"], "删除",
                      prev["title"], _clip(prev["content"]), ""))
+        _preview_read_limits(conn, doc_key)
         _check_active()
         guard.commit(conn)
         _check_active()
@@ -396,7 +426,7 @@ def _local_body_schema(conn):
     from . import local_access as local
     local.active_operation().check()
     declared = conn.execute('PRAGMA user_version').fetchone()[0]
-    if type(declared) is not int or declared not in (0, 1, 2):
+    if type(declared) is not int or declared not in (0, 1, 2, 3):
         local._reject()
     bounds = conn.execute("SELECT COUNT(*),COALESCE(MAX(length(CAST(sql AS BLOB))),0),"
         "COALESCE(SUM(length(CAST(sql AS BLOB))),0) FROM sqlite_master "
@@ -409,8 +439,9 @@ def _local_body_schema(conn):
         local._reject()
     actual = {(row[0], row[1]): (row[2], guard._normalize(row[3])) for row in rows}
     if not actual and declared == 0:
-        return False, False
-    known = (_SCHEMA, _SCHEMA + guard.CAPTURE_SCHEMA, *_legacy_schemas())
+        return False, False, False
+    known = (_SCHEMA, _SCHEMA + guard.CAPTURE_SCHEMA, _SCHEMA_V2,
+             _SCHEMA_V2 + guard.CAPTURE_SCHEMA, *_legacy_schemas())
     if not any(actual == guard._template(script) for script in known):
         local._reject()
     if ('table', 'archive_meta') in actual:
@@ -420,12 +451,12 @@ def _local_body_schema(conn):
             if row[0] != 'text' or row[1] != 1:
                 local._reject()
             value = conn.execute("SELECT value FROM archive_meta WHERE key='schema_version' LIMIT 1").fetchone()[0]
-            if value not in ('1', '2'):
+            if value not in ('1', '2', '3'):
                 local._reject()
-    return True, ('table', 'page_assets') in actual
+    return True, ('table', 'page_assets') in actual, ('table', 'page_formats') in actual
 
 
-def _local_body_pages(conn, doc_key, has_assets):
+def _local_body_pages(conn, doc_key, has_assets, has_formats=False):
     from . import local_access as local, body_cache, body_preview as limits
     operation = local.active_operation()
     operation.check()
@@ -486,9 +517,11 @@ def _local_body_pages(conn, doc_key, has_assets):
                 if total_images > limits.MAX_IMAGES:
                     local._reject('resources')
                 body_cache._guarded(limits._pages, {'key': doc_key}, [{'id': page_id,
-                    'title': '', 'level': 0, 'order': 0, 'text': '', 'error': '', 'fetched_at': '',
+                    'title': '', 'level': 0, 'order': 0, 'text': '', 'html': '', 'error': '', 'fetched_at': '',
                     'images_captured': True, 'images': images}])
                 assets[page_id] = images
+    formats = body_cache._guarded(_format_records, conn, doc_key,
+        check=operation.check) if has_formats else {}
     pages = []
     cursor = conn.execute('SELECT page_id,title,level,page_order,content,fetched_at FROM pages '
         'WHERE doc_key=? ORDER BY page_order,page_id LIMIT ?', (doc_key, limits.MAX_PAGES + 1))
@@ -500,7 +533,7 @@ def _local_body_pages(conn, doc_key, has_assets):
         for row in rows:
             operation.step()
             pages.append({'id': row[0], 'title': row[1], 'level': row[2], 'order': row[3],
-                'text': row[4], 'fetched_at': row[5], 'error': '',
+                'text': row[4], 'html': formats.get(row[0], ''), 'fetched_at': row[5], 'error': '',
                 'images': assets.get(row[0], []), 'images_captured': row[0] in assets})
     return pages
 
@@ -573,9 +606,9 @@ def _local_body_read(doc_key, *, asset=None):
                 conn.execute('PRAGMA temp_store=MEMORY')
                 conn.execute('PRAGMA busy_timeout=100')
                 conn.execute('BEGIN')
-                populated, has_assets = _local_body_schema(conn)
+                populated, has_assets, has_formats = _local_body_schema(conn)
                 if populated:
-                    pages = _local_body_pages(conn, doc_key, has_assets)
+                    pages = _local_body_pages(conn, doc_key, has_assets, has_formats)
                 cache = body_cache.from_owner(doc, pages)
                 result = _local_body_asset(root, cache, **asset) if asset is not None else cache
                 operation.check()
@@ -672,9 +705,45 @@ def _preview_read_limits(conn, doc_key):
             if images > limits.MAX_IMAGES:
                 limits.quota()
             limits._pages({'key': doc_key}, [{'id': page_id, 'title': '', 'level': 0,
-                'order': 0, 'text': '', 'error': '', 'fetched_at': '',
+                'order': 0, 'text': '', 'html': '', 'error': '', 'fetched_at': '',
                 'images_captured': True, 'images': entries}])
     _check_active()
+    return _format_records(conn, doc_key, check=_check_active)
+
+
+def _format_records(conn, doc_key, *, check):
+    """Preflight all selected HTML in SQL, then validate bounded inert fragments."""
+    from . import body_preview as limits
+    check()
+    row = conn.execute("SELECT COUNT(*),COALESCE(SUM(length(CAST(html AS BLOB))),0),"
+        "COALESCE(MAX(length(CAST(html AS BLOB))),0),"
+        "COALESCE(MAX(length(CAST(page_id AS BLOB))),0) FROM page_formats WHERE doc_key=?",
+        (doc_key,)).fetchone()
+    if (not row or row[0] > limits.MAX_PAGES or row[1] > limits.MAX_HTML_BYTES
+            or row[2] > limits.MAX_PAGE_HTML_BYTES or row[3] > 256):
+        limits.quota()
+    invalid = conn.execute("SELECT COUNT(*) FROM page_formats f WHERE doc_key=? AND ("
+        "typeof(page_id)!='text' OR typeof(html)!='text' OR NOT EXISTS "
+        "(SELECT 1 FROM pages p WHERE p.doc_key=f.doc_key AND p.page_id=f.page_id))",
+        (doc_key,)).fetchone()
+    if not invalid or invalid[0]:
+        limits._fail()
+    result = {}
+    cursor = conn.execute('SELECT page_id,html FROM page_formats WHERE doc_key=? LIMIT ?',
+                          (doc_key, limits.MAX_PAGES + 1))
+    while True:
+        check()
+        rows = cursor.fetchmany(16)
+        if not rows:
+            break
+        for page_id, fragment in rows:
+            check()
+            if type(page_id) is not str or not limits._KEY.fullmatch(page_id):
+                limits._fail()
+            limits.html_bytes(fragment, check=check)
+            result[page_id] = fragment
+    check()
+    return result
 
 
 def preview_pages(doc_key: str, path=None) -> list[dict]:
@@ -687,7 +756,7 @@ def preview_pages(doc_key: str, path=None) -> list[dict]:
     path = init_db(path)
     with closing(guard.connect(path)) as conn:
         conn.execute('BEGIN')
-        _preview_read_limits(conn, doc_key)
+        formats = _preview_read_limits(conn, doc_key)
         assets, total_images = {}, 0
         cursor = conn.execute('SELECT page_id,images_json FROM page_assets WHERE doc_key=? LIMIT ?',
                               (doc_key, limits.MAX_PAGES + 1))
@@ -727,8 +796,10 @@ def preview_pages(doc_key: str, path=None) -> list[dict]:
                 if total_text > limits.MAX_PAGE_TEXT_BYTES:
                     limits.quota()
                 pages.append({'id': row[0], 'title': row[1], 'level': row[2], 'order': row[3],
-                    'text': row[4], 'fetched_at': row[5], 'error': '',
+                    'text': row[4], 'html': formats.get(row[0], ''), 'fetched_at': row[5], 'error': '',
                     'images': assets.get(row[0], []), 'images_captured': row[0] in assets})
+                limits.html_bytes(pages[-1]['html'], image_count=len(pages[-1]['images']),
+                                  check=_check_active)
         _check_active()
     return pages
 
@@ -767,5 +838,6 @@ def clear_doc(doc_key: str, path=None) -> int:
         conn.execute("DELETE FROM pages WHERE doc_key=?", (doc_key,))
         conn.execute("DELETE FROM page_changes WHERE doc_key=?", (doc_key,))
         conn.execute("DELETE FROM page_assets WHERE doc_key=?", (doc_key,))
+        conn.execute("DELETE FROM page_formats WHERE doc_key=?", (doc_key,))
         guard.commit(conn)
     return n

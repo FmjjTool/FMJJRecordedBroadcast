@@ -7,12 +7,11 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 from toolbox.tcdoc.protection_store import ProtectionError, read
+from toolbox.tcdoc import table_scope
 
-DOC_KEY = "DRnd3bkhkQUR1aEJr"
-# 2026-12-06 用户明确要求：写入范围由「界面里选中的表」决定，不再写死两张表。
-# 文档仍限定为封茗囧菌数据汇总库；表级白名单改为该文档下的任意合法 tab_id，
-# 由界面选择 + 逐次读回校验兜底，不再维护固定表集合。
-TAB_IDS = frozenset({"ss_h2uh2s", "ss_1xgstm"})  # 保留给历史调用只读兼容
+DOC_KEY = table_scope.DOC_KEY
+# 兼容能力集合不代表已授权；实际权限统一核对已保存的子表勾选。
+TAB_IDS = table_scope.ROW_TAB_IDS
 TAB_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 PLAYLIST_TAB = "ss_e1kkm2"
 PLAYLIST_COLUMNS = frozenset({"活动歌单_网易云", "活动歌单_酷狗", "活动歌单_QQ"})
@@ -177,12 +176,11 @@ def _typed(value, field: dict, rules: dict) -> None:
 
 def validate_payload(doc_key: str, tab_id: str, payload: dict, *,
                      fields: list[dict] | None = None, rules: dict | None = None) -> None:
+    try:
+        table_scope.require_write(doc_key, tab_id)
+    except table_scope.TableScopeError as exc:
+        raise ProtectionError(str(exc)) from None
     rules = rules if rules is not None else read()[0]
-    if (doc_key != DOC_KEY or type(tab_id) is not str
-            or TAB_PATTERN.fullmatch(tab_id) is None):
-        raise ProtectionError(
-            "数据防护已阻止写入：只允许写入当前选中的腾讯文档表"
-            "（文档必须是封茗囧菌数据汇总库）")
     if not isinstance(payload, dict) or not payload or not set(payload) <= WRITE_OPERATIONS:
         raise ProtectionError("数据防护已阻止写入：仅允许明确记录的行级操作")
     count = 0
@@ -384,6 +382,10 @@ def validate_playlist_payload(doc_key: str, tab_id: str, payload: dict, *,
     """活动歌单专用例外：实时快照绑定一个已有行的一列，仅填空或相同链接。"""
     if doc_key != DOC_KEY or tab_id != PLAYLIST_TAB:
         raise ProtectionError("歌单回填已阻止：目标必须是指定文档的线下活动表")
+    try:
+        table_scope.require_write(doc_key, tab_id, operation="playlist")
+    except table_scope.TableScopeError as exc:
+        raise ProtectionError(str(exc)) from None
     if (not isinstance(payload, dict) or set(payload) != {"updateRecords"}
             or not isinstance(payload["updateRecords"], dict)
             or set(payload["updateRecords"]) != {"records"}):

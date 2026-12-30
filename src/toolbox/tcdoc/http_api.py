@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import re
 import time
 import zlib
 from contextlib import ExitStack, contextmanager
@@ -953,6 +954,19 @@ def _collab_vars(data: dict) -> dict:
     return _client_vars(data).get("collab_client_vars") or {}
 
 
+def _validated_tab_ids(tabs: list[dict]) -> set[str]:
+    """骨架标识必须唯一且可安全用于工作表请求；未知页面类型仍可跳过。"""
+    identifiers: set[str] = set()
+    for tab in tabs:
+        identifier = tab.get("id") if type(tab) is dict else None
+        if (type(identifier) is not str
+                or re.fullmatch(r"[A-Za-z0-9_-]{1,256}", identifier) is None
+                or identifier in identifiers):
+            raise HttpError("文档工作表标识无效或重复，本次同步未保存")
+        identifiers.add(identifier)
+    return identifiers
+
+
 @_response_boundary
 def doc_skeleton(client: _SessionClient, doc: dict, retries: int = 1) -> dict:
     """文档骨架：返回 rev / 工作表清单 / padId / domainId / 标题。
@@ -969,6 +983,7 @@ def doc_skeleton(client: _SessionClient, doc: dict, retries: int = 1) -> dict:
         data = _get_json(client, url, doc)
         cv, cc = _client_vars(data), _collab_vars(data)
         tabs = [tab for head in cc.get("header") or [] for tab in head.get("d") or []]
+        _validated_tab_ids(tabs)
         pad_id = str(cv.get("padId") or cc.get("padId") or "")
         domain_id = str(cv.get("domainId") or "")
         if "$" in pad_id:
@@ -1078,6 +1093,36 @@ def collect_metrics(docs: list[dict], on_status=None) -> list[dict]:
 
 # ==================== 表格（骨架 → 逐表 → 解码） ====================
 
+def _fetch_grid_sheet(client: _SessionClient, doc: dict, tab: dict) -> dict:
+    """普通表格独立走官方只读范围接口，不放宽固定指标写回接口。"""
+    from .grid_reader import GridReadError, fetch_sheet
+    key = doc.get("key") or t.doc_key_of(doc.get("url"))
+    client.check()
+    try:
+        sheet = fetch_sheet(key, tab, client._scope)
+    except GridReadError as exc:
+        raise HttpError(str(exc)) from None
+    client.check()
+    return sheet
+
+
+def _verify_grid_capture(client: _SessionClient, doc: dict, initial: dict) -> None:
+    """全量范围跨多次读取；发布前须属于同一文档版本和工作表清单。"""
+    key = doc.get("key") or t.doc_key_of(doc.get("url"))
+    latest = doc_skeleton(client, doc)
+
+    def signature(value):
+        return sorted((str(tab.get("id") or ""), str(tab.get("type") or ""))
+                      for tab in value["tabs"])
+
+    if (not initial.get("rev") or initial.get("doc_key") != key
+            or latest.get("doc_key") != key
+            or latest.get("rev") != initial["rev"]
+            or signature(latest) != signature(initial)):
+        raise HttpError("文档版本或工作表已变化，本次全量读取未保存，请重新同步")
+    client.check()
+
+
 @_response_boundary
 @t._render_limited
 def _fetch_sheet(client: _SessionClient, doc: dict, tab: dict) -> dict:
@@ -1133,7 +1178,7 @@ def collect_tables(docs: list[dict], on_status=None,
                    known_revs: dict[str, str] | None = None,
                    force: bool = False,
                    tab_ids: set[str] | None = None) -> list[dict]:
-    """纯 HTTP 采集智能表格；known_revs 用于版本未变化时跳过。
+    """纯 HTTP 采集智能表格和普通表格；known_revs 用于版本未变化时跳过。
 
     tab_ids：只拉取这些子表；None = 文档内的全部可同步子表。
     """
@@ -1165,13 +1210,6 @@ def collect_tables(docs: list[dict], on_status=None,
                 continue
             rev = sk["rev"]
             t.validate_rendered_document({"rev": rev})
-            prev = known_revs.get(key)
-            if not force and prev and rev and prev == rev:
-                _emit(on_status, f"文档未变化（rev={rev}），跳过拉取")
-                publish({"doc_key": key, "name": name, "ok": True,
-                                "rev": rev, "unchanged": True,
-                                "sheets": [], "skipped": []})
-                continue
             if not sk["tabs"]:
                 publish({"doc_key": key, "name": name, "ok": False,
                                 "error": "文档没有返回任何工作表"
@@ -1180,32 +1218,57 @@ def collect_tables(docs: list[dict], on_status=None,
                 continue
             tabs = sk["tabs"]
             if tab_ids is not None:
-                tabs = [tab for tab in tabs if str(tab.get("id") or "") in tab_ids]
-                if not tabs:
+                source_ids = {tab["id"] for tab in tabs}
+                if not tab_ids or not set(tab_ids).issubset(source_ids):
                     publish({"doc_key": key, "name": name, "ok": False,
                                     "error": "目标子表不存在或已无权限访问",
                                     "sheets": [], "skipped": [], "rev": rev})
                     continue
-                if any(tab.get("type") not in t.SYNC_KINDS for tab in tabs):
+                tabs = [tab for tab in tabs if tab["id"] in tab_ids]
+                if any(tab.get("type") not in t.TABLE_KINDS for tab in tabs):
                     publish({"doc_key": key, "name": name, "ok": False,
                                     "error": "目标子表不是可同步的表格类型",
                                     "sheets": [], "skipped": [], "rev": rev})
                     continue
 
-            sheets, skipped = [], []
+            expected_ids = {tab["id"] for tab in tabs
+                            if tab.get("type") in t.TABLE_KINDS}
+            skipped = [{"tab_id": tab["id"], "name": tab.get("name"),
+                        "kind": tab.get("type")} for tab in tabs
+                       if tab.get("type") not in t.TABLE_KINDS]
+            if not expected_ids:
+                publish({"doc_key": key, "name": name, "ok": False,
+                         "error": "文档没有返回可同步的表格", "rev": rev,
+                         "sheets": [], "skipped": skipped})
+                continue
+            prev = known_revs.get(key)
+            if not force and prev and rev and prev == rev:
+                _emit(on_status, f"文档未变化（rev={rev}），跳过拉取")
+                publish({"doc_key": key, "name": name, "ok": True,
+                         "rev": rev, "unchanged": True,
+                         "sheets": [], "skipped": skipped})
+                continue
+
+            sheets = []
             total = len(tabs)
             for index, tab in enumerate(tabs, start=1):
                 kind = tab.get("type")
-                if kind not in t.SYNC_KINDS:
-                    skipped.append({"tab_id": tab.get("id"), "name": tab.get("name"),
-                                    "kind": kind})
+                if kind not in t.TABLE_KINDS:
                     continue
                 if isinstance(on_status, Reporter):
                     on_status.stage("读取表格", index - 1, total)
                 else:
                     _emit(on_status, f"读取表格 {tab.get('name')}（{index}/{total}）")
                 try:
-                    sheet = _fetch_sheet(client, doc, tab)
+                    if kind == "grid":
+                        if not rev:
+                            raise HttpError("文档版本不可核实，本次全量读取未保存")
+                        sheet = _fetch_grid_sheet(client, doc, tab)
+                    else:
+                        sheet = _fetch_sheet(client, doc, tab)
+                    if (type(sheet) is not dict or sheet.get("tab_id") != tab["id"]
+                            or sheet.get("kind") != kind):
+                        raise HttpError("表格返回标识或类型与文档清单不一致，本次同步未保存")
                 except SessionStopped:
                     raise
                 except HttpError as exc:
@@ -1218,6 +1281,23 @@ def collect_tables(docs: list[dict], on_status=None,
                 sheets.append(sheet)
             if sheets is None:
                 continue
+            collected_ids = [sheet["tab_id"] for sheet in sheets]
+            if (len(collected_ids) != len(set(collected_ids))
+                    or set(collected_ids) != expected_ids
+                    or set(collected_ids) & {item["tab_id"] for item in skipped}):
+                publish({"doc_key": key, "name": name, "ok": False,
+                         "error": "表格采集结果与文档清单不完整一致，本次同步未保存",
+                         "sheets": [], "skipped": skipped, "rev": rev})
+                continue
+            if any(sheet["kind"] == "grid" for sheet in sheets):
+                try:
+                    _verify_grid_capture(client, doc, sk)
+                except SessionStopped:
+                    raise
+                except HttpError as exc:
+                    publish({"doc_key": key, "name": name, "ok": False,
+                             "error": str(exc), "sheets": [], "skipped": [], "rev": rev})
+                    continue
 
             # 关联字段（类型 18/21）存的是对方 recordId，要等全部表到齐再翻译成名称
             t.resolve_links(sheets)

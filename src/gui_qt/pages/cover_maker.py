@@ -350,8 +350,8 @@ def _write_cover_config(section: Dict[str, Any]) -> None:
         pass
     data[_CONFIG_SECTION] = section
     try:
-        with open(_config_json_path(), "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        from toolbox.config_manager import save_config_document
+        save_config_document(data)
     except Exception:
         pass
 

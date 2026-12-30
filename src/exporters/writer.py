@@ -417,6 +417,9 @@ def _atomic_write(path: str, write: Callable, output=None) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             write(f)
         os.replace(tmp, path)
+        if os.path.splitext(path)[1].lower() == '.json':
+            from toolbox.asset_source_changes import record_published
+            record_published(path)
     except Exception:
         try: os.remove(tmp)
         except OSError: pass

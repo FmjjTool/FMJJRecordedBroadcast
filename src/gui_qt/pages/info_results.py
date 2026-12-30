@@ -24,6 +24,7 @@ from gui_qt.common import _fmt, post_to_main, run_bg
 from toolbox import download_ops
 from gui_qt.pages.base import BasePage
 from gui_qt.row_widgets import RowCheckList
+from gui_qt.tcdoc_upload_dialog import start_upload_review
 from toolbox.collected_library import CollectedLibrary, CollectedView, parse_publish
 
 PLATFORMS_3 = [
@@ -210,6 +211,7 @@ class InfoResultsPage(BasePage):
 
     def __init__(self, app):
         super().__init__(app)
+        self._tcdoc_preparing = False
         self.cols = {key: {"songs": [], "list": None, "count_label": None,
                            "page": 1, "selected": set()}
                      for key, _ in PLATFORMS_3}
@@ -241,7 +243,7 @@ class InfoResultsPage(BasePage):
         export_all_btn.clicked.connect(self._export_all)
         actions.addWidget(export_all_btn)
         dl_all_btn = QPushButton("下载所有勾选")
-        dl_all_btn.setProperty("variant", "primary")
+        dl_all_btn.setProperty("variant", "secondary")
         dl_all_btn.setToolTip("下载全部平台栏内的勾选条目")
         dl_all_btn.clicked.connect(self._download_all)
         actions.addWidget(dl_all_btn)
@@ -255,6 +257,12 @@ class InfoResultsPage(BasePage):
         clear_btn.setProperty("variant", "danger")
         clear_btn.clicked.connect(self._clear)
         actions.addWidget(clear_btn)
+        actions.addSpacing(12)
+        self.tcdoc_upload_btn = QPushButton("上传腾讯文档…")
+        self.tcdoc_upload_btn.setProperty("variant", "primary")
+        self.tcdoc_upload_btn.setToolTip("将勾选的采集结果补齐或修改字段，确认后上传到官方动态")
+        self.tcdoc_upload_btn.clicked.connect(lambda: self._upload_tcdoc())
+        actions.addWidget(self.tcdoc_upload_btn)
         tools.addLayout(actions)
 
         options = QHBoxLayout()
@@ -653,6 +661,40 @@ class InfoResultsPage(BasePage):
             out.extend(self._selected(key))
         return out
 
+    def _upload_tcdoc(self, items=None, *, single=False):
+        from toolbox.tcdoc import single_upload
+
+        if self._tcdoc_preparing:
+            self.app.toast("正在核验或上传，请等待本次任务结束", "info")
+            return
+        items = self._all_selected() if items is None else items
+        if not items:
+            self.app.toast("请先勾选要上传的采集结果", "warning")
+            return
+        if len(items) > single_upload.MAX_SELECTION:
+            self.app.toast(f"请一次选择 1 至 {single_upload.MAX_SELECTION} 条作品", "info")
+            return
+        try:
+            entries = single_upload.entries_from_collected(items)
+        except single_upload.ImportErrorDetail:
+            self.app.toast("所选采集记录的数据格式无效，请重新采集后重试", "error")
+            return
+        self._tcdoc_preparing = True
+        self.tcdoc_upload_btn.setEnabled(False)
+
+        def finished():
+            self._tcdoc_preparing = False
+            self.tcdoc_upload_btn.setEnabled(True)
+
+        try:
+            started = start_upload_review(
+                self, self.app, entries, single=single, on_finished=finished)
+        except Exception:
+            finished()
+            raise
+        if not started:
+            finished()
+
     def _export_items(self, items, warn_empty="暂无勾选条目"):
         if not items:
             self.app.toast(warn_empty, "warning")
@@ -803,15 +845,16 @@ class InfoResultsPage(BasePage):
     # ==================== 删除条目 ====================
 
     def _row_menu(self, key, pos):
-        """右键条目菜单：打开/复制作品链接、删除该条目（从已获取列表移除，不动本地文件）。"""
+        """右键条目菜单：打开/复制链接、上传、删除（不动本地文件）。"""
         lst = self.cols[key]["list"]
         row = lst.indexAt(pos).row()
         if row < 0:
             return
         row += (self.cols[key]["page"] - 1) * self.PAGE_SIZE
-        if row >= len(self.cols[key]["songs"]):
+        songs = self.cols[key]["songs"]
+        if row >= len(songs):
             return
-        info = self.cols[key]["songs"][row]
+        info = songs[row]
         url = self._openable_url(info)
         menu = QMenu(self)
         act_open = act_copy = None
@@ -819,13 +862,18 @@ class InfoResultsPage(BasePage):
             act_open = menu.addAction("打开链接")
             act_copy = menu.addAction("复制链接")
             menu.addSeparator()
+        act_upload = menu.addAction("上传腾讯文档…")
+        act_upload.setEnabled(not self._tcdoc_preparing)
+        menu.addSeparator()
         act = menu.addAction("删除该条目…")
         chosen = menu.exec(lst.viewport().mapToGlobal(pos))
-        if chosen is act_open:
+        if chosen is not None and chosen is act_open:
             self._open_url(url)
-        elif chosen is act_copy:
+        elif chosen is not None and chosen is act_copy:
             QApplication.clipboard().setText(url)
             self.app.toast("链接已复制", "success")
+        elif chosen is act_upload:
+            self._upload_tcdoc([info], single=True)
         elif chosen is act:
             self._delete_items([info])
 

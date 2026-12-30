@@ -433,8 +433,8 @@ class CertificateMakerPage(BasePage):
             "number_year": self._selected_year() or 0,
         }
         try:
-            with open(self._config_path(), "w", encoding="utf-8") as handle:
-                json.dump(data, handle, indent=2, ensure_ascii=False)
+            from toolbox.config_manager import save_config_document
+            save_config_document(data)
         except OSError:
             pass
 

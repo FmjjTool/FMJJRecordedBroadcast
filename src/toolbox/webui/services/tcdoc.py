@@ -17,6 +17,38 @@ from toolbox.webui.jobs import JobCancelled
 BusyError = Conflict
 
 
+def _sync_result_counts(result) -> dict:
+    """只投影既有逐文档结果，不转发错误全文或文档数据。"""
+    if (not isinstance(result, list) or len(result) > display_config.MAX_DOCUMENTS
+            or any(not isinstance(item, dict) for item in result)):
+        raise ValueError("表格同步结果无法确认，请刷新页面后核对")
+    counts = {"count": len(result), "succeeded": 0, "failed": 0, "partial": 0,
+              "tables_partial": 0, "excel_failures": 0, "version_failures": 0,
+              "image_failures": 0}
+    for item in result:
+        images = item.get("images") or {}
+        if not isinstance(images, dict):
+            raise ValueError("表格同步结果无法确认，请刷新页面后核对")
+        failed = (item.get("ok") is not True or bool(item.get("error"))
+                  or bool(item.get("tables_error")))
+        partial = bool(item.get("tables_partial") or item.get("tabs_skipped"))
+        excel = bool(item.get("tables_excel_error") or (
+            not failed and not item.get("tables_unchanged") and not item.get("tables_excel")))
+        version = bool(item.get("version_error"))
+        image = bool(item.get("images_error") or images.get("failed"))
+        counts["tables_partial"] += int(partial)
+        counts["excel_failures"] += int(excel)
+        counts["version_failures"] += int(version)
+        counts["image_failures"] += int(image)
+        if failed:
+            counts["failed"] += 1
+        elif partial or excel or version or image:
+            counts["partial"] += 1
+        else:
+            counts["succeeded"] += 1
+    return counts
+
+
 class TCDocService:
     def __init__(self, jobs):
         self.jobs = jobs
@@ -323,13 +355,6 @@ class TCDocService:
     def writeback_preview(self, tab: str, days: int, limit: int) -> dict:
         return _write_module().preview(tab, days, limit)
 
-    def mapping_import(self, payload: dict) -> dict:
-        return self._mapping.import_table(payload)
-
-    def mapping_rows(self, session: str, page: int, mode: str, sort_column: str,
-                     direction: str, preview: str) -> dict:
-        return self._mapping.page(session, page, mode, sort_column, direction, preview)
-
     def mapping_cloud_rows(self, session: str, page: int, query: str,
                            sort_column: str, direction: str, visible: list[str]) -> dict:
         return self._mapping.cloud_rows(session, page, query, sort_column, direction, visible)
@@ -343,41 +368,13 @@ class TCDocService:
             if operation in {"schema", "refresh"}:
                 return self._mapping.cloud_schema(
                     str(payload.get("tab") or "official"), job.log, cancelled,
-                    str(payload.get("session") or "") if operation == "refresh" else None)
+                    str(payload.get("session") or ""), preserve_undo=operation == "refresh")
             if operation == "preview":
                 return self._mapping.cloud_preview(payload, job.log, cancelled)
             if operation == "apply":
                 return self._mapping.cloud_execute(payload, job.log, cancelled)
             raise ValueError("云端映射操作无效")
         job = self.jobs.submit("tcdoc_mapping_cloud_" + operation, run)
-        return {"job": job.id}
-
-    def start_mapping(self, operation: str, payload: dict) -> dict:
-        if self.jobs is None:
-            raise ValueError("任务服务不可用")
-        sid = str(payload.get("session") or "")
-        reservation = self._mapping.reserve(payload) if operation == "apply" else None
-
-        def run(job):
-            cancelled = lambda: bool(job.cancel_requested)
-            if operation == "schema":
-                result = self._mapping.schema(sid, str(payload.get("tab") or ""), job.log, cancelled)
-            elif operation == "compare":
-                result = self._mapping.compare(payload, job.log, cancelled)
-            elif operation == "apply":
-                result = self._mapping.execute(reservation, job.log, cancelled)
-            else:
-                raise ValueError("表格操作无效")
-            if result.get("cancelled") and not result.get("row_nos"):
-                raise JobCancelled()
-            return result
-
-        try:
-            job = self.jobs.submit("tcdoc_mapping_" + operation, run)
-        except Exception:
-            if reservation is not None:
-                self._mapping.release(sid)
-            raise
         return {"job": job.id}
 
     def start_writeback_upload(self, payload: dict) -> dict:
@@ -578,6 +575,12 @@ class TCDocService:
                     with job_runtime.bind_caller_checkpoint(job.checkpoint):
                         result = action(on_status=browser_step(
                             lambda text: job.log(str(text))))
+                    if kind == "tcdoc_sync":
+                        counts = _sync_result_counts(result)
+                        job.log(f"{title}结束：成功 {counts['succeeded']}，"
+                                f"部分 {counts['partial']}，失败 {counts['failed']}，"
+                                f"共 {counts['count']} 项")
+                        return counts
                     count = len(result) if isinstance(result, list) else 0
                     version_failures = sum(bool(item.get("version_error")) for item in result
                                            if isinstance(item, dict)) if isinstance(result, list) else 0

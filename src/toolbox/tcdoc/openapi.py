@@ -6,23 +6,23 @@
 
 from __future__ import annotations
 
-import csv
-import io
 import json
 import os
 import re
+from contextlib import nullcontext
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 import requests
+from toolbox.tcdoc import table_scope
 
 API_ROOT = "https://docs.qq.com/openapi"
 BATCH = 50
 CRED_KEY = "tcdoc_openapi"
-WRITABLE_DOC_KEY = "DRnd3bkhkQUR1aEJr"
-WRITABLE_TAB_IDS = frozenset({"ss_h2uh2s", "ss_1xgstm"})
+WRITABLE_DOC_KEY = table_scope.DOC_KEY
+# 兼容调用方的能力集合；实际权限还须核对统一子表勾选。
+WRITABLE_TAB_IDS = table_scope.ROW_TAB_IDS
 
 FIELD_TYPES = {
     1: "文本", 2: "数字", 3: "复选框", 4: "日期", 5: "图片", 6: "附件",
@@ -38,9 +38,10 @@ class ApiError(RuntimeError):
 
 
 def validate_write_scope(doc_key: str, tab_id: str) -> None:
-    if doc_key != WRITABLE_DOC_KEY or tab_id not in WRITABLE_TAB_IDS:
-        raise ApiError("禁止回写此目标：仅允许封茗囧菌数据汇总库的官方动态与直播记录"
-                       f"（doc_key={doc_key or '未知'}，tab_id={tab_id or '未知'}）")
+    try:
+        table_scope.require_write(doc_key, tab_id)
+    except table_scope.TableScopeError as exc:
+        raise ApiError(str(exc)) from None
 
 
 # ==================== 凭证（加密存 Cookie 管理器） ====================
@@ -108,7 +109,21 @@ class TdClient:
         self._validate_request(method, url, kwargs)
         kwargs.setdefault("timeout", 30)
         kwargs["allow_redirects"] = False
-        resp = self.sess.request(method, url, headers=self._headers(), **kwargs)
+        payload = kwargs.get("json")
+        from toolbox.tcdoc import protection_rules
+        writing = isinstance(payload, dict) and bool(set(payload) & protection_rules.WRITE_OPERATIONS)
+        headers = self._headers()
+        try:
+            effect = nullcontext()
+            if writing:
+                path = urlsplit(url).path
+                match = re.fullmatch(r"/openapi/smartbook/v2/files/([^/]+)/sheets/([^/]+)", path)
+                file_id, sheet_id = (unquote(value, errors="strict") for value in match.groups())
+                effect = table_scope.write_session(self._doc_keys.get(file_id, ""), sheet_id)
+            with effect:
+                resp = self.sess.request(method, url, headers=headers, **kwargs)
+        except table_scope.TableScopeError as exc:
+            raise protection_rules.ProtectionError(str(exc)) from None
         try:
             body = resp.json()
         except ValueError as exc:
@@ -160,7 +175,10 @@ class TdClient:
                         or set(payload["getRecords"]) - {"offset", "limit"})):
                 raise error("数据防护已阻止请求：读取操作格式无效")
             return
-        self.validate_write_target(file_id, sheet_id)
+        try:
+            self.validate_write_target(file_id, sheet_id)
+        except ApiError as exc:
+            raise error(str(exc)) from None
         rules = protection_store.read()[0]
         protection_rules.validate_payload(self._doc_keys.get(file_id, ""), sheet_id,
                                            payload, rules=rules)
@@ -379,83 +397,3 @@ def encode_value(field: dict, value: Any) -> tuple[bool, Any]:
             encoded.append(item)
         return True, encoded
     return False, f"「{title}」类型 {FIELD_TYPES.get(ftype, ftype)} 暂不支持写入"
-
-
-# ==================== 本地文件 ====================
-
-def _dedupe_headers(headers: list[str]) -> list[str]:
-    used: dict[str, int] = {}
-    out = []
-    for header in headers:
-        name = str(header or "").strip() or "列"
-        used[name] = used.get(name, 0) + 1
-        out.append(name if used[name] == 1 else f"{name}_{used[name]}")
-    return out
-
-
-def load_table(path: str) -> tuple[list[str], list[dict]]:
-    suffix = Path(path).suffix.lower()
-    if suffix in (".csv", ".tsv", ".txt"):
-        raw = Path(path).read_bytes()
-        for encoding in ("utf-8-sig", "gbk", "utf-8"):
-            try:
-                text = raw.decode(encoding)
-                break
-            except UnicodeDecodeError:
-                continue
-        else:
-            raise ValueError("CSV 编码无法识别（试过 UTF-8 / GBK）")
-        try:
-            dialect = csv.Sniffer().sniff(text[:4096], delimiters=",\t;")
-        except csv.Error:
-            dialect = csv.excel()
-            if suffix == ".tsv":
-                dialect.delimiter = "\t"
-        rows = list(csv.reader(io.StringIO(text), dialect))
-        if not rows:
-            raise ValueError("文件没有内容")
-        headers = _dedupe_headers(rows[0])
-        out = []
-        for row in rows[1:]:
-            if not any(str(cell).strip() for cell in row):
-                continue
-            out.append({headers[i]: (row[i] if i < len(row) else "")
-                        for i in range(len(headers))})
-        return headers, out
-
-    if suffix in (".xlsx", ".xlsm", ".xltx", ".xltm"):
-        from openpyxl import load_workbook
-        wb = load_workbook(path, read_only=True, data_only=True)
-        ws = wb.active
-        rows = list(ws.iter_rows(values_only=True))
-        wb.close()
-        if not rows:
-            raise ValueError("Excel 没有内容")
-        headers = _dedupe_headers([str(cell or "") for cell in rows[0]])
-        out = []
-        for row in rows[1:]:
-            if not any(cell is not None and str(cell).strip() for cell in row):
-                continue
-            out.append({headers[i]: (row[i] if i < len(row) and row[i] is not None else "")
-                        for i in range(len(headers))})
-        return headers, out
-
-    if suffix == ".json":
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            data = data.get("data") or data.get("rows") or data.get("records") or []
-        if not isinstance(data, list) or not data:
-            raise ValueError("JSON 需要是非空对象数组")
-        if not all(isinstance(item, dict) for item in data):
-            raise ValueError("JSON 数组里每一项都必须是对象")
-        headers: list[str] = []
-        for item in data:
-            for key in item:
-                if key not in headers:
-                    headers.append(str(key))
-        return headers, [{k: item.get(k, "") for k in headers} for item in data]
-
-    raise ValueError("只支持 CSV / TSV / Excel / JSON")
-
-
-# ==================== 差异计算 / 写入 ====================

@@ -129,6 +129,10 @@ class RasterTextBrowser(QTextBrowser):
         self._pixel_owners = owners
 
     def begin_pixels(self, batch):
+        # Reflow can rebuild the owned document from already decoded pixels.
+        # Retire its resources without cancelling that same live batch.
+        if self._pixel_state["batch"] is batch:
+            self._pixel_state["batch"] = None
         self.clear()
         self._pixel_state["batch"] = batch
 

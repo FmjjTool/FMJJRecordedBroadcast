@@ -14,7 +14,7 @@ from .asset_query import CollectedRecordReader
 from .asset_scan import _pinned_scan_directory
 from .config_manager import configured_export_root, export_category_path
 from .media_file_guard import valid_name
-from .utils import MEDIA_DIR_SUFFIX, sanitize_filename
+from .utils import DATA_DIR_SUFFIX, MEDIA_DIR_SUFFIX, _PLATFORM_ALIASES, sanitize_filename
 
 
 def entry_paths(export_root, current, file_path, *, progress=None):
@@ -28,6 +28,26 @@ def entry_paths(export_root, current, file_path, *, progress=None):
                 and _key(it['file_path']) == _key(target)), None)
     if row is None:
         raise ValueError('asset_delta_entry_missing')
+    return _entry_paths(root, bases, row, progress=progress)
+
+
+def related_paths(export_root, entries, *, progress=None):
+    """最新记录的媒体定位；本批复用目录名称，不再搜索其它采集记录。"""
+    root = configured_export_root()
+    if root != Path(export_root) or len(entries) > 4096:
+        raise ValueError('asset_delta_scope_changed')
+    bases, cache, paths = _bases(root), {}, set()
+    for row in entries:
+        paths.update(p for p in _entry_paths(root, bases, row, progress=progress,
+                                             cache=cache, sources=False)
+                     if p.suffix.lower() in archive.MEDIA_EXTENSIONS)
+        if len(paths) > 4096:
+            raise ValueError('asset_delta_recent_limit')
+    return paths
+
+
+def _entry_paths(root, bases, row, *, progress=None, cache=None, sources=True):
+    cache = {} if cache is None else cache
     started, count = time.monotonic(), 0
 
     def check():
@@ -41,6 +61,12 @@ def entry_paths(export_root, current, file_path, *, progress=None):
     def names(folder):
         check()
         folder = _target(folder, bases)
+        if folder in cache:
+            for name in cache[folder]:
+                check()
+                yield name
+            return
+        values, cached_count = [], sum(map(len, cache.values()))
         try:
             with _pinned_scan_directory(folder):
                 with os.scandir(folder) as entries:
@@ -48,9 +74,13 @@ def entry_paths(export_root, current, file_path, *, progress=None):
                         check()
                         if not valid_name(entry.name):
                             raise ValueError('asset_delta_path_invalid')
+                        values.append(entry.name)
+                        if cached_count + len(values) > 100000:
+                            raise ValueError('asset_delta_limit')
                         yield entry.name
         except FileNotFoundError:
-            return
+            values = []
+        cache[folder] = values
 
     paths = {_target(p, bases) for p in _sources(row)}
     known_media = {_target(m['path'], bases) for field in ('media_files', 'archive_copies')
@@ -86,7 +116,7 @@ def entry_paths(export_root, current, file_path, *, progress=None):
             return None
         return build_entry(str(path), data, None, has_raw=False)
 
-    for p in sorted(paths, key=str):
+    for p in sorted(paths, key=str) if sources else ():
         fresh = read(p) if p.suffix.lower() == '.json' else None
         if fresh:
             seeds.append(fresh)
@@ -96,7 +126,15 @@ def entry_paths(export_root, current, file_path, *, progress=None):
         ids.update((platform, str(alias)) for alias in it.get('archive_aliases', ()))
     video_root = export_category_path('video_data', root)
     record_dirs, platform_dirs = {video_root}, set()
-    for name in names(video_root):
+    # 增量回执已经给出源文件，媒体位置由登记过的平台目录名直接定位，
+    # 不为了发现媒体目录而重新列出根目录内上万份历史 JSON。
+    aliases = {name for name, key in _PLATFORM_ALIASES.items() if key == platform}
+    aliases.update(name for key, label in archive.PLATFORMS.items() if key == platform
+                   for name in (key, label))
+    locations = (names(video_root) if sources else
+                 sorted({name + suffix for name in aliases
+                         for suffix in ('', DATA_DIR_SUFFIX, MEDIA_DIR_SUFFIX)}))
+    for name in locations:
         if archive.archive_platform(name) == platform:
             folder = video_root / name
             platform_dirs.add(folder)
@@ -115,8 +153,10 @@ def entry_paths(export_root, current, file_path, *, progress=None):
                     continue
                 folders.add(folder / author)
         # 旧平铺媒体及文件区随附封面，不递归进入其它作者。
-        folders.add(folder)
-    folders.add(video_root)
+        if sources or folder.name.casefold().endswith(MEDIA_DIR_SUFFIX.casefold()):
+            folders.add(folder)
+    if sources:
+        folders.add(video_root)
     owners_by_dir = {}
     for folder in sorted(folders, key=str):
         check()
@@ -165,7 +205,7 @@ def entry_paths(export_root, current, file_path, *, progress=None):
                         return True
         return False
 
-    for folder in sorted(record_dirs, key=str):
+    for folder in sorted(record_dirs, key=str) if sources else ():
         for name in names(folder):
             path = folder / name
             if path in paths or not possible_record(name):
@@ -183,6 +223,11 @@ def entry_paths(export_root, current, file_path, *, progress=None):
     for folder in sorted(folders, key=str):
         owners = owners_by_dir.get(folder)
         normalized = {name.casefold(): owner for name, owner in owners.items()} if owners else {}
+        if not sources and (folder == video_root or (folder.parent == video_root
+                and archive.archive_platform(folder.name)
+                and not folder.name.casefold().endswith(MEDIA_DIR_SUFFIX.casefold()))):
+            # 旧平铺媒体已在 paths 中逐项保留；额外外部补入由刷新变动核对。
+            continue
         for name in names(folder):
             path = folder / name
             if path.suffix.lower() not in archive.MEDIA_EXTENSIONS:

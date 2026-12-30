@@ -50,6 +50,17 @@ def _normalized(plan):
         "id", "name", "source_id", "dataset_id", "match_field", "row_name_source")}
     result["target"] = {key: str(target.get(key) or "") for key in
                         ("doc_key", "doc_name", "tab_id", "tab_name")}
+    if "draft" in plan and not isinstance(plan["draft"], bool):
+        raise ProofreadError("草稿状态无效，请重新保存")
+    result["draft"] = plan.get("draft", False)
+    # Persistence is never proof that current source/target evidence was tested.
+    result["validation_state"] = "untested" if result["draft"] else "requires_retest"
+    for key in ("template_id", "template_version"):
+        value = plan.get(key) or ""
+        if not isinstance(value, (str, int)) or isinstance(value, bool) or len(str(value)) > 200:
+            raise ProofreadError("字段模板标识无效，请重新载入来源")
+        if value:
+            result[key] = str(value)
     if not result["name"].strip() or not result["source_id"] or not result["dataset_id"]:
         raise ProofreadError("请填写方案名称并选择来源数据集后保存")
     if not result["target"]["doc_key"] or not result["target"]["tab_id"]:
@@ -62,9 +73,18 @@ def _normalized(plan):
             binding["replacement"] = str(item.get("replacement") or "")
         if not binding["source"].startswith("/") or not binding["target"] or binding["rule"] not in RULES:
             raise ProofreadError("字段对应或处理规则不完整，请核对后保存")
+        for key in ("canonical_key", "template_id", "template_version"):
+            value = item.get(key) or ""
+            limit = 4096 if key == "canonical_key" else 200
+            if not isinstance(value, (str, int)) or isinstance(value, bool) or len(str(value)) > limit:
+                raise ProofreadError("字段模板标识无效，请重新选择字段")
+            if value:
+                binding[key] = str(value)
         bindings.append(binding)
-    if not bindings or result["match_field"] not in {b["target"] for b in bindings}:
+    if not result["draft"] and (not bindings or result["match_field"] not in {b["target"] for b in bindings}):
         raise ProofreadError("请设置字段对应与目标行匹配键后保存")
+    if result["match_field"] and result["match_field"] not in {b["target"] for b in bindings}:
+        raise ProofreadError("目标行匹配键不在当前字段对应中，请重新选择")
     result["bindings"] = bindings
     result["row_policy"] = normalize_row_policy(plan.get("row_policy"))
     result["account_filter"] = normalize_account_filter(plan.get("account_filter"))

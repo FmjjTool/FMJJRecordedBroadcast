@@ -67,6 +67,12 @@ def _cleanup_error(failure):
             and getattr(failure, 'reason', None) == 'cleanup')
 
 
+def _pipe_queue_limit(value):
+    if type(value) is not int or value not in (64, 256):
+        raise _error('output')
+    return value
+
+
 def _retain(owner):
     _BLOCKED.set()
     if not any(item is owner for item in _RETAINED):
@@ -252,16 +258,18 @@ class _DriverFiles:
 
 class _DriverOwner:
     """Bounded duplex pipes; one native Job owns the driver and browsers."""
-    def __init__(self, timeout):
+    def __init__(self, timeout, *, pipe_queue_limit=64):
+        pipe_queue_limit = _pipe_queue_limit(pipe_queue_limit)
         if _BLOCKED.is_set():
             raise _error('cleanup')
         self.files = self.process = self.job = None
         self._spawn_pending = False
         self.browser_pins = []
-        # 队列只做瞬时缓冲：同步路由转发会在一次导航里连续产生十几条命令，
-        # 4 帧会在几秒内被塞满并让整条驱动永久判死，因此按页面规模放宽。
-        self.incoming = queue.Queue(maxsize=64)
-        self.outgoing = queue.Queue(maxsize=64)
+        # Buffer a bounded event burst. Existing callers retain 64 frames;
+        # the document-body reader may request 256 without changing byte,
+        # per-frame, timeout or process-ownership limits.
+        self.incoming = queue.Queue(maxsize=pipe_queue_limit)
+        self.outgoing = queue.Queue(maxsize=pipe_queue_limit)
         self.stop_requested = threading.Event()
         self.initialized = threading.Event()
         self.done = threading.Event()
@@ -514,7 +522,8 @@ class _DriverOwner:
         self.done.set()
 
 
-def _transport_type():
+def _transport_type(*, pipe_queue_limit=64):
+    pipe_queue_limit = _pipe_queue_limit(pipe_queue_limit)
     try:
         from playwright._impl._transport import Transport
     except ImportError:
@@ -528,7 +537,7 @@ def _transport_type():
             self.stopped = False
 
         async def connect(self):
-            self.owner = _DriverOwner(self.timeout)
+            self.owner = _DriverOwner(self.timeout, pipe_queue_limit=pipe_queue_limit)
 
         def request_stop(self):
             self.stopped = True
@@ -585,8 +594,9 @@ def _transport_type():
 
 
 class _Context:
-    def __init__(self, timeout):
+    def __init__(self, timeout, *, pipe_queue_limit=64):
         self.timeout = timeout
+        self.pipe_queue_limit = _pipe_queue_limit(pipe_queue_limit)
         self.loop = self.connection = self.transport = None
         self.own_loop = False
         self.exited = False
@@ -625,7 +635,7 @@ class _Context:
         def dispatch():
             self.loop.run_until_complete(self.connection.run_as_sync())
         fiber = MainGreenlet(dispatch)
-        self.transport = _transport_type()(self.loop, self.timeout)
+        self.transport = _transport_type(pipe_queue_limit=self.pipe_queue_limit)(self.loop, self.timeout)
         self.connection = Connection(fiber, create_remote_object, self.transport, self.loop)
         def ready(future):
             try:
@@ -666,7 +676,7 @@ class _Context:
             raise _error('driver') from None
         if version not in _SUPPORTED_VERSIONS:
             raise _error('version')
-        transport_type = _transport_type()
+        transport_type = _transport_type(pipe_queue_limit=self.pipe_queue_limit)
         original = out_of_process.PipeTransport
 
         def owned_transport(loop):
@@ -745,11 +755,11 @@ class _Context:
             self._close_loop()
 
 
-def sync_playwright(*, timeout=7200):
+def sync_playwright(*, timeout=7200, pipe_queue_limit=64):
     """Return the bounded local sync context; no process starts before enter()."""
     if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
             or not math.isfinite(timeout) or not 0 < timeout <= 86400):
         raise _error('timeout')
     if _BLOCKED.is_set():
         raise _error('cleanup')
-    return _Context(float(timeout))
+    return _Context(float(timeout), pipe_queue_limit=pipe_queue_limit)

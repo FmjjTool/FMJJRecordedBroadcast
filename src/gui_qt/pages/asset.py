@@ -39,6 +39,10 @@ from gui_qt.common import FlowLayout as _FlowLayout, _fmt, icon_button, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from gui_qt.row_widgets import ElidedLabel
+from gui_qt.tcdoc_upload_dialog import (
+    UploadReviewDialog as _UploadReviewDialog,
+    start_upload_review, upload_error as _upload_error,
+)
 from toolbox import asset_archive, asset_index, asset_review, offline_events
 from toolbox.asset_related import comment_source_stem
 from toolbox.asset_content import (
@@ -323,123 +327,6 @@ class _AssetBatchBar(QWidget):
         required = self.filters.minimumSize().width() + self.actions.minimumSize().width() + 12
         self.box.setDirection(QBoxLayout.TopToBottom if self.width() < required else QBoxLayout.LeftToRight)
 
-
-def _upload_error(error):
-    """只显示面向用户的操作提示，网络或本地异常不直接回显。"""
-    text = str(error or "")
-    if text.startswith(("请一次选择", "本批记录", "数据防护已阻止写入：本批记录数", "另一个上传任务",
-                        "同步前刷新", "刷新状态", "信息获取失败", "网媒账号追踪失败", "拉取腾讯文档失败",
-                        "本批新增下拉选项", "新增选项不在", "字段映射已变化", "无法唯一核对作品链接",
-                        "读回时原帖链接", "新增记录未查回", "读回不一致", "免校对状态", "下拉选项未唯一匹配",
-                        "官方动态记录或链接列异常", "上传任务未启动", "核验任务未启动", "已停止，")):
-        return text
-    if "原帖链接查回" in text or "写入结果" in text:
-        return "写入结果未知，已停止。"
-    if "ret=400002" in text:
-        return "腾讯文档服务端请求超时（ret=400002），已自动重试仍失败，请稍后重新核验。"
-    if "ret=608657" in text:
-        return "腾讯文档服务返回内部异常（ret=608657），已自动重试仍失败，请稍后重新核验。"
-    if any(code in text for code in ("ret=37019", "ret=10302", "ret=10303", "ret=10313")):
-        return ("腾讯文档 OpenAPI 授权或凭据失效，请在账号管理更新 "
-                "Client-Id / Access-Token / Open-Id 后重新核验。")
-    if any(code in text for code in ("ret=10007", "ret=10011")):
-        return "当前腾讯文档 OpenAPI 应用没有该文档或子表的访问权限，请核对授权范围。"
-    if "字段" in text or "发布时间" in text:
-        return "请检查作品的发布时间、必填内容和官方动态表的字段映射。"
-    return "请检查腾讯文档服务状态和官方动态表的访问权限。"
-
-
-class _UploadReviewDialog(QDialog):
-    def __init__(self, parent, review):
-        super().__init__(parent)
-        self._review = review
-        self._upload_btn = None
-        self.setWindowTitle("确认上传选中作品" if review.count else "作品核验结果")
-        self.setMinimumSize(420, 300)
-        area = self.screen().availableGeometry()
-        self.resize(min(900, area.width() - 48, parent.window().width()),
-                    min(640, area.height() - 80, parent.window().height()))
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
-        layout.addWidget(_asset_label("《封茗囧菌数据汇总库》 · 官方动态", "assetSectionTitle"))
-        counts = Counter(row["status"] for row in review.rows)
-        summary = "    ".join(f"{name} {counts[name]} 条" for name in
-                            ("待上传", "未查到", "已上传", "本批重复", "无法核验", "无法上传") if counts[name])
-        layout.addWidget(_asset_label(summary, "assetRowTitle", wrap=True))
-        listing = QListWidget()
-        self._listing = listing
-        listing.setWordWrap(True)
-        listing.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        listing.setSpacing(4)
-        for number, row in enumerate(review.rows, 1):
-            title = " ".join(row["title"].split())[:120]
-            identity = "ID " + row["key"].rsplit(":", 1)[-1] if row["key"] else ""
-            label = "  ·  ".join(filter(None, (platform_cn(row["platform"]), identity, row["detail"])))
-            item = QListWidgetItem(f"{number}.  {row['status']}    {title}\n      {label}")
-            item.setData(Qt.UserRole, number - 1)
-            if row["status"] == "待上传" and review.count:
-                item.setFlags(item.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-                item.setCheckState(Qt.Checked)
-            else:
-                item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
-            listing.addItem(item)
-        layout.addWidget(listing, 1)
-        self.allow_options = None
-        if review.new_options:
-            values = QPlainTextEdit()
-            values.setReadOnly(True)
-            values.setMaximumHeight(100)
-            values.setPlainText("\n".join(f"{title}    {'、'.join(names)}"
-                                           for title, names in review.new_options.items()))
-            layout.addWidget(values)
-            self.allow_options = QCheckBox("允许新建以上下拉选项（仅本次）")
-            layout.addWidget(self.allow_options)
-        note = ("仅新增勾选且标为「待上传」的作品，已有记录保持不变。" if review.count else
-                "按平台和作品 ID 核验。未查到表示云端没有匹配的记录，本次未上传作品。")
-        if review.bypass:
-            note += "本次使用已有快照，请核对云端记录。"
-        layout.addWidget(_asset_label(note, wrap=True))
-        buttons = QDialogButtonBox()
-        cancel = buttons.addButton("取消" if review.count else "关闭", QDialogButtonBox.ActionRole)
-        cancel.clicked.connect(self.reject)
-        cancel.setDefault(True)
-        cancel.setFocus()
-        if review.count:
-            self._upload_btn = buttons.addButton(f"上传 {review.count} 条",
-                                                 QDialogButtonBox.ActionRole)
-            self._upload_btn.setProperty("variant", "primary")
-            self._upload_btn.setAutoDefault(False)
-            self._upload_btn.clicked.connect(self.accept)
-            if self.allow_options is not None:
-                self.allow_options.toggled.connect(self._update_upload_button)
-            listing.itemChanged.connect(self._update_upload_button)
-            self._update_upload_button()
-        layout.addWidget(buttons)
-
-    def selected_row_indexes(self) -> list[int]:
-        selected = []
-        for index in range(self._listing.count()):
-            item = self._listing.item(index)
-            if item.checkState() == Qt.Checked and item.flags() & Qt.ItemIsUserCheckable:
-                selected.append(int(item.data(Qt.UserRole)))
-        return selected
-
-    def _update_upload_button(self, _item=None) -> None:
-        if self._upload_btn is None:
-            return
-        count = len(self.selected_row_indexes())
-        options_ok = self.allow_options is None or self.allow_options.isChecked()
-        self._upload_btn.setText(f"上传 {count} 条" if count else "请选择待上传作品")
-        self._upload_btn.setEnabled(count > 0 and options_ok)
-
-    def accept(self):
-        try:
-            self._review.set_selection(self.selected_row_indexes())
-        except ValueError as exc:
-            QMessageBox.information(self, "请选择作品", str(exc))
-            return
-        super().accept()
 
 
 def _no_dl_store_path() -> Path:
@@ -1307,12 +1194,13 @@ class _IndexRun:
 
     def status(self):
         stage, done, total, unit = self.latest
+        label = {"entries": "条索引", "records": "条记录", "names": "个名称"}.get(unit, "个文件")
         if total:
             counts = (f"{_fmt_size(done)} / {_fmt_size(total)}" if unit == "bytes"
-                      else f"{done:,} / {total:,}")
+                      else f"{done:,} / {total:,} {label}")
             stage += f"  {counts}  ({done * 100 // total}%)"
         elif done:
-            stage += f"  {done:,} 个文件"
+            stage += f"  {_fmt_size(done)}" if unit == "bytes" else f"  {done:,} {label}"
         return stage, done, total
 
     def cancel(self):
@@ -2713,7 +2601,7 @@ class AssetPage(BasePage):
         refresh_menu = QMenu(self.archive_refresh_btn)
         recent_action = refresh_menu.addAction(
             "刷新最新（24小时内）", lambda: self._refresh_collected(keep_page=True, recent=True))
-        recent_action.setToolTip("先比较库内外最新文件时间，只拉入近24小时的新候选及关联内容，不按作品发布时间筛选")
+        recent_action.setToolTip("读取软件采集、导出在近24小时登记的增量路径；手工放入或外部修改请用刷新变动")
         refresh_action = refresh_menu.addAction("刷新变动", lambda: self._refresh_collected(keep_page=True))
         refresh_action.setToolTip("核对全库文件戳，补查新增、修改、改名和删除，只重算有变化的作品")
         rebuild_action = refresh_menu.addAction("整库重建", lambda: self._refresh_collected(rebuild=True))
@@ -3974,9 +3862,12 @@ class AssetPage(BasePage):
                     scope[0], cat=cat, on_progress=lambda n: run.progress("扫描目录", n))
                 metadata = {"truncated": truncated}
             else:
+                from toolbox.asset_source_changes import current_cursor
+                source_cursor = current_cursor(scope[0])
                 items = self._load_disk_items(scope[0], progress=run.progress)
                 metadata = {"archive_schema": asset_archive.SCHEMA,
-                            "archive_match_schema": asset_archive.MATCH_SCHEMA}
+                            "archive_match_schema": asset_archive.MATCH_SCHEMA,
+                            "source_cursor": source_cursor}
             # 失败不替换旧清单；原始文件仍是事实来源，数据库仅保存展示索引。
             run.saving = True
             run.progress("保存索引")
@@ -4027,6 +3918,8 @@ class AssetPage(BasePage):
                         self.app.toast("尚无可用归档索引，请在刷新菜单中选择整库重建", "info")
                     elif str(err) == "asset_delta_recent_limit":
                         self.app.toast("近24小时变动超过单批上限，本次未保存，请选择刷新变动", "warning")
+                    elif str(err) == "asset_delta_recent_gap":
+                        self.app.toast("采集增量记录不连续，本次未保存，请选择刷新变动补查", "warning")
                     elif str(err) == "asset_delta_entry_missing":
                         self.app.toast("此条已不在当前索引，请刷新变动后重新选择", "info")
                     elif str(err).startswith("asset_delta_"):
@@ -4042,8 +3935,10 @@ class AssetPage(BasePage):
                 # 只更新可能独立变化的文件夹选项，保留下载时按需读取的原文。
                 if (same_view and keep_page and not from_cache and not previous_error and not changed_covers
                         and scope == self._loaded_view_scope
-                        and metadata == self._loaded_view_metadata
+                        and {k: v for k, v in metadata.items() if k != "source_cursor"}
+                        == {k: v for k, v in self._loaded_view_metadata.items() if k != "source_cursor"}
                         and items == self._loaded_view_items):
+                    self._loaded_view_metadata = metadata
                     if self._view_mode == "entries":
                         if not sync and not recent:
                             self._rebuild_folder_options(items)
@@ -6219,7 +6114,7 @@ class AssetPage(BasePage):
         if len(items) > single_upload.MAX_SELECTION:
             self.app.toast(f"请分批勾选，每次最多核验 {single_upload.MAX_SELECTION} 条作品", "info")
             return
-        # 固定点击时的筛选结果与媒体清单，后续切页、刷新或重新勾选都不扩大提交范围。
+        # 固定点击时的筛选结果与媒体清单，切页或重新勾选不扩大本次范围。
         entries = [dict(it) for it in items]
         for entry in entries:
             entry.pop("archive_copies", None)
@@ -6228,99 +6123,20 @@ class AssetPage(BasePage):
                 entry["media_files"] = [dict(m) if isinstance(m, dict) else m for m in entry["media_files"]]
         self._tcdoc_preparing = True
         self._set_batch_enabled(True)
-        stop = threading.Event()
-        dialog = QProgressDialog("正在核验官方动态…", "停止", 0, 0, self)
-        dialog.setWindowTitle("核验选中" if check_only else "上传到腾讯文档")
-        dialog.setMinimumWidth(420)
-        dialog.setMinimumDuration(0)
-        dialog.canceled.connect(stop.set)
-        dialog.show()
-        verified = 0
-        finished = False
 
-        def finish():
-            nonlocal finished
-            finished = True
-            dialog.hide()
-            dialog.deleteLater()
+        def finished():
             self._tcdoc_preparing = False
             self._set_batch_enabled(self._view_mode == "entries")
 
-        def update(text):
-            if not finished and not stop.is_set():
-                dialog.setLabelText(text)
-
-        def emit(event):
-            nonlocal verified
-            phase = event.get("phase")
-            if phase == "readback" and event.get("verified"):
-                verified += 1
-            messages = {"refresh": "正在执行同步前刷新…", "checking": "正在核验官方动态…",
-                        "preview": "正在复核云端记录…", "image_uploaded": "正在上传图片…",
-                        "record_created": "已写入，正在读回核验…", "readback": f"已核验新增 {verified} 条"}
-            if phase == "refresh" and event.get("step"):
-                messages[phase] = f"同步前刷新 · {event['step']}…"
-            if phase == "preparing":
-                messages[phase] = f"正在检查作品和图片 {event['current']} / {event['total']}…"
-            if phase in messages:
-                common.post_to_main(update, messages[phase])
-
-        def prepare():
-            return single_upload.review_entries(entries, check_only=check_only, single=single,
-                                                cancel=stop.is_set, emit=emit)
-
-        def done(receipt, err):
-            finish()
-            if err or not receipt:
-                title = "已停止上传" if stop.is_set() else "上传未完成"
-                QMessageBox.warning(self, title, f"已读回核验 {verified} 条。{_upload_error(err)}\n"
-                                    "请先核验选中作品，确认云端结果后再操作。")
-                return
-            added = receipt["added"]
-            if any(not item.get("verified") for item in added):
-                QMessageBox.warning(self, "读回未通过", "请先核对官方动态表，再决定是否重新上传。")
-                return
-            summary = f"新增并核验 {len(added)} 条，跳过 {len(entries) - len(added)} 条"
-            if receipt.get("created_options"):
-                summary += f"，新增 {sum(map(len, receipt['created_options'].values()))} 个下拉选项"
-            if receipt.get("comment_image_failures"):
-                summary += f"，{receipt['comment_image_failures']} 张评论区图片未上传"
-            if receipt.get("bypass"):
-                summary += "。本次使用已有快照，请核对云端记录"
-            self.app.toast(summary, "success" if added else "info")
-
-        def prepared(review, err):
-            if err or not review or stop.is_set():
-                finish()
-                if stop.is_set():
-                    self.app.toast("已停止核验，未上传作品", "info")
-                else:
-                    QMessageBox.warning(self, "核验未完成", _upload_error(err) + "\n本次未上传作品。")
-                return
-            dialog.hide()
-            window = _UploadReviewDialog(self, review)
-            if not review.count:
-                finish()
-                window.setAttribute(Qt.WA_DeleteOnClose)
-                window.show()
-                return
-            accepted = window.exec() == QDialog.Accepted
-            approved = window.allow_options is not None and window.allow_options.isChecked()
-            window.deleteLater()
-            if not accepted:
-                finish()
-                return
-            dialog.setLabelText("正在复核并上传，停止后会先核验当前记录…")
-            dialog.show()
-
-            def work():
-                return review.submit(confirmed=True, allow_new_options=approved, emit=emit)
-
-            if run_bg(work, done, owner=self) is None:
-                done(None, "上传任务未启动，请重试")
-
-        if run_bg(prepare, prepared, owner=self) is None:
-            prepared(None, "核验任务未启动，请重试")
+        try:
+            started = start_upload_review(
+                self, self.app, entries, check_only=check_only, single=single,
+                on_finished=finished)
+        except Exception:
+            finished()
+            raise
+        if not started:
+            finished()
 
     def _set_no_dl_manual(self, key):
         """用户手动标记某条目不可下载（持久化 + 行级刷新）。"""

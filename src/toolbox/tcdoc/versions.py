@@ -506,12 +506,18 @@ def capture_body(doc: dict, *, path=None, complete: bool = True) -> dict:
     with _probe_scope(_check_active) as probe:
         assets = _Assets(probe)
         with _read_database(Path(path or _data_root() / "pages.db")) as conn:
+            from . import archive, body_preview as limits
+            guard.validate_schema(conn, (archive._SCHEMA, archive._SCHEMA + guard.CAPTURE_SCHEMA,
+                archive._SCHEMA_V2, archive._SCHEMA_V2 + guard.CAPTURE_SCHEMA,
+                *archive._legacy_schemas()), 3, meta_version=True)
             names = {r[0] for r in _records(conn, "SELECT name FROM sqlite_master WHERE type='table'")}
             if "pages" not in names:
                 raise VersionError("暂无可保存的本地正文")
             image_map = ({r["page_id"]: _json_read(str(r["images_json"] or "[]").encode())
                           for r in _records(conn, "SELECT page_id,images_json FROM page_assets WHERE doc_key=?", (key,))}
                          if "page_assets" in names else {})
+            formats = (archive._format_records(conn, key, check=_check_active)
+                       if 'page_formats' in names else {})
             for item in _records(conn, "SELECT page_id,title,level,page_order,content,fetched_at FROM pages "
                                      "WHERE doc_key=? ORDER BY page_order,page_id", (key,)):
                 if len(pages) >= MAX_RECORDS:
@@ -526,8 +532,10 @@ def capture_body(doc: dict, *, path=None, complete: bool = True) -> dict:
                                    "width": int(image.get("width") or 0), "height": int(image.get("height") or 0),
                                    **assets.add(image.get("path"), source="body", status=image.get("status"))})
                 pages.append({"id": item["page_id"], "title": item["title"], "text": item["content"],
+                              "html": formats.get(item["page_id"], ''),
                               "level": item["level"], "order": item["page_order"], "fetched_at": item["fetched_at"],
                               "images_captured": item["page_id"] in image_map, "images": images})
+                limits.html_bytes(pages[-1]['html'], image_count=len(images), check=_check_active)
             conn.rollback()
             _check_active()
     return _write(doc, "body", [], pages, assets, complete)
@@ -772,15 +780,26 @@ def _local_content(doc_key, version_id, expected_stamp):
             if rows > MAX_RECORDS:
                 raise access.LocalAccessError("resources")
         sheets.append(descriptor)
+    html_total = 0
     for page in content["pages"]:
         operation.step()
-        if (type(page) is not dict or set(page) != {"id", "title", "text",
-                "level", "order", "fetched_at", "images_captured", "images"}
+        fields = {"id", "title", "text", "level", "order", "fetched_at", "images_captured", "images"}
+        if (type(page) is not dict or set(page) not in (fields, fields | {'html'})
                 or type(page["text"]) is not str):
             raise VersionError("采集版本正文结构无效")
+        from . import body_preview as limits
+        try:
+            html_total += limits.html_bytes(page.get('html', ''),
+                image_count=len(page['images']) if type(page['images']) is list else 0,
+                check=operation.step)
+        except (ValueError, RuntimeError, TypeError):
+            raise VersionError("采集版本正文排版无效") from None
+        if html_total > limits.MAX_HTML_BYTES:
+            raise access.LocalAccessError('resources')
         descriptor = {key: page[key] for key in ("id", "title", "level",
                       "order", "fetched_at", "images_captured", "images")}
         descriptor["total_chars"] = len(page["text"])
+        descriptor['html'] = page.get('html', '')
         access.validate_page(descriptor)
         _validate_images(page["images"], manifest)
         if page["id"] in seen_pages:

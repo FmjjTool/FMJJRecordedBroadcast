@@ -12,7 +12,7 @@ import sqlite3
 import stat
 import tempfile
 import threading
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from functools import lru_cache, wraps
 from pathlib import Path
 
@@ -32,6 +32,10 @@ class StorageSchemaError(RuntimeError):
 
 class StaleCaptureError(RuntimeError):
     """采集启动后已有更新的采集，旧结果不得发布。"""
+
+
+class StorageBusyError(RuntimeError):
+    """另一个本地流程仍持有库锁；本次未进入受锁保护的操作。"""
 
 
 def validate_capture_key(value):
@@ -145,7 +149,11 @@ def workflow_gate(path):
     lock_path = checked_path(path.with_name(path.name + '.workflow.lock'))
     # durable_io 的线程等待与 OS 等待各最多 timeout；总等待合作式限制在 10 秒内。
     timeout = min(5.0, scope.remaining() / 2) if scope is not None else 5.0
-    with exclusive_file_lock(lock_path, timeout=timeout):
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(exclusive_file_lock(lock_path, timeout=timeout))
+        except TimeoutError:
+            raise StorageBusyError('腾讯文档本地处理正在进行，请稍后重试') from None
         if scope is not None:
             scope.remaining()
         check_active()
@@ -222,7 +230,7 @@ def validate_schema(conn, scripts, version, *, optional_scripts=(), meta_version
     actual = _layout(conn)
     if meta_version and ('table', 'archive_meta') in actual:
         row = conn.execute("SELECT value FROM archive_meta WHERE key='schema_version'").fetchone()
-        if row and str(row[0]) not in ('1', '2'):
+        if row and str(row[0]) not in tuple(str(number) for number in range(1, version + 1)):
             raise StorageSchemaError('正文数据库版本不受支持，请先升级程序')
     optional = [_template(script) for script in optional_scripts]
     for script in scripts:
@@ -279,8 +287,8 @@ def _logical_digest(conn):
     return digest.hexdigest()
 
 
-def migration_backup(conn, path, suffix, validate):
-    """与待迁移源库逻辑内容一致才采用备份；发布绝不覆盖。"""
+def migration_backup(conn, path, suffix, validate, *, versioned=False):
+    """与源库一致才采用；显式允许时为合法历史备份另存新版本。"""
     path = checked_path(path)
     target = checked_path(path.with_name(path.name + suffix))
     started = not conn.in_transaction
@@ -289,18 +297,30 @@ def migration_backup(conn, path, suffix, validate):
     fd = temporary = None
     try:
         source_digest = _logical_digest(conn)
-        def verify(candidate):
+        def backup_digest(candidate):
             with closing(connect(candidate, readonly=True)) as backup:
                 backup.execute("BEGIN")
                 result = backup.execute('PRAGMA integrity_check').fetchall()
                 if result != [('ok',)]:
                     raise StorageSchemaError('迁移备份完整性校验失败')
                 present, _ = validate(backup)
-                if not present or _logical_digest(backup) != source_digest:
-                    raise StorageSchemaError('迁移备份与当前数据库内容不一致，已停止修改')
+                if not present:
+                    raise StorageSchemaError('迁移备份没有可验证的数据库结构')
+                return _logical_digest(backup)
+        def verify(candidate):
+            if backup_digest(candidate) != source_digest:
+                raise StorageSchemaError('迁移备份与当前数据库内容不一致，已停止修改')
         if target.exists():
-            verify(target)
-            return source_digest
+            if backup_digest(target) == source_digest:
+                return source_digest
+            if not versioned:
+                raise StorageSchemaError('迁移备份与当前数据库内容不一致，已停止修改')
+            # 已通过完整性与已知结构检查的历史备份保持不动。正文库可在
+            # 迁移前继续合法变化；为本次源快照单独备份，不覆盖旧恢复点。
+            target = checked_path(target.with_name(target.name + '.' + source_digest))
+            if target.exists():
+                verify(target)
+                return source_digest
         fd, temporary = tempfile.mkstemp(prefix=target.name + '.', suffix='.tmp', dir=target.parent)
         os.close(fd)
         fd = None
@@ -334,7 +354,8 @@ def migration_backup(conn, path, suffix, validate):
 
 
 def initialize(conn, path, schema, *, version, legacy=(), current_variants=(), optional=(),
-               suffix='.pre-sec17-history-storage.bak', migrate=None, meta_version=False):
+               suffix='.pre-sec17-history-storage.bak', migrate=None, meta_version=False,
+               versioned_backup=False):
     """识别→验证备份→单事务迁移；失败回滚 DDL、数据与版本。"""
     scripts = (schema, *current_variants, *legacy, '')
     validate = lambda source: validate_schema(source, scripts, version,
@@ -344,7 +365,8 @@ def initialize(conn, path, schema, *, version, legacy=(), current_variants=(), o
     current_match = any(all(actual.get(k) == v for k, v in _template(script).items())
                         for script in (schema, *current_variants))
     needs_backup = present and (declared == 0 or not current_match)
-    backup_digest = migration_backup(conn, path, suffix, validate) if needs_backup else None
+    backup_digest = migration_backup(conn, path, suffix, validate,
+        versioned=versioned_backup) if needs_backup else None
     conn.execute('PRAGMA journal_mode=WAL')
     configure(conn)
     conn.execute('BEGIN IMMEDIATE')
@@ -360,7 +382,7 @@ def initialize(conn, path, schema, *, version, legacy=(), current_variants=(), o
             migrate(conn)
         conn.execute('PRAGMA user_version=' + str(int(version)))
         if meta_version:
-            conn.execute("INSERT OR REPLACE INTO archive_meta VALUES ('schema_version','2')")
+            conn.execute("INSERT OR REPLACE INTO archive_meta VALUES ('schema_version',?)", (str(version),))
         validate_schema(conn, (schema, *current_variants), version, optional_scripts=optional, meta_version=meta_version)
         commit(conn)
     except BaseException:

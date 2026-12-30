@@ -2,7 +2,9 @@
 
 tables/images remain the only writers; their known legacy/schema-2 layouts are
 read without initialization, migration or mkdir. A stamp binds selected-document
-content, not an account. Observed closed-file checks are not HANDLE isolation.
+version, not an account. Only requested rows are decoded. Observed DB/WAL
+changes trigger document revalidation; they do not version unrelated documents.
+File identity checks are not HANDLE isolation or adversarial tamper proof.
 """
 from __future__ import annotations
 
@@ -296,7 +298,8 @@ def _decode_json(encoded, state, check):
     return value
 
 
-def _records(conn, table, columns, doc_key, maximum, limits, integer=(), nullable=(), order='rowid'):
+def _records(conn, table, columns, doc_key, maximum, limits, integer=(), nullable=(),
+             order='rowid', *, tab_id=None, limit=None, offset=0, record_ids=None):
     """Only private fixed SQL identifiers; quota/type checks precede TEXT fetch."""
     operation = _local().active_operation()
     clauses, measurements = [], ['COUNT(*)']
@@ -310,8 +313,24 @@ def _records(conn, table, columns, doc_key, maximum, limits, integer=(), nullabl
             clauses.append(clause)
             measurements.extend((f'COALESCE(MAX(length(CAST({name} AS BLOB))),0)',
                                  f'COALESCE(SUM(length(CAST({name} AS BLOB))),0)'))
-    bounded = conn.execute(f'SELECT {",".join(measurements)} FROM {table} WHERE doc_key=?', (doc_key,)).fetchone()
-    invalid = conn.execute(f'SELECT COUNT(*) FROM {table} WHERE doc_key=? AND ({" OR ".join(clauses)})', (doc_key,)).fetchone()
+    where, parameters = 'doc_key=?', [doc_key]
+    if tab_id is not None:
+        where += ' AND tab_id=?'
+        parameters.append(tab_id)
+    if record_ids is not None:
+        if not record_ids:
+            return
+        where += ' AND record_id IN (' + ','.join('?' for _ in record_ids) + ')'
+        parameters.extend(record_ids)
+    # Limit the SQL relation before inspecting TEXT when a bounded recent list
+    # is requested. Selected table rows are bounded separately before sorting.
+    source = table
+    if limit is not None:
+        source = f'(SELECT {",".join(columns)} FROM {table} WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?)'
+        parameters.extend((limit, offset))
+        where = '1'
+    bounded = conn.execute(f'SELECT {",".join(measurements)} FROM {source} WHERE {where}', parameters).fetchone()
+    invalid = conn.execute(f'SELECT COUNT(*) FROM {source} WHERE {where} AND ({" OR ".join(clauses)})', parameters).fetchone()
     if not invalid or invalid[0]:
         _reject()
     if not bounded or bounded[0] > maximum:
@@ -327,7 +346,8 @@ def _records(conn, table, columns, doc_key, maximum, limits, integer=(), nullabl
         _reject('resources')
     operation.charge(total)
     operation.check()
-    cursor = conn.execute(f'SELECT {",".join(columns)} FROM {table} WHERE doc_key=? ORDER BY {order} LIMIT ?', (doc_key, maximum + 1))
+    selected_order = '' if limit is not None else f' ORDER BY {order}'
+    cursor = conn.execute(f'SELECT {",".join(columns)} FROM {source} WHERE {where}{selected_order} LIMIT ?', (*parameters, maximum + 1))
     while True:
         operation.check()
         rows = cursor.fetchmany(16)
@@ -347,66 +367,219 @@ def _clean_summary(value):
                    for ch in value)
 
 
-def _snapshot(conn, doc_key, has_images, has_capture):
-    sheets, by_tab, changes, image_counts, nodes = [], {}, [], {}, [0]
-    digest = hashlib.sha256()
-    def feed(table, row):
-        # 逐块身份核对会把 33k 行放大成数秒；_records 的逐行 step 已按
-        # STEP_CHECK_INTERVAL 批次核对，操作边界与结果校验仍是完整核对。
-        for chunk in json.JSONEncoder(ensure_ascii=True, allow_nan=False, separators=(',', ':')).iterencode([table, *row]):
-            digest.update(chunk.encode('ascii'))
-        digest.update(b'\n')
-    feed('selected', (doc_key,))
+def _read_sheets(conn, doc_key, tab_id=None):
+    sheets, nodes = [], [0]
     for row in _records(conn, 'sheets', ('tab_id','tab_name','kind','cols_json','n_rows','skipped','fetched_at'), doc_key, MAX_SHEETS,
             {'tab_id':256,'tab_name':2048,'kind':256,'cols_json':MAX_JSON_BYTES,'fetched_at':256},
-            integer=('n_rows','skipped'), nullable=('tab_name','kind','fetched_at')):
-        feed('sheets', row)
+            integer=('n_rows','skipped'), nullable=('tab_name','kind','fetched_at'), tab_id=tab_id):
         tab, name, kind, encoded, count, skipped, fetched = row
         if skipped not in (0, 1):
             _reject()
         sheet = dict(tab_id=tab, tab_name=name or '', kind=kind or '', columns=_preflight(encoded,nodes), n_rows=count, skipped=bool(skipped), fetched_at=fetched or '')
         _sheet(sheet)
         sheets.append(sheet)
-        by_tab[tab] = []
-    for row in _records(conn, 'rows', ('tab_id','record_id','row_no','data_json','row_hash','updated_ts','synced_at'), doc_key, MAX_ROWS,
-            {'tab_id':256,'record_id':512,'data_json':MAX_JSON_BYTES,'row_hash':64,'updated_ts':256,'synced_at':256},
-            integer=('row_no',), nullable=('updated_ts','synced_at'), order='tab_id,row_no,record_id'):
-        feed('rows', row)
-        tab, record, number, encoded, _, updated, _ = row
-        if tab not in by_tab or not _text(record,512,empty=False):
-            _reject()
-        values = _preflight(encoded,nodes)
-        _values(values)
-        by_tab[tab].append(dict(record_id=record,row_no=number,values=values,updated_ts=updated))
-    # 变更视图只用到 ts/tab_name/kind/record_id/summary；before/after JSON 从不
-    # 返回界面，却占该文档 40 MB 文本预算，会把整页概览顶到 resources 拒绝。
+    return sheets
+
+
+def _read_changes(conn, doc_key, limit):
+    changes = []
     for row in _records(conn,'changes',('id','ts','tab_id','tab_name','kind','record_id','summary'), doc_key, MAX_CHANGES,
             {'ts':256,'tab_id':256,'tab_name':2048,'kind':64,'record_id':512,'summary':16384},
-            integer=('id',), order='id DESC'):
-        feed('changes',row)
+            integer=('id',), order='id DESC', limit=limit):
         _, ts, _, name, kind, record, summary = row
         change = dict(ts=ts,tab_name=name,kind=kind,record_id=record,summary=_clean_summary(summary))
         if kind not in ('新增','修改','删除') or any(not _change_text(k,change[k]) for k in _CHANGE):
             _reject()
         changes.append(change)
-    for row in _records(conn,'doc_meta',('rev','updated_at'),doc_key,1,{'rev':4096,'updated_at':256},nullable=('rev','updated_at')):
-        feed('doc_meta',row)
+    return changes
+
+
+def _observed_version(files):
+    # SHM lock bookkeeping changes when readers attach; it is not content.
+    return (files[0], files[1], files[3])
+
+
+def _version_stamp(conn, doc_key, has_capture):
+    """Hash bounded document metadata without fetching every row's JSON.
+
+    tables.save_doc is the sole row writer and updates data_json/row_hash in
+    the same transaction. Include row identity/order as well as that stored
+    content hash: second-resolution timestamps and capture tickets alone do
+    not identify a saved document. Image download progress is independent of
+    table data; its current counts are read with each requested page.
+    """
+    digest = hashlib.sha256()
+    def feed(table, row):
+        digest.update(json.dumps((table,row),ensure_ascii=True,separators=(',',':')).encode('ascii'))
+        digest.update(b'\n')
+    feed('version',('table-view-v3',doc_key))
+    sources = (
+        ('sheets',('tab_id','tab_name','kind','cols_json','n_rows','skipped','fetched_at'),MAX_SHEETS,
+         {'tab_id':256,'tab_name':2048,'kind':256,'cols_json':MAX_JSON_BYTES,'fetched_at':256},
+         ('n_rows','skipped'),('tab_name','kind','fetched_at'),'rowid',None),
+        ('rows',('tab_id','row_no','record_id','row_hash','updated_ts','synced_at'),MAX_ROWS,
+         {'tab_id':256,'record_id':512,'row_hash':64,'updated_ts':256,'synced_at':256},
+         ('row_no',),('row_hash','updated_ts','synced_at'),'tab_id,row_no,record_id',None),
+        ('doc_meta',('rev','updated_at'),1,{'rev':4096,'updated_at':256},
+         (),('rev','updated_at'),'rowid',None),
+        # Only the public recent-change projection participates, not the
+        # potentially large before/after bodies or unrequested older history.
+        ('changes',('id','ts','tab_id','tab_name','kind','record_id','summary'),60,
+         {'ts':256,'tab_id':256,'tab_name':2048,'kind':64,'record_id':512,'summary':16384},
+         ('id',),(),'id DESC',60),
+    )
+    for table,columns,maximum,limits,integer,nullable,order,limit in sources:
+        feed(table,())
+        for row in _records(conn,table,columns,doc_key,maximum,limits,integer=integer,
+                nullable=nullable,order=order,limit=limit):
+            feed(table,row)
     if has_capture:
+        feed('capture',())
         for row in _records(conn,'_tcdoc_capture_state',('generation',),doc_key,1,{},integer=('generation',)):
             feed('capture',row)
+    return digest.hexdigest()
+
+
+def _row_count(conn, doc_key, tab_id=None):
+    where, values = 'doc_key=?', [doc_key]
+    if tab_id is not None:
+        where += ' AND tab_id=?'
+        values.append(tab_id)
+    count = conn.execute('SELECT COUNT(*) FROM rows WHERE '+where, values).fetchone()[0]
+    if not _int(count, MAX_ROWS):
+        _reject('resources')
+    return count
+
+
+def _image_counts(conn, doc_key, tab_id, has_images):
+    counts = dict(total=0,done=0,failed=0,pending=0)
     if has_images:
-        columns=('tab_id','record_id','field','idx','tab_name','row_no','summary','url','image_key','local_path','file_size','status','error','updated_at')
-        for row in _records(conn,'images',columns,doc_key,MAX_IMAGES,{'url':128*1024,'local_path':32760,'summary':16384},
-                integer=('idx','row_no','file_size'),nullable=('tab_name','summary','url','image_key','local_path','error','updated_at'),order='tab_id,record_id,field,idx'):
-            feed('images',row)
-            tab, status = row[0], row[11]
-            if not _text(tab,256,empty=False) or status not in ('pending','done','failed'):
-                _reject()
-            counts = image_counts.setdefault(tab,dict(total=0,done=0,failed=0,pending=0))
-            counts['total'] += 1
-            counts[status] += 1
-    _render([dict(s,rows=by_tab[s['tab_id']]) for s in sheets])
-    return dict(cache_stamp=digest.hexdigest(),sheets=sheets,by_tab=by_tab,changes=changes,images=image_counts)
+        row = conn.execute("SELECT COUNT(*),COALESCE(SUM(status='done'),0),COALESCE(SUM(status='failed'),0),COALESCE(SUM(status='pending'),0) FROM images WHERE doc_key=? AND tab_id=?",(doc_key,tab_id)).fetchone()
+        if any(not _int(count,MAX_IMAGES) for count in row) or row[0] != sum(row[1:]):
+            _reject('resources')
+        counts = dict(zip(('total','done','failed','pending'),row))
+    return counts
+
+
+def _read_rows(conn, doc_key, tab_id, page_size, offset=0, *, record_ids=None, reverse=False):
+    rows, nodes = [], [0]
+    for record, number, encoded in _records(conn,'rows',('record_id','row_no','data_json'),doc_key,page_size,
+            {'record_id':512,'data_json':MAX_JSON_BYTES},integer=('row_no',),
+            order='row_no DESC,record_id DESC' if reverse else 'row_no,record_id',
+            tab_id=tab_id,limit=page_size,offset=offset,record_ids=record_ids):
+        if not _text(record,512,empty=False):
+            _reject()
+        values = _preflight(encoded,nodes)
+        _values(values)
+        rows.append(dict(record_id=record,row_no=number,values=values))
+    if record_ids is not None:
+        by_id = {r['record_id']:r for r in rows}
+        if len(by_id) != len(record_ids):
+            _reject('changed')
+        rows = [by_id[record] for record in record_ids]
+    return rows
+
+
+def _sorted_ids(conn, doc_key, sheet, options, offset, total):
+    """SQLite extracts only ordering cells; full JSON is decoded after LIMIT."""
+    from functools import lru_cache
+    from . import table_preview
+    tab_id = sheet['tab_id']
+    column = options['sort_column']
+    if column and column not in _columns(sheet['columns']):
+        _reject('input')
+    newest_first = options['newest_first'] and sheet['kind'] != 'grid'
+    newest = ''
+    if newest_first:
+        newest = table_preview.date_column(sheet,[])
+        if not newest and total:
+            sample = _read_rows(conn,doc_key,tab_id,min(20,total))
+            newest = table_preview.date_column(sheet,sample)
+    terms = []
+    if column:
+        terms.append((column,options['descending']))
+    if newest and newest != column:
+        terms.append((newest,True))
+    if not terms:
+        return None
+    # Reject oversize/type-invalid JSON before SQLite's JSON table-valued parser
+    # sees it. The cap covers only this table and never returns all its bodies.
+    bounded = conn.execute("SELECT COUNT(*),COALESCE(MAX(length(CAST(data_json AS BLOB))),0),COALESCE(SUM(length(CAST(data_json AS BLOB))),0),SUM(typeof(data_json)!='text') FROM rows WHERE doc_key=? AND tab_id=?",(doc_key,tab_id)).fetchone()
+    if (bounded[0] != total or bounded[1] > MAX_JSON_BYTES or bounded[2] > MAX_TEXT_BYTES
+            or bounded[3]):
+        _reject('resources')
+    operation = _local().active_operation()
+    operation.charge(bounded[2])
+    failure = []
+    @lru_cache(maxsize=4096)
+    def key(value):
+        return table_preview._preview_sort_key(value)
+    def empty(value):
+        try:
+            operation.step()
+            if value is not None:
+                if type(value) is not str:
+                    _reject()
+                _local().validate_cell(value)
+            return int(key(value) == (9,0))
+        except BaseException as error:
+            failure.append(error)
+            raise
+    def compare(left,right):
+        try:
+            a,b = key(left),key(right)
+            return (a>b)-(a<b)
+        except BaseException as error:
+            failure.append(error)
+            raise
+    conn.create_function('tcdoc_empty',1,empty)
+    conn.create_collation('tcdoc_preview',compare)
+    cells, orders, parameters = [], [], []
+    for index,(name,descending) in enumerate(terms):
+        alias = 'value'+str(index)
+        # A bound json_each key handles names containing quotes/dots/brackets.
+        cells.append("(SELECT CASE WHEN type='text' THEN value ELSE 0 END FROM json_each(data_json) WHERE key=? LIMIT 1) AS "+alias)
+        parameters.append(name)
+        orders.extend(('tcdoc_empty('+alias+') ASC',
+            '(CASE WHEN tcdoc_empty('+alias+')=0 THEN '+alias+' END) COLLATE tcdoc_preview '+('DESC' if descending else 'ASC')))
+    fallback = 'DESC' if newest_first and not newest else 'ASC'
+    orders.extend(('row_no '+fallback,'record_id '+fallback))
+    sql = ('SELECT record_id FROM (SELECT record_id,row_no,'+','.join(cells)+
+           ' FROM rows WHERE doc_key=? AND tab_id=? LIMIT -1 OFFSET 0) ORDER BY '+
+           ','.join(orders)+' LIMIT ? OFFSET ?')
+    try:
+        result = [r[0] for r in conn.execute(sql,(*parameters,doc_key,tab_id,options['page_size'],offset))]
+    except sqlite3.Error:
+        if failure:
+            raise failure[0]
+        raise
+    if any(not _text(record,512,empty=False) for record in result):
+        _reject()
+    return result
+
+
+def _scoped_view(conn, operation, doc_key, selector, options, has_images):
+    if operation == 'local_table_overview':
+        from .sheet_order import order_sheets
+        sheets = order_sheets(doc_key,_read_sheets(conn,doc_key))
+        return dict(sheets=sheets,stats=dict(sheets=sum(not s['skipped'] for s in sheets),
+            rows=_row_count(conn,doc_key),last=max((s['fetched_at'] for s in sheets),default='')))
+    if operation == 'local_table_changes':
+        return dict(rows=_read_changes(conn,doc_key,options['limit']))
+    tab = selector['tab_id']
+    sheets = _read_sheets(conn,doc_key,tab)
+    sheet = sheets[0] if sheets else None
+    total = _row_count(conn,doc_key,tab) if sheet and not sheet['skipped'] else 0
+    offset = min(options['offset'],max(0,(total-1)//options['page_size']*options['page_size']))
+    rows = []
+    if total:
+        ids = _sorted_ids(conn,doc_key,sheet,options,offset,total)
+        rows = _read_rows(conn,doc_key,tab,options['page_size'],offset if ids is None else 0,
+            record_ids=ids,reverse=bool(options['newest_first'] and sheet['kind'] != 'grid' and ids is None))
+    elif sheet and options['sort_column'] and options['sort_column'] not in _columns(sheet['columns']):
+        _reject('input')
+    return dict(sheet=sheet,rows=[dict(row_no=r['row_no'],values=r['values']) for r in rows],
+        total=total,offset=offset,image_stats=_image_counts(conn,doc_key,tab,has_images and bool(sheet and not sheet['skipped'])))
 
 
 def local_view(operation, selector, options):
@@ -418,9 +591,14 @@ def local_view(operation, selector, options):
         _reject('input')
     path = local.current_root() / 'tables.db'
     before = _files(path, allow_wal=True)
+    observed = _observed_version(before)
     try:
-        empty_digest = hashlib.sha256(json.dumps(['selected',doc_key],ensure_ascii=True,separators=(',',':')).encode('ascii') + b'\n').hexdigest()
-        snapshot = dict(cache_stamp=empty_digest,sheets=[],by_tab={},changes=[],images={})
+        empty_stamp = hashlib.sha256(json.dumps(['table-view-v3','empty',doc_key],ensure_ascii=True,separators=(',',':')).encode('ascii')).hexdigest()
+        stamp = empty_stamp
+        value = (dict(sheets=[],stats=dict(sheets=0,rows=0,last='')) if operation == 'local_table_overview'
+                 else dict(rows=[]) if operation == 'local_table_changes' else
+                 dict(sheet=None,rows=[],total=0,offset=0,image_stats=dict(total=0,done=0,failed=0,pending=0)))
+        empty_value = value
         if before[0] is not None and before[0][2]:
             with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.1)) as conn:
                 conn.set_progress_handler(lambda: (op.check(),0)[1],1000)
@@ -429,39 +607,54 @@ def local_view(operation, selector, options):
                     conn.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH,65536)
                 for pragma in ('query_only=ON','trusted_schema=OFF','temp_store=MEMORY','busy_timeout=100'):
                     conn.execute('PRAGMA '+pragma)
+                data_version = conn.execute('PRAGMA data_version').fetchone()[0]
                 conn.execute('BEGIN')
                 populated, images, capture = _schema(conn)
                 if populated:
-                    snapshot = _snapshot(conn,doc_key,images,capture)
+                    stamp = _version_stamp(conn,doc_key,capture)
+                    if options.get('expected_stamp') and options['expected_stamp'] != stamp:
+                        _reject('changed')
+                    value = _scoped_view(conn,operation,doc_key,selector,options,images)
+                # End the snapshot before checking a concurrent commit. A
+                # second SELECT in the old transaction would only confirm
+                # stale data. Physical changes/data_version are global hints;
+                # only this document's newer logical stamp invalidates it.
+                reread = False
+                for verification in range(3):
+                    conn.rollback()
+                    current = _files(path,allow_wal=True)
+                    if not _same_database(before,current):
+                        _reject('changed')
+                    current_version = conn.execute('PRAGMA data_version').fetchone()[0]
+                    if _observed_version(current) == observed and current_version == data_version:
+                        break
+                    # Check each verification snapshot's own end boundary
+                    # too. A commit during its hash scan must not be hidden
+                    # by an unchanged (but already stale) document stamp.
+                    if verification == 2:
+                        _reject('changed')
+                    observed, data_version = _observed_version(current), current_version
+                    conn.execute('BEGIN')
+                    populated, images, capture = _schema(conn)
+                    latest = _version_stamp(conn,doc_key,capture) if populated else empty_stamp
+                    if latest == stamp:
+                        continue
+                    if options.get('expected_stamp') or reread:
+                        _reject('changed')
+                    # An initial unbound read may catch one ongoing capture.
+                    # Read its newer snapshot once, then verify it again; a
+                    # bound page or a repeatedly changing document must fail.
+                    stamp = latest
+                    value = (_scoped_view(conn,operation,doc_key,selector,options,images)
+                             if populated else empty_value)
+                    reread = True
                 op.check()
-        if not _same_database(before, _files(path, allow_wal=True)):
+        after = _files(path,allow_wal=True)
+        if not _same_database(before,after):
             _reject('changed')
-        stamp = snapshot['cache_stamp']
         if options.get('expected_stamp') and options['expected_stamp'] != stamp:
             _reject('changed')
-        if operation == 'local_table_overview':
-            sheets = snapshot['sheets']
-            value = dict(cache_stamp=stamp,sheets=sheets,stats=dict(sheets=sum(not s['skipped'] for s in sheets),
-                rows=sum(map(len,snapshot['by_tab'].values())),last=max((s['fetched_at'] for s in sheets),default='')))
-        elif operation == 'local_table_changes':
-            value = dict(cache_stamp=stamp,rows=snapshot['changes'][:options['limit']])
-        else:
-            from . import table_preview
-            from toolbox.table_sort_keys import sort_records
-            tab = selector['tab_id']
-            sheet = next((s for s in snapshot['sheets'] if s['tab_id']==tab),None)
-            rows = snapshot['by_tab'].get(tab,[])
-            if sheet is not None:
-                if options['sort_column'] and options['sort_column'] not in _columns(sheet['columns']):
-                    _reject('input')
-                if options['newest_first']:
-                    rows = table_preview.sort_newest_first(rows,sheet)
-                if options['sort_column']:
-                    rows = sort_records(rows,lambda r: table_preview._preview_sort_key(r['values'].get(options['sort_column'])),ascending=not options['descending'])
-            total = len(rows)
-            offset = min(options['offset'],max(0,(total-1)//options['page_size']*options['page_size']))
-            value = dict(cache_stamp=stamp,sheet=sheet,rows=[dict(row_no=r['row_no'],values=r['values']) for r in rows[offset:offset+options['page_size']]],
-                total=total,offset=offset,image_stats=snapshot['images'].get(tab,dict(total=0,done=0,failed=0,pending=0)))
+        value['cache_stamp'] = stamp
         validate_view(operation,selector,options,value)
         op.check()
         return value

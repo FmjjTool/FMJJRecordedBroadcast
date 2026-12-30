@@ -14,7 +14,7 @@
 
 已知限制：
 - 类型 19 公式列服务端不返回计算结果，只能留空。
-- grid（普通表格，protobuf）、dashboard、smartcanvas（新版文章页）不是这套协议，跳过。
+- grid（普通表格，protobuf）使用独立适配器；dashboard、smartcanvas（新版文章页）跳过。
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ API_BASE = ("https://docs.qq.com/dop-api/opendoc?u=&noEscape=1&enableSmartsheetS
 PAGE_TIMEOUT = 90_000
 BATCH = 5000          # 单次请求行数上限，超大表靠分段拉全（截断会导致假删除）
 SYNC_KINDS = ("sheet", "smartsheet")
+TABLE_KINDS = SYNC_KINDS + ("grid",)
 CST = timezone(timedelta(hours=8))
 
 FIELD_TYPES = {1: "文本", 2: "数字", 3: "复选框", 4: "日期", 5: "图片", 6: "附件",
@@ -682,6 +683,25 @@ def _validate_storage_shape(result):
         if expected is not None and (type(expected) is not int
                                      or not 0 <= expected < 2 ** 63):
             budget.reject()
+        grid = type(sheet.get("kind")) is str and sheet["kind"] == "grid"
+        if grid and (type(expected) is not int or expected != len(sheet["rows"])):
+            # A grid snapshot includes every logical row, including blank rows.
+            # Unknown coverage must never reach the complete-snapshot delete path.
+            budget.reject()
+        grid_positions, grid_records, grid_columns = set(), set(), set()
+        if grid:
+            if len(sheet["columns"]) > 2048:
+                budget.reject()
+            for index, column in enumerate(sheet["columns"], start=1):
+                budget.step()
+                number, coordinate = index, ""
+                while number:
+                    number, digit = divmod(number - 1, 26)
+                    coordinate = chr(65 + digit) + coordinate
+                if (type(column) is not dict or type(column.get("name")) is not str
+                        or column["name"] != coordinate):
+                    budget.reject()
+                grid_columns.add(coordinate)
         with _table_scope((_RENDER_TABLE.get(), sheet["tab_id"])):
             for row in sheet["rows"]:
                 budget.step()
@@ -689,9 +709,18 @@ def _validate_storage_shape(result):
                 if type(row.get("record_id")) is not str:
                     budget.reject()
                 mapping(row.get("values"))
+                if grid and set(row["values"]) != grid_columns:
+                    budget.reject()
                 position = row.get("row_no")
                 if type(position) is not int or not -(2 ** 63) <= position < 2 ** 63:
                     budget.reject()
+                if grid:
+                    record_id = row["record_id"]
+                    if (not 1 <= position <= expected or position in grid_positions
+                            or not record_id or record_id in grid_records):
+                        budget.reject()
+                    grid_positions.add(position)
+                    grid_records.add(record_id)
                 _render_text(str(position))
                 timestamp = row.get("updated_ts")
                 kind = type(timestamp)
@@ -895,11 +924,13 @@ def assert_capture_ticket(doc_key: str, generation: int, path=None) -> None:
 
 
 def get_rev(doc_key: str, path=None) -> str:
-    """该文档上次成功同步的版本号（没有则空串）。"""
+    """该文档可复用的同步版本号；旧版跳过的普通表格必须补采。"""
     path = init_db(path)
     with closing(guard.connect(path)) as conn, conn:
-        row = conn.execute("SELECT rev FROM doc_meta WHERE doc_key=?",
-                           (str(doc_key),)).fetchone()
+        row = conn.execute(
+            "SELECT rev FROM doc_meta WHERE doc_key=? AND NOT EXISTS "
+            "(SELECT 1 FROM sheets WHERE doc_key=? AND skipped=1 AND kind='grid')",
+            (str(doc_key), str(doc_key))).fetchone()
     return str(row[0] or "") if row else ""
 
 
@@ -946,7 +977,8 @@ def tab_ids_for(doc_key: str, names: list | None, path=None) -> set | None:
     out: set = set()
     with closing(guard.connect(path)) as conn:
         for tab_id, tab_name in conn.execute(
-                "SELECT tab_id, tab_name FROM sheets WHERE doc_key=? AND skipped=0",
+                "SELECT tab_id, tab_name FROM sheets WHERE doc_key=? "
+                "AND (skipped=0 OR (skipped=1 AND kind='grid'))",
                 (str(doc_key),)):
             if tab_name in names:
                 out.add(tab_id)
@@ -1045,7 +1077,7 @@ def save_doc(result: dict, path=None, tab_ids: set | None = None, *,
                           "added": added, "updated": updated, "removed": removed,
                           "pending": pending, "complete": complete})
 
-        # 记录被跳过的非表格页（grid / dashboard / smartcanvas），界面上给原因
+        # 记录被跳过的非表格页（dashboard / smartcanvas），界面上给原因
         for item in result.get("skipped", []):
             conn.execute(
                 "INSERT OR REPLACE INTO sheets VALUES (?,?,?,?,?,?,?,?)",
@@ -1148,6 +1180,7 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None, *, on_stat
     from openpyxl import Workbook
     from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
     from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils.cell import column_index_from_string, get_column_letter
 
     def safe(v):
         if not isinstance(v, str):
@@ -1159,25 +1192,26 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None, *, on_stat
     with closing(guard.connect(path)) as conn:
         conn.execute("BEGIN")
         sheet_rows = conn.execute(
-            "SELECT tab_id,tab_name,cols_json FROM sheets WHERE doc_key=? AND skipped=0 ORDER BY rowid",
+            "SELECT tab_id,tab_name,kind,cols_json FROM sheets WHERE doc_key=? AND skipped=0 ORDER BY rowid",
             (doc_key,)).fetchall()
         raw_rows = conn.execute(
             "SELECT tab_id,row_no,data_json FROM rows WHERE doc_key=? ORDER BY tab_id,row_no",
             (doc_key,)).fetchall()
     sheets = []
-    for tab_id, tab_name, cols_json in sheet_rows:
+    for tab_id, tab_name, kind, cols_json in sheet_rows:
         try:
             columns = json.loads(cols_json or "[]")
         except json.JSONDecodeError:
             columns = []
-        sheets.append({"tab_id": tab_id, "tab_name": tab_name, "columns": columns})
+        sheets.append({"tab_id": tab_id, "tab_name": tab_name,
+                       "kind": kind, "columns": columns})
     rows_by_tab = {}
     for tab_id, row_no, payload in raw_rows:
         try:
             values = json.loads(payload)
         except json.JSONDecodeError:
             values = {}
-        rows_by_tab.setdefault(tab_id, []).append(values)
+        rows_by_tab.setdefault(tab_id, []).append((row_no, values))
     from .revision import _history_dir
     target = guard.checked_path(target or (
         _history_dir("表格数据") / f"{cfg_mod.doc_stem({'key': doc_key, 'name': doc_name})}.xlsx"))
@@ -1202,20 +1236,44 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None, *, on_stat
             raise ValueError("无法生成唯一的工作表名称")
         ws = wb.create_sheet(title)
         names = [c["name"] for c in sheet["columns"]]
-        ws.append([safe(n) for n in names])
-        for cell in ws[1]:
-            cell.data_type = "s"
-            cell.fill = head_fill
-            cell.font = head_font
-            cell.alignment = Alignment(vertical="center")
+        grid = sheet["kind"] == "grid"
+        positions, widths, last_row = {}, {}, 0
+        if grid:
+            for name in names:
+                if type(name) is not str or re.fullmatch(r"[A-Z]{1,3}", name) is None:
+                    raise ValueError("普通表格列坐标无效")
+                position = column_index_from_string(name)
+                if position > 16384 or name in positions:
+                    raise ValueError("普通表格列坐标无效")
+                positions[name] = position
+                widths[position] = 8
+        else:
+            ws.append([safe(n) for n in names])
+            for cell in ws[1]:
+                cell.data_type = "s"
+                cell.fill = head_fill
+                cell.font = head_font
+                cell.alignment = Alignment(vertical="center")
         link_columns = {c["name"] for c in sheet["columns"]
                         if int(c.get("type") or 0) == 8}
-        # 表头占第一行。逐行读取 max_row 会反复扫描之前写入的全部单元格。
-        for excel_row, values in enumerate(rows_by_tab.get(sheet["tab_id"], ()), start=2):
-            for column, name in enumerate(names, start=1):
-                raw = values.get(name, "")
+        # Grid coordinates already include the first content row. Only materialize
+        # populated cells; explicit coordinates preserve blank interior ranges.
+        for index, (row_no, values) in enumerate(rows_by_tab.get(sheet["tab_id"], ()), start=1):
+            if grid:
+                if (type(row_no) is not int or not 1 <= row_no <= 1048576
+                        or type(values) is not dict or set(values) - positions.keys()):
+                    raise ValueError("普通表格行列坐标无效")
+                excel_row = row_no
+                last_row = max(last_row, excel_row)
+                cells = ((positions[name], name, raw) for name, raw in values.items()
+                         if raw != "" and raw is not None)
+            else:
+                excel_row = index + 1
+                cells = ((column, name, values.get(name, ""))
+                         for column, name in enumerate(names, start=1))
+            for column, name, raw in cells:
                 cell = ws.cell(row=excel_row, column=column)
-                if name in link_columns and isinstance(raw, str) and LINK_FIELD_SEP in raw:
+                if (grid or name in link_columns) and isinstance(raw, str) and LINK_FIELD_SEP in raw:
                     from urllib.parse import urlsplit
                     label, url = split_link(raw)
                     cell.value = safe(label)
@@ -1228,11 +1286,24 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None, *, on_stat
                     cell.value = safe(raw)
                 if isinstance(cell.value, str):
                     cell.data_type = "s"
+                if grid:
+                    widths[column] = max(widths[column], len(str(cell.value or "")))
             progress.advance()
-        for col in ws.columns:
-            width = max((len(str(c.value or "")) for c in col), default=8)
-            ws.column_dimensions[col[0].column_letter].width = min(max(width + 2, 10), 42)
-        ws.freeze_panes = "A2"
+        if grid:
+            if last_row and positions:
+                # One empty boundary cell preserves trailing blank rows/columns
+                # without allocating their full rectangular cell matrix.
+                boundary = ws.cell(row=last_row, column=max(positions.values()))
+                if boundary.value is None:
+                    boundary.value = ""
+                    boundary.data_type = "s"
+            for column, width in widths.items():
+                ws.column_dimensions[get_column_letter(column)].width = min(max(width + 2, 10), 42)
+        else:
+            for col in ws.columns:
+                width = max((len(str(c.value or "")) for c in col), default=8)
+                ws.column_dimensions[col[0].column_letter].width = min(max(width + 2, 10), 42)
+            ws.freeze_panes = "A2"
     if not wb.sheetnames:
         # 空 workbook 保存会抛 IndexError，这里补一个占位表说明原因
         ws = wb.create_sheet("(空)")

@@ -2,8 +2,8 @@
 
 来源返回多个逻辑数据集；数据集保留嵌套 rows 与 evidence。fields 对完整
 数据集发现 JSON Pointer 字段（/* 表示数组元素，~2 转义字面星号）。
-preview 只生成原值/最终值和本地快照比较；handoff 冻结后交给既有
-mapping_workflow，连接、实时比对、刷新门禁及写确认仍由原中间层负责。
+preview 只生成原值/最终值和本地快照比较，供通用规则测试与方案配置。
+冻结业务请求的交接由 business 模块负责，在线比对及写入仍由业务中间层执行。
 """
 from __future__ import annotations
 
@@ -132,9 +132,10 @@ def account_choices(dataset, pointer, *, cancel=None):
     normalize_account_filter({"field": pointer, "values": []})
     _business_pointer(pointer)
     found = OrderedDict()
+    read_value = _value_getter(dataset)
     for row in dataset.get("rows") or []:
         _check(cancel)
-        value = value_at(row, pointer)
+        value = read_value(row, pointer)
         if isinstance(value, (dict, list)):
             raise ProofreadError("账号筛选字段包含对象或数组，请改选具体的账号名称或编号字段")
         key = _json(value)
@@ -162,9 +163,10 @@ def filter_dataset(dataset, selection=None, *, cancel=None):
     pointer, wanted = selection["field"], set(selection["values"])
     _business_pointer(pointer)
     rows, present, missing = [], False, object()
+    read_value = _value_getter(dataset)
     for row in dataset.get("rows") or []:
         _check(cancel)
-        value = value_at(row, pointer, missing=missing)
+        value = read_value(row, pointer, missing=missing)
         present = present or value is not missing
         if value is missing:
             value = None
@@ -177,10 +179,12 @@ def filter_dataset(dataset, selection=None, *, cancel=None):
     return {**dataset, "rows": rows}
 
 
-def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False, batch=None, reference=False, locate=None):
-    from . import sources
+def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False, batch=None,
+                reference=False, locate=None, sample_limit=3, sample_offset=0):
+    from . import sources, templates
     result = sources.load_source(source_id, roots=roots, cancel=cancel, progress=progress,
-                                 lazy=lazy, batch=batch, reference=reference, locate=locate)
+                                 lazy=lazy, batch=batch, reference=reference, locate=locate,
+                                 sample_limit=sample_limit, sample_offset=sample_offset)
     last_progress = 0.0
 
     def notify(message, *, force=False):
@@ -192,6 +196,7 @@ def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False
 
     for number, dataset in enumerate(result, 1):
         _check(cancel)
+        dataset["template"] = templates.describe(dataset)
         rows = dataset.get("rows", [])
         label = str(dataset.get("name") or dataset.get("id") or "记录")
         stage = f"正在整理数据集：{number}/{len(result)} · {label}"
@@ -232,6 +237,7 @@ def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False
         digest, byte_count = hashlib.sha256(), 0
         payload = {"id": dataset.get("id"), "rows": dataset["rows"],
                    "automatic_context": dataset.get("automatic_context"),
+                   "template": templates.describe(dataset),
                    "evidence": dataset.get("evidence", [])}
         # Preserve the former canonical JSON bytes without retaining the entire
         # serialized dataset, and allow cancellation between encoding chunks.
@@ -293,6 +299,64 @@ def value_at(row, pointer, *, missing=None):
     return visit(row, pointer[1:].split("/"))
 
 
+def _value_getter(dataset):
+    """Resolve reviewed spelling aliases only, without rewriting source records.
+
+    Every consumer (samples, rules, filters and formal processing) uses this
+    accessor. Conflicting spellings fail rather than choosing an arbitrary value.
+    Prefix aliases preserve full dynamic raw/extra paths and array projections.
+    """
+    from . import templates
+    definitions = templates.fields(dataset)
+    groups = []
+    for field in definitions:
+        candidates = tuple(dict.fromkeys((field["key"], *(field.get("aliases") or []))))
+        groups.append(candidates)
+    absent = object()
+
+    def query(row, pointer):
+        value = value_at(row, pointer, missing=absent)
+        if "*" not in pointer.split("/") or not isinstance(value, list):
+            return value
+        def clean_projection(node):
+            if node is absent:
+                return None
+            return [clean_projection(child) for child in node] if isinstance(node, list) else node
+        return clean_projection(value)
+
+    def read(row, pointer, *, missing=None, with_path=False):
+        direct = query(row, pointer)
+        alternatives = []
+        for group in groups:
+            prefixes = [prefix for prefix in group if pointer == prefix or pointer.startswith(prefix + "/")]
+            for prefix in prefixes:
+                suffix = pointer[len(prefix):]
+                for alias in group:
+                    candidate = alias + suffix
+                    if candidate != pointer and candidate not in alternatives:
+                        alternatives.append(candidate)
+        found = [] if direct is absent else [(direct, pointer)]
+        for candidate in alternatives:
+            value = query(row, candidate)
+            if value is not absent:
+                found.append((value, candidate))
+        if not found:
+            return (missing, pointer) if with_path else missing
+        if any(_json(value) != _json(found[0][0]) for value, _path in found[1:]):
+            raise ProofreadError("同一业务字段的导出别名值冲突，请核对来源后重新测试")
+        return found[0] if with_path else found[0][0]
+
+    return read
+
+
+def source_value(dataset, row, pointer, *, missing=None):
+    """Read a stable business pointer using this dataset's reviewed aliases."""
+    if not isinstance(pointer, str) or not pointer.startswith("/"):
+        raise ProofreadError("来源字段格式已失效，请重新选择字段")
+    _business_pointer(pointer)
+    return _value_getter(dataset)(row, pointer, missing=missing)
+
+
 def _kind(value):
     if value is None:
         return "空值"
@@ -318,9 +382,20 @@ def _text(value):
 
 
 def fields(dataset, *, target=None, roots=None, mappings=None, cancel=None):
-    """遍历全部记录发现字段；样例只影响显示，不限制可用字段数量。"""
+    """固定契约与样例扩展合并；不以样例缺字段推断其不存在或值为零。"""
+    from . import templates
     rows = _automatic_dataset(dataset, target=target, roots=roots, mappings=mappings, cancel=cancel).get("rows") or []
     found = OrderedDict()
+    definitions = templates.fields(dataset)
+    read_value = _value_getter(dataset)
+    for definition in definitions:
+        _check(cancel)
+        pointer = definition["key"]
+        _business_pointer(pointer)
+        found[pointer] = {**deepcopy(definition), "origin": "template",
+                          "kinds": set(), "sample": "", "sample_row": 0,
+                          "sample_state": "missing", "present": 0, "empty": 0,
+                          "total": len(rows)}
     for row_no, row in enumerate(rows, 1):
         _check(cancel)
         present = set()
@@ -332,16 +407,20 @@ def fields(dataset, *, target=None, roots=None, mappings=None, cancel=None):
             if pointer:
                 item = found.setdefault(pointer, {"key": pointer, "label": " / ".join(labels),
                                                    "kinds": set(), "sample": "",
+                                                   "origin": "discovered", "sample_state": "missing",
+                                                   "empty": 0,
                                                    "sample_row": 0,
                                                    "present": 0, "total": len(rows)})
                 item["kinds"].add(_kind(node))
-                if item["sample"] == "" and node is not None:
+                empty = node is None or isinstance(node, (str, list, dict)) and len(node) == 0
+                if item["sample_state"] != "value":
                     sample = _text(node)
                     item["sample"] = sample[:200] + ("…" if len(sample) > 200 else "")
-                    if sample:
-                        item["sample_row"] = row_no
+                    item["sample_row"] = row_no
+                    item["sample_state"] = "empty" if empty else "value"
                 if pointer not in present:
                     item["present"] += 1
+                    item["empty"] += int(empty)
                     present.add(pointer)
             if isinstance(node, dict):
                 for key, val in node.items():
@@ -357,11 +436,26 @@ def fields(dataset, *, target=None, roots=None, mappings=None, cancel=None):
                 for val in node:
                     walk(val, pointer + "/*", labels + ["每项"], depth + 1)
 
+        # Canonical fields keep their identity when another export spelling is
+        # present, while the unmodified original tree still exposes extensions.
+        absent = object()
+        for definition in definitions:
+            pointer = definition["key"]
+            if value_at(row, pointer, missing=absent) is absent:
+                value = read_value(row, pointer, missing=absent)
+                if value is not absent:
+                    walk(value, pointer, [definition["label"]])
         walk(row, "", [])
     result = []
     for item in found.values():
         kinds = item.pop("kinds") - {"空值"}
-        item["kind"] = " / ".join(sorted(kinds)) or "空值"
+        declared = {"string": "文本", "str": "文本", "integer": "数字", "int": "数字",
+                    "number": "数字", "float": "数字", "boolean": "布尔",
+                    "bool": "布尔", "object": "对象", "dict": "对象", "array": "数组",
+                    "list": "数组"}.get(item.get("type"), item.get("type") or "空值")
+        item["kind"] = " / ".join(sorted(kinds)) or declared
+        item["missing"] = max(0, len(rows) - item["present"])
+        item.setdefault("canonical_key", item["key"])
         result.append(item)
     return result
 
@@ -461,7 +555,7 @@ def _decode_json(value, expected):
 def targets(*, roots=None, cancel=None, progress=None):
     """只读本地腾讯表快照；不调用会初始化或迁移数据库的 owner 入口。"""
     from toolbox.config_manager import EXPORT_CATEGORIES
-    from toolbox.tcdoc import config as tc_cfg, openapi
+    from toolbox.tcdoc import config as tc_cfg, openapi, table_scope
     from . import readers, sources
     context = sources.resolve_roots(roots)
     path = Path(context["export"]) / EXPORT_CATEGORIES["tcdoc"] / "tables.db"
@@ -505,7 +599,8 @@ def targets(*, roots=None, cancel=None, progress=None):
                        "tab_id": tab, "tab_name": str(sheet.get("tab_name") or tab),
                        "columns": openapi.normalize_fields(normalized),
                        "records": records.get((key, tab), []),
-                       "writable": key == openapi.WRITABLE_DOC_KEY and tab in openapi.WRITABLE_TAB_IDS,
+                       "writable": table_scope.write_access(
+                           key, tab, settings=context.get("convert", {})),
                        "snapshot_only": True, "fetched_at": sheet.get("fetched_at") or ""})
     return result
 
@@ -516,6 +611,21 @@ def _fingerprint(payload):
                       "mapping", "key_col", "source_signature", "plan", "evidence", "errors")} | {
         **({"reference_only": payload["reference_only"]} if "reference_only" in payload else {}),
         "target": {k: target.get(k) for k in ("doc_key", "tab_id", "columns")}})
+
+
+def _source_signature(dataset):
+    """测试绑定同时冻结数据证据与当前字段语义，模板升级后必须重测。"""
+    from . import templates
+    return _digest({"id": dataset.get("id"), "source_id": dataset.get("source_id"),
+                    "logical_key": dataset.get("logical_key"),
+                    "reference_only": dataset.get("reference_only", False),
+                    "sample": dataset.get("sample"),
+                    "sample_limit": dataset.get("sample_limit"),
+                    "sample_offset": dataset.get("sample_offset"),
+                    "rows": dataset.get("rows") or [],
+                    "evidence": dataset.get("evidence") or [],
+                    "template": templates.describe(dataset),
+                    "field_definitions": templates.fields(dataset)})
 
 
 def _binding_value(value, binding, field, *, transformed=False, cancel=None):
@@ -536,6 +646,54 @@ def _binding_value(value, binding, field, *, transformed=False, cancel=None):
     return value
 
 
+def _target_sample_values(records, field, *, cancel=None):
+    from toolbox.tcdoc import openapi
+    if not isinstance(records, list):
+        raise ProofreadError("目标记录快照不完整，请重新同步后重试")
+    title = str(field.get("fieldTitle") or field.get("name") or "")
+    samples = []
+    for record in records:
+        _check(cancel)
+        if not isinstance(record, dict):
+            raise ProofreadError("目标记录快照不完整，请重新同步后重试")
+        values = record.get("values", {})
+        if not isinstance(values, dict):
+            raise ProofreadError("目标记录快照不完整，请重新同步后重试")
+        value = openapi.display_value(field, _clean(values.get(title)))
+        if value.strip() and value not in samples:
+            samples.append(value)
+        if len(samples) >= 3:
+            break
+    return samples
+
+
+def target_reference(target, field_id, *, cancel=None):
+    """只读当前目标列的最多三个已有值样例；不依赖来源或生成交接许可。"""
+    _check(cancel)
+    if not isinstance(target, dict):
+        raise ProofreadError("目标表格快照不可用，请重新同步后重试")
+    if not isinstance(field_id, str) or not field_id.strip():
+        raise ProofreadError("请先选择腾讯目标列")
+    columns = target.get("columns")
+    if not isinstance(columns, list) or any(not isinstance(field, dict) for field in columns):
+        raise ProofreadError("目标字段快照不完整，请重新同步后重试")
+    fields = [field for field in columns
+              if str(field.get("fieldID") or field.get("id") or "") == field_id]
+    if len(fields) != 1:
+        raise ProofreadError("目标列已失效或编号重复，请重新选择")
+    field = fields[0]
+    title = str(field.get("fieldTitle") or field.get("name") or "")
+    if not title.strip():
+        raise ProofreadError("目标字段快照不完整，请重新同步后重试")
+    if any(name.strip().casefold().replace("-", "_") in _SECRET_KEYS
+           for name in (field_id, title)):
+        raise ProofreadError("此目标列不能作为业务参考")
+    values = _target_sample_values(target.get("records", []), field, cancel=cancel)
+    return {"target_state": "samples", "target_values": values,
+            "target_message": "该列已有值的格式样例，尚未匹配到具体行",
+            "snapshot_at": str(target.get("fetched_at") or "")}
+
+
 def field_reference(dataset, plan, target, source, *, row_no=1, roots=None, mappings=None, cancel=None):
     """只读当前行的完整原值、规则值和目标快照参考；不生成交接许可。
 
@@ -554,7 +712,14 @@ def field_reference(dataset, plan, target, source, *, row_no=1, roots=None, mapp
     data = _automatic_dataset({**dataset, "rows": [_clean(rows[row_no - 1])]},
                               target=target, roots=roots, mappings=mappings, cancel=cancel)
     original = data["rows"][0]
-    raw = value_at(original, source)
+    read_value = _value_getter(data)
+    missing = object()
+    raw, source_path = read_value(original, source, missing=missing, with_path=True)
+    source_present = raw is not missing
+    if not source_present:
+        raw = None
+    source_state = ("missing" if not source_present else
+                    "empty" if raw is None or isinstance(raw, (str, list, dict)) and len(raw) == 0 else "value")
     columns = {str(f.get("fieldID") or f.get("id")): f for f in target.get("columns") or []}
     bindings = plan.get("bindings") or []
     binding = next((b for b in bindings if b.get("source") == source), {})
@@ -562,9 +727,11 @@ def field_reference(dataset, plan, target, source, *, row_no=1, roots=None, mapp
     if str(field.get("fieldTitle") or field.get("name") or "").casefold().replace("-", "_") in _SECRET_KEYS:
         raise ProofreadError("此目标列不能作为业务参考")
     result = {"row_no": row_no, "row_count": len(rows),
-              "row_name": _text(value_at(original, plan["row_name_source"]))
+              "row_name": _text(read_value(original, plan["row_name_source"]))
                           if plan.get("row_name_source") else "",
-              "source": deepcopy(raw), "final": None, "error": "",
+              "source": deepcopy(raw), "source_path": source_path,
+              "source_present": source_present, "source_state": source_state,
+              "final": None, "error": "",
               "target_state": "unconfigured", "target_values": [], "record_id": "",
               "target_message": "先选择目标列和对应匹配字段，可查看该列已有样例",
               "snapshot_at": str(target.get("fetched_at") or ""), "deferred": False}
@@ -583,7 +750,7 @@ def field_reference(dataset, plan, target, source, *, row_no=1, roots=None, mapp
     record = None
     if match_id and key_field and len(matches) == 1:
         try:
-            key_value = _binding_value(value_at(original, matches[0]["source"]), matches[0], key_field, cancel=cancel)
+            key_value = _binding_value(read_value(original, matches[0]["source"]), matches[0], key_field, cancel=cancel)
             title = str(key_field.get("fieldTitle") or "")
             action = workflow.compare([title], [{title: key_value}], {title: match_id},
                                       {match_id: key_field}, title, records)[0]
@@ -605,23 +772,101 @@ def field_reference(dataset, plan, target, source, *, row_no=1, roots=None, mapp
             result.update(target_state="invalid", record_id="",
                           target_message=str(exc) + "；下方仅为该列格式样例")
     title = str(field.get("fieldTitle") or field.get("name") or "")
-    candidates = [record] if record is not None else records
-    for candidate in candidates:
+    if record is not None:
         _check(cancel)
-        value = openapi.display_value(field, _clean((candidate.get("values") or {}).get(title)))
-        if record is not None or (value and value not in result["target_values"]):
-            result["target_values"].append(value)
-        if len(result["target_values"]) >= 3:
-            break
+        result["target_values"].append(
+            openapi.display_value(field, _clean((record.get("values") or {}).get(title))))
+    else:
+        result["target_values"] = _target_sample_values(records, field, cancel=cancel)
     return result
+
+
+def rule_reference(dataset, plan, target, *, missing=(), roots=None, mappings=None, cancel=None, progress=None):
+    """最多五条只读规则参考；不生成正式预览或交接许可。"""
+    from toolbox.tcdoc import openapi
+    from . import templates
+
+    deadline = time.monotonic() + 30
+
+    def check():
+        if cancel and cancel():
+            raise InterruptedError("任务已取消")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("规则测试超过30秒，未完成；请减少测试项或简化规则后重试")
+        return False
+
+    check()
+    if dataset.get("status") not in {"ready", "metadata"}:
+        raise ProofreadError(dataset.get("message") or "来源没有可测试的样例，请重读来源")
+    # 先按用户范围筛选，再限制参考条数；不对截取后的数据二次筛选。
+    catalogue = _automatic_dataset(dataset, target=target, roots=roots, mappings=mappings, cancel=check)
+    selected = filter_dataset(catalogue, plan.get("account_filter"), cancel=check)
+    samples = {**selected, "rows": (selected.get("rows") or [])[:5]}
+    if not samples["rows"]:
+        raise ProofreadError("当前账号范围没有样例，请调整筛选或重读来源")
+    source_keys = {item["key"] for item in fields(catalogue, cancel=check)}
+    for definition in templates.fields(catalogue):
+        check()
+        group = (definition["key"], *(definition.get("aliases") or []))
+        for pointer in tuple(source_keys):
+            for prefix in group:
+                if pointer == prefix or pointer.startswith(prefix + "/"):
+                    source_keys.update(alias + pointer[len(prefix):] for alias in group)
+    columns = {str(c.get("fieldID") or c.get("id") or ""): c
+               for c in target.get("columns") or []}
+    items, seen, titles = [], set(), set()
+    for binding in plan["bindings"]:
+        check()
+        fid = str(binding.get("target") or "")
+        field = columns.get(fid)
+        if binding.get("source") not in source_keys or field is None:
+            raise ProofreadError("字段对应已失效，请重新选择来源字段和目标列")
+        title = str(field.get("fieldTitle") or field.get("name") or "")
+        if fid in seen or title in titles or not title:
+            raise ProofreadError("目标列重复或缺少名称，请每列保留一条对应关系")
+        if int(field.get("fieldType") or 0) not in openapi.SUPPORTED_TYPES:
+            raise ProofreadError(f"目标列「{title}」是只读或暂不支持的类型，请取消对应")
+        seen.add(fid)
+        titles.add(title)
+        items.append((binding, title))
+    if not items:
+        raise ProofreadError("请至少选择一个来源字段与目标列的对应关系")
+    details, errors = [], []
+    for number in range(1, len(samples["rows"]) + 1):
+        row = {"row_no": number, "row_name": f"第 {number} 条",
+               "source": {}, "final": {}, "source_states": {}, "errors": [],
+               "notes": [], "rule_only": True, "deferred": False}
+        for index, (binding, title) in enumerate(items, 1):
+            check()
+            if progress:
+                progress(f"正在测试字段规则：第 {number}/{len(samples['rows'])} 条 · 字段 {index}/{len(items)}")
+            display_plan = {**plan, "bindings": [binding], "account_filter": {}, "match_field": ""}
+            reference = field_reference(samples, display_plan, target, binding["source"],
+                row_no=number, roots=roots, mappings=mappings, cancel=check)
+            check()
+            row["source"][title] = reference["source"]
+            row["final"][title] = reference["final"]
+            row["source_states"][title] = reference["source_state"]
+            row["row_name"] = reference.get("row_name") or row["row_name"]
+            row["deferred"] = row["deferred"] or reference["deferred"]
+            if reference["source_state"] in {"missing", "empty"}:
+                state = "本条未提供来源字段" if reference["source_state"] == "missing" else "来源为空值"
+                row["notes"].append(f"「{title}」{state}")
+            if reference["error"]:
+                row["errors"].append(f"「{title}」：{reference['error']}")
+        details.append(row)
+        errors.extend(f"第 {number} 条：{error}" for error in row["errors"])
+    check()
+    return {"details": details, "errors": errors, "missing": list(missing)}
 
 
 def _regex_values(data, bindings, *, cancel=None):
     from .regex_rules import apply_many
     result = {}
+    read_value = _value_getter(data)
     for binding, _field, title in bindings:
         if binding.get("rule") in {"regex_extract", "regex_replace"}:
-            values = [value_at(row, binding["source"]) for row in data.get("rows") or []]
+            values = [read_value(row, binding["source"]) for row in data.get("rows") or []]
             result[title] = apply_many([None if v is None else _text(v) for v in values],
                 binding["rule"], str(binding.get("argument") or ""),
                 str(binding.get("replacement") or ""), cancel=cancel)
@@ -650,6 +895,16 @@ def preview(dataset, plan, target, *, roots=None, mappings=None, cancel=None, pr
     # to this dataset (and accept a default-value rule). Validate its identity
     # against all records, then convert only the rows in the selected range.
     all_fields = {f["key"] for f in fields(catalogue, cancel=cancel)}
+    # Historical user mappings retain their explicit spelling. The same reviewed
+    # alias resolver serves them after an export changes spelling.
+    from . import templates
+    for definition in templates.fields(catalogue):
+        group = (definition["key"], *(definition.get("aliases") or []))
+        existing = list(all_fields)
+        for pointer in existing:
+            for prefix in group:
+                if pointer == prefix or pointer.startswith(prefix + "/"):
+                    all_fields.update(alias + pointer[len(prefix):] for alias in group)
     headers, mapping, bindings = [], {}, []
     seen = set()
     for binding in plan.get("bindings") or []:
@@ -678,12 +933,13 @@ def preview(dataset, plan, target, *, roots=None, mappings=None, cancel=None, pr
     if not key_col:
         errors.append("请选择已对应的唯一标识列，用于匹配目标行")
     regex_values = _regex_values(data, bindings, cancel=cancel)
+    read_value = _value_getter(data)
     rows, details = [], []
     for pos, original in enumerate(data.get("rows") or [], 1):
         _check(cancel)
         final, raw_values, row_errors = {}, {}, []
         for binding, field, title in bindings:
-            value = value_at(original, binding["source"])
+            value = read_value(original, binding["source"])
             raw_values[title] = deepcopy(value)
             try:
                 transformed = title in regex_values
@@ -696,7 +952,7 @@ def preview(dataset, plan, target, *, roots=None, mappings=None, cancel=None, pr
             except (ValueError, TypeError, OverflowError) as exc:
                 row_errors.append(f"「{title}」：{exc}")
         name_source = plan.get("row_name_source")
-        row_name = _text(value_at(original, name_source)) if name_source else _text(final.get(key_col))
+        row_name = _text(read_value(original, name_source)) if name_source else _text(final.get(key_col))
         rows.append(final)
         details.append({"row_no": pos, "row_name": row_name or f"第 {pos} 条",
                         "source": raw_values, "final": deepcopy(final), "errors": row_errors})
@@ -719,8 +975,7 @@ def preview(dataset, plan, target, *, roots=None, mappings=None, cancel=None, pr
     result = {"schema_version": SCHEMA_VERSION, "headers": headers, "rows": rows,
               "mapping": mapping, "key_col": key_col, "details": details, "actions": actions,
               "errors": list(dict.fromkeys(errors)), "warnings": warnings, "plan": plan,
-              "target": target, "source_signature": _digest({"id": data.get("id"),
-                       "rows": data.get("rows") or [], "evidence": data.get("evidence") or []}),
+              "target": target, "source_signature": _source_signature(data),
               "evidence": deepcopy(data.get("evidence") or [])}
     if data.get("reference_only"):
         result["reference_only"] = True
@@ -744,8 +999,7 @@ def confirm_bindings(preview_result, *, dataset, plan, target, roots=None, mappi
         raise ProofreadError("测试后对应规则或目标已变化，请重新测试")
     data = filter_dataset(_automatic_dataset(dataset, target=target, roots=roots, mappings=mappings,
                                              cancel=cancel), expected.get("account_filter"), cancel=cancel)
-    signature = _digest({"id": data.get("id"), "rows": data.get("rows") or [],
-                         "evidence": data.get("evidence") or []})
+    signature = _source_signature(data)
     if signature != preview_result.get("source_signature"):
         raise ProofreadError("测试后参考数据已变化，请重新测试")
     _verify_source_evidence(data.get("evidence") or [], cancel=cancel)
@@ -810,31 +1064,6 @@ def _verify_source_evidence(evidence_items, *, cancel=None, verify_content=True)
             raise ProofreadError("来源摘要校验超时，请缩小来源数据范围后重新校对") from None
         except (OSError, ValueError):
             raise ProofreadError("来源数据已变化或不可读，请刷新来源后重新校对") from None
-
-
-def validate_handoff(payload, *, cancel=None, verify_content=True):
-    from toolbox.tcdoc import openapi
-    normalize_row_policy((payload.get("plan") or {}).get("row_policy"))
-    if payload.get("schema_version") != SCHEMA_VERSION or not payload.get("rows"):
-        raise ProofreadError("校对结果不完整，请重新生成预览")
-    if payload.get("errors"):
-        raise ProofreadError("校对结果仍有错误，请修正后重新预览")
-    if payload.get("fingerprint") != _fingerprint(payload):
-        raise ProofreadError("校对结果或规则已变化，请重新预览并确认")
-    if payload.get("reference_only"):
-        raise ProofreadError("参考样本仅供配置测试，不能作为实际录入数据；请在原页面选择录入范围")
-    _verify_source_evidence(payload.get("evidence") or [], cancel=cancel, verify_content=verify_content)
-    target = payload.get("target") or {}
-    try:
-        openapi.validate_write_scope(target.get("doc_key", ""), target.get("tab_id", ""))
-    except openapi.ApiError:
-        raise ProofreadError("此目标仅可校对预览，当前不在允许写入范围内") from None
-    return True
-
-
-def handoff(preview_result, *, cancel=None):
-    validate_handoff(preview_result, cancel=cancel)
-    return deepcopy(preview_result)
 
 
 def _configured_pairs(target, *, roots=None, mappings=None):
@@ -903,7 +1132,7 @@ def default_plan(dataset, target, *, roots=None, mappings=None, cancel=None):
     对应的字段保持未勾选；相同末级字段在不同对象中出现时不猜测。
     """
     from toolbox.tcdoc import field_maps, mapping_workflow, openapi
-    from . import sources
+    from . import sources, templates
     _check(cancel)
     target = deepcopy(target or {})
     plan = {"id": "", "name": "原有自动获取默认方案",
@@ -912,7 +1141,9 @@ def default_plan(dataset, target, *, roots=None, mappings=None, cancel=None):
             "target": {k: str(target.get(k) or "") for k in ("doc_key", "doc_name", "tab_id", "tab_name")},
             "bindings": [], "match_field": "", "row_name_source": "",
             "default_origin": "empty", "message": "请先选择有数据的来源和已保存快照的目标表"}
-    if not dataset.get("rows") or not target.get("columns"):
+    description = templates.describe(dataset)
+    plan.update({key: description.get(key, "") for key in ("template_id", "template_version")})
+    if not target.get("columns"):
         return plan
     if mappings is None:
         mappings = sources.resolve_roots(roots).get("convert", {}).get(field_maps.CONFIG_KEY, {})
@@ -926,6 +1157,17 @@ def default_plan(dataset, target, *, roots=None, mappings=None, cancel=None):
         name = _unescape(pointer.rsplit("/", 1)[-1])
         if name != "*" and not pointer.startswith(("/原自动获取/", "/原有映射结果/")):
             by_name.setdefault(name, []).append(pointer)
+    # 已核实的别名只产生可审阅的首次建议，不写回用户历史方案。
+    by_alias = {}
+    for item in available:
+        if item.get("origin") != "template":
+            continue
+        names = [item.get("label"), item.get("canonical_key")]
+        names.extend(_unescape(alias.rsplit("/", 1)[-1]) for alias in item.get("aliases") or []
+                     if isinstance(alias, str) and alias.startswith("/"))
+        for alias in names:
+            if alias:
+                by_alias.setdefault(str(alias), set()).add(item["key"])
     explicit = {}
     for name, source in pairs.items():
         if source:
@@ -954,8 +1196,10 @@ def default_plan(dataset, target, *, roots=None, mappings=None, cancel=None):
         elif automatic in by_pointer:
             pointer = automatic
         else:
+            if name not in pairs and len(by_alias.get(source, set())) == 1:
+                pointer = next(iter(by_alias[source]))
             for p in ("/" + _escape(source), "/程序字段/" + _escape(source)):
-                if p in by_pointer:
+                if not pointer and p in by_pointer:
                     pointer = p
                     break
             if not pointer and len(by_name.get(source, [])) == 1:
@@ -967,10 +1211,15 @@ def default_plan(dataset, target, *, roots=None, mappings=None, cancel=None):
         # 当前桌面一个来源字段对应一目标列；严格保留旧首条优先。
         if pointer in source_for.values():
             continue
-        plan["bindings"].append({"source": pointer, "target": fid, "rule": rule, "argument": ""})
+        definition = by_pointer[pointer]
+        metadata = {key: definition[key] for key in ("canonical_key", "template_version") if definition.get(key)}
+        if description.get("template_id"):
+            metadata["template_id"] = description["template_id"]
+        plan["bindings"].append({"source": pointer, "target": fid, "rule": rule, "argument": "", **metadata})
         lookup[name], source_for[name] = fid, pointer
     by_id = {str(c.get("fieldID") or c.get("id")): c for c in target["columns"]}
-    wanted = mapping_workflow.suggest_key(list(lookup), lookup, by_id)
+    stable = [name for name in lookup if _stable_identity(source_for[name], by_pointer[source_for[name]])]
+    wanted = mapping_workflow.suggest_key(stable, lookup, by_id)
     plan["match_field"] = lookup.get(wanted, "")
     plan["row_name_source"] = next((source_for[n] for n in ("作品标题", "直播标题", "歌曲名称", "标题") if n in source_for), source_for.get(wanted, ""))
     has_automatic = any(b["source"].startswith(("/原自动获取/", "/原有映射结果/")) for b in plan["bindings"])
@@ -982,6 +1231,19 @@ def default_plan(dataset, target, *, roots=None, mappings=None, cancel=None):
     if unresolved:
         plan["message"] += f"；{len(unresolved)} 个原配置列在当前来源未找到字段，未自动勾选"
     return plan
+
+
+def _stable_identity(pointer, definition=None):
+    """只建议记录 ID/业务链接；标题、账户昵称和房间号不能代替记录身份。"""
+    name = _unescape(str(pointer).rsplit("/", 1)[-1]).casefold().replace("_", "")
+    canonical = str((definition or {}).get("canonical_key") or "").rsplit("/", 1)[-1].casefold().replace("_", "")
+    if any(part in name for part in ("author", "account", "room", "avatar", "cover", "作者", "账户", "账号", "房间", "封面", "头像")):
+        return False
+    exact = {"id", "编号", "唯一标识", "唯一编号", "recordid", "videoid", "songid", "albumid",
+             "bvid", "awemeid", "statusid", "直播id", "作品id", "动态id", "视频id", "歌曲id"}
+    return (name in exact or canonical in exact
+            or any(part in name for part in ("作品链接", "动态链接", "歌曲链接", "直播链接", "活动链接"))
+            or name in {"url", "rawurl", "videourl", "songurl", "link"})
 
 
 def legacy_plan(target, rows, *, roots=None, mappings=None):

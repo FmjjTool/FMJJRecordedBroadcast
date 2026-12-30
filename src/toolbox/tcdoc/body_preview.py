@@ -17,6 +17,8 @@ MAX_PAGE_BYTES = 1024 * 1024
 MAX_PAGE_TEXT_BYTES = 4 * 1024 * 1024
 MAX_MERGED_BYTES = 4 * 1024 * 1024
 MAX_TEXT_BYTES = 8 * 1024 * 1024
+MAX_PAGE_HTML_BYTES = 1024 * 1024
+MAX_HTML_BYTES = 8 * 1024 * 1024
 MAX_IMAGE_JSON_BYTES = 512 * 1024
 MAX_IMAGE_JSON_TOTAL = 2 * 1024 * 1024
 MAX_IMAGES = 2000
@@ -34,9 +36,9 @@ _IMAGE_ERRORS = frozenset(('', '本次下载失败，保留已有图片', '图�
     '返回内容不是图片', '图片超过 20MB', '图片下载超时', '图片网络请求失败',
     '页面内图片读取失败', '页面内图片数据无效', '已达到单页图片采集限额',
     '图片缓存校验失败', '图片保存失败'))
-_FIELDS = {'schema', 'doc_key', 'outcome', 'title', 'text', 'pages',
+_FIELDS = {'schema', 'doc_key', 'outcome', 'title', 'text', 'pages', 'cache_stamp',
            'archive', 'saved_pages', 'preservation'}
-_PAGE_FIELDS = {'id', 'title', 'level', 'order', 'text', 'error',
+_PAGE_FIELDS = {'id', 'title', 'level', 'order', 'text', 'html', 'error',
                 'fetched_at', 'images_captured', 'images'}
 _IMAGE_FIELDS = {'key', 'name', 'path', 'status', 'error', 'width', 'height'}
 _COUNTS = {'pages', 'chars', 'added', 'updated', 'removed', 'skipped'}
@@ -171,6 +173,16 @@ def check_page_text(value):
     return value
 
 
+def html_bytes(value, *, image_count=None, check=None):
+    """Bound and validate the canonical inert fragment at every data boundary."""
+    if check is not None:
+        check()
+    amount = text_bytes(value, MAX_PAGE_HTML_BYTES, multiline=True)
+    from .aio_layout import validate_fragment
+    validate_fragment(value, image_count=image_count, check=check)
+    return amount
+
+
 def json_preflight(value, *, nodes=0, maximum=MAX_IMAGE_JSON_BYTES):
     """Bound encoded owner JSON structure before a decoder allocates it."""
     text_bytes(value, maximum, multiline=True)
@@ -236,11 +248,11 @@ def _integer(value, high=2**63 - 1):
 def _pages(doc, pages):
     if type(pages) is not list or len(pages) > MAX_PAGES:
         _fail()
-    total = images = page_text = 0
+    total = images = page_text = page_html = 0
     nodes = 16
     seen = set()
     for page in pages:
-        nodes += 11
+        nodes += 12
         if nodes > MAX_NODES:
             _fail()
         if type(page) is not dict or set(page) != _PAGE_FIELDS:
@@ -270,6 +282,12 @@ def _pages(doc, pages):
                 _fail()
         entries = page['images']
         if type(entries) is not list or len(entries) > 200:
+            _fail()
+        try:
+            page_html += html_bytes(page['html'], image_count=len(entries))
+        except (ValueError, TypeError):
+            _fail()
+        if page_html > MAX_HTML_BYTES:
             _fail()
         images += len(entries)
         nodes += len(entries) * 8
@@ -309,7 +327,7 @@ def pages_from_owner(doc, pages):
     if type(pages) is not list or len(pages) > MAX_PAGES:
         quota()
     result, byte_count, image_count, nodes = [], 0, 0, 16
-    page_text = 0
+    page_text = page_html = 0
     for index, page in enumerate(pages, 1):
         if type(page) is not dict:
             _fail()
@@ -318,7 +336,7 @@ def pages_from_owner(doc, pages):
             quota()
         # Count references and all selected strings before allocating another
         # projected page/image dictionary. Never build a 2000 x 200 list first.
-        nodes += 11
+        nodes += 12
         if nodes > MAX_NODES:
             quota()
         for name, limit, multiline in (('id', 256, False), ('title', 2048, False),
@@ -331,6 +349,12 @@ def pages_from_owner(doc, pages):
                     quota()
             if byte_count > MAX_TEXT_BYTES:
                 quota()
+        try:
+            page_html += html_bytes(page.get('html', ''), image_count=len(entries))
+        except (ValueError, TypeError):
+            _fail()
+        if page_html > MAX_HTML_BYTES:
+            quota()
         projected_images = []
         for item in entries:
             image_count += 1
@@ -347,7 +371,7 @@ def pages_from_owner(doc, pages):
                                      for name in _IMAGE_FIELDS})
         result.append({'id': page.get('id', ''), 'title': page.get('title', ''),
             'level': page.get('level', 0), 'order': page.get('order', index),
-            'text': page.get('text', ''), 'error': page.get('error', ''),
+            'text': page.get('text', ''), 'html': page.get('html', ''), 'error': page.get('error', ''),
             'fetched_at': page.get('fetched_at', ''),
             'images_captured': page.get('images_captured', 'images' in page),
             'images': projected_images})
@@ -362,6 +386,11 @@ def validate_result(doc, value):
             or value['doc_key'] != doc['key']
             or value['outcome'] not in ('success', 'partial', 'cancelled')
             or value['preservation'] not in ('confirmed', 'unknown')):
+        _fail()
+    if (type(value['cache_stamp']) is not str
+            or value['cache_stamp'] and _HEX.fullmatch(value['cache_stamp']) is None):
+        _fail()
+    if value['outcome'] == 'cancelled' and value['cache_stamp']:
         _fail()
     size = _pages(doc, value['pages'])
     size += text_bytes(value['text'], MAX_MERGED_BYTES, multiline=True)
@@ -409,7 +438,7 @@ def validate_result(doc, value):
 
 def cancelled_result(doc, *, known=False):
     return validate_result(doc, {'schema': 1, 'doc_key': doc['key'], 'outcome': 'cancelled',
-        'title': doc['name'], 'text': '', 'pages': [], 'archive': None,
+        'title': doc['name'], 'text': '', 'pages': [], 'cache_stamp': '', 'archive': None,
         'saved_pages': 0 if known else None, 'preservation': 'confirmed' if known else 'unknown'})
 
 
@@ -420,7 +449,8 @@ def as_cancelled(doc, value):
     if value['archive'] is None:
         return cancelled_result(doc)
     result = dict(value)
-    result.update(outcome='cancelled', saved_pages=value['archive']['pages'] - value['archive']['skipped'])
+    result.update(outcome='cancelled', cache_stamp='',
+                  saved_pages=value['archive']['pages'] - value['archive']['skipped'])
     return validate_result(doc, result)
 
 
@@ -455,6 +485,7 @@ def _finish(doc, raw, *, cancelled=False, saved_pages=None):
         'outcome': 'cancelled' if cancelled else ('success' if archive and archive['complete']
             and not archive['skipped'] and archive['error'] == 'none' and doc['kind'] != 'aio' else 'partial'),
         'title': raw.get('title', doc['name']), 'text': raw.get('text', ''), 'pages': pages,
+        'cache_stamp': raw.get('cache_stamp', '') if not cancelled else '',
         'archive': archive, 'saved_pages': saved_pages if cancelled else None,
         'preservation': 'confirmed'}
     if cancelled and saved_pages is None:

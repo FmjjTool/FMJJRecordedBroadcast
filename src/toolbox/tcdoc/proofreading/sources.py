@@ -23,6 +23,7 @@ _MAX_ENTRIES = 20000
 _MAX_FILES = 10000
 _EXPORT_BATCH_FILES = 500
 _REFERENCE_ROWS = 5
+_REFERENCE_DEFAULT = 3
 _MAX_EXPORT_BATCH_BYTES = 64 * 1024 * 1024
 _MAX_EXPORT_INDEX_BYTES = 64 * 1024 * 1024
 _EXPORT_SUFFIXES = (
@@ -99,6 +100,16 @@ _BY_ID = {item[0]: item for item in _CATALOG}
 _COMMERCE = {"tickets", "shop_taobao", "shop_douyin", "shop_bili", "shop_xianyu"}
 _ATTACHMENT_ONLY = frozenset({"bili_resources", "douyin_emoji", "music_files",
                               "recording_files", "cover_maker", "image_crop", "image_sorter"})
+_EMPTY_REFERENCE_ENTITIES = {
+    "collected": ("videos",), "increment": _PLATFORM_TABLES,
+    "video_comments": ("记录",), "netease_fans": ("记录",),
+    "tracker_metrics": ("records",), "tracker_lives": ("live_records",),
+    "music_tracker": ("records",), "music_info": ("歌曲", "专辑"),
+    "music_tag_history": ("tag_history",), "webwiki_metrics": ("snapshots",),
+    "chat_history": ("conversations", "messages"), "wechat": ("accounts", "articles"),
+    "fan_groups": ("snapshots", "groups"), "qq_groups": ("group_snapshot",),
+    "weibo_chaohua": ("topics", "runs", "posts", "post_metrics", "topic_snapshots"),
+}
 
 
 class SourceError(ValueError):
@@ -137,6 +148,14 @@ class _Input:
     allow_missing_tables: bool = False
 
 
+class _ReferenceInputs(list):
+    """Bounded candidates with explicit unparsed-tail coverage."""
+    def __init__(self, values, *, total=None, unread_groups=()):
+        super().__init__(values)
+        self.total = len(self) if total is None else total
+        self.unread_groups = frozenset(unread_groups)
+
+
 def catalog() -> list[dict]:
     """返回静态业务来源，不访问设置、数据目录或网络。"""
     return [{"id": sid, "label": label, "function_path": path,
@@ -144,12 +163,9 @@ def catalog() -> list[dict]:
 
 
 def discover_sources(*, roots=None, cancel=None, progress=None) -> dict:
-    """只发现有已保存数据候选的功能；不解析业务文件或保证其中已有记录。
-
-    全目录共用资源预算，首个匹配即停止；只有附件属性的功能不进入普通
-    字段来源目录。catalog/load_source 保留原能力，供显式旧方案等入口使用。
-    """
-    result = {"sources": [], "issues": []}
+    """Keep every registered kind visible; probe names without parsing records."""
+    result = {"sources": [{**source, "availability": "unchecked",
+                            "message": "尚未检查已保存样例"} for source in catalog()], "issues": []}
     budget = _DiscoveryBudget(cancel)
 
     def present(item):
@@ -159,7 +175,9 @@ def discover_sources(*, roots=None, cancel=None, progress=None) -> dict:
             return False
         if not path.is_file():
             raise SourceError("业务来源位置不是文件，请在原功能检查保存位置")
-        return path.stat().st_size > 0
+        # Active database engines can keep zero-byte SQLite-compatible path
+        # placeholders; candidate discovery must not claim those are absent.
+        return path.suffix.lower() in {".db", ".sqlite", ".sqlite3", ".db3"} or path.stat().st_size > 0
 
     try:
         budget.check()
@@ -174,15 +192,13 @@ def discover_sources(*, roots=None, cancel=None, progress=None) -> dict:
         result["issues"].append({"id": "", "label": "来源目录",
                                  "message": "来源目录设置无法安全读取，未猜测来源位置"})
         return result
-    for source in catalog():
+    for source in result["sources"]:
         sid = source["id"]
         if sid == "download_files":
             # Full inventory is explicit and lazy; refreshing the source menu
             # must not recursively scan repositories or the download tree.
-            if _safe(resolved["export"], resolved["export"]).is_dir():
-                result["sources"].append(source)
-            continue
-        if sid in _ATTACHMENT_ONLY:
+            source["availability"] = "available" if _safe(resolved["export"], resolved["export"]).is_dir() else "empty"
+            source["message"] = "选择业务目录后取样；尚未读取文件正文" if source["availability"] == "available" else "尚无已保存业务目录"
             continue
         if sid == "tcdoc_history":
             result["issues"].append({"id": sid, "label": source["label"],
@@ -195,16 +211,19 @@ def discover_sources(*, roots=None, cancel=None, progress=None) -> dict:
             if not found and fallback:
                 found = any(present(item) for item in (fallback() if callable(fallback) else fallback))
             budget.check()
-            if found:
-                result["sources"].append(source)
+            source["availability"] = ("metadata" if sid in _ATTACHMENT_ONLY else "available") if found else "empty"
+            source["message"] = ("已有附件属性样例，未解析附件正文" if sid in _ATTACHMENT_ONLY else "已有保存成果，可读取参考样例") if found else "暂无样例；仍可查看固定字段模板"
         except InterruptedError:
             raise
         except _DiscoveryLimit as exc:
+            source["message"] = str(exc)
             result["issues"].append({"id": sid, "label": source["label"], "message": str(exc)})
             break
         except SourceError as exc:
+            source.update(availability="error", message=str(exc))
             result["issues"].append({"id": sid, "label": source["label"], "message": str(exc)})
         except (OSError, ValueError, TypeError, RuntimeError):
+            source.update(availability="error", message="来源目录暂时无法安全检查")
             result["issues"].append({"id": sid, "label": source["label"],
                                      "message": "来源目录暂时无法安全检查，请在原功能检查归档后重试"})
     return result
@@ -574,11 +593,13 @@ def _export_batch_id(group, index):
 
 def _export_selection(batch):
     value = {key: batch[key] for key in ("group", "index", "files")}
+    if "total_file_count" in batch:
+        value["total_file_count"] = batch["total_file_count"]
     return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
                              separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _export_batches(root, cancel, progress, *, reference=False):
+def _export_batches(root, cancel, progress, *, reference=False, sample_limit=_REFERENCE_DEFAULT, sample_offset=0):
     """Index all eligible filenames; record parsing remains bounded to one explicit batch."""
     inputs = _collected_exports(root, cancel, progress, full_tree=True, index_only=True)
     groups = {}
@@ -588,13 +609,14 @@ def _export_batches(root, cancel, progress, *, reference=False):
     result = []
     for group, files in groups.items():
         if reference:
-            names = [name for name, _size in files[:_REFERENCE_ROWS]]
-            batch = {"group": group, "index": 1, "files": names}
+            files.sort(key=lambda value: value[0].casefold())
+            names = [name for name, _size in files[:min(_EXPORT_BATCH_FILES, sample_offset + sample_limit + 1)]]
+            batch = {"group": group, "index": 1, "files": names, "total_file_count": len(files)}
             batch["selection"] = _export_selection(batch)
             data = _dataset("collected_exports", group + " / 参考样本", status="deferred",
-                            message="只读取最多 5 个文件、每个数据集最多 5 条完整样本，用于配置和测试对应")
-            data.update(id=_export_batch_id(group, 1), batch=batch, file_count=len(names),
-                        reference_only=True, navigation_path=group.split(" / "), display_name="参考样本（最多 5 条）")
+                            message=f"每类业务记录合计 {sample_limit} 条完整参考；跨文件共用数量，用于配置和测试对应")
+            data.update(id=_export_batch_id(group, 1), batch=batch, file_count=len(names), total_file_count=len(files),
+                        reference_only=True, navigation_path=group.split(" / "), display_name=f"参考样本（最多 {sample_limit} 条）")
             result.append(data)
             continue
         chunks, chunk, size = [], [], 0
@@ -622,12 +644,17 @@ def _export_batches(root, cancel, progress, *, reference=False):
 
 def _export_batch_inputs(root, batch, cancel):
     from toolbox.platform_names import DIRECTORY_PLATFORM_NAMES
-    if (not isinstance(batch, dict) or set(batch) != {"group", "index", "files", "selection"}
+    if (not isinstance(batch, dict) or set(batch) not in (
+            {"group", "index", "files", "selection"},
+            {"group", "index", "files", "selection", "total_file_count"})
             or not isinstance(batch["group"], str) or len(batch["group"]) > 4096
             or type(batch["index"]) is not int or not 1 <= batch["index"] <= 1000000
             or not isinstance(batch["files"], list) or not 1 <= len(batch["files"]) <= _EXPORT_BATCH_FILES
             or any(not isinstance(name, str) or not name or len(name) > 4096 for name in batch["files"])):
         raise SourceError("数据批次无效，请重读来源目录后重新选择")
+    if "total_file_count" in batch and (type(batch["total_file_count"]) is not int
+            or not len(batch["files"]) <= batch["total_file_count"] <= _MAX_FILES):
+        raise SourceError("参考候选总数无效，请重读来源目录后重新选择")
     if batch["selection"] != _export_selection(batch):
         raise SourceError("数据批次内容已变化，请重读来源目录后重新选择")
     legacy = {name.casefold() for name in (*DIRECTORY_PLATFORM_NAMES, *_PLATFORM_TABLES, "unknown")}
@@ -656,6 +683,9 @@ def _export_batch_inputs(root, batch, cancel):
         if not path.is_file() or path.lstat().st_nlink != 1:
             raise SourceError("所选批次文件已变化或包含硬链接，请重读来源目录")
         inputs.append(_Input(path, root, group=batch["group"]))
+    if "total_file_count" in batch:
+        return _ReferenceInputs(inputs, total=batch["total_file_count"],
+                                unread_groups=(batch["group"],) if batch["total_file_count"] > len(inputs) else ())
     return inputs
 
 
@@ -704,7 +734,7 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
     ext = lambda values: lambda p, parts: p.suffix.lower() in values
 
     def find_files(root, depth, accept, cancel, group="", *, work=False):
-        if probe is not None:
+        if probe is not None and sid not in _ATTACHMENT_ONLY:
             original = accept
             accept = lambda path, parts: (path.suffix.lower() not in _MEDIA | _IMAGES
                                           and original(path, parts))
@@ -725,7 +755,12 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
         return [item], []
     if sid == "video_comments":
         root = category("video_comments")
-        files = find_files(root, 2, lambda p, _: p.name in {"comments.json", "comments.txt"}, cancel)
+        def comments(path, _parts):
+            return (path.suffix.lower() in {".json", ".txt"}
+                    and re.fullmatch(r"(?:comments|.+_comments)(?:_\d+)*", path.stem, re.I) is not None)
+        files = find_files(root, 2, comments, cancel)
+        if probe is None or not files:
+            files += find_files(export / "已获取数据", 7, comments, cancel)
         return _prefer(files), []
     if sid == "video_danmaku":
         return find_files(category("video_danmaku"), 4, ext({".xml", ".json", ".jsonl", ".ass", ".csv", ".txt"}), cancel), []
@@ -1065,7 +1100,7 @@ def _context(sid, parsed, *, group=""):
     row = _unpack(root["rows"][0])
     meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
     author = row.get("author") if isinstance(row.get("author"), dict) else {}
-    values = {"父记录ID": next((row.get(key) for key in ("演出ID", "商品ID", "product_id", "item_id", "owner_id") if row.get(key)), None),
+    values = {"父记录ID": next((row.get(key) for key in ("演出ID", "商品ID", "event_id", "product_id", "item_id", "owner_id") if row.get(key) not in (None, "")), None),
               "父记录标题": row.get("标题") or row.get("title") or author.get("user_name"),
               "来源平台": row.get("平台") or row.get("platform") or meta.get("platform"),
               "快照时间": row.get("fetched_at") or row.get("采集时间") or meta.get("fetched_at"),
@@ -1175,10 +1210,30 @@ def _dataset(sid, key, *, rows=None, status="empty", message="", format="", evid
             "message": message, "rows": rows or [], "evidence": evidence or []}
 
 
-def _read(sid, inputs, cancel, progress, *, max_bytes=None, row_limit=None):
+def _reference_logical(sid, data, item):
+    logical = _logical_key(sid, data, item)
+    if item.tables is not None or str(data.get("key") or "").startswith("sheet:"):
+        # Workbook sheets are independent datasets, even when their default
+        # names happen to be Sheet / Sheet1. Never consume their offsets twice.
+        return logical
+    if sid in _COMMERCE:
+        entity = str(data.get("key") or "").removeprefix("json:").strip("/")
+        if entity in {"products", "events"}:
+            logical = " / ".join(part for part in (item.group, entity) if part)
+    # Alternate serialisations share one record budget. Named entities and
+    # worksheets (songs/albums, records/live_records, etc.) remain distinct.
+    head, separator, tail = logical.rpartition(" / ")
+    generic = {"records", "table", "lines", "Sheet", "Sheet1", "表格", "逐行文本", "记录"}
+    if (tail if separator else logical) in generic:
+        logical = (head + " / " if separator else "") + "记录"
+    return logical
+
+
+def _read(sid, inputs, cancel, progress, *, max_bytes=None, row_limit=None, row_offset=0):
     from . import readers
     groups, seen, unique_files, row_count = {}, {}, set(), 0
     input_bytes = row_bytes = 0
+    sample_states = {}
     for number, item in enumerate(inputs, 1):
         _check(cancel)
         path = _safe(item.path, item.root)
@@ -1211,6 +1266,12 @@ def _read(sid, inputs, cancel, progress, *, max_bytes=None, row_limit=None):
         kwargs = {"root": item.root, "cancel": cancel, "progress": reader_progress}
         if row_limit is not None:
             kwargs["sample_rows"] = row_limit
+            kwargs["sample_offset"] = row_offset
+            def select_window(data):
+                key = _reference_logical(sid, data, item)
+                state = sample_states.setdefault(key, {"skip": row_offset, "returned": 0, "has_more": False})
+                return state["skip"], max(0, row_limit - state["returned"])
+            kwargs["_sample_select"] = select_window
         if item.tables is not None:
             kwargs["allowed_tables"] = item.tables
             if item.allow_missing_tables:
@@ -1226,6 +1287,13 @@ def _read(sid, inputs, cancel, progress, *, max_bytes=None, row_limit=None):
                        "rows": [{"文件名": path.name, "文件大小": path.stat().st_size}], "evidence": []}]
         else:
             parsed = readers.read_file(path, **kwargs)
+        if row_limit is not None and (item.attributes_only or item.metadata_only):
+            from .reference_sampling import Sampler
+            sampler = Sampler(row_limit, row_offset, select_window)
+            for data in parsed:
+                window = sampler.window(data["key"], data["name"], data["format"])
+                data["rows"] = window.take(data["rows"], lambda: _check(cancel))
+                window.attach(data)
         _check(cancel)
         if stamp_reader(path, item.root, cancel) != stamp:
             raise SourceError("来源在读取期间发生变化，请等待原功能保存完成后重新读取")
@@ -1244,10 +1312,19 @@ def _read(sid, inputs, cancel, progress, *, max_bytes=None, row_limit=None):
                 parsed = (_tracker_parameters(metrics, cancel)
                           + [data for data in parsed if _table(data) not in {"records", "record_extra"}])
         context = {**_context(sid, parsed, group=item.group), **item.context}
+        if row_limit is not None:
+            parent = next((data.get("parent_context") for data in parsed if isinstance(data, dict)
+                           and isinstance(data.get("parent_context"), dict) and data["parent_context"]), None)
+            if parent:
+                context["父级参数"] = parent
         for dataset in parsed:
             _check(cancel)
             if not isinstance(dataset, dict):
                 raise SourceError("格式读取器返回的数据集格式不支持")
+            if row_limit is not None and dataset.get("sample_container"):
+                # Retained above for parent identity/context, not an incomplete
+                # business row containing sliced child collections.
+                continue
             status = str(dataset.get("status") or "error")
             # 最近列表的顶层只是容器；业务行来自 events/products 子记录集。
             if item.supplement and dataset.get("key") == "json:/" and any(
@@ -1262,7 +1339,7 @@ def _read(sid, inputs, cancel, progress, *, max_bytes=None, row_limit=None):
                 for entry in dataset.get("evidence") or [])
             if item.tables is not None and table not in item.tables and not absent_whitelist and status not in {"error", "unsupported", "missing_dependency"}:
                 continue
-            logical = _logical_key(sid, dataset, item)
+            logical = _reference_logical(sid, dataset, item) if row_limit is not None else _logical_key(sid, dataset, item)
             if sid in {"tracker_lives", "tracker_metrics"}:
                 # SQLite uses the storage table ID; only legacy workbooks use
                 # Chinese worksheet names. Never discard the allowed live table.
@@ -1272,15 +1349,33 @@ def _read(sid, inputs, cancel, progress, *, max_bytes=None, row_limit=None):
                     continue
             fmt = str(dataset.get("format") or path.suffix.lstrip(".").upper())
             failed = status in {"error", "unsupported", "missing_dependency"}
-            group_key = (logical, fmt, status if failed else "records")
-            key = logical + (f"（{fmt}）" if fmt else "") + (" · " + status if failed else "")
+            group_key = (logical, "" if row_limit is not None else fmt, status if failed else "records")
+            key = logical + (f"（{fmt}）" if fmt and row_limit is None else "") + (" · " + status if failed else "")
             if group_key not in groups:
                 groups[group_key] = _dataset(sid, key, status=status, format=fmt, message=str(dataset.get("message") or ""))
+                groups[group_key].update(logical_key=logical, reader_dataset_keys=[], source_groups=[], formats=[])
+                if row_limit is not None:
+                    groups[group_key]["legacy_dataset_ids"] = []
                 if sid in {"collected_exports", "download_files"}:
                     groups[group_key]["navigation_path"] = item.group.split(" / ")
                     groups[group_key]["display_name"] = key.removeprefix(item.group + " / ")
                 seen[group_key] = set()
             target = groups[group_key]
+            if row_limit is not None:
+                old_name = _logical_key(sid, dataset, item) + (f"（{fmt}）" if fmt else "") + (" · " + status if failed else "")
+                old_id = _dataset(sid, old_name)["id"]
+                if old_id not in target["legacy_dataset_ids"]:
+                    target["legacy_dataset_ids"].append(old_id)
+                target.setdefault("legacy_dataset_id", old_id)
+            for field_name, value in (("reader_dataset_keys", str(dataset.get("key") or logical)),
+                                      ("source_groups", item.group), ("formats", fmt)):
+                if value not in target[field_name]:
+                    target[field_name].append(value)
+            if row_limit is not None and not failed:
+                state = sample_states.setdefault(logical, {"skip": row_offset, "returned": 0, "has_more": False})
+                window = dataset.get("_sample_window") or {}
+                state["skip"] = max(0, state["skip"] - int(window.get("skipped") or 0))
+                state["has_more"] |= bool(window.get("has_more"))
             proof = {"source_id": sid, "function_path": _BY_ID[sid][2],
                      **stamp,
                      "file": path.relative_to(item.root).as_posix(),
@@ -1326,8 +1421,11 @@ def _read(sid, inputs, cancel, progress, *, max_bytes=None, row_limit=None):
                 if identity in seen[group_key]:
                     continue
                 seen[group_key].add(identity)
-                row["_source_evidence"] = {**proof, "row": index + 1}
+                source_offset = int((dataset.get("_sample_window") or {}).get("offset") or 0) if row_limit is not None else 0
+                row["_source_evidence"] = {**proof, "row": source_offset + index + 1}
                 target["rows"].append(row)
+                if row_limit is not None:
+                    state["returned"] += 1
                 row_count += 1
                 if row_count > _MAX_ROWS:
                     raise SourceError(f"来源超过 {_MAX_ROWS} 条记录上限，未返回不完整数据；请在原功能缩小归档范围")
@@ -1336,18 +1434,34 @@ def _read(sid, inputs, cancel, progress, *, max_bytes=None, row_limit=None):
             elif status in {"ready", "metadata"}:
                 target["status"] = "empty"
         _notify(progress, f"已读取{caption} · 累计 {row_count} 条记录", number, len(inputs))
+    if row_limit is not None:
+        for data in groups.values():
+            state = sample_states.get(data["logical_key"], {})
+            unread = bool(set(data["source_groups"]) & getattr(inputs, "unread_groups", frozenset()))
+            unread |= len(unique_files) < len(inputs)
+            found_more = bool(state.get("has_more"))
+            data["sample"] = {"limit": row_limit, "offset": row_offset, "returned": len(data["rows"]),
+                              "has_more": found_more or unread,
+                              "more_status": "available" if found_more else "unknown" if unread else "exhausted",
+                              "coverage": "reference_only", "files_read": len(unique_files),
+                              "candidate_files": getattr(inputs, "total", len(inputs)),
+                              "unread_candidate_files": max(0, getattr(inputs, "total", len(inputs)) - len(unique_files))}
+            data.update(sample_limit=row_limit, sample_offset=row_offset)
     return list(groups.values())
 
 
-def _reference_inputs(inputs):
+def _reference_inputs(inputs, limit=_REFERENCE_DEFAULT, offset=0):
     """Bound parsing per business group; never parse the full source to sample it."""
-    selected, counts = [], {}
-    for item in inputs:
-        group = (item.group, item.path.suffix.lower())
-        if counts.get(group, 0) < _REFERENCE_ROWS:
+    selected, counts, unread_groups = [], {}, set()
+    preferred = sorted(_prefer(inputs), key=lambda value: str(value.path).casefold())
+    for item in preferred:
+        group = item.group
+        if counts.get(group, 0) < offset + limit + 1:
             selected.append(item)
             counts[group] = counts.get(group, 0) + 1
-    return selected
+        else:
+            unread_groups.add(group)
+    return _ReferenceInputs(selected, total=len(preferred), unread_groups=unread_groups)
 
 
 def _metrics_source(cancel, progress):
@@ -1392,7 +1506,102 @@ def _metrics_source(cancel, progress):
     return result
 
 
-def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False, batch=None, reference=False, locate=None) -> list[dict]:
+def _metrics_reference(cancel, progress, limit, offset):
+    """Use existing receipt-bound windows; never request complete datasets."""
+    from .. import job_runtime, metrics_reader
+    _notify(progress, "正在读取文档指标参考目录")
+    with job_runtime.bind_caller_checkpoint(lambda: _check(cancel)):
+        catalog_receipt = metrics_reader.read_catalog(mode="summary")
+    catalog_data = metrics_reader.snapshot(catalog_receipt)
+    result = []
+
+    def checkpoint():
+        _check(cancel)
+        metrics_reader.check_result(catalog_receipt)
+
+    for entry in catalog_data["documents"]:
+        checkpoint()
+        key = entry["doc_key"]
+        doc = {"key": key, **{name: entry[name] for name in ("name", "url", "kind")}}
+        for table in ("daily", "snapshots", "browsers"):
+            checkpoint()
+            label = "指标与采集 / " + entry["name"] + " / " + key + " / " + table
+            proof = {"source_id": "tcdoc_history", "function_path": _BY_ID["tcdoc_history"][2],
+                     "storage_mode": "account-generation", "catalog_stamp": catalog_data["catalog_stamp"],
+                     "doc_key": key, "generation": entry["generation"], "sequence": entry["sequence"],
+                     "table": table, "format": "SQLite"}
+            target = _dataset("tcdoc_history", label, format="SQLite", evidence=[proof])
+            target.update(logical_key=label, reader_dataset_keys=[table], source_groups=[label.rsplit(" / ", 1)[0]],
+                          formats=["SQLite"], reference_only=True, sample_limit=limit, sample_offset=offset)
+            total = entry["browser_stats"]["total"] if table == "browsers" else entry["counts"][table]
+            if table == "browsers":
+                target.update(status="metadata", availability="unchecked",
+                              message="已核实存在 " + str(total) + " 条浏览成员记录；现有安全读取接口未提供此类记录的参考窗口，尚未读取记录值。",
+                              sample={"limit": limit, "offset": offset, "returned": 0, "total": total,
+                                      "has_more": False, "coverage": "no_bounded_reader"})
+                result.append(target)
+                continue
+            with job_runtime.bind_caller_checkpoint(checkpoint):
+                receipt = metrics_reader.read_rows(doc, table, limit=limit if offset == 0 else 1)
+                page = metrics_reader.snapshot(receipt)
+                if offset and offset < total:
+                    receipt = metrics_reader.read_rows(doc, table, limit=limit, offset=offset, previous=receipt)
+                    page = metrics_reader.snapshot(receipt)
+                elif offset:
+                    page = {**page, "rows": []}
+            if (page["doc_key"] != key or page["table"] != table
+                    or page["generation"] != entry["generation"] or page["sequence"] != entry["sequence"]
+                    or page["total"] != total or len(page["rows"]) > limit):
+                raise SourceError("文档指标存档在参考读取期间发生变化，未返回部分样例；请重新读取")
+            for index, original in enumerate(page["rows"]):
+                checkpoint()
+                metrics_reader.check_result(receipt)
+                row = _unpack(original, strict=True, extra_json=_TCDOC_JSON_FIELDS)
+                row["_source_context"] = {"文档ID": key, "文档名称": entry["name"], "采集代次": entry["generation"]}
+                row["_source_evidence"] = {**proof, "row": offset + index + 1}
+                target["rows"].append(row)
+            target.update(status="ready" if target["rows"] else "empty",
+                          sample={"limit": limit, "offset": offset, "returned": len(target["rows"]), "total": total,
+                                  "has_more": total > offset + len(target["rows"]),
+                                  "coverage": "reference_only"})
+            metrics_reader.check_result(receipt)
+            result.append(target)
+            metrics_reader.bounded_snapshot(result)
+    with job_runtime.bind_caller_checkpoint(checkpoint):
+        refreshed = metrics_reader.read_catalog(mode="summary", previous=catalog_receipt)
+    if metrics_reader.snapshot(refreshed)["catalog_stamp"] != catalog_data["catalog_stamp"]:
+        raise SourceError("文档指标目录在参考读取期间发生变化，请重新读取")
+    checkpoint()
+    metrics_reader.check_result(refreshed)
+    return result
+
+
+def _unread_metrics_reference(limit, offset):
+    target = _dataset("tcdoc_history", "指标与采集 / 尚未读取", status="metadata",
+                      message="现代文档指标参考尚未读取：当前安全只读接口不可用或身份/存档校验未通过；此状态不表示指标库为空。已保存的本地导出仍独立读取。")
+    target.update(availability="unchecked", reference_only=True, sample_limit=limit, sample_offset=offset,
+                  sample={"limit": limit, "offset": offset, "returned": 0,
+                          "has_more": False, "coverage": "not_read"})
+    return [target]
+
+
+def _resolve_reference_aliases(result):
+    owners = {}
+    for data in result:
+        for alias in {data["id"], *data.get("legacy_dataset_ids", [])}:
+            owners.setdefault(alias, set()).add(data["id"])
+    for data in result:
+        aliases = data.get("legacy_dataset_ids", [])
+        ambiguous = [alias for alias in aliases if len(owners[alias]) > 1]
+        if ambiguous:
+            data["ambiguous_legacy_dataset_ids"] = ambiguous
+            data["legacy_dataset_ids"] = [alias for alias in aliases if alias not in ambiguous]
+            if data.get("legacy_dataset_id") in ambiguous:
+                data.pop("legacy_dataset_id", None)
+
+
+def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False, batch=None, reference=False, locate=None,
+                sample_limit=_REFERENCE_DEFAULT, sample_offset=0) -> list[dict]:
     """自动读取某一业务来源；全量记录留在数据集，UI 自行分页。
 
     roots 注入本地格式来源目录；账户指标始终走当前账户的受控 reader，不能
@@ -1400,8 +1609,8 @@ def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False
     不支持格式及缺依赖均明确返回状态，绝不把部分成果冒充完整空结果。
     已获取数据可用 lazy=True 只列批次，再用 batch 显式读取所选范围；默认
     完整读取的旧契约保持不变。批次目录不解析记录，也不表示零条业务数据。
-    reference=True 的目录每分组只提供最多 5 文件，读取时每数据集最多 5 行；
-    完整保留样本中的参数和值，以 reference_only 标记仅用于模板参考。
+    reference=True 默认每逻辑数据集总共 3 条，可显式补至 5 条；跨文件/格式
+    共用窗口，sample_offset 用于换一组。ID 不随样例窗口变化。
     """
     sid = str(source_id or "")
     if sid not in _BY_ID:
@@ -1410,6 +1619,10 @@ def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False
     try:
         if type(lazy) is not bool or type(reference) is not bool:
             raise SourceError("来源读取方式无效，请重新选择")
+        if (type(sample_limit) is not int or sample_limit not in {3, 5}
+                or type(sample_offset) is not int or not 0 <= sample_offset <= 10000
+                or not reference and (sample_limit != _REFERENCE_DEFAULT or sample_offset)):
+            raise SourceError("参考数量仅支持 3 或 5 条，位置须为 0 至 10000；完整读取不接收参考窗口")
         if locate is not None and (sid != "download_files" or not lazy or not isinstance(locate, str)):
             raise SourceError("此来源不支持保存位置定位")
         grouped = sid in {"collected_exports", "download_files"}
@@ -1417,49 +1630,77 @@ def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False
             raise SourceError("参考取样需先选择已获取数据分组")
         if (lazy or batch is not None) and (not grouped or lazy and batch is not None):
             raise SourceError("此来源不支持所选批次读取方式")
+        if not reference and isinstance(batch, dict) and "total_file_count" in batch:
+            raise SourceError("参考候选分组不能作为完整读取批次，请在原功能选择实际业务数据")
         if sid == "download_files" and not reference:
             raise SourceError("download 完整目录仅提供模板参考，请先选择参考分组")
-        metrics = _metrics_source(cancel, progress) if sid == "tcdoc_history" and not reference else []
+        metrics = []
+        if sid == "tcdoc_history":
+            if reference:
+                try:
+                    metrics = _metrics_reference(cancel, progress, sample_limit, sample_offset)
+                except InterruptedError:
+                    raise
+                except (ImportError, OSError, ValueError, TypeError, RuntimeError):
+                    metrics = _unread_metrics_reference(sample_limit, sample_offset)
+            else:
+                metrics = _metrics_source(cancel, progress)
         r = _roots(roots)
         if sid == "download_files":
             from . import download_reference
             if lazy:
                 result = download_reference.index(r["export"], cancel, progress,
-                                                  folder=download_reference.locate_folder(locate))
+                                                  folder=download_reference.locate_folder(locate),
+                                                  sample_limit=sample_limit, sample_offset=sample_offset)
             elif isinstance(batch, dict) and "folder" in batch:
-                result = download_reference.open_folder(r["export"], batch, cancel, progress)
+                result = download_reference.open_folder(r["export"], batch, cancel, progress,
+                                                        sample_limit=sample_limit, sample_offset=sample_offset)
             else:
-                inputs = download_reference.inputs(r["export"], batch, cancel)
+                if (not isinstance(batch, dict) or not isinstance(batch.get("files"), list)
+                        or len(batch["files"]) > min(_EXPORT_BATCH_FILES, sample_offset + sample_limit + 1)):
+                    raise SourceError("参考候选超过当前窗口上限，请重读来源分组")
+                candidates = download_reference.inputs(r["export"], batch, cancel)
+                inputs = _ReferenceInputs(_prefer(candidates), total=getattr(candidates, "total", len(candidates)),
+                                          unread_groups=getattr(candidates, "unread_groups", ()))
                 result = _read(sid, inputs, cancel, progress,
-                               max_bytes=_MAX_EXPORT_BATCH_BYTES, row_limit=_REFERENCE_ROWS)
+                               max_bytes=_MAX_EXPORT_BATCH_BYTES, row_limit=sample_limit, row_offset=sample_offset)
                 descriptor_id = download_reference._identifier("g", batch["group"])
                 for data in result:
-                    data["legacy_dataset_id"] = data["id"]
+                    data.setdefault("legacy_dataset_id", data["id"])
+                    data["legacy_dataset_ids"] = list(dict.fromkeys([
+                        *data.get("legacy_dataset_ids", []), data["id"],
+                        *(descriptor_id + "/" + alias.rsplit("/", 1)[-1] for alias in data.get("legacy_dataset_ids", []))]))
                     data["id"] = descriptor_id + "/" + data["id"].rsplit("/", 1)[-1]
                     data["source_batch_id"] = descriptor_id
             fallback = []
         elif lazy or batch is not None:
             root = r["export"] / "已获取数据"
             if lazy:
-                result = _export_batches(root, cancel, progress, reference=reference)
+                result = _export_batches(root, cancel, progress, reference=reference,
+                                         sample_limit=sample_limit, sample_offset=sample_offset)
             else:
                 if reference and (not isinstance(batch, dict) or not isinstance(batch.get("files"), list)
-                                  or len(batch["files"]) > _REFERENCE_ROWS):
-                    raise SourceError("参考样本最多读取 5 个文件，请重读来源分组")
+                                  or len(batch["files"]) > min(_EXPORT_BATCH_FILES, sample_offset + sample_limit + 1)):
+                    raise SourceError("参考候选超过当前窗口上限，请重读来源分组")
                 inputs = _export_batch_inputs(root, batch, cancel)
                 result = _read(sid, inputs, cancel, progress, max_bytes=_MAX_EXPORT_BATCH_BYTES,
-                               row_limit=_REFERENCE_ROWS if reference else None)
+                               row_limit=sample_limit if reference else None, row_offset=sample_offset)
                 if any(data.get("status") not in {"ready", "empty", "metadata"} for data in result):
                     raise SourceError("所选批次存在无法安全解析的文件，未返回部分记录；请检查原导出文件后重读")
                 for data in result:
                     original_id = data["id"]
-                    data["legacy_dataset_id"] = original_id
+                    data.setdefault("legacy_dataset_id", original_id)
+                    if reference:
+                        prefix = _export_batch_id(batch["group"], batch["index"])
+                        data["legacy_dataset_ids"] = list(dict.fromkeys([
+                            *data.get("legacy_dataset_ids", []), original_id,
+                            *(prefix + "/" + alias.rsplit("/", 1)[-1] for alias in data.get("legacy_dataset_ids", []))]))
                     data["id"] = _export_batch_id(batch["group"], batch["index"]) + "/" + original_id.rsplit("/", 1)[-1]
                     data["source_batch_id"] = _export_batch_id(batch["group"], batch["index"])
                     if reference:
                         data["reference_only"] = True
                         data["navigation_path"] = batch["group"].split(" / ")
-                        data["message"] = (f"参考样本 {len(data['rows'])} 条（最多读取 5 个文件）；"
+                        data["message"] = (f"参考样本 {len(data['rows'])} 条（每类合计最多 {sample_limit} 条）；"
                                            "仅供配置和测试对应，实际录入由原页面选择数据。")
                     else:
                         data["navigation_path"] = batch["group"].split(" / ") + [f"第 {batch['index']} 批"]
@@ -1469,32 +1710,54 @@ def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False
         else:
             primary, fallback = _plan(sid, r, cancel, progress)
             if reference:
-                primary = _reference_inputs(primary)
+                primary = _reference_inputs(primary, sample_limit, sample_offset)
             result = _read(sid, primary, cancel, progress,
-                           row_limit=_REFERENCE_ROWS if reference else None)
+                           row_limit=sample_limit if reference else None, row_offset=sample_offset)
         if fallback and not any(item["rows"] and item["status"] in {"ready", "metadata"} for item in result):
             selected = fallback() if callable(fallback) else fallback
-            result += _read(sid, _reference_inputs(selected) if reference else selected, cancel, progress,
-                            row_limit=_REFERENCE_ROWS if reference else None)
+            result += _read(sid, _reference_inputs(selected, sample_limit, sample_offset) if reference else selected, cancel, progress,
+                            row_limit=sample_limit if reference else None, row_offset=sample_offset)
         if metrics:
             if sum(len(item["rows"]) for item in metrics + result) > _MAX_ROWS:
                 raise SourceError("文档历史超过来源读取上限，未返回不完整数据")
             result = metrics + result
         _check(cancel)
         if reference:
+            _resolve_reference_aliases(result)
             for data in result:
                 data["reference_only"] = True
+                data.update(sample_limit=sample_limit, sample_offset=sample_offset)
                 if data.get("status") in {"ready", "metadata", "empty"}:
-                    data["message"] = (f"参考样本 {len(data['rows'])} 条；每分组最多 5 文件、每数据集最多 5 条；"
+                    data["message"] = (f"参考样本 {len(data['rows'])} 条；每类业务记录合计最多 {sample_limit} 条；"
                                        "仅供配置和测试对应。" + str(data.get("message") or ""))
         if result:
             return result
-        return [_dataset(sid, "尚无已保存成果", message="请先在“" + _BY_ID[sid][2] +
-                         "”完成采集、保存或导出，再返回重新读取；不需要手动寻找文件。")]
+        message = "请先在“" + _BY_ID[sid][2] + "”完成采集、保存或导出，再返回重新读取；不需要手动寻找文件。"
+        if reference and not lazy:
+            placeholders = []
+            for entity in _EMPTY_REFERENCE_ENTITIES.get(sid, ("尚无已保存成果",)):
+                data = _dataset(sid, entity, message=message)
+                data.update(logical_key=entity, reference_only=True, sample_limit=sample_limit,
+                            sample_offset=sample_offset, reader_dataset_keys=[], source_groups=[], formats=[],
+                            sample={"limit": sample_limit, "offset": sample_offset, "returned": 0,
+                                    "has_more": False, "coverage": "no_saved_samples",
+                                    "files_read": 0, "candidate_files": 0})
+                placeholders.append(data)
+            return placeholders
+        data = _dataset(sid, "尚无已保存成果", message=message)
+        if reference:
+            data.update(reference_only=True, sample_limit=sample_limit, sample_offset=sample_offset)
+        return [data]
     except InterruptedError:
         raise
     except SourceError as exc:
-        return [_dataset(sid, "来源读取未完成", status="error", message=str(exc))]
+        data = _dataset(sid, "来源读取未完成", status="error", message=str(exc))
+        if reference is True:
+            data["reference_only"] = True
+        return [data]
     except (OSError, ValueError, TypeError, RuntimeError) as exc:
-        return [_dataset(sid, "来源读取未完成", status="error",
-                         message="业务数据暂时无法完整读取（" + type(exc).__name__ + "），请在原功能检查归档后重试。")]
+        data = _dataset(sid, "来源读取未完成", status="error",
+                        message="业务数据暂时无法完整读取（" + type(exc).__name__ + "），请在原功能检查归档后重试。")
+        if reference is True:
+            data["reference_only"] = True
+        return [data]

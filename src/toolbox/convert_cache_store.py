@@ -915,6 +915,83 @@ def _launcher_items(items):
     return copy.deepcopy(items), hashlib.sha256(data).hexdigest()
 
 
+def save_config_preserving_tcdoc_scope(primary, fallback, document):
+    """Save a public settings candidate while preserving current table authority.
+
+    Generic settings snapshots can never grant, revoke, or replay this field.
+    The current value is copied under the same lock as the dedicated CAS owner;
+    every other candidate value retains the legacy caller's intended value.
+    """
+    if type(document) is not dict:
+        raise ConvertCacheError()
+    candidate = copy.deepcopy(document)
+    if type(candidate.get("convert", {})) is not dict:
+        raise ConvertCacheError()
+    try:
+        with _open_document_transaction(primary, fallback, filename="config.json",
+                lock_name=".subtitle-settings.lock", create_missing=False) as session:
+            current_convert = session._document.get("convert", {})
+            if type(current_convert) is not dict:
+                raise ConvertCacheError()
+            convert = copy.deepcopy(candidate.get("convert", {}))
+            if "tcdoc_sync_tabs" in current_convert:
+                convert["tcdoc_sync_tabs"] = copy.deepcopy(current_convert["tcdoc_sync_tabs"])
+            else:
+                convert.pop("tcdoc_sync_tabs", None)
+            if "convert" in candidate or convert:
+                candidate["convert"] = convert
+            if candidate != session._document:
+                session._save_document(candidate)
+            if session._document != candidate:
+                raise ConvertCacheError()
+    except ConvertCacheError:
+        raise
+    except Exception:
+        raise ConvertCacheError() from None
+
+
+def save_tcdoc_table_selection(primary, fallback, doc_key, tabs, expected_revision):
+    """CAS only convert.tcdoc_sync_tabs[doc_key] under the existing owner lock.
+
+    The explicit stable-ID value is the single selection for both sync and
+    write authorization. Other documents and settings are preserved verbatim.
+    """
+    from .tcdoc import table_scope
+
+    desired_value = table_scope.normalize_selection(tabs)
+    # Validate document identity before touching any configuration path.
+    table_scope.read_selection(doc_key, settings={})
+    if type(expected_revision) is not str or re.fullmatch(r"[0-9a-f]{64}", expected_revision) is None:
+        raise table_scope.TableScopeError("缺少有效的子表选择版本，请重新打开后保存")
+    try:
+        with _open_document_transaction(primary, fallback, filename="config.json",
+                lock_name=".subtitle-settings.lock", create_missing=False) as session:
+            if session._identity is None:
+                raise ConvertCacheError()
+            document = copy.deepcopy(session._document)
+            convert = document.get("convert", {})
+            if type(convert) is not dict:
+                raise ConvertCacheError()
+            before = table_scope.read_selection(doc_key, settings=convert)
+            if before["revision"] != expected_revision:
+                raise table_scope.TableScopeError("子表选择已在其它窗口修改，请重新打开后保存")
+            mapping = copy.deepcopy(convert.get("tcdoc_sync_tabs", {}))
+            mapping[doc_key] = desired_value
+            document["convert"] = dict(convert, tcdoc_sync_tabs=mapping)
+            desired = table_scope.read_selection(doc_key, settings=document["convert"])
+            if document != session._document:
+                session._save_document(document)
+            observed = table_scope.read_selection(
+                doc_key, settings=session._document.get("convert", {}))
+            if observed != desired:
+                raise ConvertCacheError()
+            return observed
+    except (table_scope.TableScopeError, ConvertCacheError):
+        raise
+    except Exception:
+        raise ConvertCacheError() from None
+
+
 def save_launcher_settings(primary, fallback, items, expected_revision):
     items, _ = _launcher_items(items)
     if type(expected_revision) is not str or re.fullmatch(r"[0-9a-f]{64}", expected_revision) is None:

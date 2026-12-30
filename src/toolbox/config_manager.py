@@ -152,10 +152,29 @@ def _read_json(path: Path) -> Dict[str, Any]:
 
 def _write_json(path: Path, data: Dict[str, Any]):
     try:
+        if Path(path).name == "config.json":
+            primary, fallback = _recording_config_locations()
+            if Path(path).absolute() not in {primary / "config.json", fallback / "config.json"}:
+                raise OSError("不支持的公共配置位置")
+            save_config_document(data)
+            return
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
     except Exception:
         pass
+
+
+def save_config_document(document: Dict[str, Any]) -> None:
+    """原子保存公共配置；腾讯子表选择始终保留磁盘当前值。
+
+    子表授权只允许专用 CAS owner 修改。旧页面的整份设置快照不参与
+    授权更新，其余配置值保留调用方原有算法；不处理缓存或账户存储。
+    """
+    from .convert_cache_store import save_config_preserving_tcdoc_scope
+    try:
+        save_config_preserving_tcdoc_scope(*_recording_config_locations(), document)
+    except Exception:
+        raise OSError("配置未能安全保存，请检查占用后重试") from None
 
 
 # ==================== 旧文件迁移 ====================

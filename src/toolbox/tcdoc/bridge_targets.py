@@ -80,7 +80,7 @@ def validate_view(value, *, operation=None):
 
 
 def _configuration(settings, operation):
-    from . import config, field_maps
+    from . import config, field_maps, table_scope
     access = _access()
     convert = settings.get('convert',{})
     if type(convert) is not dict:
@@ -102,10 +102,12 @@ def _configuration(settings, operation):
                 or not access._text(doc['url'],4096,empty=False)):
             _reject('input')
         docs.append(doc)
-    selected = convert.get('tcdoc_sync_tabs') or {}
-    selected = selected if type(selected) is dict else {}
+    selected = {}
     for doc in docs:
-        tabs = selected.get(doc['key'])
+        selection = table_scope.read_selection(doc['key'], settings=convert)
+        if not selection['missing']:
+            selected[doc['key']] = selection['value']
+        tabs = table_scope.selection_names(selection['value'])
         if type(tabs) is list:
             if len(tabs) > MAX_SHEETS:
                 _reject('resources')
@@ -201,7 +203,7 @@ def local_view(options, *, settings):
     access.require_local_worker()
     validate_options(options)
     operation = access.active_operation()
-    from . import table_cache
+    from . import table_cache, table_scope
     try:
         docs,selected,maps,prefs = _configuration(settings,operation)
         path = access.current_root()/'tables.db'
@@ -225,11 +227,11 @@ def local_view(options, *, settings):
         targets = []
         for doc in docs:
             operation.step()
-            allowed = selected.get(doc['key'])
-            allowed = set(allowed) if type(allowed) is list else None
             for sheet in sheets.get(doc['key'],[]):
                 operation.step()
-                if sheet['skipped'] or allowed is not None and sheet['tab_name'] not in allowed:
+                if sheet['skipped'] or not table_scope.sync_allows(
+                        doc['key'], sheet['tab_id'], sheet['tab_name'],
+                        settings={'tcdoc_sync_tabs': selected}):
                     continue
                 pairs = dict(maps.get('*') or {})
                 pairs.update(maps.get(doc['key'].strip()+'|'+sheet['tab_id'].strip()) or {})

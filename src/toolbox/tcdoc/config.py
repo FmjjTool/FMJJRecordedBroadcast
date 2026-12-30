@@ -96,7 +96,8 @@ def save_cfg(**kwargs) -> None:
 
 # ==================== 自动维护开关 / 子表范围 ====================
 # 自动维护 = Windows 定时任务那一侧；手动「立即采集 / 表格同步」始终可用。
-# 子表范围按文档存：{doc_key: [子表名…]}，没有记录的文档 = 全部子表（兼容旧配置）。
+# 子表范围按文档存；schema 1 的稳定 ID 同时限定同步与允许写入。
+# 旧名称列表/未配置仅兼容同步，不授写；显式空列表表示全不选。
 
 def auto_sync_enabled() -> bool:
     """自动维护总开关（默认开启，保持旧行为）。"""
@@ -108,22 +109,26 @@ def set_auto_sync_enabled(enabled: bool) -> None:
 
 
 def selected_tabs(doc_key: str) -> list | None:
-    """该文档参与自动同步的子表名；返回 None 表示「全部子表」（未配置过）。"""
-    mapping = load_cfg().get("tcdoc_sync_tabs") or {}
-    value = mapping.get(str(doc_key)) if isinstance(mapping, dict) else None
-    return list(value) if isinstance(value, list) else None
+    """子表选择的名称兼容视图；稳定 ID 判定请使用 table_scope。"""
+    from . import table_scope
+    return table_scope.selection_names(table_scope.read_selection(doc_key)["value"])
 
 
 def set_selected_tabs(doc_key: str, tabs: list) -> None:
-    """写入该文档的子表范围；传 None / 空表示恢复「全部子表」。"""
-    mapping = load_cfg().get("tcdoc_sync_tabs") or {}
-    if not isinstance(mapping, dict):
-        mapping = {}
-    if tabs:
-        mapping[str(doc_key)] = [str(t) for t in tabs]
-    else:
-        mapping.pop(str(doc_key), None)
-    save_cfg(tcdoc_sync_tabs=mapping)
+    """兼容入口：仅接受明确 ID/名称，None / 空均保存为全不选。"""
+    from . import table_scope
+    tabs = [] if tabs is None else tabs
+    table_scope.normalize_selection(tabs)
+    state = table_scope.read_selection(doc_key)
+    save_table_selection(doc_key, tabs, state["revision"])
+
+
+def save_table_selection(doc_key: str, tabs: list[dict], expected_revision: str) -> dict:
+    """只对本文件的单文档子表选择作 CAS 更新，不整份覆盖 convert。"""
+    from toolbox.config_manager import _recording_config_locations
+    from toolbox.convert_cache_store import save_tcdoc_table_selection
+    return save_tcdoc_table_selection(*_recording_config_locations(), doc_key, tabs,
+                                      expected_revision)
 
 
 def load_docs() -> list[dict]:

@@ -13,17 +13,18 @@ from __future__ import annotations
 import json
 import math
 import re
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener
 
 from .import_local import ImportErrorDetail, ManagedAuth, NoRedirects
+from . import table_scope
 
 API_ROOT = "https://docs.qq.com/openapi"
-DASHBOARD_DOC_KEY = "DRnd3bkhkQUR1aEJr"
-DASHBOARD_SHEET_ID = "33mt1g"
+DASHBOARD_DOC_KEY = table_scope.DOC_KEY
+DASHBOARD_SHEET_ID = table_scope.DASHBOARD_TAB_ID
 EVENT_TABLE_TAB_ID = "ss_e1kkm2"
 # A1 坐标固定：AZ=第 52 列（0 基 51）；AZ171=浏览人数（0 基 170），AZ173=注册/成员数（0 基 172）。
 CELL_SPECS = {
@@ -255,6 +256,7 @@ class DashboardMetricsClient:
         self.auth = auth
         self.opener = opener or build_opener(NoRedirects())
         self.file_id = ""
+        self._verified_file_id = ""
         self.sheet_title = ""
 
     @staticmethod
@@ -286,8 +288,12 @@ class DashboardMetricsClient:
         raise DashboardWriteError("数据防护已阻止请求：不支持的官方读取路径")
 
     def _check_write_payload(self, path: str, payload) -> set[str]:
-        if not self.file_id:
+        if not self.file_id or self._verified_file_id != self.file_id:
             raise DashboardWriteError("尚未核对文档身份")
+        try:
+            table_scope.require_write(DASHBOARD_DOC_KEY, DASHBOARD_SHEET_ID, operation="dashboard")
+        except table_scope.TableScopeError as exc:
+            raise DashboardWriteError(str(exc)) from None
         expected = (f"/spreadsheet/v3/files/{quote(self._file_id(self.file_id), safe='')}"
                     f"/batchUpdate")
         if path != expected:
@@ -441,6 +447,14 @@ class DashboardMetricsClient:
                     if scope is not None:
                         scope.reserve_request()
                         timeout = min(timeout, scope.remaining())
+                    if write and (not self.file_id or self._verified_file_id != self.file_id
+                            or path != (f"/spreadsheet/v3/files/{quote(self._file_id(self.file_id), safe='')}"
+                                        f"/batchUpdate")):
+                        raise DashboardWriteError("数据防护已阻止写入：官方文档身份已变化")
+                    effect = (table_scope.write_session(
+                        DASHBOARD_DOC_KEY, DASHBOARD_SHEET_ID, operation="dashboard")
+                        if write else nullcontext())
+                    responses.enter_context(effect)
                     response = responses.enter_context(self.opener.open(request, timeout=timeout))
                 storage_guard.check_active()
                 status = getattr(response, "status", None)
@@ -465,6 +479,8 @@ class DashboardMetricsClient:
                 parsed = json.loads(bytes(raw).decode("utf-8"),
                                     object_pairs_hook=_unique_object,
                                     parse_constant=_reject_constant)
+        except table_scope.TableScopeError as exc:
+            raise DashboardWriteError(str(exc)) from None
         except HTTPError as exc:
             raise error_type(f"{stage}官方接口 HTTP {exc.code}{suffix}") from None
         except (URLError, TimeoutError, OSError):
@@ -502,6 +518,8 @@ class DashboardMetricsClient:
 
     def connect(self) -> None:
         if self.file_id:
+            if self._verified_file_id != self.file_id:
+                raise DashboardWriteError("尚未核对文档身份")
             return
         data = self._request("GET", self._converter_path())
         file_id = self._file_id(data.get("fileID"))
@@ -519,7 +537,9 @@ class DashboardMetricsClient:
                 raise DashboardWriteError("未找到「管理后台」目标工作表，已停止写回")
         except Exception:
             self.file_id = ""
+            self._verified_file_id = ""
             raise
+        self._verified_file_id = file_id
         self.sheet_title = str(matches[0].get("title") or "")
 
     def read_cell(self, key: str):

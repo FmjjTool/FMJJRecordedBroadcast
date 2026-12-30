@@ -438,7 +438,7 @@ def validate_sheet(sheet):
 
 def validate_page(page):
     _exact(page, ("id", "title", "level", "order", "fetched_at",
-                  "images_captured", "total_chars", "images"))
+                  "images_captured", "total_chars", "images", "html"))
     if (not _text(page["id"], 256, empty=False) or not _text(page["title"], 512)
             or not _text(page["fetched_at"], 64) or not _int(page["level"], 0, 1_000_000)
             or not _int(page["order"], 0, 1_000_000)
@@ -446,6 +446,13 @@ def validate_page(page):
             or not _int(page["total_chars"], 0, 128 * 1024 * 1024)):
         _reject()
     _images(page["images"])
+    from . import body_preview as limits
+    try:
+        operation = _ACTIVE.get()
+        limits.html_bytes(page['html'], image_count=len(page['images']),
+                          check=operation.step if operation is not None else None)
+    except (ValueError, RuntimeError, TypeError):
+        _reject()
 
 
 def validate_result(request, value):
@@ -548,6 +555,9 @@ def validate_result(request, value):
                     _reject("resources")
                 for item in data[key]:
                     validator(item)
+            from . import body_preview as limits
+            if sum(len(page['html'].encode('utf-8')) for page in data['pages']) > limits.MAX_HTML_BYTES:
+                _reject('resources')
             if len(data["sheets"]) != data["meta"]["sheets"] or len(data["pages"]) != data["meta"]["pages"]:
                 _reject()
         elif op == "local_version_table_page":

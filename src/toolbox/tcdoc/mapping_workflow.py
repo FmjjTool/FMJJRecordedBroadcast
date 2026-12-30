@@ -1,9 +1,8 @@
-"""本地表格逐行比对与回写用例，供桌面及 WebUI 共用（Qt-free）。
+"""通用校对的只读逐行比对，以及桌面 / Web 云端记录编辑用例（Qt-free）。
 
-只操作已核实文档中的官方动态 / 直播记录，不删除记录、不改表结构。
-比对及选中状态只在内存中保存；远端数据由 openapi.TdClient 唯一写入，
-刷新状态仍归 sync_refresh、互斥仍归 import_pending，不新增数据存储。
-空白本地单元格不清空云端；更新仅包含存在差异的已映射字段。
+只读比对仍供通用校对复用；云端编辑只更新统一子表授权范围内的已有行。
+远端写入由 openapi.TdClient 执行，刷新门禁与 import_pending 写入锁保持。
+不提供本地表格新增 / 差异回写，不删除记录、不改表结构。
 """
 
 from __future__ import annotations
@@ -11,13 +10,16 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from copy import deepcopy
+import hashlib
+import json
 import re
+import secrets
+import threading
 from typing import Callable
 
 from toolbox.tcdoc import data_protection, openapi
 from toolbox.tcdoc.proofreading.contracts import normalize_row_policy
 
-WRITABLE_OPS = frozenset({"新增", "更新"})
 CLOUD_EDITABLE_TYPES = openapi.SUPPORTED_TYPES | {7, 16}
 MAX_CLOUD_EDIT_RECORDS = 300
 
@@ -30,27 +32,123 @@ class MappingWriteUnknown(MappingError):
     """写请求或读回结果无法确认；禁止自动重试。"""
 
 
+class CloudUndoState:
+    """仅在当前会话内保留最近一批已核验回写的原值，不落盘。
+
+    凭证绑定实际客户端身份与目标；预览只接受这里生成的反向计划。
+    恢复写入一经尝试即消费对应记录，未知结果也不能重复提交。
+    """
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._busy = False
+        self._discard_pending = False
+        self._binding = None
+        self._token = ""
+        self._entries = {}
+
+    @property
+    def available(self) -> bool:
+        with self._lock:
+            return bool(self._entries)
+
+    @property
+    def record_count(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    @property
+    def field_count(self) -> int:
+        with self._lock:
+            return sum(len(plan["changes"]) for plan in self._entries.values())
+
+    def clear(self) -> None:
+        with self._lock:
+            # 页面关闭或身份失效可立即销毁原值；在途任务不能稍后重新填回。
+            if self._busy:
+                self._discard_pending = True
+            self._binding = None
+            self._token = ""
+            self._entries.clear()
+
+    def _start_capture(self, client, file_id, sheet_id):
+        with self._lock:
+            if self._discard_pending:
+                return
+            self._binding = _undo_binding(client, file_id, sheet_id)
+            self._token = secrets.token_urlsafe(24)
+            self._entries.clear()
+
+    def _check_binding(self, client, file_id, sheet_id):
+        with self._lock:
+            if (not self._entries or self._binding != _undo_binding(
+                    client, file_id, sheet_id)):
+                raise MappingError("没有当前登录及目标表可恢复的回写记录，请重新核对")
+
+    def _remember(self, rid, fields, before, after):
+        values, changes, snapshot, strict_snapshot = {}, [], {}, {}
+        for fid, field in fields.items():
+            title = str(field["fieldTitle"])
+            values[title] = deepcopy(before[fid])
+            snapshot[fid] = _value_key(field, after[fid])
+            strict_snapshot[fid] = _strict_value_key(after[fid])
+            changes.append({"field_id": fid, "field": title,
+                            "remote": openapi.display_value(field, after[fid]),
+                            "local": openapi.display_value(field, before[fid])})
+        with self._lock:
+            if self._discard_pending:
+                return
+            self._entries[rid] = {
+                "record_id": rid, "values": values, "changes": changes,
+                "_snapshot": snapshot, "_strict_snapshot": strict_snapshot,
+                "_fields": _field_signature({fid: fid for fid in fields}, fields),
+                "_undo_token": self._token,
+            }
+
+    def _consume(self, rid):
+        with self._lock:
+            if self._discard_pending or rid not in self._entries:
+                raise MappingError("恢复记录已清除，未继续写入")
+            self._entries.pop(rid)
+
+
+def _undo_binding(client, file_id, sheet_id):
+    try:
+        identity = "\0".join((client.client_id, client.open_id, client.token))
+    except (AttributeError, TypeError):
+        raise MappingError("当前登录状态无法核对，请重新连接后操作") from None
+    if not all((client.client_id, client.open_id, client.token)):
+        raise MappingError("当前登录状态无法核对，请重新连接后操作")
+    return (hashlib.sha256(identity.encode()).hexdigest(), file_id, sheet_id)
+
+
+def _strict_value_key(value) -> str:
+    """保留空白、链接标题及完整结构；恢复不能覆盖仅显示上相近的新值。"""
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        raise MappingError("云端单元格结构无法安全核对，未继续写入") from None
+
+
+@contextmanager
+def _undo_operation(state):
+    if not isinstance(state, CloudUndoState):
+        raise MappingError("云端恢复记录无效，请重新读取当前表格")
+    with state._lock:
+        if state._busy:
+            raise MappingError("此恢复记录已有任务进行中，请等待完成")
+        state._busy = True
+        state._discard_pending = False
+    try:
+        yield
+    finally:
+        with state._lock:
+            state._busy = False
+
+
 def _name(value) -> str:
     return re.sub(r"[\s_\-（）()]+", "", str(value or "")).casefold()
-
-
-def suggest_mapping(headers: list[str], fields: list[dict]) -> dict[str, str]:
-    """只自动匹配唯一同名列，不猜测相似字段、不重复使用目标字段。"""
-    by_name: dict[str, list[dict]] = defaultdict(list)
-    for field in fields:
-        if (field.get("fieldID") and field.get("fieldTitle")
-                and int(field.get("fieldType") or 0) in openapi.SUPPORTED_TYPES | {7, 16}):
-            by_name[_name(field["fieldTitle"])].append(field)
-    result: dict[str, str] = {}
-    used: set[str] = set()
-    for header in headers:
-        matches = by_name.get(_name(header), [])
-        if len(matches) == 1:
-            fid = str(matches[0]["fieldID"])
-            if fid not in used:
-                result[header] = fid
-                used.add(fid)
-    return result
 
 
 def suggest_key(headers: list[str], mapping: dict[str, str],
@@ -300,11 +398,6 @@ def compare(headers: list[str], rows: list[dict], mapping: dict[str, str],
     return actions
 
 
-def _fingerprint(action):
-    return {key: action.get(key) for key in
-            ("row_no", "op", "key", "record_id", "values", "changes", "_snapshot", "_fields", "_row_policy")}
-
-
 def _check_cancelled(is_cancelled, receipt):
     if is_cancelled and is_cancelled():
         exc = MappingError(f"已取消（已写入 {receipt['added'] + receipt['updated']} 行）")
@@ -348,125 +441,22 @@ def _selected_write_lock(receipt):
                 sync_refresh.invalidate("映射回写已提交，需重新刷新后再写")
 
 
-def execute_selected(client, file_id: str, sheet_id: str, headers: list[str],
-                     rows: list[dict], mapping: dict[str, str],
-                     field_by_id: dict[str, dict], key_col: str,
-                     preview_actions: list[dict], selected_row_nos: list[int],
-                     log: Callable[[str], None], is_cancelled=None, *, row_policy=None) -> dict:
-    """显式选行 → 锁内实时比对 → 精确计划核对 → 逐行写入与读回。"""
-    policy = normalize_row_policy(row_policy)
-    client.validate_write_target(file_id, sheet_id)
-    if sheet_id not in openapi.WRITABLE_TAB_IDS:
-        raise MappingError("该子表不允许映射回写")
-    if not isinstance(selected_row_nos, (list, tuple, set)) or not selected_row_nos:
-        raise MappingError("请先勾选要写入的差异行")
-    if any(isinstance(number, bool) or not isinstance(number, int)
-           or number < 1 or number > len(rows) for number in selected_row_nos):
-        raise MappingError("选择的本地行无效，请重新比对后再选")
-    selected = sorted(set(selected_row_nos))
-    data_protection.validate_batch_count(len(selected))
-    previews = {item.get("row_no"): item for item in preview_actions}
-    if len(previews) != len(preview_actions):
-        raise MappingError("预览包含重复行号，请重新比对")
-    for number in selected:
-        if previews.get(number, {}).get("op") not in WRITABLE_OPS:
-            raise MappingError(f"本地第 {number} 行不可写入，请重新比对并选择差异行")
-    receipt = {"added": 0, "updated": 0, "verified": True,
-               "record_ids": [], "row_nos": [], "unknown_record_outcome": False,
-               "cancelled": False}
-    _check_cancelled(is_cancelled, receipt)
-    _ensure_gate()
-    try:
-        with _selected_write_lock(receipt):
-            _ensure_gate()
-            _check_cancelled(is_cancelled, receipt)
-            fields, records = _read_cloud_state(client, file_id, sheet_id, log)
-            current_fields = {str(item["fieldID"]): item for item in fields}
-            fresh = {item["row_no"]: item for item in compare(
-                headers, rows, mapping, current_fields, key_col, records, row_policy=policy)}
-            for number in selected:
-                if _fingerprint(previews[number]) != _fingerprint(fresh.get(number, {})):
-                    raise MappingError(f"本地第 {number} 行的匹配或云端内容已变化，未写入；请重新比对后确认")
-            key_field = current_fields[mapping[key_col]]
-            by_title = {item["fieldTitle"]: item for item in current_fields.values()}
-            for number in selected:
-                action = fresh[number]
-                op = "addRecords" if action["op"] == "新增" else "updateRecords"
-                row = {"values": action["values"]}
-                if op == "updateRecords":
-                    row["recordID"] = action["record_id"]
-                data_protection.validate_write(openapi.WRITABLE_DOC_KEY, sheet_id,
-                                               {op: {"records": [row]}}, fields=fields)
-            for number in selected:
-                _check_cancelled(is_cancelled, receipt)
-                if receipt["row_nos"]:
-                    # 跨进程锁只约束本软件，云端其它编辑者仍可在两行之间改数据。
-                    # 后续行写前再次读取，不能覆盖用户确认后才发生的变动。
-                    latest_fields, latest_records = _read_cloud_state(
-                        client, file_id, sheet_id, log)
-                    latest_by_id = {str(item["fieldID"]): item for item in latest_fields}
-                    latest = compare(headers, rows, mapping, latest_by_id, key_col, latest_records,
-                                     row_policy=policy)
-                    current = next((item for item in latest if item["row_no"] == number), {})
-                    if _fingerprint(previews[number]) != _fingerprint(current):
-                        raise MappingError(
-                            f"本地第 {number} 行的匹配或云端内容已变化，已停止后续写入；请重新比对后确认")
-                    fresh[number] = current
-                action = fresh[number]
-                values = deepcopy(action["values"])
-                if not values:
-                    raise MappingError(f"本地第 {number} 行没有可写字段，请重新比对")
-                # 云端读取可能阻塞；读取期间收到取消时不能继续提交下一行。
-                _check_cancelled(is_cancelled, receipt)
-                receipt["_attempted"] = True
-                try:
-                    if action["op"] == "新增":
-                        client.add_records(file_id, sheet_id, [{"values": values}])
-                        receipt["added"] += 1
-                    else:
-                        client.update_records(file_id, sheet_id, [{
-                            "recordID": action["record_id"], "values": values}])
-                        receipt["updated"] += 1
-                    saved_rows = client.get_records(file_id, sheet_id, log)
-                    if action["op"] == "更新":
-                        matches = [row for row in saved_rows
-                                   if str(row.get("recordID") or "") == action["record_id"]]
-                    else:
-                        matches = [row for row in saved_rows if _value_key(
-                            key_field, (row.get("values") or {}).get(key_field["fieldTitle"])) == action["key"]]
-                    if len(matches) != 1 or not matches[0].get("recordID"):
-                        raise MappingWriteUnknown("写后无法唯一定位记录")
-                    saved = matches[0]
-                    rid = str(saved["recordID"])
-                    receipt["record_ids"].append(rid)
-                    for title, expected in values.items():
-                        if _value_key(by_title[title], (saved.get("values") or {}).get(title)) != _value_key(by_title[title], expected):
-                            raise MappingWriteUnknown(f"「{title}」读回内容与预期不一致")
-                except data_protection.ProtectionError:
-                    raise
-                except Exception as exc:
-                    receipt["verified"] = False
-                    receipt["unknown_record_outcome"] = True
-                    unknown = MappingWriteUnknown(
-                        f"本地第 {number} 行写入结果未能确认，已停止且不会自动重试；请到云端核对后重新比对")
-                    unknown.receipt = _public_receipt(receipt)
-                    raise unknown from exc
-                receipt["row_nos"].append(number)
-                log(f"本地第 {number} 行已{action['op']}并读回一致（{len(receipt['row_nos'])}/{len(selected)}）")
-    except MappingError as exc:
-        if not hasattr(exc, "receipt"):
-            exc.receipt = _public_receipt(receipt)
-        raise
-    return receipt
-
-
 def execute_cloud_updates(client, file_id: str, sheet_id: str,
                           preview_actions: list[dict],
-                          log: Callable[[str], None], is_cancelled=None) -> dict:
+                          log: Callable[[str], None], is_cancelled=None, *,
+                          undo_state=None) -> dict:
     """逐 recordID 执行云端编辑计划，重读旧值并逐字段核验回写结果。"""
+    if undo_state is None:
+        return _execute_cloud_actions(client, file_id, sheet_id, preview_actions,
+                                      log, is_cancelled)
+    with _undo_operation(undo_state):
+        return _execute_cloud_actions(client, file_id, sheet_id, preview_actions,
+                                      log, is_cancelled, capture_state=undo_state)
+
+
+def _execute_cloud_actions(client, file_id, sheet_id, preview_actions, log,
+                           is_cancelled=None, *, capture_state=None, restore_state=None):
     client.validate_write_target(file_id, sheet_id)
-    if sheet_id not in openapi.WRITABLE_TAB_IDS:
-        raise MappingError("该子表不允许云端编辑")
     if (not isinstance(preview_actions, list) or not preview_actions
             or len(preview_actions) > MAX_CLOUD_EDIT_RECORDS):
         raise MappingError("编辑预览已失效，请重新选择记录")
@@ -479,6 +469,9 @@ def execute_cloud_updates(client, file_id: str, sheet_id: str,
     receipt = {"added": 0, "updated": 0, "verified": True,
                "record_ids": [], "unknown_record_outcome": False,
                "cancelled": False}
+    if restore_state is not None:
+        receipt["restored"] = 0
+    capture_started = False
     _check_cancelled(is_cancelled, receipt)
     _ensure_gate()
     try:
@@ -517,6 +510,9 @@ def execute_cloud_updates(client, file_id: str, sheet_id: str,
                     current = _record_field_value(record, field)
                     if _value_key(field, current) != old_key:
                         raise MappingError("该记录在预览后已被修改，未继续写入；请重新载入后核对")
+                    if (restore_state is not None and _strict_value_key(current) !=
+                            (action.get("_strict_snapshot") or {}).get(str(fid))):
+                        raise MappingError("回写后的字段已被再次修改，未恢复旧值；请人工核对")
                     fields_to_check[str(fid)] = field
                 for change in action.get("changes") or []:
                     fid = str(change.get("field_id") or "")
@@ -530,6 +526,15 @@ def execute_cloud_updates(client, file_id: str, sheet_id: str,
                 if not values or len(values) != len(action.get("changes") or []):
                     raise MappingError("编辑预览没有可写字段，请重新编辑")
                 _check_cancelled(is_cancelled, receipt)
+                before = ({fid: deepcopy(_record_field_value(record, field))
+                           for fid, field in fields_to_check.items()}
+                          if capture_state is not None else {})
+                if capture_state is not None and not capture_started:
+                    capture_state._start_capture(client, file_id, sheet_id)
+                    capture_started = True
+                if restore_state is not None:
+                    # 消费发生在写请求前：结果未知的记录也不得重放恢复请求。
+                    restore_state._consume(rid)
                 receipt["_attempted"] = True
                 try:
                     client.update_records(file_id, sheet_id, [{
@@ -544,12 +549,25 @@ def execute_cloud_updates(client, file_id: str, sheet_id: str,
                     if len(saved_matches) != 1:
                         raise MappingWriteUnknown("写后无法按记录 ID 唯一读回该记录")
                     saved = saved_matches[0]
+                    strict_readback = capture_state is not None or restore_state is not None
+                    if strict_readback and _field_signature(
+                            {fid: fid for fid in expected_fields}, saved_by_id) != expected_fields:
+                        raise MappingWriteUnknown("写后字段定义发生变化，无法确认回写结果")
                     for change in action.get("changes") or []:
                         fid = str(change.get("field_id") or "")
                         field = saved_by_id.get(fid)
                         if field is None or _value_key(field, _record_field_value(
                                 saved, field)) != _value_key(field, values[field["fieldTitle"]]):
                             raise MappingWriteUnknown("写后字段读回内容与预期不一致")
+                        if strict_readback and not _written_value_matches(
+                                field, _record_field_value(saved, field), values[field["fieldTitle"]]):
+                            raise MappingWriteUnknown("写后字段完整内容与预期不一致")
+                    if capture_state is not None:
+                        after = {fid: deepcopy(_record_field_value(saved, saved_by_id[fid]))
+                                 for fid in fields_to_check}
+                        capture_state._remember(rid, fields_to_check, before, after)
+                    if restore_state is not None:
+                        receipt["restored"] += 1
                     receipt["record_ids"].append(rid)
                 except data_protection.ProtectionError:
                     raise
@@ -559,10 +577,76 @@ def execute_cloud_updates(client, file_id: str, sheet_id: str,
                     unknown = MappingWriteUnknown(
                         "云端编辑结果未能确认，已停止且不会自动重试；请到表格核对后再操作")
                     unknown.receipt = _public_receipt(receipt)
+                    if capture_state is not None or restore_state is not None:
+                        raise unknown from None
                     raise unknown from exc
-                log(f"记录 {rid} 已更新并读回核对（{receipt['updated']}/{len(preview_actions)}）")
+                try:
+                    log(f"记录 {rid} 已更新并读回核对（{receipt['updated']}/{len(preview_actions)}）")
+                except Exception:
+                    if capture_state is None and restore_state is None:
+                        raise
+                    _check_cancelled(is_cancelled, receipt)
+                    raise MappingError("任务反馈中断，已停止；已完成的写入核验记录已保留") from None
     except MappingError as exc:
         if not hasattr(exc, "receipt"):
             exc.receipt = _public_receipt(receipt)
         raise
+    except data_protection.ProtectionError:
+        if capture_state is None and restore_state is None:
+            raise
+        protected = MappingError("数据防护已阻止后续写入；已完成的写入核验记录已保留")
+        protected.receipt = _public_receipt(receipt)
+        raise protected from None
     return receipt
+
+
+def _written_value_matches(field, actual, expected):
+    # 数字/日期允许平台将 int/float 或毫秒 int/str 规范化；其它单元格
+    # 保留完整结构，尤其不能忽略文本空白和链接显示标题。恢复快照另取实际读回值。
+    if int(field.get("fieldType") or 0) in {2, 4}:
+        return _value_key(field, actual) == _value_key(field, expected)
+    return _strict_value_key(actual) == _strict_value_key(expected)
+
+
+def prepare_cloud_undo(client, file_id: str, sheet_id: str,
+                       undo_state: CloudUndoState, log: Callable[[str], None],
+                       is_cancelled=None) -> list[dict]:
+    """用当前会话可信原值生成恢复预览；只读，不绕过后续写入门禁。"""
+    with _undo_operation(undo_state):
+        client.validate_write_target(file_id, sheet_id)
+        undo_state._check_binding(client, file_id, sheet_id)
+        _check_cancelled(is_cancelled, {"added": 0, "updated": 0})
+        with undo_state._lock:
+            plans = deepcopy(list(undo_state._entries.values()))
+        fields, records = _read_cloud_state(client, file_id, sheet_id, log)
+        current_fields = {str(field.get("fieldID") or ""): field
+                          for field in fields if field.get("fieldID")}
+        for plan in plans:
+            _check_cancelled(is_cancelled, {"added": 0, "updated": 0})
+            expected_fields = plan["_fields"]
+            if _field_signature({fid: fid for fid in expected_fields}, current_fields) != expected_fields:
+                raise MappingError("云端字段定义已变化，不能恢复旧值；请人工核对")
+            matches = [row for row in records
+                       if str(row.get("recordID") or "") == plan["record_id"]]
+            if len(matches) != 1:
+                raise MappingError("待恢复的记录已不存在或记录 ID 不唯一，未恢复旧值")
+            for fid, expected in plan["_strict_snapshot"].items():
+                if _strict_value_key(_record_field_value(matches[0], current_fields[fid])) != expected:
+                    raise MappingError("回写后的字段已被再次修改，未恢复旧值；请人工核对")
+        return plans
+
+
+def execute_cloud_undo(client, file_id: str, sheet_id: str,
+                       preview_actions: list[dict], log: Callable[[str], None],
+                       is_cancelled=None, *, undo_state: CloudUndoState) -> dict:
+    """恢复当前可信预览中的原值；逐条消费，不创建重做或补偿任务。"""
+    with _undo_operation(undo_state):
+        client.validate_write_target(file_id, sheet_id)
+        undo_state._check_binding(client, file_id, sheet_id)
+        with undo_state._lock:
+            expected = list(undo_state._entries.values())
+            if not isinstance(preview_actions, list) or preview_actions != expected:
+                raise MappingError("恢复预览已失效，请重新预览最近一次回写")
+            plans = deepcopy(expected)
+        return _execute_cloud_actions(client, file_id, sheet_id, plans, log,
+                                      is_cancelled, restore_state=undo_state)

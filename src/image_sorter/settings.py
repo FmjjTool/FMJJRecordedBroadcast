@@ -63,8 +63,8 @@ def _read_full_config() -> Dict[str, Any]:
 
 def _write_full_config(data: Dict[str, Any]):
     try:
-        with open(_cfg_file(), "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        from toolbox.config_manager import save_config_document
+        save_config_document(data)
     except Exception as e:
         logger.log_exception(e, "保存图片筛选配置失败")
 

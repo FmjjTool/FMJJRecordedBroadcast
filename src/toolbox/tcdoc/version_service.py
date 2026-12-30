@@ -153,6 +153,9 @@ def read_version(doc_key: str, version_id: str, *, check=None,
     if (sum(sheet["total"] for sheet in opened["sheets"]) > budget.max_nodes
             or sum(page["total_chars"] for page in opened["pages"]) > budget.max_text):
         budget.reject("resources")
+    from . import body_preview as limits
+    if sum(len(page['html'].encode('utf-8')) for page in opened['pages']) > limits.MAX_HTML_BYTES:
+        budget.reject('resources')
     result = {"meta": opened["meta"], "sheets": [], "pages": []}
     for sheet in opened["sheets"]:
         rows, seen, page = [], set(), 1

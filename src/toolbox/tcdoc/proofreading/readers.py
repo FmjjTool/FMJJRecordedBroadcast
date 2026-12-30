@@ -27,6 +27,7 @@ from pathlib import Path, PurePosixPath
 
 from .reader_documents import DocumentError, dataset, decode_text, read_document
 from .reader_media import AUDIO_SUFFIXES, IMAGE_SUFFIXES, VIDEO_SUFFIXES, MediaError, image_metadata, read_media
+from .reference_sampling import Sampler
 
 MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
@@ -54,6 +55,11 @@ _SECRET_KEYS = {"cookie", "cookies", "authorization", "accesstoken", "refreshtok
                 "storagestate", "loginstate", "browserstorage", "tcdocstate"}
 # Exact platform metadata flag; its value must be a boolean, never credential text.
 _BUSINESS_BOOLEAN_KEYS = frozenset({"is_audio_url_with_cookie"})
+_DETAIL_IDENTITIES = frozenset({
+    "video_id", "bvid", "aweme_id", "note_id", "song_id", "album_id",
+    "product_id", "item_id", "event_id", "activity_id", "article_id", "comment_id",
+    "视频ID", "歌曲ID", "专辑ID", "商品ID", "演出ID", "活动ID", "文章ID", "评论ID",
+})
 _SENSITIVE_NAMES = {"config.json", "cookies.json", "cookie.txt", "tcdoc_state.json", "storage_state.json",
                     "credentials.json", "login_state.json", "localstorage", "sessionstorage", "browser",
                     "browser_profile", "browser_profiles", "profiles", "user data", "login data", "web data"}
@@ -236,25 +242,207 @@ def _json_datasets(value, fmt="JSON", prefix=""):
     return out
 
 
-def _json_lines(data, check, sample_rows=None):
-    rows = []
+def _reference_json(data, fmt, check, sampler):
+    """Decode selected complete records, retaining parent metadata separately.
+
+    Unselected array bodies are scanned for safe structure, not materialised as
+    Python records. Arrays *inside* a selected record remain complete.
+    """
     text = decode_text(data)
-    for number, line in enumerate(text.splitlines(), 1):
+    def nonstandard(_value):
+        raise ReaderError("JSON 含非标准数值")
+    decoder = json.JSONDecoder(object_pairs_hook=_unique_pairs, parse_constant=nonstandard)
+    windows = {}
+
+    def space(index):
+        while index < len(text) and text[index] in " \t\r\n":
+            index += 1
+        return index
+
+    def raw(index):
         check()
-        if not line.strip():
-            continue
-        if len(line) > MAX_CELL_CHARS:
-            raise ReaderError(f"JSONL 第 {number} 行超过安全上限")
         try:
-            value = _json(line, check)
-        except ReaderError as exc:
-            raise ReaderError(f"JSONL 第 {number} 行无效；整批未作为成功结果返回") from exc
-        rows.append(value if isinstance(value, dict) else {"value": value})
-        if sample_rows is not None and len(rows) >= sample_rows:
-            break
-        if len(rows) > MAX_ROWS:
-            raise ReaderError("JSONL 行数超过安全上限，未返回部分数据")
-    return [dataset("records", "记录", "JSONL", rows, evidence=[{"kind": "line_order", "first_line": 1}])]
+            value, end = decoder.raw_decode(text, index)
+        except (ValueError, RecursionError) as exc:
+            raise ReaderError("JSON 内容损坏、编码无效或嵌套过深") from exc
+        _tree(value, check)
+        return value, end
+
+    def skip(index, depth=0):
+        # Validate omitted structure and protected keys without materialising
+        # its records. Selected records alone become complete Python trees.
+        check()
+        index = space(index)
+        if depth > MAX_DEPTH or index >= len(text):
+            raise ReaderError("JSON 嵌套过深或结构未闭合")
+        opener = text[index]
+        if opener not in "[{":
+            _value, end = raw(index)
+            return end
+        closer = "}" if opener == "{" else "]"
+        index, keys = space(index + 1), set()
+        while index < len(text) and text[index] != closer:
+            protected_boolean = False
+            if opener == "{":
+                key, index = raw(index)
+                if not isinstance(key, str) or key in keys or _secret_key(key):
+                    raise ReaderError("JSON 含重复、无效或受保护字段")
+                keys.add(key)
+                if len(keys) > MAX_COLUMNS:
+                    raise ReaderError("JSON 字段数量超过安全上限")
+                index = space(index)
+                if index >= len(text) or text[index] != ":":
+                    raise ReaderError("JSON 对象字段结构无效")
+                index = space(index + 1)
+                protected_boolean = key in _BUSINESS_BOOLEAN_KEYS
+            if protected_boolean:
+                value, index = raw(index)
+                if type(value) is not bool:
+                    raise ReaderError("检测到受保护认证字段，已阻止读取该文件")
+            else:
+                index = skip(index, depth + 1)
+            index = space(index)
+            if index < len(text) and text[index] == ",":
+                index = space(index + 1)
+                if index >= len(text) or text[index] == closer:
+                    raise ReaderError("JSON 含无效尾随分隔符")
+            elif index >= len(text) or text[index] != closer:
+                raise ReaderError("JSON 数组或对象结构无效")
+        if index >= len(text):
+            raise ReaderError("JSON 数组或对象未闭合")
+        return index + 1
+
+    def array(index, pointer):
+        window = sampler.window("json:" + (pointer or "/"), pointer.rsplit("/", 1)[-1], fmt)
+        windows[pointer] = window
+        values, index = [], space(index + 1)
+        while index < len(text) and text[index] != "]":
+            if window.skipped >= window.offset and len(values) >= window.limit:
+                window.has_more = True
+                index = skip(index)
+            else:
+                value, index = raw(index)
+                if window.skipped < window.offset:
+                    window.skipped += 1
+                else:
+                    values.append(value)
+            index = space(index)
+            if index < len(text) and text[index] == ",":
+                index = space(index + 1)
+                if index >= len(text) or text[index] == "]":
+                    raise ReaderError("JSON 数组含无效尾随分隔符")
+            elif index >= len(text) or text[index] != "]":
+                raise ReaderError("JSON 数组结构无效")
+        if index >= len(text):
+            raise ReaderError("JSON 数组未闭合")
+        return values, index + 1
+
+    def container(index, pointer="", depth=0):
+        check()
+        if depth > MAX_DEPTH:
+            raise ReaderError("JSON 嵌套深度超过安全上限")
+        index = space(index)
+        if index >= len(text):
+            raise ReaderError("JSON 内容为空或未闭合")
+        if text[index] == "[":
+            return array(index, pointer)
+        if text[index] != "{":
+            return raw(index)
+        value, index = {}, space(index + 1)
+        while index < len(text) and text[index] != "}":
+            key, index = raw(index)
+            if not isinstance(key, str) or key in value or _secret_key(key):
+                raise ReaderError("JSON 含重复、无效或受保护字段")
+            index = space(index)
+            if index >= len(text) or text[index] != ":":
+                raise ReaderError("JSON 对象字段结构无效")
+            if pointer == "" and key in _DETAIL_IDENTITIES:
+                # A saved detail object is one complete business record. Its
+                # nested parameter arrays are fields, not independent samples.
+                windows.clear()
+                return raw(space(0))
+            if key in {"raw_data", "raw_json", "payload", "_decoded"}:
+                child, index = raw(space(index + 1))
+            else:
+                child, index = container(index + 1, pointer + "/" + _pointer(key), depth + 1)
+            if _protected_field(key, child):
+                raise ReaderError("检测到认证或凭据字段，已阻止读取该文件")
+            value[key] = child
+            if len(value) > MAX_COLUMNS:
+                raise ReaderError("JSON 字段数量超过安全上限")
+            index = space(index)
+            if index < len(text) and text[index] == ",":
+                index = space(index + 1)
+                if index >= len(text) or text[index] == "}":
+                    raise ReaderError("JSON 对象含无效尾随分隔符")
+            elif index >= len(text) or text[index] != "}":
+                raise ReaderError("JSON 对象结构无效")
+        if index >= len(text):
+            raise ReaderError("JSON 对象未闭合")
+        return value, index + 1
+
+    value, end = container(0)
+    if space(end) != len(text):
+        raise ReaderError("JSON 含多余内容")
+    result = _json_datasets(value, fmt)
+    def parent_fields(node):
+        if not isinstance(node, dict):
+            return node
+        return {key: child if key in {"raw_data", "raw_json", "payload", "_decoded"} else parent_fields(child)
+                for key, child in node.items() if key in {"raw_data", "raw_json", "payload", "_decoded"} or not isinstance(child, list)}
+    parent = parent_fields(value) if isinstance(value, dict) else {}
+    for item in result:
+        if parent:
+            item["parent_context"] = parent
+        pointer = item["evidence"][0]["pointer"]
+        if pointer in windows:
+            windows[pointer].attach(item)
+        else:
+            window = sampler.window(item["key"], item["name"], fmt)
+            if isinstance(value, dict) and windows and pointer == "":
+                # Parent metadata supplies context, but the sampled container
+                # is not presented as a complete business record.
+                item["sample_container"] = True
+                window.attach(item)
+            else:
+                item["rows"] = window.take(item["rows"], check)
+                window.attach(item)
+    return result
+
+
+def _unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ReaderError("JSON 含重复字段，无法确定原值")
+        result[key] = value
+    return result
+
+
+def _json_lines(data, check, sample_rows=None):
+    window = sample_rows.window("records", "记录", "JSONL") if sample_rows is not None else None
+    text = decode_text(data)
+    def values():
+        count = 0
+        for number, line in enumerate(io.StringIO(text), 1):
+            check()
+            if not line.strip():
+                continue
+            if len(line) > MAX_CELL_CHARS:
+                raise ReaderError(f"JSONL 第 {number} 行超过安全上限")
+            count += 1
+            if sample_rows is None and count > MAX_ROWS:
+                raise ReaderError("JSONL 行数超过安全上限，未返回部分数据")
+            try:
+                value = _json(line, check)
+            except ReaderError as exc:
+                raise ReaderError(f"JSONL 第 {number} 行无效；整批未作为成功结果返回") from exc
+            yield value if isinstance(value, dict) else {"value": value}
+    rows = window.take(values(), check) if window else list(values())
+    if len(rows) > MAX_ROWS:
+        raise ReaderError("JSONL 行数超过安全上限，未返回部分数据")
+    data = dataset("records", "记录", "JSONL", rows, evidence=[{"kind": "line_order", "first_line": 1}])
+    return [window.attach(data) if window else data]
 
 
 def _headers(values):
@@ -278,16 +466,31 @@ def _csv(data, suffix, check, sample_rows=None):
         dialect = csv.Sniffer().sniff(text[:8192], delimiters=",\t;") if suffix != ".tsv" else csv.excel_tab
     except csv.Error:
         dialect = csv.excel
+    window = sample_rows.window("table", "表格", suffix[1:].upper()) if sample_rows is not None else None
     raw, width = [], 0
     try:
         for row in csv.reader(io.StringIO(text, newline=""), dialect, strict=True):
             check()
-            width = max(width, len(row))
-            if len(raw) > MAX_ROWS or width > MAX_COLUMNS:
+            if len(raw) > MAX_ROWS or len(row) > MAX_COLUMNS:
                 raise ReaderError("表格行数或列数超过安全上限")
+            if not raw:
+                if any(_protected_field(name, None) for name in _headers(row)):
+                    raise ReaderError("检测到认证或凭据字段，已阻止读取该文件")
+                raw.append(row)
+                width = len(row)
+                continue
+            if any(len(value) > MAX_CELL_CHARS for value in row):
+                raise ReaderError("单个字段内容超过安全上限，未截断原值")
+            if window is not None and not any(value.strip() for value in row):
+                continue
+            if window is not None and window.skipped < window.offset:
+                window.skipped += 1
+                continue
+            if window is not None and len(raw) > window.limit:
+                window.has_more = True
+                continue
             raw.append(row)
-            if sample_rows is not None and len(raw) > sample_rows:
-                break
+            width = max(width, len(row))
     except csv.Error as exc:
         raise ReaderError("CSV/TSV 引号、列分隔或单元格大小无效") from exc
     if not raw:
@@ -295,7 +498,8 @@ def _csv(data, suffix, check, sample_rows=None):
     names = _headers(raw[0] + [None] * (width - len(raw[0])))
     rows = [{name: row[index] if index < len(row) else "" for index, name in enumerate(names)}
             for row in raw[1:] if any(value.strip() for value in row)]
-    return [dataset("table", "表格", suffix[1:].upper(), rows, evidence=[{"header_row": 1}])]
+    data = dataset("table", "表格", suffix[1:].upper(), rows, evidence=[{"header_row": 1}])
+    return [window.attach(data) if window else data]
 
 
 def _zip_info(archive, check):
@@ -388,6 +592,7 @@ def _excel(path, check, sample_rows=None):
             first = next(iterator, ())
             next(cache_iterator, ())
             raw_headers = [cell.value for cell in first]
+            window = sample_rows.window("sheet:" + sheet.title, sheet.title, path.suffix[1:].upper()) if sample_rows is not None else None
             raw_rows, formulas, width = [], False, len(raw_headers)
             for row_number, cells in enumerate(iterator, 2):
                 check()
@@ -402,16 +607,21 @@ def _excel(path, check, sample_rows=None):
                         value = {"formula": value, "cached_value": _cell(cache_values[index]) if index < len(cache_values) else None}
                     values.append(_cell(value))
                 if any(value is not None and value != "" for value in values):
+                    if window is not None and window.skipped < window.offset:
+                        window.skipped += 1
+                        continue
+                    if window is not None and len(raw_rows) >= window.limit:
+                        window.has_more = True
+                        break
                     raw_rows.append(values)
                     width = max(width, len(values))
-                    if sample_rows is not None and len(raw_rows) >= sample_rows:
-                        break
             names = _headers(raw_headers + [None] * (width - len(raw_headers)))
             rows = [{name: values[index] if index < len(values) else None for index, name in enumerate(names)}
                     for values in raw_rows]
             message = "公式保留原文与 cached_value；不执行公式、外链或宏，缓存可能为空或过期" if formulas else "不执行公式、外链或宏"
-            out.append(dataset("sheet:" + sheet.title, sheet.title, path.suffix[1:].upper(), rows,
-                               message=message, evidence=[{"sheet": sheet.title, "header_row": 1}]))
+            data = dataset("sheet:" + sheet.title, sheet.title, path.suffix[1:].upper(), rows,
+                           message=message, evidence=[{"sheet": sheet.title, "header_row": 1}])
+            out.append(window.attach(data) if window else data)
         return out
     finally:
         workbook.close()
@@ -511,15 +721,23 @@ def _sqlite(path, root, check, notify, allowed_tables, allow_missing_tables=Fals
                     continue
                 quoted = '"' + name.replace('"', '""') + '"'
                 query = "SELECT * FROM " + quoted
+                window = sample_rows.window(name, name, "SQLITE", [{"table": name}]) if sample_rows is not None else None
                 related = (sample_rows is not None and name == "record_extra"
                            and selected is not None and {"records", "record_extra"} <= selected
                            and any(table == "records" for table, _sql in tables))
                 if related:
                     # Extension rows are parameters of the sampled parent records.
                     # Limiting this table independently would silently drop fields.
-                    cursor = connection.execute(query + ' WHERE record_id IN (SELECT id FROM "records" LIMIT ?)', (sample_rows,))
+                    parent = sample_rows.window("records", "records", "SQLITE", [{"table": "records"}])
+                    cursor = connection.execute(query + ' WHERE record_id IN (SELECT id FROM "records" LIMIT ? OFFSET ?)',
+                                                (parent.limit, parent.offset))
                 else:
-                    cursor = connection.execute(query + " LIMIT ?", (sample_rows,)) if sample_rows is not None else connection.execute(query)
+                    if window is not None:
+                        window.skipped = connection.execute(
+                            'SELECT COUNT(*) FROM (SELECT 1 FROM ' + quoted + ' LIMIT ?)', (window.offset,)).fetchone()[0]
+                        cursor = connection.execute(query + " LIMIT ? OFFSET ?", (window.limit + 1, window.offset))
+                    else:
+                        cursor = connection.execute(query)
                 names = [column[0] for column in cursor.description or ()]
                 if len(names) > MAX_COLUMNS or any(_secret_key(column) for column in names):
                     raise ReaderError("SQLite 列数超过安全上限或包含认证字段")
@@ -537,14 +755,18 @@ def _sqlite(path, root, check, notify, allowed_tables, allow_missing_tables=Fals
                         raise ReaderError("SQLite 记录数超过安全上限，未返回部分表格")
                 message = "BLOB 仅登记字节数，不将二进制当作文本" if binary else "使用源库及 WAL 的一致只读副本"
                 if sample_rows is not None:
-                    message = (f"仅参考取样，最多 {sample_rows} 条主记录"
+                    if not related:
+                        window.has_more = len(rows) > window.limit
+                        rows = rows[:window.limit]
+                    message = (f"仅参考取样，最多 {sample_rows.limit} 条主记录"
                                + ("及其完整扩展参数；" if related else "；") + message)
                 evidence = {"table": name, "snapshot": "stable_db_and_wal"}
                 if allow_missing_tables:
                     evidence.update(selection="allowed_tables_only", missing_tables=sorted(missing))
                     if missing:
                         message += f"；当前旧库缺少 {len(missing)} 个可选业务表，仅读取白名单中现存表"
-                out.append(dataset(name, name, "SQLITE", rows, message=message, evidence=[evidence]))
+                data = dataset(name, name, "SQLITE", rows, message=message, evidence=[evidence])
+                out.append(window.attach(data) if window is not None else data)
             return out or [dataset("database", "数据库", "SQLITE", [])]
         except sqlite3.Error as exc:
             check()
@@ -703,8 +925,11 @@ def _finish(result, check, sample_rows=None):
         if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
             raise ReaderError("读取器返回了无效记录结构")
         if sample_rows is not None:
-            rows = item["rows"] = rows[:sample_rows]
-            item["message"] = (f"仅参考取样，最多 {sample_rows} 条；" + str(item.get("message") or ""))
+            if "_sample_window" not in item:
+                window = sample_rows.window(item["key"], item["name"], item.get("format", ""), item.get("evidence"))
+                rows = item["rows"] = window.take(rows, check)
+                window.attach(item)
+            item["message"] = (f"仅参考取样，最多 {sample_rows.limit} 条；" + str(item.get("message") or ""))
         total += len(rows)
         if len(rows) > MAX_ROWS or total > MAX_TOTAL_ROWS:
             raise ReaderError("记录数量超过安全上限，未返回部分数据")
@@ -714,7 +939,7 @@ def _finish(result, check, sample_rows=None):
 
 
 def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=None,
-              allow_missing_tables=False, text_mode="auto", sample_rows=None):
+              allow_missing_tables=False, text_mode="auto", sample_rows=None, sample_offset=0, _sample_select=None):
     """Return complete datasets or an explicit failure; only cancellation raises.
 
     allowed_tables optionally narrows a SQLite read to registered business tables.
@@ -742,6 +967,11 @@ def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=Non
             raise ReaderError("文本读取方式无效，请重新选择")
         if sample_rows is not None and (type(sample_rows) is not int or not 1 <= sample_rows <= 5):
             raise ReaderError("参考取样数量必须为 1 至 5 条")
+        if (type(sample_offset) is not int or not 0 <= sample_offset <= 10000
+                or _sample_select is not None and not callable(_sample_select)
+                or sample_rows is None and (sample_offset or _sample_select is not None)):
+            raise ReaderError("参考取样位置无效，请重新选择")
+        sampler = Sampler(sample_rows, sample_offset, _sample_select) if sample_rows is not None else None
         suffix = path.suffix.lower()
         fmt = suffix.lstrip(".").upper() or "UNKNOWN"
         before = _stamp(path)
@@ -749,11 +979,11 @@ def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=Non
         if suffix in _DATABASE:
             # SQLite applies the row bound at SELECT; companion parameter rows
             # must reach the source adapter intact before parent records are built.
-            return _finish(_sqlite(path, root, check, notify, allowed_tables, allow_missing_tables, sample_rows), check)
+            return _finish(_sqlite(path, root, check, notify, allowed_tables, allow_missing_tables, sampler), check)
         if suffix in _EXCEL or suffix in (".zip", ".tcdoc", ".livp"):
             if before[2] > MAX_ARCHIVE_BYTES:
                 raise ReaderError("压缩文件大小超过安全上限")
-            result = _excel(path, check, sample_rows) if suffix in _EXCEL else _archive(path, check)
+            result = _excel(path, check, sampler) if suffix in _EXCEL else _archive(path, check)
         elif suffix in IMAGE_SUFFIXES | AUDIO_SUFFIXES | VIDEO_SUFFIXES | {".svg", ".svga"}:
             result = read_media(path, check=check, read_bytes=lambda value: _read_bytes(value, check))
         elif suffix in _OTHER_ARCHIVES:
@@ -773,14 +1003,19 @@ def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=Non
         else:
             data = _read_bytes(path, check)
             if suffix in (".json", ".bcc"):
-                value = _json(data, check)
-                if suffix == ".bcc" and (not isinstance(value, dict) or not isinstance(value.get("body"), list)):
-                    raise ReaderError("BCC 缺少 body 字幕数组")
-                result = _json_datasets(value, fmt)
+                if sampler is not None:
+                    result = _reference_json(data, fmt, check, sampler)
+                    if suffix == ".bcc" and not any(item["key"] == "json:/body" for item in result):
+                        raise ReaderError("BCC 缺少 body 字幕数组")
+                else:
+                    value = _json(data, check)
+                    if suffix == ".bcc" and (not isinstance(value, dict) or not isinstance(value.get("body"), list)):
+                        raise ReaderError("BCC 缺少 body 字幕数组")
+                    result = _json_datasets(value, fmt)
             elif suffix in (".jsonl", ".ndjson", ".jsonlines"):
-                result = _json_lines(data, check, sample_rows)
+                result = _json_lines(data, check, sampler)
             elif suffix in (".csv", ".tsv"):
-                result = _csv(data, suffix, check, sample_rows)
+                result = _csv(data, suffix, check, sampler)
             elif suffix in _DOCUMENTS:
                 if suffix == ".txt" and text_mode == "auto":
                     lines = [line for line in decode_text(data).splitlines() if line.strip()]
@@ -788,21 +1023,28 @@ def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=Non
                 else:
                     is_jsonl = False
                 if suffix == ".txt" and text_mode == "table":
-                    result = _csv(data, suffix, check, sample_rows)
+                    result = _csv(data, suffix, check, sampler)
                 elif suffix == ".txt" and text_mode == "lines":
                     rows = []
+                    window = sampler.window("lines", "逐行文本", "TXT") if sampler is not None else None
                     for number, line in enumerate(io.StringIO(decode_text(data)), 1):
                         check()
                         line = line.rstrip("\r\n")
                         if line.strip():
+                            if window is not None and window.skipped < window.offset:
+                                window.skipped += 1
+                                continue
+                            if window is not None and len(rows) >= window.limit:
+                                window.has_more = True
+                                break
                             if len(rows) >= MAX_ROWS:
                                 raise ReaderError("逐行文本记录超过安全上限，未返回部分数据")
                             rows.append({"line_no": number, "text": line})
-                            if sample_rows is not None and len(rows) >= sample_rows:
-                                break
                     result = [dataset("lines", "逐行文本", "TXT", rows)]
+                    if window is not None:
+                        window.attach(result[0])
                 elif is_jsonl:
-                    result = _json_lines(data, check, sample_rows)
+                    result = _json_lines(data, check, sampler)
                 else:
                     if suffix == ".docx":
                         with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -814,7 +1056,7 @@ def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=Non
         check()
         if before != _stamp(path):
             raise ReaderError("数据文件正在更新，请采集完成后重试")
-        return _finish(result, check, sample_rows)
+        return _finish(result, check, sampler)
     except InterruptedError:
         raise
     except (ReaderError, DocumentError, MediaError) as exc:

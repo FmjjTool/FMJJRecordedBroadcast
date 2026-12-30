@@ -86,7 +86,7 @@ _MESSAGES = {
     "quota": "采集任务数据限额已达到；已提交的本地结果可能保留",
     "operation": "采集任务执行失败；已提交的本地结果可能保留",
     "cleanup": "采集任务进程回收尚未确认；已提交的本地结果可能保留",
-    "busy": "采集任务工作进程繁忙，请稍后重试",
+    "busy": "已有腾讯文档任务进行中，请等待该任务结束后重试",
 }
 _REASONS = frozenset(_MESSAGES)
 _SLOTS = threading.BoundedSemaphore(2)
@@ -174,6 +174,66 @@ def _diagnose(request, detail):
                     prefix + operation + " " + detail, max_bytes=DIAG_MAX_BYTES)
     except Exception:  # noqa: BLE001 - diagnostics must never change the outcome
         pass
+
+
+def _body_failure_detail(error):
+    """Describe a body-worker failure using only fixed source and type codes.
+
+    Never inspect exception text, frame locals, arguments or document data.
+    Filenames come from an allowlist; no filesystem path crosses this sink.
+    """
+    types = {'ValueError', 'TypeError', 'KeyError', 'IndexError', 'RuntimeError',
+             'ImportError', 'ModuleNotFoundError', 'OSError', 'PermissionError',
+             'MemoryError', 'RecursionError', 'AioBlocksError', 'LayoutError',
+             'CanvasError', 'JobRuntimeError', 'ResourceLimitError',
+             'StorageSchemaError', 'StaleCaptureError', 'StorageBusyError'}
+    modules = {'aio_http', 'aio_blocks', 'aio_embeds', 'aio_tables', 'aio_canvas',
+               'aio_layout', 'collector', 'body_images', 'body_preview', 'archive',
+               'versions', 'version_service', 'storage_guard', 'image_probe', 'job_runtime'}
+    kinds, frames, seen = [], [], set()
+    visited = 0
+    # Error wrappers deliberately hide user data. Their suppressed context
+    # still supplies fixed source locations without exposing exception text.
+    while isinstance(error, BaseException) and id(error) not in seen and len(seen) < 8:
+        seen.add(id(error))
+        kind = type(error).__name__
+        kinds.append(kind if kind in types else 'error')
+        cursor = error.__traceback__
+        while cursor is not None and visited < 64:
+            visited += 1
+            name = Path(cursor.tb_frame.f_code.co_filename).stem
+            if name in modules:
+                frames.append(name + ':' + str(cursor.tb_lineno))
+            cursor = cursor.tb_next
+        error = error.__cause__ if error.__cause__ is not None else error.__context__
+    return 'body.failure type=' + '>'.join(kinds) + ' frames=' + (','.join(frames[-12:]) or 'unavailable')
+
+
+def _sync_failure_detail(error):
+    """Keep sync diagnosis to fixed types and source positions, never values."""
+    types = {'ValueError', 'TypeError', 'KeyError', 'IndexError', 'AttributeError',
+             'RuntimeError', 'ImportError', 'ModuleNotFoundError', 'OSError',
+             'PermissionError', 'TimeoutError', 'MemoryError', 'RecursionError',
+             'StorageBusyError', 'StaleCaptureError', 'StorageSchemaError',
+             'JobRuntimeError', 'ResourceLimitError'}
+    modules = {'job', 'job_runtime', 'tables', 'storage_guard', 'durable_io',
+               'http_api', 'grid_reader', 'images', 'table_image_batch',
+               'versions', 'version_service', 'resource_guard', 'image_probe'}
+    kinds, frames, seen = [], [], set()
+    visited = 0
+    while isinstance(error, BaseException) and id(error) not in seen and len(seen) < 8:
+        seen.add(id(error))
+        kind = type(error).__name__
+        kinds.append(kind if kind in types else 'error')
+        cursor = error.__traceback__
+        while cursor is not None and visited < 64:
+            visited += 1
+            name = Path(cursor.tb_frame.f_code.co_filename).stem
+            if name in modules:
+                frames.append(name + ':' + str(cursor.tb_lineno))
+            cursor = cursor.tb_next
+        error = error.__cause__ if error.__cause__ is not None else error.__context__
+    return 'sync.failure type=' + '>'.join(kinds) + ' frames=' + (','.join(frames[-12:]) or 'unavailable')
 
 
 def _fail(request, reason, detail):
@@ -1697,7 +1757,7 @@ def worker_main() -> int:
             # channel remains failed even if business code later returns.
             status_failed = True
             raise
-    reason, local_mode = "operation", False
+    reason, local_mode, request = "operation", False, None
     try:
         length = struct.unpack(">I", _read_exact(source, 4))[0]
         if not 0 < length <= MAX_IPC_BYTES - 4:
@@ -1780,6 +1840,11 @@ def worker_main() -> int:
         return 0
     except BaseException as exc:
         body_control_done.set()
+        if body_mode:
+            _diagnose(request, _body_failure_detail(exc))
+        elif (not local_mode and type(request) is dict
+              and request.get('operation') in {'sync_tables', 'run_scheduled'}):
+            _diagnose(request, _sync_failure_detail(exc))
         if local_mode:
             # Do not import auth, self or resource owners just to classify a
             # local read error. Arbitrary exception text never crosses IPC.
@@ -1797,11 +1862,13 @@ def worker_main() -> int:
         else:
             # Deliberately avoid importing application modules just to classify
             # malformed input, and never serialize arbitrary exception text.
-            from toolbox.tcdoc import http_api, resource_guard
+            from toolbox.tcdoc import http_api, resource_guard, storage_guard
             if isinstance(exc, http_api.SessionStopped):
                 reason = http_api.session_reason(exc)
             elif isinstance(exc, resource_guard.ResourceLimitError):
                 reason = "quota"
+            elif isinstance(exc, storage_guard.StorageBusyError):
+                reason = "busy"
         try:
             send({"type":"result", "ok":False, "reason":reason})
         except BaseException:

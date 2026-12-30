@@ -218,16 +218,64 @@ class _TableCapture(dict):
 
 
 def _store_tables(item: dict, info: dict, on_status=None, *, tab_ids: set | None = None,
-                  light: bool = False) -> None:
+                  light: bool = False, use_auto_selection: bool = False) -> None:
     with storage_guard.workflow_gate(tables.db_path()):
-        _store_tables_locked(item, info, on_status, tab_ids=tab_ids, light=light)
+        _store_tables_locked(item, info, on_status, tab_ids=tab_ids, light=light,
+                             use_auto_selection=use_auto_selection)
+
+
+class _TableScopeError(ValueError):
+    """可安全显示的本地子表范围校验错误。"""
+
+
+def _table_save_scope(item: dict, info: dict, tab_ids: set | None,
+                      use_auto_selection: bool) -> tuple[set | None, set, bool]:
+    """根据本次采集清单确定保存范围；自动选择不影响手动全量更新。"""
+    sheets = (_identity_call(tables.sheets_of, item["doc_key"]) if info.get("unchanged")
+              else info.get("sheets") or [])
+    available = [sheet for sheet in sheets if sheet.get("kind") in tables.TABLE_KINDS]
+    ids = [sheet.get("tab_id") for sheet in available]
+    if not ids or any(type(key) is not str or not key for key in ids) or len(set(ids)) != len(ids):
+        raise _TableScopeError("未取得完整有效的子表清单，未保存")
+    all_ids = set(ids)
+    complete = tab_ids is None
+    if tab_ids is None and use_auto_selection:
+        from . import table_scope
+        selection = _identity_call(table_scope.read_selection, item["doc_key"])
+        selected = selection["value"]
+        if selected is not None:
+            if type(selected) is dict:
+                tab_ids = {tab["id"] for tab in selected["tabs"]}
+                if tab_ids - all_ids:
+                    raise _TableScopeError("自动同步选择的子表不存在，请重新选择")
+            else:
+                if set(selected) - {sheet.get("tab_name") for sheet in available}:
+                    raise _TableScopeError("自动同步选择的子表不存在或已更名，请重新选择")
+                tab_ids = {sheet["tab_id"] for sheet in available if sheet.get("tab_name") in selected}
+            complete = tab_ids == all_ids
+    if tab_ids == set() and use_auto_selection:
+        item["tabs_skipped"] = len(all_ids)
+        return set(), set(), False
+    if tab_ids is not None and (not tab_ids or not tab_ids <= all_ids):
+        raise _TableScopeError("本次未完整取得指定子表，未保存")
+    expected = all_ids if tab_ids is None else set(tab_ids)
+    complete = complete and not any(sheet.get("skipped") for sheet in available
+                                    if sheet["tab_id"] in expected)
+    skipped = [sheet["tab_name"] for sheet in available if sheet["tab_id"] not in expected]
+    if skipped:
+        item["tabs_skipped"] = len(skipped)
+        log(f"[{item['name']}] 按勾选跳过 {len(skipped)} 张子表："
+            f"{'、'.join(skipped[:6])}{'…' if len(skipped) > 6 else ''}"
+            "（本地数据保留，未删除）")
+    return tab_ids, expected, complete
 
 
 def _store_tables_locked(item: dict, info: dict, on_status=None, *, tab_ids: set | None = None,
-                         light: bool = False) -> None:
+                         light: bool = False, use_auto_selection: bool = False) -> None:
     """把表格同步结果落库并导出 Excel（失败只记录，不影响历史采集）。
 
-    tab_ids：本次只保存这些子表；None = 按自动维护勾选范围。
+    tab_ids：本次只保存这些子表；None = 全部可同步子表。
+    use_auto_selection：仅定时任务与快速测试按自动维护勾选范围保存。
     light：按上传目标定向刷新时只更新目标子表，不导出整篇 Excel、不更新文档版本号、
     不下载表格图片，避免一次上传顺带做完全部维护工作。
     """
@@ -240,36 +288,43 @@ def _store_tables_locked(item: dict, info: dict, on_status=None, *, tab_ids: set
         raise storage_guard.StaleCaptureError("表格采集回执无效，未保存")
     generation = info.generation
     _identity_call(tables.assert_capture_ticket, item["doc_key"], generation)
-    # 子表范围：定向刷新用调用方明确给出的 tab_ids；否则按自动维护勾选范围。
-    selected = None
-    if tab_ids is None:
-        selected = _identity_call(cfg_mod.selected_tabs, item["doc_key"])
-        tab_ids = _identity_call(tables.tab_ids_for, item["doc_key"], selected)
-    if selected is not None:
-        pulled = [s["tab_name"] for s in info.get("sheets", [])]
-        all_tabs = pulled or [s["tab_name"] for s in tables.sheets_of(item["doc_key"])]
-        skipped = [t for t in all_tabs if t not in selected]
-        if skipped:
-            item["tabs_skipped"] = len(skipped)
-            log(f"[{item['name']}] 按勾选跳过 {len(skipped)} 张子表："
-                f"{'、'.join(skipped[:6])}{'…' if len(skipped) > 6 else ''}"
-                "（本地数据保留，未删除）")
+    try:
+        tab_ids, expected, complete_scope = _table_save_scope(
+            item, info, tab_ids, use_auto_selection)
+    except (http_api.SessionStopped, job_runtime.JobCancelled, resource_guard.ResourceLimitError):
+        raise
+    except _TableScopeError as exc:
+        item["tables_error"] = f"表格保存范围核对失败：{exc}"
+        log(f"[{item['name']}] {item['tables_error']}")
+        return
+    except Exception:
+        item["tables_error"] = "表格保存范围核对失败，未保存"
+        log(f"[{item['name']}] {item['tables_error']}")
+        return
+    if not expected:
+        item["tables_skipped_by_scope"] = True
+        log(f"[{item['name']}] 未勾选同步子表，跳过保存与补图（本地数据保留）")
+        return
     if info.get("unchanged"):
         item["tables_unchanged"] = True
         log(f"[{item['name']}] 文档未变化（rev={info.get('rev') or '-'}），跳过拉取")
         if not light:
-            _capture_table_assets(item, on_status, tab_ids, complete=selected is None)
+            _capture_table_assets(item, on_status, tab_ids, complete=complete_scope)
         return
     try:
         stats = _identity_call(tables.save_doc, dict(info), tab_ids=tab_ids,
                                expected_generation=generation)
+        saved_ids = [tab.get("tab_id") for tab in stats["tabs"]]
+        if len(saved_ids) != len(expected) or set(saved_ids) != expected:
+            raise ValueError("子表保存回执不完整，未发布导出或采集版本")
         item["tables_delta"] = stats["tabs"]
         detail = "  ".join(f"{t['tab_name']}({t['rows']})" for t in stats["tabs"][:6])
         added = sum(t["added"] for t in stats["tabs"])
         updated = sum(t["updated"] for t in stats["tabs"])
         removed = sum(t["removed"] for t in stats["tabs"])
         pending = sum(t.get("pending") or 0 for t in stats["tabs"])
-        partial = [t["tab_name"] for t in stats["tabs"] if not t.get("complete", True)]
+        partial = [t["tab_name"] for t in stats["tabs"]
+                   if t.get("complete") is not True or t.get("pending")]
         if partial:
             # 没拉全的表一律不删本地数据，避免接口截断导致误删
             item["tables_partial"] = "、".join(partial[:6])
@@ -295,11 +350,11 @@ def _store_tables_locked(item: dict, info: dict, on_status=None, *, tab_ids: set
             item["tables_excel_error"] = f"表格 Excel 写入失败：{exc}"
             log(f"[{item['name']}] {item['tables_excel_error']}")
         # 未拉全时清除版本缓存：即使远端版本不再变化，下次也必须补采。
-        if partial:
+        if partial or not complete_scope:
             _identity_call(tables.set_rev, item["doc_key"], "")
         elif excel_ok and info.get("rev"):
             _identity_call(tables.set_rev, item["doc_key"], info["rev"])
-        _capture_table_assets(item, on_status, tab_ids, complete=not partial and selected is None)
+        _capture_table_assets(item, on_status, tab_ids, complete=not partial and complete_scope)
     except (http_api.SessionStopped, job_runtime.JobCancelled):
         raise
     except resource_guard.ResourceLimitError:
@@ -409,7 +464,8 @@ def _refresh_schedule(*, history=(), synced=(), tab_ids=None) -> None:
 
 
 def _store_table_results(results: list[dict], on_status=None, *, tab_ids: set | None = None,
-                         light: bool = False, defer_schedule=False) -> list[dict]:
+                         light: bool = False, defer_schedule=False,
+                         use_auto_selection: bool = False) -> list[dict]:
     """把表格同步结果逐篇落库/导出；调用方保证在主线程/单线程执行。"""
     http_api.check_job_identity()
     for index, item in enumerate(results):
@@ -417,14 +473,15 @@ def _store_table_results(results: list[dict], on_status=None, *, tab_ids: set | 
         if isinstance(on_status, Reporter):
             on_status.stage("保存表格", index if light else 0, len(results) if light else 0)
         if item.get("ok"):
-            _store_tables(item, item, on_status, tab_ids=tab_ids, light=light)
+            _store_tables(item, item, on_status, tab_ids=tab_ids, light=light,
+                          use_auto_selection=use_auto_selection)
         else:
             log(f"[{item.get('name')}] 表格同步失败：{item.get('error')}")
         if isinstance(on_status, Reporter):
             on_status.finished += 1
-    ok_n = sum(1 for item in results if item.get("ok"))
+    ok_n = sum(1 for item in results if _stored_ok(item))
     changed_n = sum(1 for item in results
-                    if item.get("ok") and not item.get("tables_unchanged"))
+                    if _stored_ok(item) and not item.get("tables_unchanged"))
     log(f"表格同步结束：成功 {ok_n}（变更 {changed_n}，"
         f"未变化 {ok_n - changed_n}），失败 {len(results) - ok_n}")
     if not light and not defer_schedule:
@@ -461,12 +518,15 @@ def sync_tables(docs: list[dict] | None = None, on_status=None, cancel=None, *,
     light：定向刷新模式，只保存目标子表数据，不导出 Excel / 不更新版本号 / 不下载图片。
     """
     quick = task_feedback and light and docs is None and tab_ids is None
-    docs = docs or [d for d in _identity_call(cfg_mod.load_docs)
-                    if (d.get("kind") or "").lower() in tables.SYNC_KINDS]
+    if docs is None:
+        docs = [d for d in _identity_call(cfg_mod.load_docs)
+                if (d.get("kind") or "").lower() in tables.SYNC_KINDS]
     if not docs:
         raise RuntimeError("清单里没有可同步的表格文档（需要「表格」或「智能表格」类型）")
     wanted = None
     if tab_ids is not None:
+        if any(type(key) is not str or not key for key in tab_ids):
+            raise RuntimeError("指定的同步子表无效")
         wanted = set(tab_ids)
         if not wanted:
             raise RuntimeError("未指定要同步的子表")
@@ -474,21 +534,27 @@ def sync_tables(docs: list[dict] | None = None, on_status=None, cancel=None, *,
     if quick:
         on_status = Reporter(on_status, cancel, len(docs))
         on_status.stage("读取表格", 0, len(docs))
+    keys = [str(doc.get("key") or tables.doc_key_of(doc.get("url")) or "") for doc in docs]
+    if not all(keys) or len(set(keys)) != len(keys):
+        raise storage_guard.StaleCaptureError("表格采集目标清单无效，未执行")
     generations = {}
-    for doc in docs:
-        key = str(doc.get("key") or tables.doc_key_of(doc.get("url")) or "")
+    for key in keys:
         generations[key] = _identity_call(tables.capture_ticket, key)
     # 手动「更新本地表格快照」一律真拉取：不按 rev 跳过（rev 相同也重读一遍），
     # 只用于人工兜底；定时任务仍按 rev 跳过未变化文档。
     results = _identity_call(http_api.collect_tables, docs, on_status=on_status,
                             known_revs={}, tab_ids=wanted)
+    result_keys = [str(result.get("doc_key") or "") for result in results]
+    if len(result_keys) != len(keys) or set(result_keys) != set(keys):
+        raise storage_guard.StaleCaptureError("表格采集目标不完整或重复，未保存")
     captured = []
     for result in results:
         key = str(result.get("doc_key") or "")
         if key not in generations:
             raise storage_guard.StaleCaptureError("表格采集目标不一致，未保存")
         captured.append(_TableCapture(result, generations[key]))
-    results = _store_table_results(captured, on_status=on_status, tab_ids=wanted, light=light)
+    results = _store_table_results(captured, on_status=on_status, tab_ids=wanted, light=light,
+                                    use_auto_selection=quick)
     if quick:
         on_status.stage("汇总结果")
     return results
@@ -538,7 +604,7 @@ def _fetch_table_one(doc: dict, rev: str = "") -> dict:
         generation = _identity_call(tables.capture_ticket, key)
         known = {key: rev} if key and rev else {}
         items = _identity_call(http_api.collect_tables, [doc], known_revs=known)
-        if items:
+        if len(items) == 1:
             if items[0].get("doc_key") != key:
                 raise storage_guard.StaleCaptureError("表格采集目标不一致，未保存")
             return _TableCapture(items[0], generation)
@@ -662,7 +728,8 @@ def _collect_scheduled_archive(action: str, doc: dict, *, position: int, failure
 def _stored_ok(item) -> bool:
     return bool(item.get("ok")) and not any(item.get(key) for key in (
         "report_error", "tables_error", "tables_excel_error",
-        "tables_partial", "images_error", "version_error"))
+        "tables_partial", "images_error", "version_error")) and not (
+            isinstance(item.get("images"), dict) and item["images"].get("failed"))
 
 
 def _failure_reason(item, fallback: str) -> str:
@@ -678,6 +745,10 @@ def _failure_reason(item, fallback: str) -> str:
     partial = item.get("tables_partial")
     if partial:
         reasons.append("部分子表未同步：" + str(partial))
+    image_stats = item.get("images")
+    images_failed = image_stats.get("failed") if isinstance(image_stats, dict) else None
+    if type(images_failed) is int and images_failed > 0:
+        reasons.append(f"图片采集失败 {images_failed} 张")
     return "；".join(dict.fromkeys(reasons)) or fallback
 
 
@@ -919,7 +990,8 @@ def _run_scheduled(on_status=None, cancel=None, *, task_feedback: bool = False) 
                        if history_results else local_results)
     for item in table_results:
         try:
-            _identity_call(_store_table_results, [item], on_status=progress, defer_schedule=True)
+            _identity_call(_store_table_results, [item], on_status=progress, defer_schedule=True,
+                           use_auto_selection=True)
         except (http_api.SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobCancelled):
             raise
         except Exception as exc:  # noqa: BLE001 - 单文档落盘失败继续

@@ -489,9 +489,6 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 | POST | /api/tcdoc/edit/update |
 | GET | /api/tcdoc/mapping/cloud/rows |
 | POST | /api/tcdoc/mapping/cloud/{action} (schema, refresh, preview, apply) |
-| POST | /api/tcdoc/mapping/import |
-| GET | /api/tcdoc/mapping/rows |
-| POST | /api/tcdoc/mapping/{action} (schema, compare, apply) |
 | GET | /api/tcdoc/members |
 | POST | /api/tcdoc/members/fetch |
 | GET | /api/tcdoc/overview |

@@ -1,14 +1,17 @@
-"""资产页作品核验、选中上传与独立校对兼容入口。"""
+"""采集结果与资产作品直传、字段确认及独立校对兼容入口。"""
 
 from __future__ import annotations
 
 import re
 import threading
+import unicodedata
+from datetime import datetime
 from pathlib import Path
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 
-from toolbox.output_privacy import clean_text
-from toolbox.tcdoc import bridge, data_protection, field_maps
+from toolbox.output_privacy import clean_text, public_payload
+from toolbox.tcdoc import bridge, data_protection, field_maps, protection_rules
 from toolbox.tcdoc import import_pending as pending
 from toolbox.tcdoc.import_local import (
     ImportErrorDetail, LocalImage, LocalImportClient, ManagedAuth, validate_target,
@@ -23,6 +26,88 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp",
 MAX_IMAGES = 20
 MAX_SELECTION = 1000
 _LINKS = bridge.LINK_COLUMNS
+_EDITABLE = (
+    ("作品标题", "text", {1}), ("作品内容", "multiline", {1}),
+    ("发布时间", "datetime", {1, 4}), ("发布账号", "choice", {1, 9, 17}),
+    ("动态类型", "choice", {1, 9, 17}), ("发布位置", "choice", {1, 9, 17}),
+)
+_INPUT_URL = re.compile(r"(?:https?:)?//[^\s<>\"'\[\]()]+", re.IGNORECASE)
+_INPUT_URL_START = re.compile(r"(?:https?:)?//", re.IGNORECASE)
+_HIDDEN_INPUT = "[已隐藏敏感信息]"
+
+
+def _input_inspection(value):
+    """只建立识别视图，不修改用户准备上传的正文。"""
+    return unicodedata.normalize("NFKC", "".join(
+        char for char in value if char in "\n\r\t" or (
+            unicodedata.category(char) not in {"Cc", "Cf"}
+            and ord(char) != 0x034F and not 0xFE00 <= ord(char) <= 0xFE0F
+            and not 0xE0100 <= ord(char) <= 0xE01EF)))
+
+
+def _check_input_privacy(value):
+    # clean_text 的 URL 参数裁剪是输出策略，不能据此丢弃公开正文。
+    # 凭据形态和已登记秘密仍沿用其检测，URL 再单独检查认证部分。
+    inspection = _input_inspection(value)
+    if any(clean_text(text) == _HIDDEN_INPUT for text in (value, inspection)):
+        raise ImportErrorDetail("字段内容格式、长度或敏感信息检查未通过")
+    for match in _INPUT_URL.finditer(inspection):
+        url = match.group()
+        for _attempt in range(5):
+            try:
+                # 查询值中也可能嵌套 URL，逐个检查，不能让外层公开链接遮住认证部分。
+                for index, start in enumerate(_INPUT_URL_START.finditer(url)):
+                    if index >= 512:
+                        raise ValueError
+                    nested = _INPUT_URL.match(url, start.start())
+                    if nested is None:
+                        continue
+                    parts = urlsplit(nested.group())
+                    if (parts.scheme.lower() not in {"", "http", "https"}
+                            or not parts.hostname or parts.username is not None
+                            or parts.password is not None):
+                        raise ValueError
+                    parts.port  # 验证端口格式；不发起连接。
+                    for section in (parts.query, parts.fragment.split("?")[-1]):
+                        for key, _value in parse_qsl(section.replace(";", "&"),
+                                                    keep_blank_values=True, max_num_fields=256):
+                            key = _input_inspection(key)
+                            if key not in public_payload({key: ""}):
+                                raise ValueError
+                decoded = _input_inspection(unquote(url, errors="strict"))
+                if clean_text(decoded) == _HIDDEN_INPUT:
+                    raise ValueError
+            except (ValueError, UnicodeError):
+                raise ImportErrorDetail(
+                    "字段内容格式、长度或敏感信息检查未通过") from None
+            if decoded == url:
+                break
+            url = decoded
+        else:
+            raise ImportErrorDetail("字段中的链接编码层数过多，请使用公开链接")
+
+
+def entries_from_collected(items) -> list[dict]:
+    """把已选采集 DTO 转为上传候选，不读取原始响应、下载文件或寻找图片。"""
+    if not isinstance(items, (list, tuple)) or not 1 <= len(items) <= MAX_SELECTION:
+        raise ImportErrorDetail(f"请一次选择 1 至 {MAX_SELECTION} 条作品核验")
+    names = ("title", "description", "author", "publish_time", "platform",
+             "video_id", "video_url", "raw_url", "cover_url", "kind")
+    entries = []
+    for item in items:
+        row = {}
+        for name in names:
+            value = getattr(item, name, "")
+            if type(value) is not str or len(value) > 100000:
+                raise ImportErrorDetail("所选采集记录的字段格式或长度无效")
+            row[name] = value
+        duration = getattr(item, "duration", 0)
+        if type(duration) not in (int, float) or not 0 <= duration <= 1000000000:
+            raise ImportErrorDetail("所选采集记录的作品时长无效")
+        row["duration"] = duration
+        row["media_files"] = []
+        entries.append(row)
+    return entries
 
 
 def _item_from_entry(entry: dict) -> dict:
@@ -30,7 +115,9 @@ def _item_from_entry(entry: dict) -> dict:
     platform = str(entry.get("platform") or "")
     video_id = str(entry.get("video_id") or "")
     url = str(entry.get("video_url") or "")
-    if platform == "bilibili":
+    if entry.get("kind") in {"video", "dynamic", "image", "note"}:
+        kind = entry["kind"]
+    elif platform == "bilibili":
         kind = "dynamic" if (video_id.startswith("dyn_") or "t.bilibili.com" in url) else "video"
     elif platform == "weibo":
         kind = "dynamic"
@@ -349,27 +436,198 @@ class UploadReview:
         self._live_checked = False
         self._mapping = field_maps.signature(OFFICIAL_DOC, OFFICIAL_POSTS_TAB)
         self._submitted = threading.Lock()
+        self._state_lock = threading.RLock()
 
     @property
     def count(self):
         return len(self._records)
 
+    def _check_editable(self):
+        validate_target(OFFICIAL_DOC, OFFICIAL_POSTS_TAB)
+        self.check_cancelled()
+        if self._submitted.locked():
+            raise ImportErrorDetail("本次核验已提交，请重新核对云端记录")
+        if field_maps.signature(OFFICIAL_DOC, OFFICIAL_POSTS_TAB) != self._mapping:
+            raise ImportErrorDetail("字段映射已变化，请重新核验")
+
+    def _record_at(self, row_index):
+        self._check_editable()
+        if type(row_index) is not int or row_index not in self._record_row_indexes:
+            raise ImportErrorDetail("请选择本次待上传作品")
+        position = self._record_row_indexes.index(row_index)
+        record = self._records[position]
+        if (record.get("_existing") or record.get("key") != list(self._keys)[position]
+                or record.get("columns") != self._columns[position]):
+            raise ImportErrorDetail("上传范围已变化，请重新核验")
+        return position, record
+
+    def _edit_specs(self):
+        if not isinstance(self._fields, list):
+            raise ImportErrorDetail("缺少本次核验的目标字段，请重新核验")
+        protected = {field_maps.target(OFFICIAL_DOC, OFFICIAL_POSTS_TAB, name)
+                     for name in (*_LINKS, "发布平台", "封面图", "评论区图片", "作品时长")}
+        specs = []
+        for internal, kind, allowed in _EDITABLE:
+            title = field_maps.target(OFFICIAL_DOC, OFFICIAL_POSTS_TAB, internal)
+            hits = [field for field in self._fields if field.get("fieldTitle") == title]
+            if not title or title in protected or len(hits) != 1:
+                continue
+            field = hits[0]
+            if type(field.get("fieldType")) is not int or field["fieldType"] not in allowed:
+                continue
+            options = [option["text"] for option in pending.field_options(field)
+                       if type(option.get("text")) is str and option.get("id")]
+            specs.append((internal, title, kind if field["fieldType"] != 1 else
+                          ("text" if kind == "choice" else kind), list(dict.fromkeys(options))))
+        _value, _kind, remark_title = pending._remark_plan({}, self._fields, {},
+                                                        OFFICIAL_DOC, OFFICIAL_POSTS_TAB)
+        if remark_title and remark_title not in protected:
+            specs.append((bridge.REMARK_ALIASES[0], remark_title, "multiline", []))
+        titles = [spec[1] for spec in specs]
+        return [spec for spec in specs if titles.count(spec[1]) == 1]
+
+    @staticmethod
+    def _edit_value(value, kind):
+        if (type(value) is not str or len(value) > 100000
+                or any(ord(char) < 32 and char not in "\n\r\t" for char in value)):
+            raise ImportErrorDetail("字段内容格式、长度或敏感信息检查未通过")
+        _check_input_privacy(value)
+        if kind in {"choice", "datetime"} and any(char in value for char in "\n\r\t"):
+            raise ImportErrorDetail("选项和发布时间必须填写单行内容")
+        if kind == "datetime" and value.strip():
+            try:
+                parsed = datetime.fromisoformat(value.strip())
+                if parsed.tzinfo is not None:
+                    parsed = parsed.astimezone(bridge.BEIJING_TZ)
+                return parsed.strftime("%Y-%m-%d %H:%M:%S")
+            except (ValueError, OverflowError):
+                raise ImportErrorDetail("发布时间无法识别，请填写有效日期和时间") from None
+        return value.strip() if kind in {"choice", "datetime"} else value
+
+    def editable_fields(self, row_index) -> list[dict]:
+        """返回本条可改的最终字段；平台、链接、作品身份和媒体始终只读。"""
+        with self._state_lock:
+            _position, record = self._record_at(row_index)
+            result = []
+            for internal, title, kind, options in self._edit_specs():
+                value = record["columns"].get(internal, "")
+                if kind == "datetime":
+                    try:
+                        value = self._edit_value(value, kind)
+                    except ImportErrorDetail:
+                        value = ""
+                else:
+                    value = self._edit_value(value, kind)
+                result.append({"name": title, "label": title, "kind": kind,
+                               "value": value, "choices": options})
+            return result
+
+    def _validate_record(self, record, *, allow_incomplete=False):
+        columns = dict(record["columns"])
+        published = self._edit_value(record["columns"].get("发布时间", ""), "datetime")
+        if not published and not allow_incomplete:
+            raise ImportErrorDetail("请补齐作品的发布时间")
+        for internal, title, kind, _choices in self._edit_specs():
+            value = self._edit_value(record["columns"].get(internal, ""), kind)
+            if not value.strip():
+                if allow_incomplete:
+                    # 只给已验证可编辑的空字段建立计划校验候选，真实草稿保持空。
+                    # 此候选不进入新增选项计算、用户批准或实际写入。
+                    columns[internal] = ("2000-01-01 00:00:00" if kind == "datetime" else "待")
+                elif kind == "choice":
+                    raise ImportErrorDetail(f"请补齐作品的{title}")
+        candidate = {**record, "columns": columns}
+        values, _kinds, _skipped = pending.make_plan(
+            candidate, self._fields, allow_new_options=True,
+            doc_key=OFFICIAL_DOC, tab_id=OFFICIAL_POSTS_TAB)
+        # 预览尚未上传图片，没有云端 imageID；只延后图片必填项，
+        # 其余新增必填、类型、长度及敏感字段均使用当前防护规则校验。
+        rules = dict(data_protection.describe()["rules"])
+        images = {field.get("fieldTitle") for field in self._fields
+                  if field.get("fieldType") == 5}
+        rules["required_official"] = [title for title in rules["required_official"]
+                                       if title not in images]
+        protection_rules.validate_payload(
+            OFFICIAL_DOC, OFFICIAL_POSTS_TAB,
+            {"addRecords": {"records": [{"values": values}]}},
+            fields=self._fields, rules=rules)
+
+    def _options_for(self, records):
+        options = pending.new_choice_options(records, self._fields,
+                                             OFFICIAL_DOC, OFFICIAL_POSTS_TAB)
+        if (any(title not in pending.CHOICE_COLUMNS
+                or field_maps.target(OFFICIAL_DOC, OFFICIAL_POSTS_TAB, title) != title
+                for title in options)
+                or any(self._edit_value(name, "choice") != name or len(name.splitlines()) != 1
+                       for names in options.values() for name in names)):
+            raise ImportErrorDetail("新增选项不在官方动态允许的四列中，请检查字段映射")
+        return options
+
+    def edit_fields(self, row_index, values: dict) -> None:
+        """原子更新本条允许字段；直接调用同样校验范围、映射、内容与写入计划。"""
+        with self._state_lock:
+            position, record = self._record_at(row_index)
+            if type(values) is not dict or len(values) > 8:
+                raise ImportErrorDetail("请只修改本条允许的字段")
+            specs = {title: (internal, kind) for internal, title, kind, _options
+                     in self._edit_specs()}
+            if any(type(name) is not str or name not in specs for name in values):
+                raise ImportErrorDetail("本次只能修改显示的内容字段，作品身份和媒体保持不变")
+            columns = dict(record["columns"])
+            for name, value in values.items():
+                internal, kind = specs[name]
+                columns[internal] = self._edit_value(value, kind)
+            candidate = {**record, "columns": columns}
+            self._validate_record(candidate, allow_incomplete=True)
+            records = list(self._records)
+            records[position] = candidate
+            options = self._options_for(records)
+            self._records[position] = candidate
+            self._columns[position] = columns.copy()
+            self.new_options = options
+            self.rows[row_index]["title"] = clean_text(columns.get("作品标题", ""))
+            self.rows[row_index]["detail"] = ("待补齐发布时间；" if not columns.get("发布时间", "").strip()
+                                                else "") + (
+                f"图片 {len(candidate.get('_images') or [])} 张，评论区图片 "
+                f"{len(candidate.get('_comment_images') or [])} 张")
+
+    def row_error(self, row_index) -> str:
+        """返回本条尚不能提交的原因，不触发网络或修改候选。"""
+        with self._state_lock:
+            try:
+                _position, record = self._record_at(row_index)
+                self._validate_record(record)
+            except (ImportErrorDetail, ValueError) as exc:
+                return str(exc)
+            return ""
+
+    def new_options_for_selection(self, row_indexes) -> dict:
+        with self._state_lock:
+            self._check_editable()
+            if not isinstance(row_indexes, (list, tuple, set)) or len(row_indexes) > MAX_SELECTION:
+                raise ImportErrorDetail("请选择本次待上传作品")
+            picked = []
+            for row_index in row_indexes:
+                _position, record = self._record_at(row_index)
+                picked.append(record)
+            return self._options_for(picked)
+
     def set_selection(self, row_indexes) -> None:
         """只保留用户勾选的待上传行；必须至少保留一条。"""
-        selected = {int(index) for index in row_indexes}
-        pairs = [(record, column, row_index)
-                 for record, column, row_index in zip(
-                     self._records, self._columns, self._record_row_indexes)
-                 if row_index in selected]
-        if not pairs:
-            raise ValueError("请至少勾选一条待上传作品")
-        self._records = [record for record, _column, _row_index in pairs]
-        self._columns = [column for _record, column, _row_index in pairs]
-        self._record_row_indexes = [row_index for _record, _column, row_index in pairs]
-        self._keys = {record["key"]: self._keys[record["key"]] for record in self._records}
-        if self._fields is not None:
-            self.new_options = pending.new_choice_options(
-                self._records, self._fields, OFFICIAL_DOC, OFFICIAL_POSTS_TAB)
+        with self._state_lock:
+            options = self.new_options_for_selection(row_indexes)
+            selected = set(row_indexes)
+            pairs = [(record, column, row_index)
+                     for record, column, row_index in zip(
+                         self._records, self._columns, self._record_row_indexes)
+                     if row_index in selected]
+            if not pairs:
+                raise ValueError("请至少勾选一条待上传作品")
+            self._records = [record for record, _column, _row_index in pairs]
+            self._columns = [column for _record, column, _row_index in pairs]
+            self._record_row_indexes = [row_index for _record, _column, row_index in pairs]
+            self._keys = {record["key"]: self._keys[record["key"]] for record in self._records}
+            self.new_options = options
 
     def check_cancelled(self):
         if self._cancel is not None and self._cancel():
@@ -419,18 +677,25 @@ class UploadReview:
             raise ImportErrorDetail("刷新状态未能作废，本次未上传")
 
     def submit(self, *, confirmed, allow_new_options=False, emit=lambda _event: None):
-        if confirmed is not True or not self.count:
-            raise ImportErrorDetail("请先核验并确认要新增的作品")
-        if self.new_options and allow_new_options is not True:
-            raise ImportErrorDetail("请先确认本次需要新增的下拉选项")
-        self.check_cancelled()
-        if not self._submitted.acquire(blocking=False):
-            raise ImportErrorDetail("本次核验已提交，请重新核对云端记录")
+        with self._state_lock:
+            self._check_editable()
+            if confirmed is not True or not self.count:
+                raise ImportErrorDetail("请先核验并确认要新增的作品")
+            for row_index in self._record_row_indexes:
+                _position, record = self._record_at(row_index)
+                self._validate_record(record)
+            options = self._options_for(self._records)
+            if options != self.new_options:
+                raise ImportErrorDetail("本批新增下拉选项已变化，请重新核验")
+            if options and allow_new_options is not True:
+                raise ImportErrorDetail("请先确认本次需要新增的下拉选项")
+            if not self._submitted.acquire(blocking=False):
+                raise ImportErrorDetail("本次核验已提交，请重新核对云端记录")
         receipt = pending.run(
             _client(), self._records, apply=True, verify_each=True, profile="posts",
             emit=emit, approved_options=self.new_options, post_review=self,
             allow_new_options=bool(self.new_options),
-            source="资产页单条上传" if self._single else "资产页上传选中")
+            source="作品直传" if self._single else "作品批量直传")
         receipt["bypass"] = self.bypass
         added = {item["key"] for item in receipt["added"]}
         receipt["created_options"] = {}
@@ -495,31 +760,33 @@ def review_entries(entries, *, check_only=False, single=False, cancel=None,
     for number, (entry, row, keys, result, row_index) in enumerate(candidates, 1):
         review.check_cancelled()
         emit({"phase": "preparing", "current": number, "total": len(candidates)})
+        # 原始日期先过内容防护，避免桥接归一化或下方待补齐路径隐藏不安全内容。
+        review._edit_value(entry.get("publish_time") or "", "choice")
         try:
             record = _with_media(entry, row, keys[0])
         except ImportErrorDetail:
             result.update(status="无法上传", detail="请检查本地图片、格式和数量（最多 20 张）")
             continue
-        try:
-            pending.make_plan(record, fields, allow_new_options=True, doc_key=target[0], tab_id=target[1])
-        except ImportErrorDetail as exc:
-            if str(exc) != "发布时间无法识别":
-                raise
-            result.update(status="无法上传", detail="请核对作品的发布时间")
-            continue
+        initial_date = review._edit_value(record["columns"].get("发布时间", ""), "choice")
+        if initial_date:
+            try:
+                parsed = datetime.fromisoformat(initial_date)
+                if parsed.tzinfo is not None:
+                    parsed.astimezone(bridge.BEIJING_TZ)
+            except (ValueError, OverflowError):
+                # 只处理来源候选的不可解析日期；用户编辑仍必须填写有效日期。
+                record["columns"]["发布时间"] = ""
+        missing_date = not record["columns"].get("发布时间", "").strip()
+        review._validate_record(record, allow_incomplete=True)
         review.check_cancelled()
         pending.prepare_comment_images(record)
         review._records.append(record)
         review._columns.append(record["columns"].copy())
         review._record_row_indexes.append(row_index)
         review._keys[keys[0]] = keys
-        result.update(status="待上传", detail=f"图片 {len(record['_images'])} 张，评论区图片 "
+        result.update(status="待上传", detail=("待补齐发布时间；" if missing_date else "") +
+                      f"图片 {len(record['_images'])} 张，评论区图片 "
                       f"{len(record.get('_comment_images') or [])} 张")
     review.check_cancelled()
-    review.new_options = pending.new_choice_options(review._records, fields, *target)
-    if (any(title not in pending.CHOICE_COLUMNS or field_maps.target(*target, title) != title
-            for title in review.new_options)
-            or any(clean_text(name) != name or len(name.splitlines()) != 1
-                   for names in review.new_options.values() for name in names)):
-        raise ImportErrorDetail("新增选项不在官方动态允许的四列中，请检查字段映射")
+    review.new_options = review._options_for(review._records)
     return review

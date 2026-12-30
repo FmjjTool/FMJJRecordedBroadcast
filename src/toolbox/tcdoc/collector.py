@@ -1,8 +1,8 @@
 """腾讯文档监控 · 浏览器能力（正文预览 / 登录 / 诊断 + 旧版指标兜底）。
 
-浏览量和表格同步已改走 `http_api` 纯 HTTP 直连，不再启动浏览器；
+浏览量和表格同步使用 `http_api`；智能文档正文使用 `aio_http` 纯 HTTP 读取。
 本模块保留浏览器用于：
-1. 正文预览（AI 文档逐页抓取，页面交互无法用接口替代）；
+1. 普通文档正文预览与旧智能文档诊断；
 2. 统一管理器已提供的当前登录态注入；
 3. 页面改版时的诊断包；
 4. `collect()` 旧版浏览器指标采集，作为接口异常时的备用路径。
@@ -85,7 +85,7 @@ def _sync_api():
 
 
 @browser_step
-def _new_context(browser, state: Path | None):
+def _new_context(browser, state: Path | None, *, body_doc=None):
     """只建全新上下文；state 仅兼容旧调用签名，不读取旧快照。"""
     scope = current_scope()
     kwargs = {
@@ -105,7 +105,7 @@ def _new_context(browser, state: Path | None):
     try:
         cancel = job_runtime._BODY_CANCEL.get()
         if cancel is None:
-            BrowserIdentityGuard(scope).install(context)
+            BrowserIdentityGuard(scope, body_doc=body_doc).install(context)
         else:
             class PreviewGuard(BrowserIdentityGuard):
                 def _route(self, route, request=None):
@@ -115,7 +115,7 @@ def _new_context(browser, state: Path | None):
                         route.abort()
                         return
                     return super()._route(route, request)
-            PreviewGuard(scope).install(context)
+            PreviewGuard(scope, body_doc=body_doc).install(context)
     except BaseException:
         try:
             context.close()
@@ -703,7 +703,6 @@ def _aio_expand_visible(page, visible: list[dict], attempted: set[str],
         if expanded is True or (index + 1 < len(visible)
                                 and visible[index + 1]["level"] > item["level"]):
             continue
-        attempted.add(page_id)
         try:
             node = _aio_node(page, page_id)
             arrow = node.query_selector(_AIO_TOGGLE) if node is not None else None
@@ -711,6 +710,9 @@ def _aio_expand_visible(page, visible: list[dict], attempted: set[str],
                 continue
             before_ids = {row["id"] for row in visible}
             arrow.click(timeout=2000)
+            # DOM 重绘造成的临时缺失或 detached 不消耗展开机会；
+            # 仅记已执行的点击，下一轮仍先核验当前展开态。
+            attempted.add(page_id)
             for _ in range(5):
                 page.wait_for_timeout(100)
                 after = _aio_tree_items(page)
@@ -746,13 +748,15 @@ def _expand_aio_tree(page, is_cancelled=None,
     deadline = time.monotonic() + 45
     try:
         previous_count = -1
+        exhausted = False
         for _sweep in range(3):
             _aio_scroll(page, 0)
             page.wait_for_timeout(100)
             for _step in range(400):
                 body_images._check_cancelled(is_cancelled)
                 if time.monotonic() >= deadline or len(found) >= 2000:
-                    return len(found), False
+                    exhausted = True
+                    break
                 visible = _aio_tree_items(page)
                 _merge_aio_items(found, visible)
                 if _aio_expand_visible(page, visible, attempted):
@@ -763,16 +767,9 @@ def _expand_aio_tree(page, is_cancelled=None,
                 _aio_scroll(page, min(scroll["max"], scroll["top"]
                                      + max(40, scroll["height"] * 0.75)))
                 page.wait_for_timeout(100)
-            if len(found) == previous_count:
+            if exhausted or len(found) == previous_count:
                 break
             previous_count = len(found)
-        # 把祖先 ID 固定在本次目录记录上，后续切页/图片滚动不依赖旧DOM句柄。
-        ancestors: list[dict] = []
-        for item in found:
-            while ancestors and ancestors[-1]["level"] >= item["level"]:
-                ancestors.pop()
-            item["ancestors"] = [parent["id"] for parent in ancestors]
-            ancestors.append(item)
     except body_images.BodyImagesCancelled:
         raise
     except (SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
@@ -780,6 +777,13 @@ def _expand_aio_tree(page, is_cancelled=None,
     except Exception:  # noqa: BLE001 - 页面树改版或中途卸载：保留部分目录，绝不推断删除
         check_active()
         pass
+    # 超时或 DOM 中途卸载也要补齐已收集页面的祖先；否则重绘后无法重新展开定位。
+    ancestors: list[dict] = []
+    for item in found:
+        while ancestors and ancestors[-1]["level"] >= item["level"]:
+            ancestors.pop()
+        item["ancestors"] = [parent["id"] for parent in ancestors]
+        ancestors.append(item)
     return len(found), False
 
 
@@ -810,6 +814,57 @@ def _locate_aio_node(page, item: dict, is_cancelled=None):
                                  + max(40, scroll["height"] * 0.75)))
             page.wait_for_timeout(80)
     return None
+
+
+def _merge_aio_directory(pages: list[dict], directory: list[dict]) -> None:
+    """保留侧栏顺序，补入正文块或集合中的非侧栏页面。"""
+    known = {item['id'] for item in pages}
+    for item in directory:
+        if item['id'] in known:
+            continue
+        if len(pages) >= 2000:
+            from .body_preview import quota
+            quota()
+        pages.append({'id':item['id'],'title':item['title'],'level':0,
+                      'ancestors':[],'direct':True})
+        known.add(item['id'])
+
+
+@browser_step
+def _open_aio_page(page, item, doc, is_cancelled=None):
+    """目录外页面使用网页自身的路由事件切换，目标必须在绑定清单中。"""
+    body_images._check_cancelled(is_cancelled)
+    if not item.get('direct'):
+        node = _locate_aio_node(page, item, is_cancelled)
+        if node is None:
+            raise RuntimeError('侧栏中找不到该页面')
+        entry = node.query_selector('.sc-page-item-rich-title, .sc-page-title') or node
+        entry.click(timeout=4000)
+    else:
+        validate_document(doc)
+        guard = require_browser_context(page.context)
+        if item['id'] not in guard._aio_page_ids:
+            guard.scope.stop()
+        previous_read = guard._requests
+        target = urlparse(doc['url'])
+        switched = page.evaluate("""({path,id}) => {
+            if(location.origin !== 'https://docs.qq.com' || location.pathname !== path) return false;
+            const url=new URL(location.href); url.searchParams.set('p',id);
+            history.pushState({},'',url);
+            window.dispatchEvent(new PopStateEvent('popstate',{state:{}}));
+            return true;
+        }""", {'path':target.path,'id':item['id']})
+        if switched is not True:
+            guard.scope.stop()
+        deadline = time.monotonic() + 10
+        while guard._aio_loaded_pages.get(item['id'], 0) <= previous_read:
+            body_images._check_cancelled(is_cancelled)
+            if time.monotonic() >= deadline:
+                raise RuntimeError('页面尚未完成加载')
+            page.wait_for_timeout(100)
+    page.wait_for_function(
+        "pid => new URLSearchParams(location.search).get('p') === pid",
+        arg=str(item['id']),timeout=8000)
 
 
 @browser_step
@@ -863,14 +918,7 @@ def _read_aio_pages(page, pages: list[dict], on_status, doc=None,
         text, error, images = "", "", []
         try:
             body_images._check_cancelled(is_cancelled)
-            node = _locate_aio_node(page, item, is_cancelled)
-            if node is None:
-                raise RuntimeError("侧栏中找不到该页面")
-            entry = node.query_selector(".sc-page-item-rich-title, .sc-page-title") or node
-            entry.click(timeout=4000)
-            page.wait_for_function(
-                "pid => new URLSearchParams(location.search).get('p') === pid",
-                arg=str(item["id"]), timeout=8000)
+            _open_aio_page(page, item, doc or {}, is_cancelled)
             text = _aio_page_text(page, selectors, prev, is_cancelled)
             prev = text or prev
             images = body_images.collect_page_images(
@@ -939,8 +987,8 @@ def _finish_preview(doc: dict, page, text: str, pages: list[dict],
                     complete: bool, *, expected_generation: int | None = None) -> dict:
     """组装预览结果，并自动存档（落库 + Markdown 快照）；存档失败不影响预览。"""
     current_scope()
-    result = {"ok": True, "title": doc.get("name") or page.title(),
-              "url": doc.get("url") or page.url, "text": text, "pages": pages}
+    result = {"ok": True, "title": doc.get("name") or (page.title() if page is not None else doc['key']),
+              "url": doc.get("url") or (page.url if page is not None else ''), "text": text, "pages": pages}
     from .body_preview import _finish
     _finish(doc, result)  # Refuse DTO/text expansion before any archive write.
     try:
@@ -959,10 +1007,23 @@ def _finish_preview(doc: dict, page, text: str, pages: list[dict],
         # 不让本次失败的临时清单遮住旧的完整正文和图片。
         stored_pages = archive.preview_pages(str(doc.get("key") or ""))
         check_active()
+        from . import body_cache
+        result['cache_stamp'] = body_cache.from_owner(doc, stored_pages)['cache_stamp']
+        check_active()
         if stored_pages:
-            result["pages"] = stored_pages
-            result["text"] = (join_pages(stored_pages) if len(stored_pages) > 1
-                              else str(stored_pages[0].get("text") or ""))
+            stored_by_id = {item['id']: item for item in stored_pages}
+            visible = []
+            for item in pages:
+                # New failed pages have no archived row yet. Keep their place
+                # and explicit error instead of silently shrinking the list.
+                selected = dict(stored_by_id.pop(item['id'], item))
+                if item.get('error'):
+                    selected['error'] = item['error']
+                visible.append(selected)
+            visible.extend(item for item in stored_pages if item['id'] in stored_by_id)
+            result["pages"] = visible
+            result["text"] = (join_pages(visible) if len(visible) > 1
+                              else str(visible[0].get("text") or ""))
     except (SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
         raise
     except Exception:  # noqa: BLE001 - 读回失败不回传完整路径
@@ -977,6 +1038,169 @@ def preview(doc: dict, on_status=None, is_cancelled=None) -> dict:
     return body_preview(doc, on_status=on_status, is_cancelled=is_cancelled)
 
 
+def _aio_http_page_order(pages, top_ids, records):
+    """Restore the document's child order without loading its sidebar UI."""
+    from . import aio_http, body_preview
+    if (type(pages) is not list or len(pages) > aio_http.MAX_PAGES
+            or type(top_ids) not in (list, tuple) or len(top_ids) > aio_http.MAX_PAGES
+            or type(records) is not dict):
+        current_scope().stop()
+    by_id = {item['id']: item for item in pages}
+    blocks, collections = records.get('block', {}), records.get('collection', {})
+    if type(blocks) is not dict or type(collections) is not dict:
+        current_scope().stop()
+    ordered, visited = [], set()
+    roots = list(top_ids) + list(by_id)
+    stack = [(key, 0, 0) for key in reversed(roots)]
+    while stack:
+        check_active()
+        block_id, level, depth = stack.pop()
+        if type(block_id) is not str or not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', block_id):
+            current_scope().stop()
+        if block_id in visited:
+            continue
+        if len(visited) >= aio_http.MAX_RECORDS or level > 32 or depth > 128:
+            body_preview.quota()
+        visited.add(block_id)
+        item = by_id.get(block_id)
+        if item is not None:
+            item['level'] = level
+            ordered.append(item)
+        row = blocks.get(block_id, {})
+        value = row.get('value', {}) if type(row) is dict else None
+        if type(value) is not dict:
+            current_scope().stop()
+        children = value.get('children', [])
+        if type(children) is not list or len(children) > aio_http.MAX_CHILDREN:
+            current_scope().stop()
+        children = list(children)
+        if value.get('type') == 'smartsheet':
+            props = value.get('props', {})
+            if type(props) is not dict or type(props.get('collectionId')) is not str:
+                current_scope().stop()
+            collection = collections.get(props['collectionId'], {})
+            collection = collection.get('value', {}) if type(collection) is dict else None
+            row_map = collection.get('rowMap', {}) if type(collection) is dict else None
+            if type(row_map) is not dict or len(row_map) > aio_http.MAX_PAGES:
+                current_scope().stop()
+            for child in row_map.values():
+                if type(child) is not str:
+                    current_scope().stop()
+                if child in by_id:
+                    children.append(child)
+        child_level = level + (1 if item is not None else 0)
+        stack.extend((child, child_level, depth + 1) for child in reversed(children))
+    for index, item in enumerate(ordered, 1):
+        item['order'] = index
+    return ordered
+
+
+def _aio_image_layout(parsed, images, check):
+    """Bind source placeholders to the downloader's deduplicated manifest."""
+    from . import aio_blocks, aio_layout
+    try:
+        fragment = aio_layout.validate_fragment(parsed['html'],
+            image_count=len(parsed['sources']), check=check)
+        positions = {item['key']: index for index, item in enumerate(images)}
+        mapped = []
+        for source in parsed['sources']:
+            check()
+            key = body_images._identity({'src': source['src'], 'node': source.get('node', ''),
+                                        'classification': 'body-image-v2'})
+            if key not in positions:
+                raise aio_blocks.AioBlocksError('layout-image')
+            mapped.append(positions[key])
+        fragment = re.sub(r'src="tcdoc-body-image:/([0-9]+)"',
+            lambda match: 'src="tcdoc-body-image:/' + str(mapped[int(match[1])]) + '"', fragment)
+        return aio_layout.validate_fragment(fragment, image_count=len(images), check=check)
+    except (aio_layout.LayoutError, KeyError, IndexError):
+        raise aio_blocks.AioBlocksError('layout-image') from None
+
+
+@browser_step
+def _read_aio_http(doc, on_status, is_cancelled, generation):
+    """Read every selected-document page using bounded HTTP and block parsing."""
+    from . import aio_blocks, aio_http, body_preview
+    completed, all_records, top_ids = [], {}, ()
+    text_bytes = html_bytes = image_count = 0
+    warned = 0
+    class PageIncomplete(ValueError):
+        pass
+    def checkpoint():
+        body_images._check_cancelled(is_cancelled)
+    try:
+        _emit(on_status, '正在通过接口读取智能文档目录……')
+        with aio_http.AioClient(doc, check=checkpoint) as client:
+            directory = client.directory()
+            top_ids = client.top_page_ids
+            total = len(directory)
+            if not total:
+                raise RuntimeError('文档目录未能读取')
+            for index, item in enumerate(directory, 1):
+                checkpoint()
+                _emit(on_status, f"正在读取第 {index}/{total} 篇：{item['title']}")
+                text, html, images, error = '', '', [], ''
+                try:
+                    records = client.read_page(item['id'])
+                    embeds = client.read_embeds(item['id'])
+                    tables = client.read_tables(item['id'])
+                    parsed = aio_blocks.parse_page(item['id'], records,
+                        embeds=embeds, tables=tables, check=checkpoint, document_key=doc['key'])
+                    for table, rows in records.items():
+                        target = all_records.setdefault(table, {})
+                        for key, row in rows.items():
+                            previous = target.get(key)
+                            if previous is None or row['value'].get('version', 0) >= previous['value'].get('version', 0):
+                                target[key] = row
+                    if sum(len(rows) for rows in all_records.values()) > aio_http.MAX_RECORDS:
+                        body_preview.quota()
+                    if parsed['missing'] or parsed['unsupported']:
+                        # A partial block tree is never published as a successful
+                        # empty page, nor allowed to overwrite its previous body.
+                        raise PageIncomplete('正文包含尚未完整解析的内容')
+                    text = body_preview.check_page_text(parsed['text'])
+                    images = body_images.collect_page_images(None, doc, item['id'],
+                        on_status, is_cancelled, sources=parsed['sources'])
+                    html = _aio_image_layout(parsed, images, checkpoint)
+                    if parsed.get('warnings'):
+                        warned += 1
+                        _emit(on_status, f'第 {index}/{total} 篇已读取，部分排版或跳转采用兼容显示，说明见正文')
+                except (SessionStopped, body_images.BodyImagesCancelled,
+                        resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
+                    raise
+                except aio_blocks.AioBlocksError:
+                    # Malformed trees and parser quotas are safety failures,
+                    # never a reason to retry in a less constrained browser.
+                    current_scope().stop()
+                except PageIncomplete:
+                    checkpoint()
+                    error = '页面未能完成读取，已保留旧存档，可重新抓取'
+                    _emit(on_status, f'第 {index}/{total} 篇未能完整读取，已保留旧存档')
+                text_bytes += body_preview.text_bytes(text, body_preview.MAX_PAGE_BYTES, multiline=True)
+                html_bytes += len(html.encode('utf-8'))
+                image_count += len(images)
+                if (text_bytes > body_preview.MAX_PAGE_TEXT_BYTES
+                        or html_bytes > body_preview.MAX_HTML_BYTES or image_count > body_preview.MAX_IMAGES):
+                    body_preview.quota()
+                completed.append({'id': item['id'], 'title': item['title'], 'level': 0,
+                    'order': index, 'text': text, 'html': html, 'images': images, 'error': error})
+            checkpoint()
+            completed = _aio_http_page_order(completed, top_ids, all_records)
+        failed = sum(bool(item['error']) for item in completed)
+        note = f'，其中 {warned} 篇含排版或跳转兼容说明' if warned else ''
+        _emit(on_status, f'已读取 {total - failed}/{total} 篇{note}，正在核对并保存存档……')
+        # The endpoint does not supply a deletion-safe global snapshot receipt.
+        # Preserve historical pages even after all returned IDs were processed.
+        return _finish_preview(doc, None, join_pages(completed), completed,
+                               complete=False, expected_generation=generation)
+    except body_images.BodyImagesCancelled as exc:
+        if completed:
+            completed = _aio_http_page_order(completed, top_ids, all_records)
+        exc.completed_pages = list(completed)
+        _save_cancelled_pages(doc, exc, completed, on_status, expected_generation=generation)
+        raise
+
+
 @browser_task(safe_errors=(LoginRequired, body_images.BodyImagesCancelled,
                           resource_guard.ResourceLimitError, job_runtime.JobRuntimeError))
 def _preview_owned(doc: dict, on_status=None, is_cancelled=None) -> dict:
@@ -987,14 +1211,16 @@ def _preview_owned(doc: dict, on_status=None, is_cancelled=None) -> dict:
     body_images._check_cancelled(is_cancelled)
     from . import archive
     generation = browser_step(archive.capture_ticket)(str(doc["key"]))
+    if doc.get('kind') == 'aio':
+        return _read_aio_http(doc, on_status, is_cancelled, generation)
     sync_playwright = _sync_api()
     _emit(on_status, "正在打开文档……")
-    with sync_playwright() as p:
+    with sync_playwright(pipe_queue_limit=256) as p:
         browser = pw_launch(p, headless=True, args=_LAUNCH_ARGS)
         context = None
         capture = None
         try:
-            context = _new_context(browser, None)
+            context = _new_context(browser, None, body_doc=doc)
             check_active()
             page = context.new_page()
             check_active()
@@ -1029,6 +1255,8 @@ def _preview_owned(doc: dict, on_status=None, is_cancelled=None) -> dict:
                     _, tree_complete = _expand_aio_tree(page, is_cancelled, pages)
                     if not pages:
                         pages = _aio_pages(page)
+                    directory = require_browser_context(context).read_aio_page_directory()
+                    _merge_aio_directory(pages, directory)
                     if pages:
                         _emit(on_status, f"发现 {len(pages)} 篇页面，正在逐篇读取……")
                         _emit(on_status, "目录完整性尚未确认，本次只更新已读取页面并保留其余历史页")

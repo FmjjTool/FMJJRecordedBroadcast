@@ -1,10 +1,24 @@
-# 封茗囧菌数据汇总库 · 统一维护工具箱
+<div align="center">
 
-> **FengMingToolbox v3.0.6** · 制作：歆慕
->
-> 项目地址：<https://github.com/FmjjTool/FMJJRecordedBroadcast>
->
-> 当前版本下载：<https://github.com/FmjjTool/FMJJRecordedBroadcast/releases/tag/3.0.6>
+<img src="assets/readme/app-icon.png" alt="FengMingToolbox 应用图标" width="88">
+
+# FengMingToolbox
+
+**封茗囧菌数据汇总库 · 统一维护工具箱**
+
+内容采集 · 资源归档 · 录播后期 · 音乐工具 · 数据追踪
+
+<img src="assets/readme/badges.svg" alt="v3.0.6 · Windows 10 / 11 x64 · PySide6 / Qt6 · GPL-3.0" width="550">
+
+[下载标准版](https://github.com/FmjjTool/FMJJRecordedBroadcast/releases/tag/3.0.6) · [项目主页](https://github.com/FmjjTool/FMJJRecordedBroadcast) · [功能说明](src/skills/software-feature-guide/SKILL.md)
+
+[软件运行预览](#软件运行预览) · [核心功能](#核心功能) · [快速开始](#快速开始) · [常见问题](#常见问题) · [更新日志](#更新日志)
+
+制作：**歆慕（XINMU）**
+
+</div>
+
+---
 
 面向「封茗囧菌数据汇总库」的 Windows 桌面一体化工具箱，把内容采集、录播后期、音乐工具、直播录制、账号追踪、票务购物和本地工具集中到一个窗口。
 
@@ -13,7 +27,177 @@
 - **界面**：工作台首页、线形图标导航、`Ctrl+K` 全局搜索、浅色/深色主题
 - **架构**：GUI 层 `src/gui_qt/` 与引擎层 `src/` 解耦；页面懒加载
 
+## 软件运行预览
+
+12 个功能视图，覆盖采集、归档、录播、音乐与本地工具。点击图片查看大图，也可以通过每张图下方的主题链接打开对应原图。
+
+<table>
+  <tr>
+    <th width="50%">工作台</th>
+    <th width="50%">资源归档</th>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="assets/screenshots/workbench-light.png">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/previews/workbench-dark.png">
+          <img src="assets/screenshots/previews/workbench-light.png" alt="工作台演示运行截图：总览数据规模、近七天新增趋势与内容分布。" width="540" loading="lazy">
+        </picture>
+      </a>
+    </td>
+    <td align="center">
+      <a href="assets/screenshots/archive-light.png">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/previews/archive-dark.png">
+          <img src="assets/screenshots/previews/archive-light.png" alt="资源归档演示运行截图：按平台、作者和资源状态筛选，集中检查媒体完整性。" width="540" loading="lazy">
+        </picture>
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td>总览数据规模、近七天新增趋势与内容分布。<br><sub>2026-11-27 · <a href="assets/screenshots/workbench-light.png">浅色原图</a> / <a href="assets/screenshots/workbench-dark.png">深色原图</a></sub></td>
+    <td>按平台、作者和资源状态筛选，集中检查媒体完整性。<br><sub>2026-12-29 · <a href="assets/screenshots/archive-light.png">浅色原图</a> / <a href="assets/screenshots/archive-dark.png">深色原图</a></sub></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <th width="50%">采集任务</th>
+    <th width="50%">公众号文章归档</th>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="assets/screenshots/collection-light.png">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/previews/collection-dark.png">
+          <img src="assets/screenshots/previews/collection-light.png" alt="采集任务演示运行截图：批量输入链接，按账号和分组组织采集任务。" width="540" loading="lazy">
+        </picture>
+      </a>
+    </td>
+    <td align="center">
+      <a href="assets/screenshots/articles-light.png">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/previews/articles-dark.png">
+          <img src="assets/screenshots/previews/articles-light.png" alt="公众号文章归档演示运行截图：筛选公众号文章，批量导出 HTML、PDF、Word 与 Markdown。" width="540" loading="lazy">
+        </picture>
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td>批量输入链接，按账号和分组组织采集任务。<br><sub>2026-11-20 · <a href="assets/screenshots/collection-light.png">浅色原图</a> / <a href="assets/screenshots/collection-dark.png">深色原图</a></sub></td>
+    <td>筛选公众号文章，批量导出 HTML、PDF、Word 与 Markdown。<br><sub>2026-11-27 · <a href="assets/screenshots/articles-light.png">浅色原图</a> / <a href="assets/screenshots/articles-dark.png">深色原图</a></sub></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <th width="50%">歌单制作</th>
+    <th width="50%">票务解析</th>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="assets/screenshots/playlist-light.png">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/previews/playlist-dark.png">
+          <img src="assets/screenshots/previews/playlist-light.png" alt="歌单制作演示运行截图：匹配多平台歌曲，集中预览活动歌单与匹配结果。" width="540" loading="lazy">
+        </picture>
+      </a>
+    </td>
+    <td align="center">
+      <a href="assets/screenshots/tickets-dark.png">
+        <img src="assets/screenshots/previews/tickets-dark.png" alt="票务解析演示运行截图：查看演出、票价与场馆信息，整理活动资料。" width="540" loading="lazy">
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td>匹配多平台歌曲，集中预览活动歌单与匹配结果。<br><sub>2026-11-24 · <a href="assets/screenshots/playlist-light.png">浅色原图</a> / <a href="assets/screenshots/playlist-dark.png">深色原图</a></sub></td>
+    <td>查看演出、票价与场馆信息，整理活动资料。<br><sub>2026-12-15 · <a href="assets/screenshots/tickets-dark.png">深色原图</a></sub></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <th width="50%">直播录制</th>
+    <th width="50%">账号指标预览</th>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="assets/screenshots/live-recording-light.png">
+        <img src="assets/screenshots/previews/live-recording-light.png" alt="直播录制演示运行截图：集中管理多平台主播，查看监控状态与录制任务。" width="540" loading="lazy">
+      </a>
+    </td>
+    <td align="center">
+      <a href="assets/screenshots/account-metrics-light.png">
+        <img src="assets/screenshots/previews/account-metrics-light.png" alt="账号指标预览演示运行截图：在资源归档中查看账号快照与指标变化趋势。" width="540" loading="lazy">
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td>集中管理多平台主播，查看监控状态与录制任务。<br><sub>2026-11-26 · <a href="assets/screenshots/live-recording-light.png">浅色原图</a></sub></td>
+    <td>在资源归档中查看账号快照与指标变化趋势。<br><sub>2026-12-20 · <a href="assets/screenshots/account-metrics-light.png">浅色原图</a></sub></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <th width="50%">腾讯文档</th>
+    <th width="50%">聊天导出</th>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="assets/screenshots/tcdoc-light.png">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/previews/tcdoc-dark.png">
+          <img src="assets/screenshots/previews/tcdoc-light.png" alt="腾讯文档演示运行截图：浏览本地同步表格，切换数据与历史记录。" width="540" loading="lazy">
+        </picture>
+      </a>
+    </td>
+    <td align="center">
+      <a href="assets/screenshots/chat-export-light.png">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/previews/chat-export-dark.png">
+          <img src="assets/screenshots/previews/chat-export-light.png" alt="聊天导出演示运行截图：浏览会话、引用消息与表情，增量归档聊天记录。" width="540" loading="lazy">
+        </picture>
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td>浏览本地同步表格，切换数据与历史记录。<br><sub>2026-11-27 · <a href="assets/screenshots/tcdoc-light.png">浅色原图</a> / <a href="assets/screenshots/tcdoc-dark.png">深色原图</a></sub></td>
+    <td>浏览会话、引用消息与表情，增量归档聊天记录。<br><sub>2026-12-26 · <a href="assets/screenshots/chat-export-light.png">浅色原图</a> / <a href="assets/screenshots/chat-export-dark.png">深色原图</a></sub></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <th width="50%">视频操作</th>
+    <th width="50%">长图拼接</th>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="assets/screenshots/video-editor-light.png">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/previews/video-editor-dark.png">
+          <img src="assets/screenshots/previews/video-editor-light.png" alt="视频操作演示运行截图：在时间轴上标记多个片段，集中查看切割任务。" width="540" loading="lazy">
+        </picture>
+      </a>
+    </td>
+    <td align="center">
+      <a href="assets/screenshots/image-stitch-dark.png">
+        <img src="assets/screenshots/previews/image-stitch-dark.png" alt="长图拼接演示运行截图：调整图片顺序与间距，预览并导出拼接长图。" width="540" loading="lazy">
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td>在时间轴上标记多个片段，集中查看切割任务。<br><sub>2026-11-26 · <a href="assets/screenshots/video-editor-light.png">浅色原图</a> / <a href="assets/screenshots/video-editor-dark.png">深色原图</a></sub></td>
+    <td>调整图片顺序与间距，预览并导出拼接长图。<br><sub>2026-12-26 · <a href="assets/screenshots/image-stitch-dark.png">深色原图</a></sub></td>
+  </tr>
+</table>
+
+> 以上为不同日期留存的隔离演示环境截图，包含虚构示例数据，页面布局以当前版本为准。有浅深两套素材的页面会随阅读主题切换；其余保留截图时的外观。
+
 ## 快速开始
+
+直接使用可前往 [v3.0.6 下载页面](https://github.com/FmjjTool/FMJJRecordedBroadcast/releases/tag/3.0.6) 获取标准版；从源码运行请按以下步骤准备环境。
 
 ### 环境要求
 
@@ -53,6 +237,21 @@ python main.py
 首次运行会自动生成 `config/` 默认配置、`logs/` 日志目录等；数据目录可通过全局设置调整。
 
 ## 核心功能
+
+| 功能区域 | 主要能力 |
+| --- | --- |
+| 工作台与全局 | 数据概览、趋势图、全局搜索、主题、设置与任务管理 |
+| 内容采集 | 多平台链接批量解析、下载、评论与文章导出 |
+| 资产管理与网络库 | 资源分类预览、完整性检查、网盘浏览与增量备份 |
+| 录播工具箱 | 整理、视频处理、命名投稿、音频与字幕处理 |
+| 直播与弹幕 | 多平台开播监控、直播录制、分段与弹幕归档 |
+| 音乐工具 | 五平台搜索下载、标签编辑、封面与歌词匹配 |
+| 账号追踪与腾讯文档 | 指标追踪、数据快照、表格同步与本地校对 |
+| 票务与购物 | 演出、商品、票档、SKU 和宣传图整理 |
+| 本地工具 | 本地资料站、直播总结、聊天导出、图片与文件处理 |
+
+<details>
+<summary><strong>展开完整功能介绍</strong></summary>
 
 - **工作台与全局**
   - 默认首页展示已获取总数、覆盖平台、近 7 天/今日新增、平台分布与趋势图、常用工具快捷入口。
@@ -96,6 +295,8 @@ python main.py
   - 直播总结：支持转录 TXT/SRT 分块总结，可选 OpenAI 兼容接口或本地 Ollama / LM Studio，也可使用完全离线的规则保底。
   - 聊天记录、图片操作（裁切、扫描优化、长图拼接）、套版封面制作、媒体筛选分类、批量重命名等。
 
+</details>
+
 ## 目录结构
 
 ```text
@@ -122,6 +323,7 @@ FMJJRecordedBroadcast/
 ├── download/                     # 采集与导出数据（不入库）
 ├── logs/                         # 运行日志（不入库）
 ├── models/                       # 可选本地模型（不入库）
+├── assets/screenshots/            # README 软件运行截图
 ├── Progress/                     # 当日总结与历史进度记录
 ├── README.md
 ├── AGENTS.md                     # 项目级 Agent / 开发规则入口
@@ -129,7 +331,7 @@ FMJJRecordedBroadcast/
 └── THIRD_PARTY_NOTICES.md        # 第三方组件与许可证声明
 ```
 
-更详细的页面说明见 `src/skills/software-feature-guide/references/`，开发与发布约束见 `AGENTS.md`。
+更详细的页面说明见 [功能说明](src/skills/software-feature-guide/SKILL.md)，开发与发布约束见 [AGENTS.md](AGENTS.md)。
 
 ## 配置与数据
 

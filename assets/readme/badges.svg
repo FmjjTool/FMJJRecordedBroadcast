@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="688" height="32" viewBox="0 0 688 32" role="img" aria-label="v3.0.6 · Windows 10 / 11 x64 · PySide6 / Qt6 · GPL-3.0">
+  <title>v3.0.6 · Windows 10 / 11 x64 · PySide6 / Qt6 · GPL-3.0</title>
+  <g font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="middle">
+    <rect width="112" height="32" rx="7" fill="#2563eb"/><text x="56" y="21" fill="white">v3.0.6</text>
+    <rect x="122" width="220" height="32" rx="7" fill="#1e293b"/><text x="232" y="21" fill="#f8fafc">Windows 10 / 11 x64</text>
+    <rect x="352" width="180" height="32" rx="7" fill="#0f766e"/><text x="442" y="21" fill="white">PySide6 / Qt6</text>
+    <rect x="542" width="146" height="32" rx="7" fill="#6d5bd0"/><text x="615" y="21" fill="white">GPL-3.0</text>
+  </g>
+</svg>

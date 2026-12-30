@@ -11,9 +11,9 @@
 - 中间层同步：比对本地已获取与当前表格，列出未上传条目，一键复制 TSV（不自动写入）；
   OpenAPI 凭证由统一管理入口维护（Client-Id / Access-Token / Open-Id）
 - 校对：自动定位业务来源，核对字段、规则与目标行后交给中间层；原本地表格兼容和云端编辑保留，
-  先预览差异再执行，只新增 / 更新官方动态 / 直播记录，不删除记录
+  先预览差异再执行，仅写入已勾选且具备对应业务能力的子表，不删除记录
 - 内容 Tab 自动切换：表格类型显示「表格同步」；文档 / AI 文档等显示「正文预览」
-  （AI 文档自动抓取全部子页面，支持导出 Markdown/TXT 并自动存档）
+  （AI 文档自动抓取全部子页面，支持原文排版预览及 HTML/Markdown/TXT 导出）
 - 表格图片字段同步时登记 URL 并增量下载到 图片/，也可手动「采集图片」补采
 - 修订记录：纯 HTTP 增量翻页（按上次拉取位置停止，可全量重拉），导出 JSON + Excel
 - 成员名单：纯 HTTP 游标翻页，导出 JSON + Excel
@@ -33,7 +33,7 @@ from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
-    QStackedWidget, QTableWidget, QTableWidgetItem, QTabBar, QTabWidget, QVBoxLayout, QWidget,
+    QScrollArea, QStackedWidget, QTableWidget, QTableWidgetItem, QTabBar, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from gui_qt import table_columns, table_sort
@@ -44,8 +44,9 @@ from gui_qt.skeleton import LoadingSkeleton
 from toolbox import tcdoc as tc_engine
 from toolbox.tcdoc import config as tc_cfg, metrics_reader, tables
 from toolbox.tcdoc import display_config, preview_content, table_cache
-from toolbox.tcdoc.preview_images import PreviewBatch, PreviewStopped, cached_body_resources
+from toolbox.tcdoc.preview_images import BodyPreviewBatch, PreviewBatch, PreviewStopped, cached_body_resources
 from gui_qt.tcdoc_image_resources import RasterTextBrowser
+from gui_qt.tcdoc_table_view import SheetPageModel, SheetTableView
 
 DAILY_COLS = [("采集时间", 170), ("浏览量", 110), ("浏览增量", 110),
               ("成员数", 110), ("成员增量", 110), ("已查看人数", 110)]
@@ -146,8 +147,12 @@ class _DocPreviewPanel(QWidget):
         self._body_receipt = None
         self._body_cache_stamp = ""
         self._summary = ""
+        self._html_export_token = None
+        self._preview_closed = False
         self._cancel_fetch = Event()
         self._preview_width = 0
+        self._preview_resources = {}
+        self._pending_body_anchor = ''
         self._image_sizes: dict[str, tuple[int, int]] = {}
         self._image_pixels = {}
         self._resizing_images = False
@@ -191,7 +196,7 @@ class _DocPreviewPanel(QWidget):
         bar.addWidget(self.fetch_btn)
         self.export_btn = QPushButton("导出")
         self.export_btn.setToolTip(
-            "导出当前正文（Markdown / TXT）；多篇可合并或分别导出")
+            "导出保留排版与内嵌图片的离线 HTML，或 Markdown / TXT")
         self.export_btn.setEnabled(False)
         self.export_btn.clicked.connect(self._export)
         bar.addWidget(self.export_btn)
@@ -212,7 +217,7 @@ class _DocPreviewPanel(QWidget):
         self.text_view.setReadOnly(True)
         self.text_view.setOpenLinks(False)
         self.text_view.setOpenExternalLinks(False)
-        self.text_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.text_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.text_view.anchorClicked.connect(self._open_body_image)
         self.text_view.setPlaceholderText("本地暂无正文存档，点「抓取正文」开始")
         self._resize_timer = QTimer(self)
@@ -235,7 +240,9 @@ class _DocPreviewPanel(QWidget):
 
     def set_doc(self, doc: dict | None):
         """切文档：只读本地存档，不自动启动浏览器；抓取必须手动点按钮。"""
-        same = bool(self._doc and doc and self._doc.get("key") == doc.get("key"))
+        same = bool(not self._preview_closed and self._doc and doc
+                    and self._doc.get("key") == doc.get("key"))
+        self._preview_closed = False
         if same and (self._pages or self._loading):
             self._doc = dict(doc)
             return
@@ -243,6 +250,8 @@ class _DocPreviewPanel(QWidget):
         from gui_qt.tcdoc_image_resources import close_raster_preview
         close_raster_preview(self)
         self._image_pixels.clear()
+        self._preview_resources = {}
+        self._pending_body_anchor = ''
         previous = getattr(self, "_preview_batch", None)
         if previous is not None:
             previous.cancel()
@@ -372,7 +381,8 @@ class _DocPreviewPanel(QWidget):
             if err:
                 # A concurrent cancel must not hide identity/protocol/cleanup
                 # failure behind a successful cancellation message.
-                self.status.setText("抓取正文已停止；已提交的本地结果可能保留，请重新抓取后重试")
+                self.status.setText("本轮抓取失败，当前继续显示原有存档；可查看采集诊断"
+                                    if self._pages else "本轮抓取失败，可查看采集诊断")
                 if not self._pages:
                     self.text_view.setPlaceholderText("抓取失败，可点「重新抓取」重试")
                 self.export_btn.setEnabled(bool(self._full_text.strip()))
@@ -390,7 +400,7 @@ class _DocPreviewPanel(QWidget):
                 if save.get("skipped"):
                     save_note += f" · {save['skipped']} 篇抓取失败，保留旧存档"
                 if save.get("complete") is False:
-                    save_note += " · 页面列表未完整读取，缺失页面旧存档保留"
+                    save_note += " · 历史页面保留，不自动删除"
                 if not save.get("snapshot_saved"):
                     save_note += " · Markdown 快照未能更新"
                 if not save.get("version_saved"):
@@ -412,15 +422,17 @@ class _DocPreviewPanel(QWidget):
                      *, receipt=None, cache_stamp=""):
         if receipt is not None:
             from toolbox.tcdoc.body_preview import check_result
-            from toolbox.tcdoc import body_cache
             check_result(receipt, self._doc)
-            cache_stamp = body_cache.from_owner(self._doc, pages)["cache_stamp"]
+            cache_stamp = receipt.get('cache_stamp') or ''
             check_result(receipt, self._doc)
         self._body_receipt = receipt
         self._body_cache_stamp = cache_stamp
         self._pages = pages
         self._full_text = text
         self._summary = summary + " · " + preview_content.image_summary(pages)
+        if (receipt is not None and not cache_stamp
+                and preview_content.image_counts(pages)['downloaded']):
+            self._summary += ' · 本地图片存档未能核对，请刷新后查看'
         if len(pages) > 1:
             self.page_combo.blockSignals(True)
             self.page_combo.clear()
@@ -481,7 +493,24 @@ class _DocPreviewPanel(QWidget):
         return ([self._pages[index]] if index is not None and 0 <= index < len(self._pages)
                 else self._pages)
 
+    def _body_html(self, pages, *, resources):
+        value = preview_content.html_for_pages(
+            pages, max_width=max(80, self._preview_width), resources=resources,
+            link_pages=self._pages)
+        if any(page.get('html') for page in pages):
+            from gui_qt.theme import color
+            # Source card colors belong to the document. A stable paper canvas
+            # keeps their default text readable in either application theme.
+            value = value.replace('<body>', '<body style="color:' + color('text', False)
+                + ';background-color:' + color('surface', False) + '">', 1)
+            value = value.replace('<html>', '<html><head><style>a{color:'
+                + color('link', False) + '}</style></head>', 1)
+        return value
+
     def _render_current(self, preserve_scroll=False):
+        if (self._preview_closed or not self._preview_state['alive']
+                or getattr(self._page_owner, '_closed', False)):
+            return
         receipt = self._body_receipt
         cache_stamp = self._body_cache_stamp
         doc = dict(self._doc) if self._doc else None
@@ -508,10 +537,12 @@ class _DocPreviewPanel(QWidget):
         previous = getattr(self, "_preview_batch", None)
         if previous is not None:
             previous.cancel()
+        image_count = sum(image.get("status") == "downloaded"
+                          for item in pages for image in item.get("images", []))
         if receipt is None:
-            batch = PreviewBatch()
+            batch = BodyPreviewBatch(image_count)
         else:
-            class OnlineBodyBatch(PreviewBatch):
+            class OnlineBodyBatch(BodyPreviewBatch):
                 def check(self):
                     super().check()
                     try:
@@ -519,16 +550,17 @@ class _DocPreviewPanel(QWidget):
                     except Exception:
                         self.cancel()
                         raise
-            batch = OnlineBodyBatch()
+            batch = OnlineBodyBatch(image_count)
         self._preview_batch = batch
         self._preview_state["batch"] = batch
         doc_key = (self._doc or {}).get("key")
         self._image_sizes = {}
         self._image_pixels.clear()
+        self._preview_resources = {}
         scrollbar = self.text_view.verticalScrollBar()
         fraction = scrollbar.value() / max(1, scrollbar.maximum())
         self._preview_width = max(80, self.text_view.viewport().width() - 24)
-        html = preview_content.html_for_pages(pages, max_width=self._preview_width, resources={})
+        html = self._body_html(pages, resources={})
         try:
             batch.check()
         except Exception:
@@ -537,61 +569,113 @@ class _DocPreviewPanel(QWidget):
         self.text_view.setHtml(html)
         if preserve_scroll:
             scrollbar.setValue(round(fraction * scrollbar.maximum()))
+        if not cache_stamp or self._html_export_token is not None:
+            return
 
         def work():
-            batch.check()
-            result = cached_body_resources(doc_key, pages, cache_stamp, batch)
-            batch.check()
-            return result
+            from toolbox.tcdoc.local_access import LocalAccessError
+            try:
+                batch.check()
+                result = cached_body_resources(doc_key, pages, cache_stamp, batch)
+                batch.check()
+                return result, ""
+            except PreviewStopped as exc:
+                return {}, exc.reason
+            except LocalAccessError as exc:
+                return {}, exc.reason if exc.reason in ("changed", "timeout", "resources", "busy") else "read"
 
-        def done(pixels, error):
+        def done(result, error):
             if (getattr(self, "_preview_batch", None) is not batch
                     or batch.cancelled.is_set() or doc_key != (self._doc or {}).get("key")):
                 return
-            if error:
-                self.status.setText("本地图片读取已停止，存档可能已更新，请刷新文档后重试")
+            pixels, failure = result if result is not None else ({}, "read")
+            if error or failure:
+                if failure == "changed":
+                    message = "本地图片读取失败：存档已更新，请刷新文档后重试"
+                elif failure in ("timeout", "resources", "busy", "cancelled"):
+                    message = ("本地图片读取超时，请选择单篇后重试"
+                               if failure == "timeout" else
+                               "本地图片预览已达额度，请选择单篇后重试"
+                               if failure == "resources" else
+                               "本地图片读取繁忙，请稍后重试"
+                               if failure == "busy" else
+                               "本地图片读取已取消")
+                else:
+                    message = "本地图片读取失败，请选择单篇后重试"
+                self.status.setText(message)
                 return
             try:
                 batch.check()
             except Exception:
                 return
             fraction = scrollbar.value() / max(1, scrollbar.maximum())
-            self.text_view.begin_pixels(batch)
             try:
-                batch.check()
+                resources = self._register_body_pixels(pages, pixels or {}, batch)
             except Exception:
                 return
-            resources = {}
-            for (page_index, image_index), value in (pixels or {}).items():
-                try:
-                    batch.check()
-                except Exception:
-                    return
-                url = f"tcdoc-preview:/{batch.identity}/{page_index}/{image_index}"
-                try:
-                    item = self.text_view.add_pixels(url, value)
-                except (ValueError, RuntimeError):
-                    continue
-                try:
-                    batch.check()
-                except Exception:
-                    return
-                resources[(page_index, image_index)] = item
-                self._image_sizes[url] = (item["width"], item["height"])
-                self._image_pixels[(page_index, image_index)] = value
-            html = preview_content.html_for_pages(
-                pages, max_width=self._preview_width, resources=resources)
+            html = self._body_html(pages, resources=resources)
             try:
                 batch.check()
             except Exception:
                 return
             self.text_view.setHtml(html)
+            self._preview_resources = resources
             scrollbar.setValue(round(fraction * scrollbar.maximum()))
+            if self._pending_body_anchor:
+                self.text_view.scrollToAnchor(self._pending_body_anchor)
+                self._pending_body_anchor = ''
 
         run_bg(work, done, owner=self._page_owner)
 
+    def _register_body_pixels(self, pages, pixels, batch, *, check=None):
+        """Register originals and width-specific covers from controlled RGBA.
+
+        Rebuilding the document releases its previous crop owners first. No
+        compressed image, path or network operation participates in reflow.
+        """
+        from toolbox.tcdoc.preview_images import crop_body_resource
+        checkpoint = batch.check if check is None else check
+        checkpoint()
+        self.text_view.begin_pixels(batch)
+        self._image_sizes = {}
+        self._image_pixels = dict(pixels)
+        self._preview_state['pixels'] = self._image_pixels
+        resources = {}
+        for (page_index, image_index), value in pixels.items():
+            checkpoint()
+            url = f"tcdoc-preview:/{batch.identity}/{page_index}/{image_index}"
+            try:
+                item = self.text_view.add_pixels(url, value)
+            except (ValueError, RuntimeError):
+                continue
+            resources[(page_index, image_index)] = item
+            self._image_sizes[url] = (item['width'], item['height'])
+        for page_index, page in enumerate(pages):
+            if not page.get('html'):
+                continue
+            for image_index, layout in preview_content.image_presentations(
+                    page['html'], image_count=len(page.get('images') or []), check=checkpoint):
+                if layout.get('data-fit') != 'cover' or not layout.get('height'):
+                    continue
+                value = pixels.get((page_index, image_index))
+                resource_key = preview_content.image_resource_key(page_index, image_index, layout)
+                if value is None or resource_key in resources:
+                    continue
+                try:
+                    crop = crop_body_resource(value,
+                        width=max(1, round(self._preview_width * layout['column_ratio'])),
+                        height=int(layout['height']), position=int(layout.get('data-position', '50')),
+                        check=checkpoint)
+                    url = f"tcdoc-preview:/{batch.identity}/{page_index}/{1000 + len(resources)}"
+                    resources[resource_key] = self.text_view.add_pixels(url, crop)
+                except (ValueError, RuntimeError):
+                    checkpoint()
+        checkpoint()
+        return resources
+
     def closeEvent(self, event):
         from gui_qt.tcdoc_image_resources import close_raster_preview
+        self._preview_closed = True
         self._req += 1
         self._loading = False
         self._loading_key = ""
@@ -602,11 +686,15 @@ class _DocPreviewPanel(QWidget):
             batch.cancel()
         self._resize_timer.stop()
         self._image_pixels.clear()
+        self._preview_resources = {}
         self.text_view.clear()
         super().closeEvent(event)
 
     def _resize_preview_images(self):
-        """只调整现有图片尺寸；重建全文会反复触发滚动条显隐并打断阅读。"""
+        """Reflow registered pixels within their columns without rereading assets."""
+        if (self._preview_closed or not self._preview_state['alive']
+                or getattr(self._page_owner, '_closed', False)):
+            return
         if self._body_receipt is not None:
             try:
                 from toolbox.tcdoc.body_preview import check_result
@@ -616,41 +704,64 @@ class _DocPreviewPanel(QWidget):
         width = max(80, self.text_view.viewport().width() - 24)
         if width == self._preview_width or self._resizing_images:
             return
+        batch = getattr(self, '_preview_batch', None)
+        if batch is not None and (batch.cancelled.is_set() or batch.stop_reason):
+            return
+        from toolbox.tcdoc.preview_images import PreviewBatch, PreviewStopped
+        local = PreviewBatch()
+        request, receipt = self._req, self._body_receipt
+
+        def checkpoint():
+            local.check()
+            if (self._preview_closed or not self._preview_state['alive']
+                    or getattr(self._page_owner, '_closed', False)
+                    or self._req != request or self._body_receipt is not receipt
+                    or getattr(self, '_preview_batch', None) is not batch
+                    or batch is not None and (batch.cancelled.is_set() or batch.stop_reason)):
+                raise PreviewStopped('cancelled')
+            if receipt is not None:
+                from toolbox.tcdoc.body_preview import check_result
+                check_result(receipt, self._doc)
+
+        old_width = self._preview_width
         self._preview_width = width
         scrollbar = self.text_view.verticalScrollBar()
         fraction = scrollbar.value() / max(1, scrollbar.maximum())
-        document = self.text_view.document()
-        changes = []
-        block = document.begin()
-        while block.isValid():
-            fragments = block.begin()
-            while not fragments.atEnd():
-                fragment = fragments.fragment()
-                if fragment.isValid() and fragment.charFormat().isImageFormat():
-                    fmt = fragment.charFormat().toImageFormat()
-                    size = self._image_sizes.get(fmt.name())
-                    if size:
-                        shown_width = min(size[0], width)
-                        shown_height = max(1, round(size[1] * shown_width / size[0]))
-                        if fmt.width() != shown_width or fmt.height() != shown_height:
-                            fmt.setWidth(shown_width)
-                            fmt.setHeight(shown_height)
-                            changes.append((fragment.position(), fmt))
-                fragments += 1
-            block = block.next()
-        if not changes:
-            return
+        cursor = self.text_view.textCursor()
+        selection = cursor.anchor(), cursor.position()
         self._resizing_images = True
+        complete = False
+        published = False
         try:
-            cursor = QTextCursor(document)
-            cursor.beginEditBlock()
-            for position, fmt in changes:
-                cursor.setPosition(position)
-                cursor.setPosition(position + 1, QTextCursor.KeepAnchor)
-                cursor.setCharFormat(fmt)
-            cursor.endEditBlock()
+            checkpoint()
+            if self._image_pixels and batch is not None:
+                try:
+                    self._preview_resources = self._register_body_pixels(
+                        self._visible_pages(), self._image_pixels, batch, check=checkpoint)
+                except Exception:
+                    return
+            checkpoint()
+            html = self._body_html(self._visible_pages(), resources=self._preview_resources)
+            checkpoint()
+            published = True
+            self.text_view.setHtml(html)
+            checkpoint()
+            cursor = QTextCursor(self.text_view.document())
+            last = max(0, self.text_view.document().characterCount() - 1)
+            cursor.setPosition(min(selection[0], last))
+            cursor.setPosition(min(selection[1], last), QTextCursor.KeepAnchor)
+            self.text_view.setTextCursor(cursor)
             scrollbar.setValue(round(fraction * scrollbar.maximum()))
+            checkpoint()
+            complete = True
+        except Exception:
+            if published and getattr(self, '_preview_batch', None) is batch:
+                self.text_view.clear()
+                self._preview_resources = {}
+            return
         finally:
+            if not complete:
+                self._preview_width = old_width
             self._resizing_images = False
 
     def _open_body_image(self, url):
@@ -660,6 +771,25 @@ class _DocPreviewPanel(QWidget):
                 check_result(self._body_receipt, self._doc)
             except Exception:
                 return
+        target = url.toString()
+        if target.startswith('tcdoc-page:/'):
+            resolved = preview_content.page_link_target(self._pages, target.rsplit('/', 1)[1])
+            if resolved is None:
+                self.status.setText('该引用页面或段落不在当前存档中')
+                return
+            index, anchor = resolved
+            if anchor:
+                self._pending_body_anchor = anchor
+            selected = self.page_combo.findData(index)
+            if selected >= 0:
+                self.page_combo.setCurrentIndex(selected)
+            if anchor:
+                self.text_view.scrollToAnchor(anchor)
+            return
+        from toolbox.tcdoc.aio_layout import safe_link
+        if safe_link(target) == target and target.startswith(('https://', 'http://')):
+            QDesktopServices.openUrl(QUrl(target))
+            return
         from gui_qt.tcdoc_image_resources import show_raster_preview
         for key, pixels in getattr(self, "_image_pixels", {}).items():
             if url == QUrl(f"tcdoc-original:/{key[0]}/{key[1]}"):
@@ -695,13 +825,127 @@ class _DocPreviewPanel(QWidget):
         idx = self.page_combo.currentData()
         if len(self._pages) > 1:
             menu = QMenu(self)
+            menu.addAction("导出全部（离线 HTML，保留排版）…", self._export_html_all)
             menu.addAction("导出全部（合并为一个文件）…", self._export_merged)
             menu.addAction("导出全部（每篇一个 .md 文件）…", self._export_each_page)
             if idx is not None and 0 <= idx < len(self._pages):
+                menu.addAction("仅导出当前篇（离线 HTML）…", self._export_html_current)
                 menu.addAction("仅导出当前篇…", self._export_current)
             menu.exec(self.export_btn.mapToGlobal(self.export_btn.rect().bottomLeft()))
         else:
-            self._export_current()
+            menu = QMenu(self)
+            menu.addAction("导出离线 HTML（保留排版）…", self._export_html_all)
+            menu.addAction("导出 Markdown / 文本…", self._export_current)
+            menu.exec(self.export_btn.mapToGlobal(self.export_btn.rect().bottomLeft()))
+
+    def _export_html_all(self):
+        self._save_html(list(self._pages), self._doc['name'])
+
+    def _export_html_current(self):
+        index = self.page_combo.currentData()
+        if index is not None and 0 <= index < len(self._pages):
+            item = self._pages[index]
+            self._save_html([item], f"{self._doc['name']}_{item['title']}")
+
+    def _save_html(self, pages, title):
+        if (not pages or not self._doc or self._html_export_token is not None
+                or self._preview_closed or not self._preview_state['alive']
+                or getattr(self._page_owner, '_closed', False)
+                or not self._online_preview_current()):
+            return
+        title = title[:512]
+        from toolbox.tcdoc import body_preview, html_exports, text_exports
+        receipt, doc = self._body_receipt, dict(self._doc)
+        request, state = self._req, self._preview_state
+        cache_stamp = self._body_cache_stamp
+        token = object()
+
+        def check():
+            if receipt is not None:
+                body_preview.check_result(receipt, doc)
+            if (self._body_receipt is not receipt or self._doc != doc
+                    or self._req != request or self._preview_state is not state
+                    or not state['alive'] or self._preview_closed
+                    or getattr(self._page_owner, '_closed', False)
+                    or self._body_cache_stamp != cache_stamp):
+                raise text_exports.TextExportError('当前正文预览已变化，请重新选择正文后导出')
+
+        try:
+            default = text_exports.default_export_dir() / (
+                tc_cfg.safe_name(title) + time.strftime('_%Y%m%d_%H%M%S.html'))
+        except Exception:
+            QMessageBox.warning(self, '导出失败', '导出位置不可用，请检查保存位置后重试')
+            return
+        path, _ = QFileDialog.getSaveFileName(self, '导出离线 HTML', str(default),
+                                              '离线 HTML (*.html *.htm)')
+        if not path:
+            return
+        # A native file dialog runs a nested event loop. A different document
+        # or another export may have become current before it returns.
+        if self._html_export_token is not None:
+            return
+        try:
+            check()
+        except Exception:
+            return
+        if not path.lower().endswith(('.html', '.htm')):
+            path += '.html'
+        self._html_export_token = token
+        from gui_qt.tcdoc_image_resources import close_raster_preview
+        close_raster_preview(self)
+        batch = getattr(self, '_preview_batch', None)
+        if batch is not None:
+            batch.cancel()
+        self._resize_timer.stop()
+        self.text_view.clear()
+        self._image_pixels.clear()
+        self._image_sizes = {}
+        self.text_view.setHtml(self._body_html(self._visible_pages(), resources={}))
+        self.export_btn.setEnabled(False)
+        self.status.setText('正在生成离线 HTML 与内嵌图片…')
+
+        def work():
+            written = False
+            try:
+                check()
+                value = html_exports.document_for_pages(pages, title, doc_key=doc['key'],
+                    cache_stamp=cache_stamp, check=check)
+                check()
+                entries = [(Path(path), value)]
+                if receipt is None:
+                    text_exports.export_texts(entries, check=check)
+                else:
+                    body_preview.export_texts(receipt, doc, entries, check=check)
+                written = True
+                check()
+                return {'ok': True, 'written': True}
+            except Exception as exc:
+                completed = getattr(exc, 'export_completed', 0)
+                return {'ok': False, 'written': written or (type(completed) is int and completed > 0)}
+
+        def done(result, error):
+            if self._html_export_token is not token:
+                return
+            self._html_export_token = None
+            if (not state['alive'] or self._preview_closed
+                    or getattr(self._page_owner, '_closed', False)):
+                return
+            if self._req != request or self._doc != doc:
+                if not self._loading:
+                    self.export_btn.setEnabled(bool(self._pages))
+                    self._render_current(preserve_scroll=True)
+                return
+            self.export_btn.setEnabled(bool(self._pages))
+            self._render_current(preserve_scroll=True)
+            if error or not result or not result.get('ok'):
+                self.status.setText('离线 HTML 文件已写入，但最终校验未通过，请核对文件'
+                    if result and result.get('written') else
+                    '离线 HTML 未完成，请检查存档、保存位置与图片额度后重试')
+                return
+            self.status.setText(f'已导出离线 HTML：{Path(path).name}')
+            self.status.setToolTip(path)
+
+        run_bg(work, done, owner=self._page_owner)
 
     def _export_current(self):
         idx = self.page_combo.currentData()
@@ -1016,9 +1260,9 @@ class TcDocPage(BasePage):
         self.sync_tabs_label.setProperty("role", "caption")
         self.sync_tabs_label.setWordWrap(True)
         auto_row.addWidget(self.sync_tabs_label, 1)
-        self.sync_tabs_btn = QPushButton("选择同步子表…")
+        self.sync_tabs_btn = QPushButton("选择同步与写入子表…")
         self.sync_tabs_btn.setToolTip(
-            "勾选参与自动同步的子表；未勾选的不拉取、不下图片，本地旧数据保留")
+            "勾选一次用于自动同步和允许写入；取消保留本地数据，后续写入实时拒绝")
         self.sync_tabs_btn.clicked.connect(self._choose_sync_tabs)
         auto_row.addWidget(self.sync_tabs_btn)
         maintenance_layout.addWidget(auto_bar)
@@ -1158,13 +1402,14 @@ class TcDocPage(BasePage):
 
         QTimer.singleShot(0, invoke)
 
-    def _load_local(self, index, work, apply):
+    def _load_local(self, index, work, apply, *, show_loading=True):
         """每个页签最多一个读任务，连续刷新只保留最新请求。"""
         request = (self._data_revision, work, apply)
         self._loaded_tabs.discard(index)
         self._local_requests[index] = request
-        self._skeletons[index].setText("正在读取本地数据…")
-        self.tabs.widget(index).setCurrentWidget(self._skeletons[index])
+        if show_loading:
+            self._skeletons[index].setText("正在读取本地数据…")
+            self.tabs.widget(index).setCurrentWidget(self._skeletons[index])
         if index not in self._local_running:
             self._start_local(index, request)
 
@@ -1220,6 +1465,7 @@ class TcDocPage(BasePage):
         self.status_label.setText(message[:200])
         if index == self.content_tab_index and hasattr(self, "_sheet_page_loading"):
             self._sheet_page_loading = False
+            self._sheet_view_request = None
             self._update_sheet_paging()
 
     def _render_table(self, table, rows, make_items, finish, valid, offset=0):
@@ -1266,7 +1512,7 @@ class TcDocPage(BasePage):
             sorter.apply()
 
     def _build_bridge_panel(self):
-        """日常待处理、表格校对交接与低频云端回写各有独立入口。"""
+        """日常待处理与低频云端回写各有独立入口。"""
         from gui_qt.pages.tcdoc_mapping import TcDocMappingPanel
         wrapper = QWidget(self)
         layout = QVBoxLayout(wrapper)
@@ -1296,8 +1542,7 @@ class TcDocPage(BasePage):
             "background: palette(midlight); color: palette(link); }"
             "QTabBar#tcdocBridgeViews::tab:selected { background: palette(base);"
             "color: palette(link); border-color: palette(shadow); }")
-        for title, mode in (("待处理项", "business"),
-                            ("表格校对结果", "local"), ("云端回写", "cloud")):
+        for title, mode in (("待处理项", "business"), ("云端回写", "cloud")):
             index = self.bridge_mode_tabs.addTab(title)
             self.bridge_mode_tabs.setTabData(index, mode)
         mode_bar.addWidget(self.bridge_mode_tabs)
@@ -1313,7 +1558,6 @@ class TcDocPage(BasePage):
             mapping_panel = TcDocMappingPanel(self, self.current_doc, embedded=True)
             self.bridge_stack.addWidget(mapping_panel)
             mapping_panel.set_doc(self.current_doc())
-            mapping_panel.select_mode("local")
             # 两组现有头部只在构造时归入共用框，切换时不重建或搬动导航。
             for panel in (bridge_panel, mapping_panel):
                 panel.layout().removeWidget(panel.header_widget)
@@ -1329,7 +1573,6 @@ class TcDocPage(BasePage):
         self.bridge_panel = bridge_panel
         self.mapping_panel = mapping_panel
         self.bridge_mode_tabs.currentChanged.connect(self._on_bridge_mode_changed)
-        self.mapping_panel.mode_changed.connect(self._sync_mapping_view)
         return wrapper
 
     def _commit_bridge_view(self, mode):
@@ -1344,14 +1587,14 @@ class TcDocPage(BasePage):
             self.bridge_panel if mode == "business" else self.mapping_panel)
 
     def _select_bridge_view(self, mode):
-        """外层只在原模式切换与文档确认通过后改变视图。"""
-        if mode not in ("business", "local", "cloud") or self._closed:
+        """外层只在任务状态与文档确认通过后改变视图。"""
+        if mode not in ("business", "cloud") or self._closed:
             return False
         panel = self.mapping_panel
         if panel._closed or panel._busy:
             return False
         if mode != "business":
-            if not panel.set_doc(self.current_doc()) or not panel.select_mode(mode):
+            if not panel.set_doc(self.current_doc()):
                 return False
         self._commit_bridge_view(mode)
         return True
@@ -1359,12 +1602,8 @@ class TcDocPage(BasePage):
     def _on_bridge_mode_changed(self, index):
         if not self._select_bridge_view(self.bridge_mode_tabs.tabData(index)):
             actual = ("business" if self.bridge_stack.currentWidget() is self.bridge_panel
-                      else self.mapping_panel.mode_combo.currentData())
+                      else "cloud")
             self._commit_bridge_view(actual)
-
-    def _sync_mapping_view(self, mode):
-        if self.bridge_stack.currentWidget() is self.mapping_panel:
-            self._commit_bridge_view(mode)
 
     def _open_data_protection(self):
         if self._closed:
@@ -1420,17 +1659,18 @@ class TcDocPage(BasePage):
     def accept_proofread(self, payload):
         if self._closed:
             return False
+        if not isinstance(payload, dict) or payload.get("kind") != "business_upload":
+            QMessageBox.information(
+                self, "无法交接校对结果", "仅支持从业务上传入口返回本次校对结果；普通校对可查看、测试和保存字段方案。")
+            return False
         self._ensure_panel(self.bridge_tab_index)
         if self.mapping_panel._busy or self.mapping_panel._closed:
             QMessageBox.information(self, "任务进行中", "请等待或取消中间层当前任务后再交接。")
             return False
-        is_business = payload.get("kind") == "business_upload"
-        if is_business and self.bridge_panel._targets_loading:
+        if self.bridge_panel._targets_loading:
             QMessageBox.information(self, "正在读取表格", "请等表格清单读取完成后再交接。")
             return False
-        accepted = (self.bridge_panel.accept_proofread_upload(payload) if is_business
-                    else self.mapping_panel.accept_proofread(payload))
-        if not accepted:
+        if not self.bridge_panel.accept_proofread_upload(payload):
             return False
         target_key = (payload.get("target") or {}).get("doc_key")
         doc_index = self.doc_combo.findData(target_key)
@@ -1439,15 +1679,14 @@ class TcDocPage(BasePage):
             self.doc_combo.setCurrentIndex(doc_index)
             self.doc_combo.blockSignals(blocked)
             self._on_doc_changed(doc_index, refresh_active=False, sync_mapping=False)
-        if is_business:
-            # 交接已锁定本批候选；切回页签不能再触发扫描并作废它。
-            self._loaded_tabs.add(self.bridge_tab_index)
+        # 交接已锁定本批候选；切回页签不能再触发扫描并作废它。
+        self._loaded_tabs.add(self.bridge_tab_index)
         show_page = getattr(self.app, "show_page", None)
         if callable(show_page):
             show_page("tcdoc")
         self.tabs.setCurrentIndex(self.bridge_tab_index)
         self._show_panel(self.bridge_tab_index)
-        self._commit_bridge_view("business" if is_business else "local")
+        self._commit_bridge_view("business")
         if self.proofread_window is not None:
             self.proofread_window.hide()
         return True
@@ -1457,8 +1696,6 @@ class TcDocPage(BasePage):
             bridge_panel = getattr(self, "bridge_panel", None)
             if bridge_panel is not None:
                 bridge_panel.invalidate_proofread_upload(request_id)
-        elif self.mapping_panel is not None:
-            self.mapping_panel.invalidate_proofread()
 
     def _build_content_panel(self):
         self.table_panel = self._build_sheet_tab()
@@ -1520,11 +1757,11 @@ class TcDocPage(BasePage):
         self.sheet_combo.setMinimumWidth(160)
         self.sheet_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.sheet_combo.setMinimumContentsLength(8)
-        self.sheet_combo.setToolTip("切换该文档下的工作表（普通表格 / 图表页不支持同步）")
+        self.sheet_combo.setToolTip("按文档标准顺序切换工作表；未采集页会单独标明")
         self.sheet_combo.currentIndexChanged.connect(self._on_sheet_changed)
         bar.addWidget(self.sheet_combo)
         self.sheet_info = QLabel("")
-        self.sheet_info.setStyleSheet("color: #888;")
+        self.sheet_info.setStyleSheet("color: palette(placeholder-text);")
         self.sheet_info.setWordWrap(True)
         bar.addStretch(1)
 
@@ -1538,6 +1775,7 @@ class TcDocPage(BasePage):
         self.next_btn.setToolTip("显示下一页表格记录")
         self.next_btn.clicked.connect(lambda: self._load_sheet_page(delta=1))
 
+        self._sheet_newest_preference = True
         self.newest_cb = QCheckBox("最新在前")
         self.newest_cb.setChecked(True)
         self.newest_cb.setToolTip(
@@ -1550,7 +1788,9 @@ class TcDocPage(BasePage):
         bar.addWidget(self.changes_btn)
         v.addLayout(bar)
 
-        self.table_data = QTableWidget(0, 0)
+        self.table_data = SheetTableView()
+        self._sheet_model = SheetPageModel(self.table_data)
+        self.table_data.setModel(self._sheet_model)
         self.table_data.verticalHeader().setVisible(True)
         self.table_data.verticalHeader().setDefaultSectionSize(26)
         self.table_data.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -1561,6 +1801,12 @@ class TcDocPage(BasePage):
         self._data_sorter = table_sort.install_callback(
             self.table_data, self._sheet_sort_changed, skip_columns=(), tri_state=True)
         self.table_data.setToolTip("本地存档的表格数据（每次同步按记录逐行比对增量）")
+        self._sheet_view_timer = QTimer(self.table_data)
+        self._sheet_view_timer.setSingleShot(True)
+        self._sheet_view_timer.setInterval(60)
+        self._sheet_view_timer.timeout.connect(self._load_sheet_viewport)
+        self.table_data.visibleRowsChanged.connect(self._queue_sheet_viewport)
+        self.table_data.verticalScrollBar().valueChanged.connect(self._queue_sheet_viewport)
 
         v.addWidget(self.table_data, 1)
         paging = QHBoxLayout()
@@ -1574,7 +1820,7 @@ class TcDocPage(BasePage):
         self.sheet_hint = QLabel("点「同步表格」抓取到本地，图片增量下载到 图片/；"
                                 "默认最新在前，取消勾选恢复原顺序。")
         self.sheet_hint.setWordWrap(True)
-        self.sheet_hint.setStyleSheet("color: #888;")
+        self.sheet_hint.setStyleSheet("color: palette(placeholder-text);")
         v.addWidget(self.sheet_hint)
 
         self._sheet_columns: list[str] = []
@@ -1583,6 +1829,7 @@ class TcDocPage(BasePage):
         self._sheet_total = 0
         self._sheet_page_size = 200
         self._sheet_page_loading = False
+        self._sheet_view_request = None
         return box
 
     def _build_revision_tab(self) -> QWidget:
@@ -2049,11 +2296,16 @@ class TcDocPage(BasePage):
             self.sync_tabs_label.setText("子表范围：文档清单已变化，请刷新重试")
             return
         names = view["selected_tabs"][key]
+        selection = view["table_selections"][key]
+        from toolbox.tcdoc import table_scope
+        needs_confirmation = key == table_scope.DOC_KEY and type(selection["value"]) is not dict
         if names is None:
-            self.sync_tabs_label.setText("子表范围：全部子表（未限定）")
+            self.sync_tabs_label.setText("子表范围：全部同步" +
+                ("；请保存选择以允许写入" if needs_confirmation else "（仅同步）"))
         else:
             preview = "、".join(names[:4]) + ("…" if len(names) > 4 else "")
-            self.sync_tabs_label.setText(f"子表范围：{len(names)} 张（{preview}）")
+            suffix = "；请保存选择以允许写入" if needs_confirmation else ""
+            self.sync_tabs_label.setText(f"子表范围：{len(names)} 张（{preview or '全部取消'}）{suffix}")
 
 
     def _on_auto_toggled(self, checked):
@@ -2100,8 +2352,9 @@ class TcDocPage(BasePage):
             if err:
                 self.app.toast(f"读取子表失败：{err}"[:160], "error")
                 return
-            names = [s["tab_name"] for s in result["sheets"] if not s["skipped"]]
-            self._show_sync_tabs(key, names, revision)
+            sheets = [s for s in result["sheets"]
+                      if not s["skipped"] or (s.get("kind") or "").lower() == "grid"]
+            self._show_sync_tabs(key, sheets, revision)
 
         try:
             run_bg(lambda: table_cache.read_overview(key), done, owner=self)
@@ -2109,37 +2362,59 @@ class TcDocPage(BasePage):
             done(None, "无法开始读取，请重试")
 
 
-    def _show_sync_tabs(self, key, names, revision):
+    def _show_sync_tabs(self, key, sheets, revision):
         view = self._display_view
         if (self._closed or self._disposed or not self._page_visible
                 or revision != self._data_revision or self._display_state != "ready"
                 or view is None or key not in view["selected_tabs"]
                 or (self.current_doc() or {}).get("key") != key):
             return
-        if not names:
+        if not sheets:
             QMessageBox.information(
                 self, "还没有子表数据",
                 "本地还没有这本文档的子表快照，请先在「表格同步」里同步一次，再来选择范围。")
             return
-        current = view["selected_tabs"][key]
-        checked = set(names if current is None else current)
+        from toolbox.tcdoc import table_scope
+        selection = view["table_selections"][key]
+        current = selection["value"]
+        explicit = type(current) is dict
+        checked = ({tab["id"] for tab in current["tabs"]} if explicit else
+                   {sheet["tab_id"] for sheet in sheets
+                    if current is None or sheet["tab_name"] in current})
 
         dlg = QDialog(self)
-        dlg.setWindowTitle("选择自动同步的子表")
-        dlg.resize(420, 460)
+        dlg.setWindowTitle("选择同步与允许写入的子表")
+        dlg.setMinimumWidth(460)
         v = QVBoxLayout(dlg)
-        tip = QLabel("勾选的子表参与定时同步；未勾选的不拉取、不下图片，"
-                     "本地已有数据保留。")
+        tip = QLabel("勾选一次，同时用于同步和相应用途写入（标明仅同步的除外）；上传仍需确认。"
+                     "取消勾选保留本地数据，后续写入立即停止。")
         tip.setProperty("role", "caption")
         tip.setWordWrap(True)
         v.addWidget(tip)
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
         boxes: dict[str, QCheckBox] = {}
-        for name in names:
-            cb = QCheckBox(name)
-            cb.setChecked(name in checked)
-            boxes[name] = cb
-            v.addWidget(cb)
-        v.addStretch(1)
+        for sheet in sheets:
+            tab_id = sheet["tab_id"]
+            name = sheet["tab_name"] or tab_id
+            scope = ("同步与写入" if key == table_scope.DOC_KEY and tab_id in table_scope.ROW_TAB_IDS else
+                     "同步与指定单元格写回" if key == table_scope.DOC_KEY and tab_id == table_scope.DASHBOARD_TAB_ID
+                     else "仅同步")
+            cb = QCheckBox(f"{name} · {scope}")
+            cb.setObjectName("tcdoc_scope_" + tab_id)
+            cb.setToolTip(f"表 ID：{tab_id}")
+            cb.setChecked(tab_id in checked)
+            boxes[tab_id] = cb
+            body_layout.addWidget(cb)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(body)
+        available = dlg.screen().availableGeometry().height() if dlg.screen() else 800
+        body_height = body.sizeHint().height()
+        scroll.setMinimumHeight(min(body_height + 4, max(180, available - 230)))
+        v.addWidget(scroll)
         row = QHBoxLayout()
         all_btn = QPushButton("全选")
         all_btn.clicked.connect(lambda: [cb.setChecked(True) for cb in boxes.values()])
@@ -2163,21 +2438,43 @@ class TcDocPage(BasePage):
                 or self._display_state != "ready"
                 or (self.current_doc() or {}).get("key") != key):
             return
-        chosen = [name for name, cb in boxes.items() if cb.isChecked()]
-        # 全选 = 不限定（None），这样以后新增的子表也会自动同步
+        chosen = [{"id": sheet["tab_id"], "name": sheet["tab_name"] or sheet["tab_id"]}
+                  for sheet in sheets if boxes[sheet["tab_id"]].isChecked()]
+        request = self._sync_tabs_request = object()
+        self.sync_tabs_btn.setEnabled(False)
+
+        def saved(result, err):
+            if self._closed or self._disposed or self._sync_tabs_request is not request:
+                return
+            self._sync_tabs_request = None
+            if err:
+                self._request_display_config()
+                self.app.toast("保存失败：子表范围可能已变化，请重新打开选择后重试", "error")
+                return
+            self._table_scope_changed(key, result)
+            self._request_display_config()
+            self.app.toast(f"已保存同步与写入范围：{len(chosen)}/{len(sheets)} 张", "success")
+
         try:
-            tc_cfg.set_selected_tabs(key, chosen if len(chosen) < len(names) else None)
+            task = run_bg(lambda: tc_cfg.save_table_selection(
+                key, chosen, expected_revision=selection["revision"]), saved, owner=self)
+            if task is None:
+                saved(None, "任务未启动")
         except Exception:
-            self.app.toast("保存子表范围失败，请检查设置后重试", "error")
-            return
-        self._request_display_config()
+            saved(None, "任务未启动")
+
+
+    def _table_scope_changed(self, key, selection):
+        """Discard in-flight previews before publishing the new shared selection."""
         self._loaded_tabs.discard(self.bridge_tab_index)
         bridge_panel = getattr(self, "bridge_panel", None)
         if bridge_panel is not None:
+            bridge_panel.invalidate_proofread_upload()
             bridge_panel.refresh(reload_targets=True, prefer_doc_key=key)
-        self.app.toast(
-            "已保存子表范围：全部" if len(chosen) == len(names)
-            else f"已保存子表范围：{len(chosen)}/{len(names)} 张", "success")
+        if self.proofread_panel is not None:
+            self.proofread_panel.table_scope_changed(key, selection)
+        if self.mapping_panel is not None:
+            self.mapping_panel.table_scope_changed(key)
 
 
     def _render_metric_table(self, table, rows, make_items, receipts, finish, valid):
@@ -2431,19 +2728,20 @@ class TcDocPage(BasePage):
         sort_column = (self._sheet_columns[column]
                        if same_doc and 0 <= column < len(self._sheet_columns) else "")
         descending = not self._data_sorter.ascending
+        chunk_size = self._sheet_chunk_size()
 
         def work():
             page_size = display_config.read_display_config()["page_size"]
             overview = table_cache.read_overview(doc["key"]) if doc else None
             sheets = overview["sheets"] if overview else []
-            available = [sheet for sheet in sheets if not sheet["skipped"]]
-            sheet = next((s for s in available if s["tab_id"] == keep),
-                         available[0] if available else {})
+            first = next((s for s in sheets if not s["skipped"]),
+                         sheets[0] if sheets else {})
+            sheet = next((s for s in sheets if s["tab_id"] == keep), first)
             names = [item["name"] for item in sheet.get("columns", [])]
             selected_sort = (sort_column if sheet.get("tab_id") == keep
                              and sort_column in names else "")
             data = self._read_sheet_page(
-                doc, sheet, 0, page_size, newest, selected_sort, descending,
+                doc, sheet, 0, min(page_size, chunk_size), newest, selected_sort, descending,
                 expected_stamp=overview["cache_stamp"] if overview else "")
             return sheets, data, selected_sort, page_size
 
@@ -2455,8 +2753,8 @@ class TcDocPage(BasePage):
             self._sheet_page_size = page_size
             self._sheets = sheets
             self._sheet_doc_key = (doc or {}).get("key", "")
-            self._apply_sheet_tabs(doc, sheets, keep)
-            names = [item["name"] for item in data["sheet"].get("columns", [])]
+            self._apply_sheet_tabs(doc, sheets, (data["sheet"] or {}).get("tab_id", ""))
+            names = [item["name"] for item in (data["sheet"] or {}).get("columns", [])]
             self._data_sorter.col = names.index(selected_sort) if selected_sort else -1
             self._data_sorter.ascending = not descending if selected_sort else True
             self._apply_sheet_page(data, page_size, done, valid)
@@ -2469,20 +2767,22 @@ class TcDocPage(BasePage):
         self.sheet_combo.blockSignals(True)
         self.sheet_combo.clear()
         for sheet in sheets:
-            if sheet["skipped"]:
-                continue
-            self.sheet_combo.addItem(f"{sheet['tab_name']}（{sheet['n_rows']} 行）",
+            detail = "未采集" if sheet["skipped"] else f"{sheet['n_rows']} 行"
+            self.sheet_combo.addItem(f"{sheet['tab_name']}（{detail}）",
                                      sheet["tab_id"])
         self.sheet_combo.blockSignals(False)
 
         skipped = [s for s in sheets if s["skipped"]]
-        if keep:
-            idx = next((i for i, s in enumerate(
-                [x for x in sheets if not x["skipped"]]) if s["tab_id"] == keep), None)
-            if idx is not None:
-                self.sheet_combo.blockSignals(True)
-                self.sheet_combo.setCurrentIndex(idx)
-                self.sheet_combo.blockSignals(False)
+        idx = next((i for i, s in enumerate(sheets) if s["tab_id"] == keep), None)
+        if idx is not None:
+            self.sheet_combo.blockSignals(True)
+            self.sheet_combo.setCurrentIndex(idx)
+            self.sheet_combo.blockSignals(False)
+        elif sheets:
+            first = next((i for i, s in enumerate(sheets) if not s["skipped"]), 0)
+            self.sheet_combo.blockSignals(True)
+            self.sheet_combo.setCurrentIndex(first)
+            self.sheet_combo.blockSignals(False)
 
         if not doc:
             self.sheet_hint.setText("尚未配置文档")
@@ -2493,11 +2793,12 @@ class TcDocPage(BasePage):
         elif skipped:
             names = "、".join(s["tab_name"] for s in skipped[:6])
             more = " 等" if len(skipped) > 6 else ""
-            self.sheet_hint.setText(f"已跳过 {len(skipped)} 个非表格页：{names}{more}"
-                                    "（普通表格 / 图表页 / 文章页不支持同步）")
+            self.sheet_hint.setText(f"未采集 {len(skipped)} 个页面：{names}{more}"
+                                    "（选中可查看具体状态）")
         else:
             self.sheet_hint.setText("在「文档维护」点「更新本地表格快照」抓取，"
                                     "图片增量下载到 图片/。")
+        self._update_sheet_newest(self._current_sheet())
 
     def _current_tab_id(self) -> str:
         data = self.sheet_combo.currentData()
@@ -2509,19 +2810,39 @@ class TcDocPage(BasePage):
             return None
         return next((s for s in self._sheets if s["tab_id"] == tab_id), None)
 
-    def _newest_first(self) -> bool:
+    def _newest_first(self, sheet=None) -> bool:
         box = getattr(self, "newest_cb", None)
-        return bool(box is not None and box.isChecked())
+        preference = getattr(self, "_sheet_newest_preference",
+                             bool(box is not None and box.isChecked()))
+        return bool(preference and (sheet or {}).get("kind", "").lower() != "grid")
+
+    def _update_sheet_newest(self, sheet):
+        grid = (sheet or {}).get("kind", "").lower() == "grid"
+        blocked = self.newest_cb.blockSignals(True)
+        try:
+            self.newest_cb.setChecked(self._newest_first(sheet))
+        finally:
+            self.newest_cb.blockSignals(blocked)
+        self.newest_cb.setEnabled(bool(sheet) and not sheet.get("skipped") and not grid)
+        self.newest_cb.setToolTip(
+            "普通表格默认按源坐标行序显示；可点击表头排序。" if grid else
+            "默认按日期倒序（空日期最后），无日期列按原行序倒序；取消勾选恢复原顺序；仅本地预览")
 
     def _reset_sheet_sort(self):
         self._data_sorter.col, self._data_sorter.ascending = -1, True
         self._data_sorter._update_indicator()
 
     def _on_sheet_changed(self, *_args):
+        self._update_sheet_newest(self._current_sheet())
         self._reset_sheet_sort()
         self._load_sheet_page(reset=True)
 
-    def _on_newest_changed(self, *_args):
+    def _on_newest_changed(self, checked):
+        sheet = self._current_sheet()
+        if (sheet or {}).get("kind", "").lower() == "grid":
+            self._update_sheet_newest(sheet)
+            return
+        self._sheet_newest_preference = bool(checked)
         self._reset_sheet_sort()
         self._load_sheet_page(reset=True)
 
@@ -2537,11 +2858,13 @@ class TcDocPage(BasePage):
     def _begin_sheet_page(self, page_size, *, reset=False):
         self._sheet_page_size = page_size
         self._sheet_page_loading = True
+        self._sheet_view_request = None
+        self._sheet_view_timer.stop()
         if reset:
             # 选择变化立即作废旧表的页码和数据，不等后台首屏返回。
             self._sheet_offset = 0
             self._sheet_total = 0
-            self.table_data.setRowCount(0)
+            self._sheet_model.reset_page(self._sheet_columns, 0, 0)
             self.page_label.setText("-/-")
             self.sheet_info.clear()
         self._update_sheet_paging()
@@ -2552,27 +2875,28 @@ class TcDocPage(BasePage):
         doc = dict(self.current_doc() or {}) or None
         sheet = dict(self._current_sheet() or {})
         old_offset = self._sheet_offset
-        newest = self._newest_first()
+        newest = self._newest_first(sheet)
         column = self._data_sorter.col
         sort_column = self._sheet_columns[column] if 0 <= column < len(self._sheet_columns) else ""
         descending = not self._data_sorter.ascending
         expected_stamp = (getattr(self, "_sheet_cache_stamp", "")
                           if self._sheet_doc_key == (doc or {}).get("key") else "")
+        chunk_size = self._sheet_chunk_size()
         def work():
             page_size = display_config.read_display_config()["page_size"]
             offset = max(0, (0 if reset else old_offset) + delta * page_size)
             data = self._read_sheet_page(
-                doc, sheet, offset, page_size, newest, sort_column, descending,
+                doc, sheet, offset, min(page_size, chunk_size), newest, sort_column, descending,
                 expected_stamp=expected_stamp)
-            return data, page_size
+            return data, page_size, offset
 
         def apply(result, done, valid):
             if not valid():
                 done()
                 return
-            data, page_size = result
+            data, page_size, offset = result
             self._sheet_page_size = page_size
-            self._apply_sheet_page(data, page_size, done, valid)
+            self._apply_sheet_page(data, page_size, done, valid, page_offset=offset)
 
         self._begin_sheet_page(self._sheet_page_size, reset=reset)
         self._load_local(self.content_tab_index, work, apply)
@@ -2584,22 +2908,26 @@ class TcDocPage(BasePage):
         if not doc or not tab_id:
             return {"sheet": {}, "rows": [], "total": 0, "offset": 0,
                     "image_stats": {}, "cache_stamp": ""}
+        if sheet.get("skipped"):
+            return {"sheet": sheet, "rows": [], "total": 0, "offset": 0,
+                    "image_stats": {}, "cache_stamp": expected_stamp}
+        newest = bool(newest and (sheet.get("kind") or "").lower() != "grid")
         return table_cache.read_page(doc["key"], tab_id, offset, page_size,
             newest, sort_column, descending, expected_stamp=expected_stamp)
 
-    def _apply_sheet_page(self, data, page_size, done, valid):
+    def _apply_sheet_page(self, data, page_size, done, valid, *, page_offset=0):
         if not valid():
             done()
             return
         sheet, rows, total = data["sheet"], data["rows"], data["total"]
-        self._sheet_offset = data["offset"]
+        self._sheet_offset = min(page_offset, max(0, (total - 1) // page_size * page_size))
         image_stats = data["image_stats"]
         self._sheet_cache_stamp = data["cache_stamp"]
         self._sheet_total = total
         if not sheet:
             self._sheet_columns = []
-            self.table_data.setRowCount(0)
-            self.table_data.setColumnCount(0)
+            self._sheet_model.reset_page([], 0, 0)
+            self._update_sheet_newest(None)
             self.page_label.setText("-/-")
             self.sheet_info.setText("")
             self._sheet_page_loading = False
@@ -2610,61 +2938,86 @@ class TcDocPage(BasePage):
         names = [c["name"] for c in sheet.get("columns", [])]
         columns_changed = names != self._sheet_columns
         self._sheet_columns = names
-        self.table_data.setColumnCount(len(names))
-        self.table_data.setHorizontalHeaderLabels(names)
+        count = min(page_size, max(0, total - self._sheet_offset))
+        self._sheet_model.reset_page(names, count, self._sheet_offset)
+        self._sheet_model.add_rows(data["offset"], rows)
+        self.table_data.scrollToTop()
         if columns_changed:
             table_columns.configure_table_columns(
                 self.table_data, minimums={i: 120 for i in range(len(names))},
                 stretch=range(len(names)), auto_fit=True, allow_horizontal_scroll=True)
-        self.table_data.setRowCount(len(rows))
-        for r, row in enumerate(rows):
-            self.table_data.setVerticalHeaderItem(r, QTableWidgetItem(str(row["row_no"])))
-
-        def items(row):
-            result = []
-            for name in names:
-                value = str(row["values"].get(name, "") or "")
-                item = QTableWidgetItem(value.replace("\n", " / ")[:200])
-                if value:
-                    item.setToolTip(value[:1500])
-                result.append(item)
-            if result:
-                # 行号挂在首列，排序后按新行序还原竖表头（排序只移动单元格，不动竖表头）
-                result[0].setData(Qt.UserRole, str(row["row_no"]))
-            return result
         pages = max(1, (total + page_size - 1) // page_size)
         current = self._sheet_offset // page_size + 1 if total else 0
-        self.page_label.setText(f"{current}/{pages}")
+        self.page_label.setText(f"第 {current} / {pages} 页")
         stamp = sheet.get("fetched_at") or "-"
         image_note = ""
         if image_stats.get("total"):
             image_note = (f" · 图片 {image_stats.get('done', 0)}/{image_stats['total']}"
                           + (f"（失败 {image_stats['failed']}）"
                              if image_stats.get("failed") else ""))
-        self.sheet_info.setText(
-            f"{len(names)} 列 · {total} 行{image_note} · 同步于 {stamp}")
+        if sheet.get("skipped"):
+            kind = (sheet.get("kind") or "").lower()
+            if kind == "grid":
+                self.sheet_info.setText("尚未采集，请更新本地表格快照。")
+                self.sheet_hint.setText(
+                    f"「{sheet['tab_name']}」目前只有页面目录记录，尚未采集到单元格内容。")
+            else:
+                label = {"dashboard": "图表页", "smartcanvas": "文章页"}.get(kind, "此类型页面")
+                self.sheet_info.setText(f"未采集：{label}内容暂不支持同步。")
+                self.sheet_hint.setText(
+                    f"「{sheet['tab_name']}」只有页面目录记录，没有采集到正文；可点顶部「打开链接」查看原文。")
+        else:
+            self.sheet_info.setText(
+                f"{len(names)} 列 · {total} 行{image_note} · 同步于 {stamp}")
+            self.sheet_hint.setText("按可视行读取，滚动后继续加载；排序作用于整张工作表。")
+        self._update_sheet_newest(sheet)
+        self._sheet_page_loading = False
+        self._update_sheet_paging()
+        done()
+        self._queue_sheet_viewport()
 
-        def rendered(error=None):
+    def _sheet_chunk_size(self):
+        height = max(1, self.table_data.viewport().height())
+        row_height = max(1, self.table_data.verticalHeader().defaultSectionSize())
+        return min(200, max(1, (height + row_height - 1) // row_height + 1))
+
+    def _queue_sheet_viewport(self, *_args):
+        if hasattr(self, "_sheet_view_timer"):
+            self._sheet_view_timer.start()
+
+    def _load_sheet_viewport(self):
+        """只补读当前视口缺失的行；列宽采样不触发数据读取。"""
+        if (self._closed or self._disposed or self._sheet_page_loading
+                or not self.table_data.isVisible() or not self._sheet_model.count):
+            return
+        first = max(0, self.table_data.rowAt(0))
+        count = min(self._sheet_chunk_size(), self._sheet_model.count - first)
+        if all(row in self._sheet_model.rows for row in range(first, first + count)):
+            return
+        offset = self._sheet_offset + first
+        stamp = self._sheet_cache_stamp
+        request = (offset, count, stamp)
+        if self._sheet_view_request == request:
+            return
+        self._sheet_view_request = request
+        doc = dict(self.current_doc() or {}) or None
+        sheet = dict(self._current_sheet() or {})
+        column = self._data_sorter.col
+        sort_column = self._sheet_columns[column] if 0 <= column < len(self._sheet_columns) else ""
+        newest, descending = self._newest_first(sheet), not self._data_sorter.ascending
+
+        def work():
+            return self._read_sheet_page(doc, sheet, offset, count, newest, sort_column,
+                                         descending, expected_stamp=stamp)
+
+        def apply(data, done, valid):
             if valid():
-                try:
-                    if not error:
-                        self._restore_sheet_row_numbers()
-                except Exception as exc:  # noqa: BLE001 - 收尾失败也要释放分页状态
-                    error = exc
-                self._sheet_page_loading = False
-                self._update_sheet_paging()
-            done(error)
+                self._sheet_model.add_rows(data["offset"], data["rows"])
+                self._sheet_view_request = None
+            done()
+            self._queue_sheet_viewport()
 
-        self._render_table(self.table_data, rows, items, rendered, valid)
-
-    def _restore_sheet_row_numbers(self):
-        """排序后重排竖表头的原始行号（单元格被整体搬行，竖表头不会跟随）。"""
-        table = self.table_data
-        for r in range(table.rowCount()):
-            item = table.item(r, 0)
-            row_no = item.data(Qt.UserRole) if item is not None else None
-            if row_no:
-                table.setVerticalHeaderItem(r, QTableWidgetItem(str(row_no)))
+        self._load_local(self.content_tab_index, work, apply, show_loading=False)
 
     def _sync_tables(self):
         if self._busy:
@@ -2697,24 +3050,49 @@ class TcDocPage(BasePage):
                     self.status_label.setText("已取消同步（已完成的部分保留）")
                     self.app.toast("已取消同步", "info")
                     return
+                self.status_label.setText(f"表格同步失败：{err}"[:200])
                 self.app.toast(f"同步失败：{err}"[:120], "error")
                 return
             self._refresh_sheet_tabs()
             item = results[0] if results else {}
             if not item.get("ok"):
-                QMessageBox.warning(self, "同步失败", item.get("error") or "未知错误")
+                message = item.get("error") or item.get("tables_error") or "未知错误"
+                self.status_label.setText(f"表格同步失败：{message}"[:200])
+                QMessageBox.warning(self, "同步失败", message)
                 return
             if item.get("tables_error"):
+                self.status_label.setText(str(item["tables_error"])[:200])
                 self.app.toast(item["tables_error"][:120], "warning")
                 return
+            warnings = []
             if item.get("version_error"):
-                self.status_label.setText(str(item["version_error"])[:200])
+                warnings.append(str(item["version_error"]))
+            if item.get("tables_partial"):
+                warnings.append(f"本次未拉全：{item['tables_partial']}，旧数据已保留")
+            if item.get("tabs_skipped"):
+                warnings.append(f"另有 {item['tabs_skipped']} 张表未同步")
+            if item.get("tables_excel_error"):
+                warnings.append(str(item["tables_excel_error"]))
+            elif not item.get("tables_unchanged") and not item.get("tables_excel"):
+                warnings.append("本次未确认 Excel 导出成功，请重试")
+            if warnings:
+                message = "表格快照未完整更新：" + "；".join(warnings)
+                self.status_label.setText(message)
+                self.app.toast(message[:160], "warning")
                 self._refresh_bridge_hint()
                 return
             if item.get("tables_unchanged"):
                 image_stats = item.get("images") or {}
                 note = (f"，补采图片 {image_stats['downloaded']} 张"
                         if image_stats.get("downloaded") else "")
+                if item.get("images_error") or image_stats.get("failed"):
+                    message = ("文档未变化，补采图片未完整完成："
+                               + (str(item["images_error"]) if item.get("images_error")
+                                  else f"失败 {image_stats['failed']} 张"))
+                    self.status_label.setText(message)
+                    self.app.toast(message[:160], "warning")
+                    self._refresh_bridge_hint()
+                    return
                 self.status_label.setText(f"文档未变化，已跳过同步{note}（rev 未变）")
                 self.app.toast(f"文档未变化，已跳过同步{note}", "info")
                 self._refresh_bridge_hint()
@@ -2730,14 +3108,18 @@ class TcDocPage(BasePage):
                 if image_stats.get("failed"):
                     image_note += f"（失败 {image_stats['failed']}）"
             self.status_label.setText(
-                f"表格数据同步完成：新增 {added}　修改 {updated}　删除 {removed}"
+                f"表格数据同步完成：{len(item.get('tables_delta') or [])} 张表 / "
+                f"{item.get('tables_rows', 0)} 行　新增 {added}　修改 {updated}　删除 {removed}"
                 f"{image_note}　Excel 已更新到 表格数据/")
             if item.get("images_error"):
                 self.status_label.setText(
                     self.status_label.text() + f"　{item['images_error']}")
+            image_warning = bool(item.get("images_error") or image_stats.get("failed"))
             self.app.toast(f"表格数据同步完成：+{added} ~{updated} -{removed}"
                            + (f"，图片 +{image_stats.get('downloaded', 0)}"
-                              if image_stats.get("downloaded") else ""), "success")
+                              if image_stats.get("downloaded") else "")
+                           + ("，部分图片未采集成功" if image_warning else ""),
+                           "warning" if image_warning else "success")
             self._refresh_bridge_hint()
 
         run_bg(work, done)

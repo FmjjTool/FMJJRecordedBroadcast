@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import types
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from html import unescape
@@ -32,10 +33,11 @@ if str(_PROJECT / "src") not in sys.path:
     sys.path.insert(0, str(_PROJECT / "src"))
 
 from toolbox.utils import sanitize_filename  # noqa: E402; 纯命名函数，不调用配置初始化
+from toolbox.tcdoc import table_scope  # noqa: E402
 
 API_ROOT = "https://docs.qq.com/openapi"
 CRED_KEY = "tcdoc_openapi"
-OFFICIAL_DOC = "DRnd3bkhkQUR1aEJr"
+OFFICIAL_DOC = table_scope.DOC_KEY
 OFFICIAL_TABS = frozenset({"ss_h2uh2s", "ss_1xgstm"})
 # 2026-12-06 用户明确批准：周边图鉴 / 完整歌曲 / 线下活动的录入（单行 + 批量），
 # 写入范围由界面选中的表决定，见 validate_target 与 protection_rules.validate_payload。
@@ -48,7 +50,7 @@ CANDIDATE_TABS = frozenset({"ss_e1kkm2", "ss_ekd4cz"})
 IMAGE_APPEND_TABS = frozenset({"ss_e1kkm2"})  # 历史活动字段标识，保留兼容读取
 # 2026-11-28 用户授权：批量补封面仅向官方动态既有行追加「封面图」。
 OFFICIAL_COVER_APPEND_TAB = "ss_h2uh2s"
-# 专用活动歌单例外；不加入通用增删改的两表白名单。
+# 专用活动歌单例外；仍需统一子表授权，并保留三列专用限制。
 PLAYLIST_LINK_TAB = "ss_e1kkm2"
 PLAYLIST_LINK_COLUMNS = frozenset({"活动歌单_网易云", "活动歌单_酷狗", "活动歌单_QQ"})
 TEST_TARGET = ("DRmFHc1dLcnBvbmtB", "ss_q4fwq4")
@@ -86,15 +88,14 @@ class UnknownWriteResult(ImportErrorDetail):
 
 
 def validate_target(doc_key: str, tab_id: str, allow_test: bool = False) -> None:
-    """写入范围由界面选中的表决定：文档限定为汇总库，表级不再写死。
+    """统一核对已保存的子表勾选和既有行级写入能力。
 
     allow_test 仅保留旧调用签名；仍不允许测试文档直接写入。
     """
-    if (doc_key == OFFICIAL_DOC and type(tab_id) is str
-            and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", tab_id) is not None):
-        return
-    raise ImportErrorDetail(
-        "禁止写入此目标；只允许写入《封茗囧菌数据汇总库》中选中且已核对身份的表")
+    try:
+        table_scope.require_write(doc_key, tab_id)
+    except table_scope.TableScopeError as exc:
+        raise ImportErrorDetail(str(exc)) from None
 
 
 def validate_read_target(doc_key: str, tab_id: str, allow_test: bool = False) -> None:
@@ -222,13 +223,21 @@ class LocalImportClient:
         operations = set(payload) if isinstance(payload, dict) else set()
         row_write = bool(operations & protection_rules.WRITE_OPERATIONS)
         playlist_write = self._playlist_event is not None and (record_write or row_write or image is not None)
+        write_target = (self.doc_key, self.tab_id, self.file_id)
         if record_write or row_write or image is not None:
+            if (not self.file_id
+                    or self._verified_target != (self.doc_key, self.tab_id, self.file_id)):
+                raise ImportErrorDetail("数据防护已阻止写入：尚未核对官方目标身份")
             if playlist_write:
                 if self._playlist_blocked:
                     raise UnknownWriteResult("上次歌单回填尚未确认，已停止后续写入，请人工核对")
                 if (image is not None or self.doc_key != OFFICIAL_DOC or self.tab_id != PLAYLIST_LINK_TAB
                         or self._verified_target != (self.doc_key, self.tab_id, self.file_id)):
                     raise ImportErrorDetail("歌单回填目标身份未核对或不支持该操作")
+                try:
+                    table_scope.require_write(self.doc_key, self.tab_id, operation="playlist")
+                except table_scope.TableScopeError as exc:
+                    raise protection_store.ProtectionError(str(exc)) from None
             else:
                 validate_target(self.doc_key, self.tab_id, self.allow_test)
             if image is None:
@@ -291,7 +300,23 @@ class LocalImportClient:
             request = Request(API_ROOT + path, data=data, headers=headers, method=method)
             error_type = UnknownWriteResult if record_write else ImportErrorDetail
             try:
-                with self.opener.open(request, timeout=45) as response:
+                # 字段读取、等待写锁后仍要复验；附件上传同样是写入副作用。
+                with ExitStack() as responses:
+                    if record_write or row_write or image is not None:
+                        if (not self.file_id
+                                or self._verified_target != write_target
+                                or (self.doc_key, self.tab_id, self.file_id) != write_target):
+                            raise ImportErrorDetail("数据防护已阻止写入：官方目标身份已变化")
+                        if image is None and path != (
+                                f"/smartbook/v2/files/{quote(self.file_id, safe='')}"
+                                f"/sheets/{quote(self.tab_id, safe='')}"):
+                            raise ImportErrorDetail("数据防护已阻止写入：官方目标路径已变化")
+                    effect = (table_scope.write_session(
+                        write_target[0], write_target[1],
+                        operation="playlist" if playlist_write else "rows")
+                        if record_write or row_write or image is not None else nullcontext())
+                    responses.enter_context(effect)
+                    response = responses.enter_context(self.opener.open(request, timeout=45))
                     if self._playlist_event is None:
                         body = json.load(response)
                     else:
@@ -307,6 +332,8 @@ class LocalImportClient:
                             raise error_type("歌单回填接口响应超过限制；未自动重试")
                         body = json.loads(raw, object_pairs_hook=unique_object,
                                           parse_constant=invalid_constant)
+            except table_scope.TableScopeError as exc:
+                raise protection_store.ProtectionError(str(exc)) from None
             except HTTPError as exc:
                 error_type = UnknownWriteResult if record_write and exc.code >= 500 else ImportErrorDetail
                 raise error_type(f"官方接口 HTTP {exc.code}；未自动重试") from None
@@ -379,19 +406,23 @@ class LocalImportClient:
 
     def connect(self) -> None:
         self._verified_target = None
+        doc_key, tab_id = self.doc_key, self.tab_id
+        validate_read_target(doc_key, tab_id, self.allow_test)
         converted = self._request("GET", "/drive/v2/util/converter?" +
-                                  urlencode({"type": 2, "value": self.doc_key}))
+                                  urlencode({"type": 2, "value": doc_key}))
         file_id = converted.get("fileID")
         if not isinstance(file_id, str) or not file_id:
             raise ImportErrorDetail("无法通过官方转换接口核对文档")
         sheets = self._request("GET", f"/smartbook/v2/files/{quote(file_id, safe='')}/sheets")
         matches = [s for s in sheets.get("getSheet", []) if isinstance(s, dict)
-                   and (s.get("sheetID") or s.get("id")) == self.tab_id]
+                   and (s.get("sheetID") or s.get("id")) == tab_id]
         if len(matches) != 1:
             raise ImportErrorDetail("官方子表清单未返回唯一指定 tab_id")
+        if (self.doc_key, self.tab_id) != (doc_key, tab_id):
+            raise ImportErrorDetail("连接期间目标身份已变化，请重新连接后核对")
         self.file_id = file_id
         self.sheet_title = str(matches[0].get("title") or matches[0].get("name") or "")
-        self._verified_target = (self.doc_key, self.tab_id, self.file_id)
+        self._verified_target = (doc_key, tab_id, file_id)
 
     def _action(self, operation: str, block: dict) -> dict:
         if not self.file_id:
