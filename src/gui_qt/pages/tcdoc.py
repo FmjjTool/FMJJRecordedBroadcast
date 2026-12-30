@@ -224,7 +224,9 @@ class _DocPreviewPanel(QWidget):
         self._resize_timer.setSingleShot(True)
         self._resize_timer.setInterval(100)
         self._resize_timer.timeout.connect(self._resize_preview_images)
-        self.text_view.viewport().installEventFilter(self)
+        # A scrollbar can resize the viewport during document layout. Only
+        # outer width changes require rebuilding width-specific image HTML.
+        self.text_view.installEventFilter(self)
         self._text_stack = QStackedWidget()
         self._text_stack.addWidget(self.text_view)
         self._skeleton = LoadingSkeleton(text="正在读取本地正文…")
@@ -797,7 +799,7 @@ class _DocPreviewPanel(QWidget):
                 return
 
     def eventFilter(self, obj, event):
-        if (obj is self.text_view.viewport() and event.type() == QEvent.Resize
+        if (obj is self.text_view and event.type() == QEvent.Resize
                 and event.size().width() != event.oldSize().width()
                 and not self._resizing_images):
             self._resize_timer.start()
