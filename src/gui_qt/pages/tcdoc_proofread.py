@@ -1560,8 +1560,9 @@ class TcDocProofreadPanel(QWidget):
                 return [legacy["dataset"]], legacy["plan"]
             datasets = service.load_source(
                 source_id, cancel=self._cancel.is_set,
-                progress=report_progress, lazy=source_id == "collected_exports",
-                reference=source_id == "collected_exports")
+                progress=report_progress, lazy=source_id in {"collected_exports", "download_files"},
+                reference=True, locate=((self._pending_plan or {}).get("dataset_id")
+                                        if source_id == "download_files" else None))
             return datasets, None
 
         def done(result):
@@ -1601,7 +1602,7 @@ class TcDocProofreadPanel(QWidget):
                 summary = f"已发现 {len(self._export_batches)} 个来源分组；选择分组后只读取最多 5 条完整参考样本"
                 if self._pending_plan:
                     summary += "；请选择原方案对应的分组"
-                self.source_path.setText("左侧功能位置：内容采集 → 已获取数据\n" + summary)
+                self.source_path.setText(f"左侧功能位置：{source_caption}\n" + summary)
                 self.status.setText(summary)
 
         self._run(work, done, "正在后台读取来源，可取消…")
@@ -1713,13 +1714,18 @@ class TcDocProofreadPanel(QWidget):
 
         def work():
             return service.load_source(
-                "collected_exports", batch=copy.deepcopy(descriptor["batch"]),
+                descriptor["source_id"], batch=copy.deepcopy(descriptor["batch"]),
                 reference=True, cancel=self._cancel.is_set, progress=report_progress)
 
         def done(datasets):
+            directory = "folder" in descriptor.get("batch", {})
+            if directory:
+                self._export_batches = [item for item in self._export_batches if item["id"] != descriptor["id"]]
+                existing = {item["id"] for item in self._export_batches}
+                self._export_batches.extend(item for item in datasets if item["id"] not in existing)
             self._datasets = []
             for item in self._export_batches:
-                self._datasets.extend(datasets if item["id"] == descriptor["id"] else [item])
+                self._datasets.extend(datasets if not directory and item["id"] == descriptor["id"] else [item])
             wanted = (self._pending_plan or {}).get("dataset_id")
             selected = next((data for data in datasets if wanted and wanted in
                              (data.get("id"), data.get("legacy_dataset_id"))), None)
@@ -1727,7 +1733,7 @@ class TcDocProofreadPanel(QWidget):
                 self._pending_plan = None
             elif self._pending_plan:
                 self._pending_plan["dataset_id"] = selected["id"]
-            selected = selected or (datasets[0] if datasets else {})
+            selected = selected or (datasets[0] if datasets and not directory else {})
             self.dataset_combo.blockSignals(True)
             self.dataset_combo.clear()
             for data in self._datasets:
@@ -1737,6 +1743,8 @@ class TcDocProofreadPanel(QWidget):
             self.dataset_combo.setCurrentIndex(index)
             self.dataset_combo.blockSignals(False)
             self._dataset_changed()
+            if directory:
+                self.status.setText("目录已展开，请选择子目录或参考数据分组；尚未自动读取文件内容")
 
         self._run(work, done, f"正在读取{descriptor.get('name') or '所选批次'}，可取消…")
 

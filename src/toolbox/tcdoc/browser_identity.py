@@ -34,6 +34,21 @@ _READ_GETS = frozenset({
 _DOCUMENT_PATH = re.compile(r"/(?:aio|doc|sheet|smartsheet|slide|form|pdf|mind)/[A-Za-z0-9_-]{1,256}/?\Z")
 _STATIC_PATH = re.compile(r"/[A-Za-z0-9_./@-]+\.(?:js|css|json|map|woff2?|ttf|otf|png|jpe?g|gif|webp|ico|svg|avif)\Z", re.I)
 _BOUND_CONTEXTS = WeakKeyDictionary()
+_DIAGNOSTICS = frozenset({
+    'blocked-target', 'blocked-method', 'blocked-path', 'blocked-websocket',
+    'discarded-response-cookies', 'failed-request', 'failed-headers',
+    'failed-preflight', 'failed-transport', 'failed-response-status',
+    'failed-response-headers', 'failed-response-encoding', 'failed-response-size',
+    'failed-response-body', 'failed-response-api', 'failed-publish',
+    'failed-response', 'failed-websocket',
+})
+
+
+class _BlockedRequest(Exception):
+    """An unapproved page request is never sent; it grants no task authority."""
+
+    def __init__(self, reason):
+        self.reason = reason
 
 
 def current_scope():
@@ -137,6 +152,8 @@ class BrowserIdentityGuard:
         self._received = 0
         self._jar = session.parse_cookie_string(scope._identity)
         self._preflight_done = False
+        self._diagnosed = set()
+        self._failure_stage = 'request'
 
     def check(self):
         self.scope.check()
@@ -151,7 +168,23 @@ class BrowserIdentityGuard:
             self.scope.stop()
         return seconds
 
-    def _latch(self, error=SessionStopped):
+    def _note(self, code):
+        # Event greenlets do not inherit task ContextVars. Use only fixed
+        # codes here, once per code/context; never pass request/exception text.
+        if code not in _DIAGNOSTICS or code in self._diagnosed:
+            return
+        self._diagnosed.add(code)
+        from . import job_runtime
+        job_runtime._diagnose({'operation': 'browser_guard'}, 'boundary=' + code)
+
+    def _event(self):
+        self.check()
+        self._requests += 1
+        if self._requests > MAX_BROWSER_REQUESTS:
+            self.scope.stop()
+
+    def _latch(self, error=SessionStopped, *, stage=None):
+        self._note('failed-' + (stage or self._failure_stage))
         try:
             self.scope.stop(error)
         except SessionStopped:
@@ -180,11 +213,15 @@ class BrowserIdentityGuard:
     def _route(self, route, request=None):
         """事件泵内只锁存失败并abort；由同步流程检查点统一抛出。"""
         try:
-            self.check()
+            self._failure_stage = 'request'
+            self._event()
             request = request if request is not None else route.request
-            parsed = browser_url(request.url)
+            try:
+                parsed = browser_url(request.url)
+            except ValueError:
+                raise _BlockedRequest('target') from None
             if request.redirected_from is not None:
-                raise ValueError
+                raise _BlockedRequest('target')
             method = request.method
             if parsed.hostname == "docs.qq.com" and parsed.path == _SELF_PATH:
                 if method != "GET":
@@ -193,12 +230,13 @@ class BrowserIdentityGuard:
             if method not in ("GET", "HEAD") and not (
                     method == "POST" and parsed.hostname == "docs.qq.com"
                     and parsed.path in _READ_POSTS):
-                raise ValueError
+                raise _BlockedRequest('method')
             if method in ("GET", "HEAD") and parsed.hostname == "docs.qq.com":
                 if (parsed.path not in _READ_GETS and not _DOCUMENT_PATH.fullmatch(parsed.path)
                         and not (_STATIC_PATH.fullmatch(parsed.path)
                                  and all(part not in (".", "..") for part in parsed.path.split("/")))):
-                    raise ValueError
+                    raise _BlockedRequest('path')
+            self._failure_stage = 'headers'
             if method == "POST":
                 body = request.post_data_buffer
                 if body is not None and (type(body) is not bytes or len(body) > MAX_BROWSER_POST):
@@ -216,14 +254,15 @@ class BrowserIdentityGuard:
             if cookie and (parsed.hostname != "docs.qq.com"
                            or session.parse_cookie_string(cookie) != self._jar):
                 raise ValueError
-            self._requests += 1
-            if self._requests > MAX_BROWSER_REQUESTS:
-                raise ValueError
             self.check()
             # Chromium会在用户route之外自动跟随redirect；不把请求交回浏览器发送。
             self._transfer(route, request, parsed, method, headers)
             self.check()
             return
+        except _BlockedRequest as exc:
+            self._note('blocked-' + exc.reason)
+            # Analytics, editing and other unapproved page traffic stay
+            # blocked. Their mere presence does not invalidate this identity.
         except IdentityChanged:
             self._latch(IdentityChanged)
         except Exception:
@@ -242,6 +281,7 @@ class BrowserIdentityGuard:
             if method != "GET":
                 self.scope.stop()
         elif parsed.hostname == "docs.qq.com" and self._jar and not self._preflight_done:
+            self._failure_stage = 'preflight'
             # 页面事件不能自行绕开认证预检；复验在真正发送文档请求之前。
             with job_identity_scope(self.scope):
                 with _client() as client:
@@ -265,6 +305,7 @@ class BrowserIdentityGuard:
         self.check()
         # 每请求独立内存jar；不接受环境代理、不读浏览器或磁盘快照。
         remaining = self.remaining()
+        self._failure_stage = 'transport'
         with httpx.Client(trust_env=False, verify=True, follow_redirects=False,
                           timeout=httpx.Timeout(min(15.0, remaining),
                                                 connect=min(10.0, remaining))) as client:
@@ -278,6 +319,7 @@ class BrowserIdentityGuard:
                         timeout=httpx.Timeout(min(15.0, remaining),
                                               connect=min(10.0, remaining))))
                 self.check()
+                self._failure_stage = 'response-status'
                 status = response.status_code
                 if parsed.hostname == "docs.qq.com":
                     if status == 401:
@@ -289,17 +331,26 @@ class BrowserIdentityGuard:
                 if is_self and not 200 <= status < 300:
                     self.scope.stop()
                 raw_headers = list(response.headers.multi_items())
-                if (len(raw_headers) > 256 or sum(len(k) + len(v) for k, v in raw_headers) > 64 * 1024
-                        or any(k.lower() == "set-cookie" for k, v in raw_headers)):
+                self._failure_stage = 'response-headers'
+                if (len(raw_headers) > 256
+                        or sum(len(k) + len(v) for k, v in raw_headers) > 64 * 1024):
                     self.scope.stop()
+                # A normal document/CDN response may issue temporary tickets.
+                # This per-request client is discarded; never fulfill these
+                # headers into Chromium or replace the fixed outbound jar.
+                if any(k.lower() == 'set-cookie' for k, v in raw_headers):
+                    self._note('discarded-response-cookies')
+                self._failure_stage = 'response-encoding'
                 encoding = response.headers.get("content-encoding", "identity").strip().lower()
                 if encoding not in ("", "identity"):
                     self.scope.stop()
                 size = response.headers.get("content-length")
+                self._failure_stage = 'response-size'
                 if size is not None and (not size.isascii() or not size.isdecimal()
                         or len(size) > 12 or int(size) > MAX_BROWSER_RESPONSE):
                     self.scope.stop()
                 data = bytearray()
+                self._failure_stage = 'response-body'
                 for chunk in response.iter_raw(64 * 1024):
                     self.check()
                     if type(chunk) is not bytes:
@@ -315,6 +366,7 @@ class BrowserIdentityGuard:
                 is_api = (parsed.hostname == "docs.qq.com"
                           and (method, parsed.path) in _READ_ENDPOINTS)
                 if is_api:
+                    self._failure_stage = 'response-api'
                     mime = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                     if mime not in _JSON_TYPES:
                         self.scope.stop()
@@ -334,6 +386,7 @@ class BrowserIdentityGuard:
                             "proxy-authorization", "content-encoding"}
                 excluded.update(part.strip().lower() for part in response.headers.get("connection", "").split(","))
                 safe_headers = {k.lower(): v for k, v in raw_headers if k.lower() not in excluded}
+                self._failure_stage = 'publish'
                 with self.scope.effect():
                     self.check()
                     route.fulfill(status=status, headers=safe_headers, body=bytes(data))
@@ -342,11 +395,13 @@ class BrowserIdentityGuard:
 
     def _websocket(self, route):
         # 不连接远端：长连接的后续消息无法由HTTP逐请求检查覆盖。
-        self._latch()
         try:
+            self._event()
             route.close(code=1008, reason="文档采集安全限制")
+            self.check()
+            self._note('blocked-websocket')
         except Exception:
-            pass
+            self._latch(stage='websocket')
 
     def _response(self, response):
         try:
@@ -363,9 +418,9 @@ class BrowserIdentityGuard:
                 self.scope.stop()
             self.check()
         except IdentityChanged:
-            self._latch(IdentityChanged)
+            self._latch(IdentityChanged, stage='response')
         except Exception:
-            self._latch()
+            self._latch(stage='response')
 
 
 def require_browser_context(context):

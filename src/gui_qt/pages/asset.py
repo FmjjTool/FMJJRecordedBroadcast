@@ -1353,8 +1353,18 @@ class AssetPage(BasePage):
         self._reload_gen = 0            # 骨架加载代数守卫（中途刷新作废旧轮）
         self._index_run = None
         self._collected_loading = False
+        self._collected_request_scope = None
         self._collected_pending = None
+        self._receipt_save_pending = False
+        self._receipt_save_running = False
+        self._receipt_save_timer = QTimer(self)
+        self._receipt_save_timer.setSingleShot(True)
+        self._receipt_save_timer.setInterval(300)
+        self._receipt_save_timer.timeout.connect(self._flush_collected_view)
+        self._archive_busy_keys = set()
+        self._archive_busy_deferred = set()
         self._archive_visible = False
+        self._archive_recent_pending = False
         self._archive_changes = None
         self._archive_receipts = set()
         self._archive_gap = False
@@ -1438,8 +1448,6 @@ class AssetPage(BasePage):
         name = self.tabs.tabText(idx) if 0 <= idx < self.tabs.count() else ""
         if name == "资源归档":
             self._resume_archive_sync()
-        else:
-            self._archive_sync_timer.stop()
         if name != "活动视频":
             self._ov_cancel_event_load()
         if name == "采集记录":
@@ -2296,14 +2304,13 @@ class AssetPage(BasePage):
 
     def on_hide(self):
         self._archive_visible = False
-        self._archive_sync_timer.stop()
+        self._archive_recent_pending = False
         self._pause_cover_backfill()
         self._ov_page_visible = False
         self._ov_cancel_event_load()
         super().on_hide()
 
     def hideEvent(self, event):
-        self._archive_sync_timer.stop()
         self._ov_page_visible = False
         self._ov_cancel_event_load()
         super().hideEvent(event)
@@ -2314,6 +2321,7 @@ class AssetPage(BasePage):
             self._resume_archive_sync()
 
     def closeEvent(self, event):
+        self._flush_collected_view()
         self._stop_archive_index()
         self._pause_cover_backfill()
         self._ov_page_visible = False
@@ -2321,6 +2329,7 @@ class AssetPage(BasePage):
         super().closeEvent(event)
 
     def on_unload(self):
+        self._flush_collected_view()
         self._stop_archive_index()
         self._pause_cover_backfill()
         self._ov_page_visible = False
@@ -2328,6 +2337,7 @@ class AssetPage(BasePage):
         super().on_unload()
 
     def shutdown(self):
+        self._flush_collected_view()
         self._stop_archive_index()
         super().shutdown()
 
@@ -2698,14 +2708,19 @@ class AssetPage(BasePage):
             "时间倒序", self._toggle_time_sort,
             tip="当前按发布时间从新到旧，点击切换为从旧到新")
         actions.addWidget(self.sort_btn)
-        self.archive_refresh_btn = _asset_action("刷新", self._refresh_collected, tip="核对磁盘变动，或选择目录更新")
+        self.archive_refresh_btn = _asset_action("刷新", self._refresh_collected, tip="选择刷新最新、刷新变动或整库重建")
         self.archive_refresh_btn.clicked.disconnect()
         refresh_menu = QMenu(self.archive_refresh_btn)
+        recent_action = refresh_menu.addAction(
+            "刷新最新（24小时内）", lambda: self._refresh_collected(keep_page=True, recent=True))
+        recent_action.setToolTip("先比较库内外最新文件时间，只拉入近24小时的新候选及关联内容，不按作品发布时间筛选")
         refresh_action = refresh_menu.addAction("刷新变动", lambda: self._refresh_collected(keep_page=True))
-        directory_action = refresh_menu.addAction("更新目录…", self._update_archive_directory)
+        refresh_action.setToolTip("核对全库文件戳，补查新增、修改、改名和删除，只重算有变化的作品")
+        rebuild_action = refresh_menu.addAction("整库重建", lambda: self._refresh_collected(rebuild=True))
+        rebuild_action.setToolTip("重新扫描全部记录和媒体，重建归档关系，耗时最长")
         separator = refresh_menu.addSeparator()
-        rebuild_action = refresh_menu.addAction("完整重建索引", lambda: self._refresh_collected(rebuild=True))
-        self._archive_refresh_actions = refresh_action, directory_action, separator, rebuild_action
+        directory_action = refresh_menu.addAction("更新目录…", self._update_archive_directory)
+        self._archive_refresh_actions = refresh_action, recent_action, rebuild_action, separator, directory_action
         self.archive_refresh_btn.setMenu(refresh_menu)
         actions.addWidget(self.archive_refresh_btn)
         self.image_search_btn = _asset_action(
@@ -3601,7 +3616,7 @@ class AssetPage(BasePage):
         return os.path.normcase(os.path.abspath(root)), kind
 
     def _apply_collected_view(self, scope, items, metadata, keep_page, refresh_options=True, *,
-                              reuse_rows=False, changed_keys=()):
+                              reuse_rows=False, changed_keys=(), refresh_folders=True):
         """按当前条件显示清单；搜索/排序不扫描磁盘，也不保存筛选后的子集。"""
         if reuse_rows:
             # 卡片的详情、右键和按钮都绑定原条目，保留行时也要保留同一个对象。
@@ -3641,7 +3656,8 @@ class AssetPage(BasePage):
                                              if id(it) in self._archive_reviews}
                 else:
                     self._archive_reviews.clear()
-                self._rebuild_folder_options(items)
+                if refresh_folders:
+                    self._rebuild_folder_options(items)
                 platforms = sorted({it["platform"] for it in items}, key=asset_archive.platform_label)
                 self._set_archive_options(self.plat_sel, "全部平台",
                                           [(p, asset_archive.platform_label(p)) for p in platforms])
@@ -3679,15 +3695,15 @@ class AssetPage(BasePage):
                 import logging
                 logging.getLogger(__name__).warning("归档目录通知结束时出现异常")
 
-    def _watch_archive(self, scope, *, drain=False):
+    def _watch_archive(self, scope, *, drain=False, settled=False):
         """在扫描前订阅，不能在显示清单之后才开始接收本轮写入。"""
         if scope[1].startswith("files:"):
-            self._close_archive_changes()
             return ()
         try:
             source = self._archive_changes
-            changes = source.begin_scan() if source is not None and drain else ()
-            carry = (source.begin_scan() if source is not None and not drain and source.reopen
+            changes = (source.begin_scan(settled=settled, limit=128 if settled else None)
+                       if source is not None and drain else ())
+            carry = (source.begin_scan() if source is not None and source.reopen
                      and source.root == Path(scope[0]) else ())
             uncertain = source.uncertain if source is not None else ()
             if source is not None and source.root != Path(scope[0]):
@@ -3700,14 +3716,14 @@ class AssetPage(BasePage):
                 if uncertain or self._archive_gap:
                     self.app.toast("目录通知存在间断，可在刷新菜单中选择刷新变动补查", "warning")
                 self._archive_gap = False
-            if self._archive_visible and self.tabs.currentIndex() == 0:
-                self._archive_sync_timer.start()
+            self._archive_sync_timer.start()
             if self._archive_receipts:
                 receipts = {p for p in self._archive_receipts if p.is_relative_to(Path(scope[0]))}
                 self._archive_changes.enqueue(receipts)
                 self._archive_receipts.difference_update(receipts)
                 if drain:
-                    changes = set(changes) | self._archive_changes.begin_scan()
+                    changes = set(changes) | self._archive_changes.begin_scan(
+                        settled=settled, limit=max(0, 128 - len(changes)) if settled else None)
             return changes
         except Exception:
             self._archive_sync_unavailable()
@@ -3744,21 +3760,47 @@ class AssetPage(BasePage):
             self._archive_sync_timer.start()
             self._sync_new_assets(immediate=True)
 
+    def _refresh_latest_on_enter(self):
+        """每次进入只检查一次；已有清单先显示，等待读取/回执保存自然收尾。"""
+        if (not self._archive_recent_pending or not self._archive_visible or self._disposed
+                or self._collected_loading or self._receipt_save_running or self._receipt_save_pending):
+            return
+        if self._collected_view_error:
+            self._archive_recent_pending = False
+            return
+        scope = self._collected_scope()
+        if scope[1].startswith("files:") or scope != self._loaded_view_scope:
+            return
+        self._archive_recent_pending = False
+        self._refresh_collected(keep_page=True, show_loading=False, recent=True, automatic=True)
+
     def _sync_new_assets(self, *, immediate=False):
         # 只查询已订阅的事件，没有变化时不读取配置、访问文件或重建列表。
         source = self._archive_changes
-        if (source is None or self._disposed or not self._archive_visible
-                or self.tabs.currentIndex() != 0 or self._view_mode != "entries"):
+        if source is None or self._disposed:
             return
         try:
+            busy_keys = self._cover_busy | self._archive_reserved | {
+                key for key, state in self._dl_state.items() if state == "downloading"}
+            if busy_keys != self._archive_busy_keys:
+                self._archive_busy_keys = busy_keys
+                source.enqueue(p for p in self._archive_busy_deferred if p.is_relative_to(source.root))
+                self._archive_busy_deferred.clear()
             ready = source.ready(immediate=immediate)
         except Exception:
             self._archive_sync_unavailable()
             return
-        if (not ready or self._collected_loading or self._cover_busy or self._archive_reserved
-                or "downloading" in self._dl_state.values()):
+        # 隐藏时只收取内核通知，避免批量采集撑满系统缓冲；返回后再读文件和渲染。
+        if not self._archive_visible or self.tabs.currentIndex() != 0 or self._view_mode != "entries":
+            return
+        if not ready or self._collected_loading or self._receipt_save_running:
             return
         self._refresh_collected(keep_page=True, show_loading=False, sync=True)
+
+    def _busy_archive_entries(self):
+        busy = self._cover_busy | self._archive_reserved | {
+            key for key, state in self._dl_state.items() if state == "downloading"}
+        return [it for it in self._disk_items if self._dl_key(it) in busy] if busy else []
 
     def _acknowledge_archive_files(self, paths):
         # 回执已更新卡片，仍保留精确路径给特征失效和归属复核，不吞同名替换。
@@ -3806,12 +3848,17 @@ class AssetPage(BasePage):
             self.index_progress.setRange(0, 1)
 
     def _refresh_collected(self, keep_page=False, show_loading=True, refresh_disk=True, *, sync=False,
-                           rebuild=False, directories=(), entry_path=None):
-        """启动读 SQL，手动刷新发现磁盘差异，通知/选定目录局部核对。"""
+                           rebuild=False, directories=(), entry_path=None, recent=False, automatic=False):
+        """读 SQL；手动分最新、变动、重建三档，通知/选定目录局部核对。"""
         if self._search_timer.isActive():
             self._search_timer.stop()
             self._search_var = self.search_entry.text().strip()
         scope = self._collected_scope()
+        if (refresh_disk and not sync and not scope[1].startswith("files:")
+                and (recent or rebuild or (not directories and entry_path is None))):
+            self._archive_recent_pending = False
+        if scope != self._loaded_view_scope and self._receipt_save_pending:
+            self._flush_collected_view()  # 切换来源前先提交上一来源尚未保存的回执。
         if self._cover_cancel is not None and scope != self._loaded_view_scope:
             self._cover_cancel.set()
         # 筛选只使用当前完整清单，后台核对结束也会读取最新筛选条件。
@@ -3823,7 +3870,7 @@ class AssetPage(BasePage):
             self._apply_collected_view(scope, self._loaded_view_items,
                                        self._loaded_view_metadata, keep_page, refresh_options=False)
             return
-        if getattr(self, "_collected_loading", False):
+        if self._collected_loading or self._receipt_save_running:
             if (not refresh_disk and scope == self._collected_request_scope
                     and self._collected_pending is None):
                 if not keep_page:
@@ -3833,8 +3880,24 @@ class AssetPage(BasePage):
             self._cancel_index()
             # A → B → A：B 尚未显示时 A 的旧清单还在内存，但已经停止了 A 的通知。
             # 恢复来源时重新订阅通知，已有清单仍可复用。
-            self._collected_pending = (keep_page, show_loading, refresh_disk, rebuild, directories, entry_path)
+            self._collected_pending = (keep_page, show_loading, refresh_disk, rebuild, directories, entry_path, recent, automatic)
             return
+        # 最新刷新不取走窗口外的待处理通知，自动同步仍按原队列逐批完成。
+        notified = self._watch_archive(scope, drain=refresh_disk and entry_path is None and not recent, settled=sync)
+        changed_files = (set(notified) | set(map(Path, directories))) if entry_path is None else set()
+        busy_entries = self._busy_archive_entries() if scope == self._loaded_view_scope else []
+        if sync:
+            from toolbox.asset_delta import partition_changes
+            try:
+                changed_files, held = partition_changes(scope[0], changed_files, busy_entries)
+            except ValueError:
+                if self._archive_changes is not None:
+                    self._archive_changes.defer(changed_files)
+                return
+            if held and self._archive_changes is not None:
+                self._archive_changes.hold(held)
+            if not changed_files:
+                return
         self._collected_loading = True
         self._set_batch_enabled(False)
         self._collected_request_scope = scope
@@ -3845,11 +3908,14 @@ class AssetPage(BasePage):
         gen = self._reload_gen
         same_view = scope == self._loaded_view_scope
         previous_rows = {self._selection_key(it): it for it in self._loaded_view_items} if same_view else {}
-        notified = self._watch_archive(scope, drain=refresh_disk and entry_path is None)
-        changed_files = (set(notified) | set(map(Path, directories))) if entry_path is None else set()
+        # 当前来源已有完整快照时直接复用，不能每批目录通知再反序列化整库。
+        current = list(self._loaded_view_items) if same_view and not previous_error else None
+        current_metadata = dict(self._loaded_view_metadata) if current is not None else None
         delta = None
         run = _IndexRun("刷新此条" if entry_path is not None else
-                        "同步资源" if sync else "更新索引" if refresh_disk else "读取索引")
+                        "同步资源" if sync else "刷新最新（24小时内）" if recent else
+                        "整库重建" if rebuild else "更新目录" if directories else
+                        "刷新变动" if refresh_disk else "读取索引")
         self._set_index_run(run)
         if not keep_page:
             self._collected_page = 1
@@ -3864,14 +3930,15 @@ class AssetPage(BasePage):
         def load():
             nonlocal delta
             if not scope[1].startswith("files:") and not rebuild:
-                cached = asset_index.fetch_view(*scope)
+                cached = ({"items": current, "metadata": current_metadata} if current is not None
+                          else asset_index.fetch_view(*scope))
                 restored = None if cached is None else asset_archive.restore_cached_entries(
                     scope[0], cached["items"], cached["metadata"])
                 if restored is None:
                     raise RuntimeError("asset_index_missing")
                 items, metadata = restored
-                discover = refresh_disk and not sync and not directories and entry_path is None
-                if not refresh_disk or (not changed_files and not discover and entry_path is None):
+                discover = refresh_disk and not recent and not sync and not directories and entry_path is None
+                if not refresh_disk or (not changed_files and not discover and not recent and entry_path is None):
                     if metadata != cached["metadata"]:
                         run.progress("更新缓存格式")
                         run.saving = True
@@ -3882,7 +3949,7 @@ class AssetPage(BasePage):
                 delta, metadata = update_catalog(
                     scope[0], scope[1], items, changed_files, metadata, progress=run.progress,
                     cancel=run.cancelled.is_set, saving=lambda: setattr(run, 'saving', True),
-                    discover=discover, entry_path=entry_path)
+                    discover=discover, recent=recent, entry_path=entry_path, busy_entries=busy_entries)
                 return delta.items, metadata, False
             if not refresh_disk:
                 cached = asset_index.fetch_view(*scope)
@@ -3943,6 +4010,11 @@ class AssetPage(BasePage):
                     self.archive_summary.setText(f"已取消（{run.status()[0]}），点击刷新重新核对")
                     return
                 if err:
+                    if str(err) == "asset_delta_busy":
+                        self._collected_view_error = previous_error
+                        if not sync:
+                            self.app.toast("相关作品仍在下载或补图，本次刷新未保存，完成后可重试", "info")
+                        return  # 关联作品仍在写入，回执或任务状态变化后再核对。
                     self._collected_view_error = (previous_error if entry_path is not None and same_view
                                                   else str(err or "unknown"))
                     if not same_view:
@@ -3952,7 +4024,9 @@ class AssetPage(BasePage):
                     elif err == "asset_index_save_failed":
                         self.app.toast("索引保存失败，请检查磁盘空间和目录权限后刷新", "error")
                     elif err == "asset_index_missing":
-                        self.app.toast("尚无可用归档索引，请在刷新菜单中选择完整重建索引", "info")
+                        self.app.toast("尚无可用归档索引，请在刷新菜单中选择整库重建", "info")
+                    elif str(err) == "asset_delta_recent_limit":
+                        self.app.toast("近24小时变动超过单批上限，本次未保存，请选择刷新变动", "warning")
                     elif str(err) == "asset_delta_entry_missing":
                         self.app.toast("此条已不在当前索引，请刷新变动后重新选择", "info")
                     elif str(err).startswith("asset_delta_"):
@@ -3971,28 +4045,36 @@ class AssetPage(BasePage):
                         and metadata == self._loaded_view_metadata
                         and items == self._loaded_view_items):
                     if self._view_mode == "entries":
-                        self._rebuild_folder_options(items)
-                        self._sync_select_all()
+                        if not sync and not recent:
+                            self._rebuild_folder_options(items)
+                        if not recent:
+                            self._sync_select_all()
                     elif self._data_preview_ui and self._data_preview_ui.get("recheck"):
                         # 数据库可能已更新，文件清单仍然相同。只复核预览，不重建列表。
                         self._data_preview_ui["recheck"]()
                 else:
                     self._apply_collected_view(scope, items, metadata, keep_page, changed_keys=changed_covers,
-                                               reuse_rows=same_view and self._view_mode == "entries" and not rebuild)
+                                               reuse_rows=same_view and self._view_mode == "entries" and not rebuild,
+                                               refresh_folders=not sync)
                 self._collected_refreshed_at = time.monotonic()
                 if entry_path is not None:
                     self.app.toast("此条已刷新并保存索引", "success")
+                elif refresh_disk and not sync and not automatic and not directories and self._view_mode == "entries":
+                    self.app.toast(f"{run.title}完成，资产库清单已更新", "success")
                 if (self._view_mode == "entries" and self._ever_shown and not from_cache
                         and entry_path is None):
                     changed_items = None if rebuild else [it for it in items
                         if it != previous_rows.get(self._selection_key(it))]
-                    self._backfill_bili_covers(changed_items)
+                    if changed_items is None or changed_items:
+                        self._backfill_bili_covers(changed_items)
             finally:
                 if (changed_files and (err or run.cancelled.is_set() or gen != self._reload_gen)
                         and self._archive_changes is not None
                         and self._archive_changes.root == Path(scope[0])):
                     retry = (changed_files - set(map(Path, directories))
                              if str(err) == 'asset_delta_path_invalid' else changed_files)
+                    if str(err) == 'asset_delta_busy':
+                        self._archive_busy_deferred.update(retry)
                     self._archive_changes.defer(retry)
                 self._collected_loading = False
                 self._set_index_run(None)
@@ -4000,9 +4082,12 @@ class AssetPage(BasePage):
                 self._collected_pending = None
                 if pending is not None and not self._disposed:
                     self._refresh_collected(*pending[:3], rebuild=pending[3], directories=pending[4],
-                                            entry_path=pending[5])
+                                            entry_path=pending[5], recent=pending[6], automatic=pending[7])
                 elif not self._disposed:
                     self._set_batch_enabled(self._view_mode == "entries" and not self._collected_view_error)
+                if self._receipt_save_pending:
+                    self._flush_collected_view()
+                self._refresh_latest_on_enter()
 
         try:
             run_bg(work, done)
@@ -6462,14 +6547,43 @@ class AssetPage(BasePage):
         self._persist_collected_view()
 
     def _persist_collected_view(self):
-        """回执同步保存完整清单，启动直接读库时也能恢复已完成的局部更新。"""
-        scope = self._loaded_view_scope
-        if (self._collected_loading or self._collected_view_error or not scope
-                or not scope[1].startswith("entries:") or scope != self._collected_scope()):
+        """回执立即显示，短时间多次变动合并为一次后台保存。"""
+        self._receipt_save_pending = True
+        if not self._receipt_save_timer.isActive():
+            self._receipt_save_timer.start()
+
+    def _flush_collected_view(self):
+        if not self._receipt_save_pending or self._receipt_save_running:
             return
+        if self._collected_loading:
+            return  # 核对任务收尾后保存，避免旧快照覆盖新清单。
+        scope = self._loaded_view_scope
+        if self._collected_view_error or not scope or not scope[1].startswith("entries:"):
+            return
+        from copy import deepcopy
+        self._receipt_save_timer.stop()
+        self._receipt_save_pending = False
+        self._receipt_save_running = True
         self._loaded_view_items = self._disk_items
-        if not asset_index.save_view(scope[0], self._disk_items, scope[1], self._loaded_view_metadata):
-            self.app.toast("索引保存失败，本次变更尚未保存，请点击刷新重试", "error")
+        items = [deepcopy({k: v for k, v in it.items() if k != "raw_data"}) for it in self._disk_items]
+        metadata = deepcopy(self._loaded_view_metadata)
+
+        def done(saved, err):
+            self._receipt_save_running = False
+            if err or not saved:
+                self.app.toast("索引保存失败，本次变更尚未保存，请点击刷新重试", "error")
+            pending, self._collected_pending = self._collected_pending, None
+            if pending is not None and not self._disposed:
+                self._refresh_collected(*pending[:3], rebuild=pending[3], directories=pending[4],
+                                        entry_path=pending[5], recent=pending[6], automatic=pending[7])
+            if self._receipt_save_pending:
+                self._flush_collected_view()
+            self._refresh_latest_on_enter()
+
+        try:
+            run_bg(lambda: asset_index.save_view(scope[0], items, scope[1], metadata), done)
+        except RuntimeError:
+            done(False, "asset_index_start_failed")
 
     def _refresh_item_row(self, it) -> bool:
         """单条下载完成后的行级刷新：只换这一张卡片，不整页重渲染（滚动不跳底）。
@@ -7316,6 +7430,8 @@ class AssetPage(BasePage):
 
     def on_show(self):
         self._cover_paused = False
+        if not self._archive_visible:
+            self._archive_recent_pending = True
         self._archive_visible = True
         self._ov_page_visible = True
         if self._ov_event_view_active():
@@ -7328,6 +7444,7 @@ class AssetPage(BasePage):
             else:
                 if self._view_mode == "entries" and self._archive_changes is None:
                     self._watch_archive(self._loaded_view_scope)
+        self._refresh_latest_on_enter()
         self._resume_archive_sync()
         # 首次显示归档时优先核对清单。切入采集记录本来就会刷新，
         # 仅在该页可见时才需要额外处理离开资产库后再返回的情况。

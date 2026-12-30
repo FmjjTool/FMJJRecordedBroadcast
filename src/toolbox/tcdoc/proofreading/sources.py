@@ -53,10 +53,15 @@ _TCDOC_JSON_FIELDS = ("data_json", "cols_json", "before_json", "after_json",
 
 # id 是持久化方案的键，中文名称和导航路径只用于显示。
 _CATALOG = (
+    ("download_files", "download 完整目录", "本地数据 → download 完整目录", ("业务数据", "文档", "数据库", "附件属性")),
     ("collected", "采集结果", "内容采集 → 采集结果", ("SQLite", "JSON", "XLSX", "Markdown")),
     ("collected_exports", "已获取数据", "内容采集 → 已获取数据", ("JSON", "JSONL", "XLSX", "Markdown", "CSV", "TXT")),
     ("increment", "采集增量归档", "内容采集 → 采集任务 → 增量模式", ("SQLite",)),
     ("video_comments", "视频评论", "内容采集 → 采集工具 → 视频评论", ("JSON", "TXT", "图片")),
+    ("video_danmaku", "作品弹幕", "内容采集 → 采集工具 → 作品弹幕", ("XML", "JSON", "ASS", "CSV", "TXT")),
+    ("netease_fans", "网易云乐迷团", "内容采集 → 采集工具 → 乐迷团统计", ("JSON",)),
+    ("chat_history", "聊天记录", "本地工具 → 聊天记录", ("SQLite", "JSON", "CSV", "TXT", "PDF")),
+    ("webwiki_metrics", "站点访问统计", "本地数据 → 站点访问统计", ("SQLite",)),
     ("wechat", "公众号文章", "内容采集 → 采集工具 → 公众号文章", ("SQLite", "HTML", "DOCX", "Markdown", "PDF", "CSV")),
     ("bili_resources", "B站资源", "内容采集 → 采集工具 → B站资源", ("图片", "视频", "SVGA")),
     ("douyin_emoji", "抖音表情", "内容采集 → 采集工具 → 抖音表情", ("PNG", "GIF", "WebP", "JPEG")),
@@ -128,6 +133,7 @@ class _Input:
     context: dict = field(default_factory=dict)
     supplement: bool = False
     metadata_only: bool = False
+    attributes_only: bool = False
     allow_missing_tables: bool = False
 
 
@@ -170,6 +176,12 @@ def discover_sources(*, roots=None, cancel=None, progress=None) -> dict:
         return result
     for source in catalog():
         sid = source["id"]
+        if sid == "download_files":
+            # Full inventory is explicit and lazy; refreshing the source menu
+            # must not recursively scan repositories or the download tree.
+            if _safe(resolved["export"], resolved["export"]).is_dir():
+                result["sources"].append(source)
+            continue
         if sid in _ATTACHMENT_ONLY:
             continue
         if sid == "tcdoc_history":
@@ -347,6 +359,18 @@ def _stamp(path: Path, root: Path, cancel=None) -> dict:
                     raise SourceError("业务库存在未完成的事务日志，请等待原功能保存完成后重新读取")
                 result[key].update(_digest(sidecar, root, cancel, limit=readers.MAX_DB_BYTES))
     return result
+
+
+def _attribute_stamp(path, root, cancel=None):
+    """File-property references do not read or hash multi-gigabyte media bodies."""
+    _check(cancel)
+    path = _safe(path, root)
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise SourceError("附件属性来源不是普通单链接文件")
+    return {"path": str(path), "size": info.st_size, "mtime_ns": info.st_mtime_ns,
+            "ctime_ns": info.st_ctime_ns, "inode": info.st_ino, "device": info.st_dev,
+            "properties_only": True}
 
 
 def _scan(root, depth, accept: Callable[[Path, tuple], bool], *, cancel=None, work=False,
@@ -703,6 +727,23 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
         root = category("video_comments")
         files = find_files(root, 2, lambda p, _: p.name in {"comments.json", "comments.txt"}, cancel)
         return _prefer(files), []
+    if sid == "video_danmaku":
+        return find_files(category("video_danmaku"), 4, ext({".xml", ".json", ".jsonl", ".ass", ".csv", ".txt"}), cancel), []
+    if sid == "netease_fans":
+        files = find_files(category("netease_fans"), 2, lambda p, _: p.suffix.lower() == ".json"
+                           and (p.name == "latest.json" or p.name.startswith("乐迷团统计_")), cancel)
+        return _history(files, {"latest.json"}), []
+    if sid == "chat_history":
+        root = category("chat_export")
+        files = find_files(root, 4, lambda p, _: p.name == "chat_export.db" or
+                           p.suffix.lower() in {".json", ".csv", ".txt", ".pdf"}, cancel)
+        for item in files:
+            if item.path.name == "chat_export.db":
+                item.tables = ("conversations", "messages")
+        return files, []
+    if sid == "webwiki_metrics":
+        root = category("webwiki_monitor")
+        return [_Input(root / "访问统计.db", root, tables=("snapshots",))], []
     if sid == "wechat":
         root = Path(str(convert["wechat_custom_dir"])) if convert.get("wechat_use_custom_dir") and convert.get("wechat_custom_dir") else category("wechat")
         if probe is not None:
@@ -1151,13 +1192,14 @@ def _read(sid, inputs, cancel, progress, *, max_bytes=None, row_limit=None):
             raise SourceError("业务来源不是可读取文件")
         if sid == "collected_exports" and path.stat().st_nlink != 1:
             raise SourceError("来源文件包含硬链接，未读取")
-        if max_bytes is not None and input_bytes + path.stat().st_size > max_bytes:
+        if not item.attributes_only and max_bytes is not None and input_bytes + path.stat().st_size > max_bytes:
             raise SourceError("本批文件内容超过读取上限，请重读目录重新划分批次或选择具体导出文件")
         location = path.relative_to(item.root).as_posix()
         caption = f"{_BY_ID[sid][1]} {number}/{len(inputs)} · {location}"
         _notify(progress, f"核验{caption}", number, len(inputs))
-        stamp = _stamp(path, item.root, cancel)
-        input_bytes += stamp["size"]
+        stamp_reader = _attribute_stamp if item.attributes_only else _stamp
+        stamp = stamp_reader(path, item.root, cancel)
+        input_bytes += 0 if item.attributes_only else stamp["size"]
         if max_bytes is not None and input_bytes > max_bytes:
             raise SourceError("本批文件在读取前发生变化并超过上限，请重读来源目录")
         _notify(progress, f"读取{caption}", number, len(inputs))
@@ -1167,18 +1209,25 @@ def _read(sid, inputs, cancel, progress, *, max_bytes=None, row_limit=None):
             _notify(progress, f"读取{caption} · {message}", number, len(inputs))
 
         kwargs = {"root": item.root, "cancel": cancel, "progress": reader_progress}
+        if row_limit is not None:
+            kwargs["sample_rows"] = row_limit
         if item.tables is not None:
             kwargs["allowed_tables"] = item.tables
             if item.allow_missing_tables:
                 kwargs["allow_missing_tables"] = True
-        if item.metadata_only:
+        if item.attributes_only:
+            parsed = [{"key": "文件属性", "name": "文件属性", "format": path.suffix[1:].upper() or "FILE",
+                       "status": "metadata", "message": "仅提供文件属性参考，未解析或识别附件正文",
+                       "rows": [{"文件名": path.name, "相对路径": location, "文件类型": path.suffix.lower(),
+                                 "文件大小": stamp["size"], "修改时间戳": stamp["mtime_ns"] / 1_000_000_000}], "evidence": []}]
+        elif item.metadata_only:
             parsed = [{"key": "附件属性", "name": "附件属性", "format": "ZIP",
                        "status": "metadata", "message": "仅展示文件属性，未展开或解密证据包",
                        "rows": [{"文件名": path.name, "文件大小": path.stat().st_size}], "evidence": []}]
         else:
             parsed = readers.read_file(path, **kwargs)
         _check(cancel)
-        if _stamp(path, item.root, cancel) != stamp:
+        if stamp_reader(path, item.root, cancel) != stamp:
             raise SourceError("来源在读取期间发生变化，请等待原功能保存完成后重新读取")
         if not isinstance(parsed, list):
             raise SourceError("格式读取器未返回有效数据集")
@@ -1189,6 +1238,11 @@ def _read(sid, inputs, cancel, progress, *, max_bytes=None, row_limit=None):
                     raise SourceError(f"所选批次第 {number} 个文件读取失败：{reason}；本批未返回记录，请检查原导出文件后重读")
         if sid in {"tracker_metrics", "music_tracker"} and item.tables is not None:
             parsed = _tracker_parameters(parsed, cancel)
+        elif sid == "download_files" and path.name == "账号历史.db":
+            metrics = [data for data in parsed if _table(data) in {"records", "record_extra"}]
+            if metrics:
+                parsed = (_tracker_parameters(metrics, cancel)
+                          + [data for data in parsed if _table(data) not in {"records", "record_extra"}])
         context = {**_context(sid, parsed, group=item.group), **item.context}
         for dataset in parsed:
             _check(cancel)
@@ -1222,7 +1276,7 @@ def _read(sid, inputs, cancel, progress, *, max_bytes=None, row_limit=None):
             key = logical + (f"（{fmt}）" if fmt else "") + (" · " + status if failed else "")
             if group_key not in groups:
                 groups[group_key] = _dataset(sid, key, status=status, format=fmt, message=str(dataset.get("message") or ""))
-                if sid == "collected_exports":
+                if sid in {"collected_exports", "download_files"}:
                     groups[group_key]["navigation_path"] = item.group.split(" / ")
                     groups[group_key]["display_name"] = key.removeprefix(item.group + " / ")
                 seen[group_key] = set()
@@ -1259,7 +1313,7 @@ def _read(sid, inputs, cancel, progress, *, max_bytes=None, row_limit=None):
                             number, len(inputs))
                     _check(cancel)
                 row = _unpack(original, strict=item.tables is not None,
-                              extra_json=_TCDOC_JSON_FIELDS if sid == "tcdoc_history" else ())
+                              extra_json=_TCDOC_JSON_FIELDS if sid in {"tcdoc_history", "download_files", "chat_history"} else ())
                 if row_context:
                     row.setdefault("_source_context", {}).update(row_context)
                 if max_bytes is not None:
@@ -1283,6 +1337,17 @@ def _read(sid, inputs, cancel, progress, *, max_bytes=None, row_limit=None):
                 target["status"] = "empty"
         _notify(progress, f"已读取{caption} · 累计 {row_count} 条记录", number, len(inputs))
     return list(groups.values())
+
+
+def _reference_inputs(inputs):
+    """Bound parsing per business group; never parse the full source to sample it."""
+    selected, counts = [], {}
+    for item in inputs:
+        group = (item.group, item.path.suffix.lower())
+        if counts.get(group, 0) < _REFERENCE_ROWS:
+            selected.append(item)
+            counts[group] = counts.get(group, 0) + 1
+    return selected
 
 
 def _metrics_source(cancel, progress):
@@ -1327,7 +1392,7 @@ def _metrics_source(cancel, progress):
     return result
 
 
-def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False, batch=None, reference=False) -> list[dict]:
+def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False, batch=None, reference=False, locate=None) -> list[dict]:
     """自动读取某一业务来源；全量记录留在数据集，UI 自行分页。
 
     roots 注入本地格式来源目录；账户指标始终走当前账户的受控 reader，不能
@@ -1345,13 +1410,35 @@ def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False
     try:
         if type(lazy) is not bool or type(reference) is not bool:
             raise SourceError("来源读取方式无效，请重新选择")
-        if reference and (sid != "collected_exports" or not lazy and batch is None):
+        if locate is not None and (sid != "download_files" or not lazy or not isinstance(locate, str)):
+            raise SourceError("此来源不支持保存位置定位")
+        grouped = sid in {"collected_exports", "download_files"}
+        if reference and grouped and not lazy and batch is None:
             raise SourceError("参考取样需先选择已获取数据分组")
-        if (lazy or batch is not None) and (sid != "collected_exports" or lazy and batch is not None):
+        if (lazy or batch is not None) and (not grouped or lazy and batch is not None):
             raise SourceError("此来源不支持所选批次读取方式")
-        metrics = _metrics_source(cancel, progress) if sid == "tcdoc_history" else []
+        if sid == "download_files" and not reference:
+            raise SourceError("download 完整目录仅提供模板参考，请先选择参考分组")
+        metrics = _metrics_source(cancel, progress) if sid == "tcdoc_history" and not reference else []
         r = _roots(roots)
-        if lazy or batch is not None:
+        if sid == "download_files":
+            from . import download_reference
+            if lazy:
+                result = download_reference.index(r["export"], cancel, progress,
+                                                  folder=download_reference.locate_folder(locate))
+            elif isinstance(batch, dict) and "folder" in batch:
+                result = download_reference.open_folder(r["export"], batch, cancel, progress)
+            else:
+                inputs = download_reference.inputs(r["export"], batch, cancel)
+                result = _read(sid, inputs, cancel, progress,
+                               max_bytes=_MAX_EXPORT_BATCH_BYTES, row_limit=_REFERENCE_ROWS)
+                descriptor_id = download_reference._identifier("g", batch["group"])
+                for data in result:
+                    data["legacy_dataset_id"] = data["id"]
+                    data["id"] = descriptor_id + "/" + data["id"].rsplit("/", 1)[-1]
+                    data["source_batch_id"] = descriptor_id
+            fallback = []
+        elif lazy or batch is not None:
             root = r["export"] / "已获取数据"
             if lazy:
                 result = _export_batches(root, cancel, progress, reference=reference)
@@ -1381,14 +1468,25 @@ def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False
             fallback = []
         else:
             primary, fallback = _plan(sid, r, cancel, progress)
-            result = _read(sid, primary, cancel, progress)
+            if reference:
+                primary = _reference_inputs(primary)
+            result = _read(sid, primary, cancel, progress,
+                           row_limit=_REFERENCE_ROWS if reference else None)
         if fallback and not any(item["rows"] and item["status"] in {"ready", "metadata"} for item in result):
-            result += _read(sid, fallback() if callable(fallback) else fallback, cancel, progress)
+            selected = fallback() if callable(fallback) else fallback
+            result += _read(sid, _reference_inputs(selected) if reference else selected, cancel, progress,
+                            row_limit=_REFERENCE_ROWS if reference else None)
         if metrics:
             if sum(len(item["rows"]) for item in metrics + result) > _MAX_ROWS:
                 raise SourceError("文档历史超过来源读取上限，未返回不完整数据")
             result = metrics + result
         _check(cancel)
+        if reference:
+            for data in result:
+                data["reference_only"] = True
+                if data.get("status") in {"ready", "metadata", "empty"}:
+                    data["message"] = (f"参考样本 {len(data['rows'])} 条；每分组最多 5 文件、每数据集最多 5 条；"
+                                       "仅供配置和测试对应。" + str(data.get("message") or ""))
         if result:
             return result
         return [_dataset(sid, "尚无已保存成果", message="请先在“" + _BY_ID[sid][2] +

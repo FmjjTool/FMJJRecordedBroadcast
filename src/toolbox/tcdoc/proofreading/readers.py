@@ -236,7 +236,7 @@ def _json_datasets(value, fmt="JSON", prefix=""):
     return out
 
 
-def _json_lines(data, check):
+def _json_lines(data, check, sample_rows=None):
     rows = []
     text = decode_text(data)
     for number, line in enumerate(text.splitlines(), 1):
@@ -250,6 +250,8 @@ def _json_lines(data, check):
         except ReaderError as exc:
             raise ReaderError(f"JSONL 第 {number} 行无效；整批未作为成功结果返回") from exc
         rows.append(value if isinstance(value, dict) else {"value": value})
+        if sample_rows is not None and len(rows) >= sample_rows:
+            break
         if len(rows) > MAX_ROWS:
             raise ReaderError("JSONL 行数超过安全上限，未返回部分数据")
     return [dataset("records", "记录", "JSONL", rows, evidence=[{"kind": "line_order", "first_line": 1}])]
@@ -268,7 +270,7 @@ def _headers(values):
     return out
 
 
-def _csv(data, suffix, check):
+def _csv(data, suffix, check, sample_rows=None):
     text = decode_text(data)
     if not text.strip():
         return [dataset("table", "表格", suffix[1:].upper(), [])]
@@ -284,6 +286,8 @@ def _csv(data, suffix, check):
             if len(raw) > MAX_ROWS or width > MAX_COLUMNS:
                 raise ReaderError("表格行数或列数超过安全上限")
             raw.append(row)
+            if sample_rows is not None and len(raw) > sample_rows:
+                break
     except csv.Error as exc:
         raise ReaderError("CSV/TSV 引号、列分隔或单元格大小无效") from exc
     if not raw:
@@ -351,7 +355,7 @@ def _cell(value):
     return value
 
 
-def _excel(path, check):
+def _excel(path, check, sample_rows=None):
     try:
         from openpyxl import load_workbook
     except ImportError:
@@ -373,7 +377,7 @@ def _excel(path, check):
         out = []
         for sheet in workbook.worksheets:
             check()
-            if (sheet.max_row or 0) > MAX_ROWS + 1 or (sheet.max_column or 0) > MAX_COLUMNS:
+            if (sample_rows is None and (sheet.max_row or 0) > MAX_ROWS + 1) or (sheet.max_column or 0) > MAX_COLUMNS:
                 raise ReaderError("Excel 工作表行列数量超过安全上限")
             # Some producer files understate their used range; do not lose cells
             # merely because the workbook dimension metadata is stale.
@@ -400,6 +404,8 @@ def _excel(path, check):
                 if any(value is not None and value != "" for value in values):
                     raw_rows.append(values)
                     width = max(width, len(values))
+                    if sample_rows is not None and len(raw_rows) >= sample_rows:
+                        break
             names = _headers(raw_headers + [None] * (width - len(raw_headers)))
             rows = [{name: values[index] if index < len(values) else None for index, name in enumerate(names)}
                     for values in raw_rows]
@@ -427,7 +433,7 @@ def _copy(source, target, check):
             writer.write(block)
 
 
-def _sqlite(path, root, check, notify, allowed_tables, allow_missing_tables=False):
+def _sqlite(path, root, check, notify, allowed_tables, allow_missing_tables=False, sample_rows=None):
     if allow_missing_tables and allowed_tables is None:
         raise ReaderError("兼容旧库缺表时必须指定业务表白名单，未读取全库")
     # Do not import database owners: many read-looking functions initialise or migrate.
@@ -504,7 +510,16 @@ def _sqlite(path, root, check, notify, allowed_tables, allow_missing_tables=Fals
                                        message="不执行 SQLite 虚拟表或扩展模块"))
                     continue
                 quoted = '"' + name.replace('"', '""') + '"'
-                cursor = connection.execute("SELECT * FROM " + quoted)
+                query = "SELECT * FROM " + quoted
+                related = (sample_rows is not None and name == "record_extra"
+                           and selected is not None and {"records", "record_extra"} <= selected
+                           and any(table == "records" for table, _sql in tables))
+                if related:
+                    # Extension rows are parameters of the sampled parent records.
+                    # Limiting this table independently would silently drop fields.
+                    cursor = connection.execute(query + ' WHERE record_id IN (SELECT id FROM "records" LIMIT ?)', (sample_rows,))
+                else:
+                    cursor = connection.execute(query + " LIMIT ?", (sample_rows,)) if sample_rows is not None else connection.execute(query)
                 names = [column[0] for column in cursor.description or ()]
                 if len(names) > MAX_COLUMNS or any(_secret_key(column) for column in names):
                     raise ReaderError("SQLite 列数超过安全上限或包含认证字段")
@@ -521,6 +536,9 @@ def _sqlite(path, root, check, notify, allowed_tables, allow_missing_tables=Fals
                     if len(rows) > MAX_ROWS or total_rows > MAX_TOTAL_ROWS:
                         raise ReaderError("SQLite 记录数超过安全上限，未返回部分表格")
                 message = "BLOB 仅登记字节数，不将二进制当作文本" if binary else "使用源库及 WAL 的一致只读副本"
+                if sample_rows is not None:
+                    message = (f"仅参考取样，最多 {sample_rows} 条主记录"
+                               + ("及其完整扩展参数；" if related else "；") + message)
                 evidence = {"table": name, "snapshot": "stable_db_and_wal"}
                 if allow_missing_tables:
                     evidence.update(selection="allowed_tables_only", missing_tables=sorted(missing))
@@ -672,7 +690,7 @@ def _other_archive(path, check):
                     message="仅限有界目录读取；不自动解密、解压或执行包内文件")]
 
 
-def _finish(result, check):
+def _finish(result, check, sample_rows=None):
     if len(result) > MAX_DATASETS:
         raise ReaderError("数据集数量超过安全上限")
     total, keys = 0, set()
@@ -684,6 +702,9 @@ def _finish(result, check):
         rows = item["rows"]
         if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
             raise ReaderError("读取器返回了无效记录结构")
+        if sample_rows is not None:
+            rows = item["rows"] = rows[:sample_rows]
+            item["message"] = (f"仅参考取样，最多 {sample_rows} 条；" + str(item.get("message") or ""))
         total += len(rows)
         if len(rows) > MAX_ROWS or total > MAX_TOTAL_ROWS:
             raise ReaderError("记录数量超过安全上限，未返回部分数据")
@@ -693,7 +714,7 @@ def _finish(result, check):
 
 
 def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=None,
-              allow_missing_tables=False, text_mode="auto"):
+              allow_missing_tables=False, text_mode="auto", sample_rows=None):
     """Return complete datasets or an explicit failure; only cancellation raises.
 
     allowed_tables optionally narrows a SQLite read to registered business tables.
@@ -719,16 +740,20 @@ def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=Non
         path, root = _safe_path(path, root)
         if text_mode not in {"auto", "lines", "table"}:
             raise ReaderError("文本读取方式无效，请重新选择")
+        if sample_rows is not None and (type(sample_rows) is not int or not 1 <= sample_rows <= 5):
+            raise ReaderError("参考取样数量必须为 1 至 5 条")
         suffix = path.suffix.lower()
         fmt = suffix.lstrip(".").upper() or "UNKNOWN"
         before = _stamp(path)
         notify("正在只读解析业务数据")
         if suffix in _DATABASE:
-            return _finish(_sqlite(path, root, check, notify, allowed_tables, allow_missing_tables), check)
+            # SQLite applies the row bound at SELECT; companion parameter rows
+            # must reach the source adapter intact before parent records are built.
+            return _finish(_sqlite(path, root, check, notify, allowed_tables, allow_missing_tables, sample_rows), check)
         if suffix in _EXCEL or suffix in (".zip", ".tcdoc", ".livp"):
             if before[2] > MAX_ARCHIVE_BYTES:
                 raise ReaderError("压缩文件大小超过安全上限")
-            result = _excel(path, check) if suffix in _EXCEL else _archive(path, check)
+            result = _excel(path, check, sample_rows) if suffix in _EXCEL else _archive(path, check)
         elif suffix in IMAGE_SUFFIXES | AUDIO_SUFFIXES | VIDEO_SUFFIXES | {".svg", ".svga"}:
             result = read_media(path, check=check, read_bytes=lambda value: _read_bytes(value, check))
         elif suffix in _OTHER_ARCHIVES:
@@ -741,6 +766,10 @@ def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=Non
         elif suffix == ".bin":
             result = [dataset("media", "附件属性", "BIN", [{"size_bytes": before[2]}], status="metadata",
                               message="未知二进制仅登记附件；实时弹幕帧解析不等于任意 BIN 文件可解析")]
+        elif sample_rows is not None and suffix not in _DOCUMENTS | {".json", ".bcc", ".jsonl", ".ndjson", ".jsonlines", ".csv", ".tsv"}:
+            result = [dataset("file", "文件属性", fmt,
+                              [{"file_name": path.name, "extension": suffix, "size_bytes": before[2]}],
+                              status="metadata", message="仅登记文件属性；此格式尚无内容解析器，未读取正文")]
         else:
             data = _read_bytes(path, check)
             if suffix in (".json", ".bcc"):
@@ -749,9 +778,9 @@ def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=Non
                     raise ReaderError("BCC 缺少 body 字幕数组")
                 result = _json_datasets(value, fmt)
             elif suffix in (".jsonl", ".ndjson", ".jsonlines"):
-                result = _json_lines(data, check)
+                result = _json_lines(data, check, sample_rows)
             elif suffix in (".csv", ".tsv"):
-                result = _csv(data, suffix, check)
+                result = _csv(data, suffix, check, sample_rows)
             elif suffix in _DOCUMENTS:
                 if suffix == ".txt" and text_mode == "auto":
                     lines = [line for line in decode_text(data).splitlines() if line.strip()]
@@ -759,7 +788,7 @@ def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=Non
                 else:
                     is_jsonl = False
                 if suffix == ".txt" and text_mode == "table":
-                    result = _csv(data, suffix, check)
+                    result = _csv(data, suffix, check, sample_rows)
                 elif suffix == ".txt" and text_mode == "lines":
                     rows = []
                     for number, line in enumerate(io.StringIO(decode_text(data)), 1):
@@ -769,9 +798,11 @@ def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=Non
                             if len(rows) >= MAX_ROWS:
                                 raise ReaderError("逐行文本记录超过安全上限，未返回部分数据")
                             rows.append({"line_no": number, "text": line})
+                            if sample_rows is not None and len(rows) >= sample_rows:
+                                break
                     result = [dataset("lines", "逐行文本", "TXT", rows)]
                 elif is_jsonl:
-                    result = _json_lines(data, check)
+                    result = _json_lines(data, check, sample_rows)
                 else:
                     if suffix == ".docx":
                         with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -783,7 +814,7 @@ def read_file(path, *, root=None, cancel=None, progress=None, allowed_tables=Non
         check()
         if before != _stamp(path):
             raise ReaderError("数据文件正在更新，请采集完成后重试")
-        return _finish(result, check)
+        return _finish(result, check, sample_rows)
     except InterruptedError:
         raise
     except (ReaderError, DocumentError, MediaError) as exc:

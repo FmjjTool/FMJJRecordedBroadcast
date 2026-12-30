@@ -12,12 +12,15 @@ def _key(path):
 
 
 def _within(path, parent):
-    # 逐段比较保留词法范围语义，避免为每次判断构造整条祖先 Path 链。
-    parts, base = path.parts, parent.parts
-    return (os.path.normcase(path.anchor) == os.path.normcase(parent.anchor)
-            and len(parts) >= len(base)
-            and all(os.path.normcase(a) == os.path.normcase(b)
-                    for a, b in zip(parts, base)))
+    # Path 已统一分隔符；整段前缀含目录边界，不把同名前缀兄弟目录算作子目录。
+    # 这里仍是词法判断，不解析链接或消去 ..；磁盘链防护保留在 _target/扫描器。
+    if os.path.normcase(path.anchor) != os.path.normcase(parent.anchor):
+        return False
+    if not parent.parts:
+        return True
+    value = os.path.normcase(str(path))
+    base = os.path.normcase(str(parent)).rstrip(os.sep)
+    return value == base or value.startswith(base + os.sep)
 
 
 def _sources(entry):

@@ -100,8 +100,9 @@ class ArchiveChanges:
         self._sources = []
         self.reopen = False
         self.uncertain = set()
-        self._blocked = False
+        self._blocked_paths = set()
         self._changes = set()
+        self._stamps = {}
         self._first = self._last = self._root_check = 0.0
         leaves = {mapping[key] for mapping in (LEGACY_EXPORT_CATEGORIES, EXPORT_CATEGORIES)
                   for key in ("video_data", "bili_resource")}
@@ -155,16 +156,26 @@ class ArchiveChanges:
                     # 改名移入整目录时 Windows 不会逐个报告里面的文件。
                     if action == 3 or rel.name.startswith("."):
                         continue
-                if not self._changes:
-                    self._first = now
-                self._last = now
-                self._changes.add(source.path / rel)
-                self._blocked = False
+                path = source.path / rel
+                path = next((parent for parent in path.parents if parent in self._changes), path)
+                first = self._stamps.get(path, (now, now))[0]
+                self._stamps[path] = (first, now)
+                self._changes.add(path)
+                self._blocked_paths.discard(path)
                 if len(self._changes) > 4096:
-                    self.reopen = True
-                    self.uncertain.add(source.path)
-                    self._changes.clear()
-                    return True
+                    # 隐藏页长批次只合并实际变化的父目录，不丢弃其它账号的通知。
+                    parents = {p.parent for p in self._changes}
+                    compact = {p for p in parents if not any(a in parents for a in p.parents)}
+                    if len(compact) > 4096:
+                        self.reopen = True
+                        self.uncertain.add(source.path)
+                        self._changes.clear()
+                        self._stamps.clear()
+                        self._blocked_paths.clear()
+                        return True
+                    self._changes = compact
+                    self._stamps = {p: (now, now) for p in compact}
+                    self._blocked_paths.intersection_update(compact)
         return received
 
     def ready(self, *, immediate=False):
@@ -180,8 +191,12 @@ class ArchiveChanges:
         for _ in range(4):
             if self.reopen or not self._poll(now):
                 break
-        return self.reopen or (bool(self._changes) and (immediate or not self._blocked) and (
-            immediate or now - self._last >= 0.45 or now - self._first >= 4))
+        return self.reopen or any(immediate or (path not in self._blocked_paths
+                                 and self._settled(path, now)) for path in self._changes)
+
+    def _settled(self, path, now):
+        first, last = self._stamps.get(path, (0.0, 0.0))
+        return now - last >= 0.2 or now - first >= 1.0
 
     def acknowledge(self, paths):
         """本页刚完成的回执已经局部更新。同批其它来源的变化仍须保留。"""
@@ -190,22 +205,42 @@ class ArchiveChanges:
             if path:
                 file = Path(path)
                 self._changes.discard(file)
+                self._stamps.pop(file, None)
+                self._blocked_paths.discard(file)
 
-    def begin_scan(self):
+    def begin_scan(self, *, settled=False, limit=None):
         """取走本轮要复核的路径标识。扫描期间收到的通知留给下一轮。"""
         self.ready()
-        changed, self._changes = self._changes, set()
+        now = time.monotonic()
+        paths = (p for p in self._changes if not settled or (p not in self._blocked_paths
+                                                           and self._settled(p, now)))
+        changed = set(sorted(paths, key=lambda p: (self._stamps.get(p, (0, 0))[0], str(p)))[
+            :limit])
+        self._changes.difference_update(changed)
+        for path in changed:
+            self._stamps.pop(path, None)
+            self._blocked_paths.discard(path)
         return changed
+
+    def hold(self, paths):
+        """仅等待相关下载收尾；不阻挡队列中其它已经稳定的路径。"""
+        now = time.monotonic()
+        for path in map(Path, paths):
+            self._changes.add(path)
+            self._stamps.setdefault(path, (now, now))
 
     def defer(self, paths):
         """失败/取消不吞通知；等待新事件或手动刷新，避免持续失败的忙重试。"""
-        self._changes.update(map(Path, paths))
-        self._blocked = True
+        paths = set(map(Path, paths))
+        self.hold(paths)
+        self._blocked_paths.update(paths)
 
     def enqueue(self, paths):
-        self._changes.update(map(Path, paths))
-        self._blocked = False
-        self._first = self._last = time.monotonic()
+        now = time.monotonic()
+        for path in map(Path, paths):
+            self._changes.add(path)
+            self._stamps[path] = (self._stamps.get(path, (now, now))[0], now)
+            self._blocked_paths.discard(path)
 
     def close(self):
         self._resources.close()

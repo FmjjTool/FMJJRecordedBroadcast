@@ -177,10 +177,10 @@ def filter_dataset(dataset, selection=None, *, cancel=None):
     return {**dataset, "rows": rows}
 
 
-def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False, batch=None, reference=False):
+def load_source(source_id, *, roots=None, cancel=None, progress=None, lazy=False, batch=None, reference=False, locate=None):
     from . import sources
     result = sources.load_source(source_id, roots=roots, cancel=cancel, progress=progress,
-                                 lazy=lazy, batch=batch, reference=reference)
+                                 lazy=lazy, batch=batch, reference=reference, locate=locate)
     last_progress = 0.0
 
     def notify(message, *, force=False):
@@ -748,6 +748,7 @@ def confirm_bindings(preview_result, *, dataset, plan, target, roots=None, mappi
                          "evidence": data.get("evidence") or []})
     if signature != preview_result.get("source_signature"):
         raise ProofreadError("测试后参考数据已变化，请重新测试")
+    _verify_source_evidence(data.get("evidence") or [], cancel=cancel)
     return deepcopy(expected.get("bindings") or [])
 
 
@@ -764,6 +765,10 @@ def _verify_evidence_file(evidence, *, cancel=None, verify_content=True, journal
             raise OSError
         return
     before = path.stat()
+    if evidence.get("properties_only") and (before.st_ctime_ns != evidence.get("ctime_ns")
+            or before.st_ino != evidence.get("inode") or before.st_dev != evidence.get("device")
+            or before.st_nlink != 1):
+        raise OSError
     if (before.st_size != evidence.get("size")
             or before.st_mtime_ns != evidence.get("mtime_ns")
             or (journal and before.st_size)):
@@ -787,18 +792,8 @@ def _verify_evidence_file(evidence, *, cancel=None, verify_content=True, journal
             raise OSError
 
 
-def validate_handoff(payload, *, cancel=None, verify_content=True):
-    from toolbox.tcdoc import openapi
-    normalize_row_policy((payload.get("plan") or {}).get("row_policy"))
-    if payload.get("schema_version") != SCHEMA_VERSION or not payload.get("rows"):
-        raise ProofreadError("校对结果不完整，请重新生成预览")
-    if payload.get("errors"):
-        raise ProofreadError("校对结果仍有错误，请修正后重新预览")
-    if payload.get("fingerprint") != _fingerprint(payload):
-        raise ProofreadError("校对结果或规则已变化，请重新预览并确认")
-    if payload.get("reference_only"):
-        raise ProofreadError("参考样本仅供配置测试，不能作为实际录入数据；请在原页面选择录入范围")
-    for evidence in payload.get("evidence") or []:
+def _verify_source_evidence(evidence_items, *, cancel=None, verify_content=True):
+    for evidence in evidence_items:
         _check(cancel)
         if not isinstance(evidence, dict) or not evidence.get("path"):
             continue
@@ -815,6 +810,20 @@ def validate_handoff(payload, *, cancel=None, verify_content=True):
             raise ProofreadError("来源摘要校验超时，请缩小来源数据范围后重新校对") from None
         except (OSError, ValueError):
             raise ProofreadError("来源数据已变化或不可读，请刷新来源后重新校对") from None
+
+
+def validate_handoff(payload, *, cancel=None, verify_content=True):
+    from toolbox.tcdoc import openapi
+    normalize_row_policy((payload.get("plan") or {}).get("row_policy"))
+    if payload.get("schema_version") != SCHEMA_VERSION or not payload.get("rows"):
+        raise ProofreadError("校对结果不完整，请重新生成预览")
+    if payload.get("errors"):
+        raise ProofreadError("校对结果仍有错误，请修正后重新预览")
+    if payload.get("fingerprint") != _fingerprint(payload):
+        raise ProofreadError("校对结果或规则已变化，请重新预览并确认")
+    if payload.get("reference_only"):
+        raise ProofreadError("参考样本仅供配置测试，不能作为实际录入数据；请在原页面选择录入范围")
+    _verify_source_evidence(payload.get("evidence") or [], cancel=cancel, verify_content=verify_content)
     target = payload.get("target") or {}
     try:
         openapi.validate_write_scope(target.get("doc_key", ""), target.get("tab_id", ""))
