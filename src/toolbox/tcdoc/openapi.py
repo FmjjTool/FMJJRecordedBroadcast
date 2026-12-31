@@ -106,6 +106,9 @@ class TdClient:
                 "Open-Id": self.open_id, "Content-Type": "application/json"}
 
     def _request(self, method: str, url: str, **kwargs) -> dict:
+        if "json" in kwargs:
+            from copy import deepcopy
+            kwargs["json"] = deepcopy(kwargs["json"])
         self._validate_request(method, url, kwargs)
         kwargs.setdefault("timeout", 30)
         kwargs["allow_redirects"] = False
@@ -119,6 +122,8 @@ class TdClient:
                 path = urlsplit(url).path
                 match = re.fullmatch(r"/openapi/smartbook/v2/files/([^/]+)/sheets/([^/]+)", path)
                 file_id, sheet_id = (unquote(value, errors="strict") for value in match.groups())
+                from toolbox.tcdoc.proofreading import dispatch
+                dispatch.consume(self, self._doc_keys.get(file_id, ""), sheet_id, payload)
                 effect = table_scope.write_session(self._doc_keys.get(file_id, ""), sheet_id)
             with effect:
                 resp = self.sess.request(method, url, headers=headers, **kwargs)

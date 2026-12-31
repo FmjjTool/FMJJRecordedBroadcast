@@ -13,11 +13,13 @@ import json
 import os
 import re
 import secrets
+import stat
 import sys
 import threading
 import time
 import types
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from html import unescape
@@ -108,8 +110,59 @@ def validate_read_target(doc_key: str, tab_id: str, allow_test: bool = False) ->
                             "该参数仅允许检查指定测试文档和子表，不允许写入")
 
 
+_cli_files = ContextVar("cli_write_metadata", default=None)
+
+
+@contextmanager
+def cli_submission():
+    """仅限终端确认后的提交阶段，使用桌面端同一把锁、刷新状态和追加历史。"""
+    from toolbox import config_manager, sync_refresh
+    from toolbox.tcdoc import push_history
+
+    base = config_manager.get_export_subdir_path("tcdoc")
+    config = config_manager.get_config_dir_readonly()
+    files = {base / "上传互斥.lock": "a+", base / push_history.HISTORY_NAME: "a",
+             config / sync_refresh.STATE_FILE: "w"}
+    dirs = {base, config}
+    while not base.exists():
+        base = base.parent
+        dirs.add(base)
+    token = _cli_files.set((files, dirs))
+    try:
+        yield
+    finally:
+        _cli_files.reset(token)
+
+
+def _allowed_metadata(path, mode=None):
+    state = _cli_files.get()
+    if not state or not isinstance(path, str):
+        return False
+    files, dirs = state
+    target = Path(path)
+    if not target.is_absolute() or '..' in target.parts:
+        return False
+    if mode is None:
+        if target not in dirs:
+            return False
+    elif not isinstance(mode, str) or files.get(target) != mode.replace('b', ''):
+        return False
+    try:
+        for part in (target, *target.parents):
+            try:
+                info = part.lstat()
+            except FileNotFoundError:
+                continue
+            if (getattr(info, 'st_file_attributes', 0) & 0x400 or part.is_symlink()
+                    or (part == target and mode and (not part.is_file() or info.st_nlink != 1))):
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def install_readonly_guard() -> None:
-    """独立 CLI 进程不需要持久化写入；包括配置探测和凭据回写均拦截。"""
+    """默认禁止 CLI 持久化，包括配置探测、凭据回写和非确认阶段的上传记录。"""
     sys.dont_write_bytecode = True
 
     def audit(event, args):
@@ -118,7 +171,15 @@ def install_readonly_guard() -> None:
             if (isinstance(mode, str) and any(c in mode for c in "wax+")) or (
                 isinstance(flags, int) and flags & (
                     os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)):
-                raise PermissionError("本地导入脚本禁止持久化文件写入")
+                # 沙箱图片解码器的丢弃设备与匿名管道没有持久化文件。
+                if args[0] == os.devnull and mode is None and not flags & (os.O_CREAT | os.O_TRUNC):
+                    return
+                if type(args[0]) is int and stat.S_ISFIFO(os.fstat(args[0]).st_mode):
+                    return
+                if mode is None or not _allowed_metadata(args[0], mode):
+                    raise PermissionError("本地导入脚本禁止持久化文件写入")
+        if event == 'os.mkdir' and _allowed_metadata(args[0]):
+            return
         if event in {"os.mkdir", "os.remove", "os.rmdir", "os.rename", "os.link",
                      "os.symlink", "os.truncate", "os.chmod", "os.chown", "os.utime",
                      "winreg.SetValue", "winreg.DeleteValue", "winreg.DeleteKey",
@@ -225,6 +286,14 @@ class LocalImportClient:
         playlist_write = self._playlist_event is not None and (record_write or row_write or image is not None)
         write_target = (self.doc_key, self.tab_id, self.file_id)
         if record_write or row_write or image is not None:
+            from toolbox.tcdoc.proofreading import dispatch
+            from copy import deepcopy
+            payload = deepcopy(payload)
+            if image is not None:
+                if payload is not None or not isinstance(image[2], bytes):
+                    raise ImportErrorDetail("图片请求格式不正确")
+                image = tuple(image)
+            dispatch.consume(self, self.doc_key, self.tab_id, payload, image=image)
             if (not self.file_id
                     or self._verified_target != (self.doc_key, self.tab_id, self.file_id)):
                 raise ImportErrorDetail("数据防护已阻止写入：尚未核对官方目标身份")
@@ -578,13 +647,8 @@ class LocalImportClient:
         validate_playlist_url(field_title, target)
         if not self.file_id:
             raise ImportErrorDetail("尚未核对文档身份")
-        if int(field_type) == 8:
-            value = [{"type": "url", "text": str(text or "").strip() or target,
-                      "link": target}]
-        elif int(field_type) == 1:
-            value = [{"type": "text", "text": target}]
-        else:
-            raise ImportErrorDetail(f"「{field_title}」不是链接/文本列，暂不支持写入")
+        from toolbox.tcdoc.proofreading import changes
+        value = changes.playlist_value(field_title, target, field_type, text)
         path = (f"/smartbook/v2/files/{quote(self.file_id, safe='')}"
                 f"/sheets/{quote(self.tab_id, safe='')}")
         payload = {"updateRecords": {"records": [{
@@ -733,6 +797,10 @@ class LocalImage:
             if type(self.data) is not bytes or len(self.data) != self.size:
                 raise ImportErrorDetail("图片内存数据无效")
             object.__setattr__(self, "_lease", _ConvertedImageLease(len(self.data)))
+
+    def __deepcopy__(self, memo):
+        # 冻结实例与只读字节可以共享，转换额度必须由原租约唯一释放。
+        return self
 
     @classmethod
     def inspect(cls, path: Path, media_root: Path, *, check=None, consume=None):
@@ -935,6 +1003,8 @@ def load_posts(exports: list[Path], media_root: Path, post_ids=(), max_records=2
 
 
 def field_options(raw: dict) -> list[dict]:
+    if isinstance(raw.get('_options'), list):
+        return [dict(option) for option in raw['_options'] if isinstance(option, dict)]
     for name, value in raw.items():
         if name.startswith("property") and isinstance(value, dict) and isinstance(value.get("options"), list):
             return [{k: opt[k] for k in ("id", "text", "style") if k in opt}
@@ -948,7 +1018,7 @@ def resolve_fields(raw_fields: list[dict], doc_key="", tab_id="") -> dict:
     resolved = {}
     for semantic, aliases in ALIASES.items():
         target = field_maps.target(doc_key, tab_id, semantic)
-        names = (target,) if target else ()
+        names = aliases if target == semantic else ((target,) if target else ())
         matches = [f for f in raw_fields if f.get("fieldTitle") in names]
         if len(matches) != 1 or not matches[0].get("fieldID"):
             if not target:
@@ -966,8 +1036,12 @@ def resolve_fields(raw_fields: list[dict], doc_key="", tab_id="") -> dict:
 
 
 def encode_columns(post: LocalPost, fields: dict, dynamic_type: str, position: str) -> dict:
+    return _encode_cells(post.columns(dynamic_type, position), fields)
+
+
+def _encode_cells(columns, fields):
     values = {}
-    for semantic, value in post.columns(dynamic_type, position).items():
+    for semantic, value in columns.items():
         f = fields.get(semantic)
         if f is None:
             continue  # 该字段在配置里被映射成「不写」
@@ -990,142 +1064,25 @@ def encode_columns(post: LocalPost, fields: dict, dynamic_type: str, position: s
     return values
 
 
-def existing_keys(records: list[dict], fields: dict) -> dict[str, list[str]]:
-    out = {}
-    link = fields.get("作品链接")
-    if link is None:
-        raise ImportErrorDetail("作品链接列已按字段映射配置为不写，无法按链接去重")
-    link_title = link["fieldTitle"]
-    for row in records:
-        value = (row.get("values") or {}).get(link_title) or []
-        if not isinstance(value, list):
-            raise ImportErrorDetail("原帖链接列返回非预期格式，无法可靠去重")
-        for part in value:
-            key = weibo_key(part.get("link", "")) if isinstance(part, dict) else None
-            if key:
-                ids = out.setdefault(key, [])
-                rid = str(row["recordID"])
-                if rid not in ids:
-                    ids.append(rid)
-    return out
-
-
-def check_readback(row: dict, values: dict, post: LocalPost, fields: dict) -> dict:
-    saved = row.get("values") or {}
-    checks = {}
-    for semantic, f in fields.items():
-        title, kind = f["fieldTitle"], f["fieldType"]
-        actual, expected = saved.get(title), values.get(title)
-        if semantic == "封面图":
-            actual = actual or []
-            checks[semantic] = (isinstance(actual, list) and len(actual) == len(post.images)
-                                and all(isinstance(i, dict) for i in actual)
-                                and [i.get("title") for i in actual] == [i.path.name for i in post.images]
-                                and len({i.get("id") for i in actual if i.get("id")}) == len(post.images))
-        elif kind == 1:
-            text = "".join(str(p.get("text") or "") for p in actual or [] if isinstance(p, dict))
-            checks[semantic] = text == "".join(p["text"] for p in expected)
-        elif kind in {9, 17}:
-            checks[semantic] = (isinstance(actual, list) and all(isinstance(o, dict) for o in actual) and
-                                sorted(str(o.get("id")) for o in actual) == sorted(str(o["id"]) for o in expected))
-        elif kind == 8:
-            checks[semantic] = isinstance(actual, list) and any(
-                isinstance(o, dict) and o.get("link") == post.link for o in actual)
-        else:
-            checks[semantic] = str(actual) == str(expected)
-    return checks
+def weibo_plan(record, raw_fields, doc, tab):
+    """保留本地微博导入的九列、原帖显示名、毫秒时间与只选既有选项限制。"""
+    fields = resolve_fields(raw_fields, doc, tab)
+    if '作品链接' not in fields or (record.get('_images') and '封面图' not in fields):
+        raise ImportErrorDetail('微博导入需要可用的原帖链接及对应图片列')
+    columns = record['columns']
+    if not str(columns.get('发布时间') or '').isdigit():
+        raise ImportErrorDetail('微博发布时间须为毫秒时间戳')
+    values = _encode_cells(columns, fields)
+    kinds = {f['fieldTitle']: f['fieldType'] for f in fields.values()}
+    return values, kinds, {}
 
 
 def run_import(client, posts: list[LocalPost], *, apply=False, dynamic_type="动态",
                position="动态", emit: Callable[[dict], None] = lambda event: None) -> dict:
-    fields = resolve_fields(client.get_fields(), client.doc_key, client.tab_id)
-    records = client.get_records()
-    keys = existing_keys(records, fields)
-    # 在第一张图片上传前，核对整批所有列、既有选项和本地图片。
-    plans = [(post, encode_columns(post, fields, dynamic_type, position)) for post in posts]
-    preview = [{"post_id": post.post_id, "title": post.title,
-                "published": post.published.isoformat(), "source_link": post.link,
-                "operation": "skip" if post.key in keys else "add",
-                "existing_record_ids": keys.get(post.key, []),
-                "columns": post.columns(dynamic_type, position),
-                "images": [{"name": i.path.name, "bytes": i.size, "mime": i.mime} for i in post.images]}
-               for post, _ in plans]
-    emit({"phase": "preview", "apply": apply, "doc_key": client.doc_key,
-          "tab_id": client.tab_id, "sheet_title": client.sheet_title,
-          "rows_before": len(records), "records": preview})
-    receipt = {"phase": "complete", "apply": apply, "doc_key": client.doc_key,
-               "tab_id": client.tab_id, "rows_before": len(records), "rows_after": len(records),
-               "planned_adds": sum(post.key not in keys for post, _ in plans),
-               "added": [], "skipped": [], "uploaded_images": 0, "updated": 0, "deleted": 0}
-    if not apply:
-        return receipt
-    from toolbox.tcdoc import protection_rules, protection_store
-    if receipt["planned_adds"]:
-        try:
-            rules = protection_store.read()[0]
-            protection_rules.validate_batch_count(receipt["planned_adds"], rules)
-            pending = []
-            for post, values in plans:
-                if post.key not in keys:
-                    candidate = dict(values)
-                    candidate[fields["封面图"]["fieldTitle"]] = [
-                        {"imageID": "pending-local-image"} for _image in post.images]
-                    pending.append({"values": candidate})
-            protection_rules.validate_payload(
-                client.doc_key, client.tab_id, {"addRecords": {"records": pending}},
-                fields=list(fields.values()), rules=rules)
-        except protection_store.ProtectionError:
-            raise
-    for post, values in plans:
-        try:
-            if resolve_fields(client.get_fields(), client.doc_key, client.tab_id) != fields:
-                raise ImportErrorDetail("预览后字段或选项已变化，请重新预览")
-            current = client.get_records()
-            current_keys = existing_keys(current, fields)
-            if post.key in current_keys:
-                receipt["skipped"].append({"post_id": post.post_id, "record_ids": current_keys[post.key]})
-                receipt["rows_after"] = len(current)
-                continue
-            for image in post.images:
-                image.read_verified()
-            image_ids = []
-            for image in post.images:
-                image_ids.append(client.upload_image(image))
-                receipt["uploaded_images"] += 1
-                emit({"phase": "image_uploaded", "post_id": post.post_id,
-                      "completed": len(image_ids), "total": len(post.images), "name": image.path.name})
-            # 上传期间可能有人录入同一条；再次查回后跳过已有记录。
-            latest = client.get_records()
-            latest_keys = existing_keys(latest, fields)
-            if post.key in latest_keys:
-                receipt["skipped"].append({"post_id": post.post_id, "record_ids": latest_keys[post.key]})
-                receipt["rows_after"] = len(latest)
-                continue
-            if resolve_fields(client.get_fields(), client.doc_key, client.tab_id) != fields:
-                raise ImportErrorDetail("上传期间字段或选项已变化，未新增记录")
-            values = dict(values)
-            values[fields["封面图"]["fieldTitle"]] = [{"imageID": i} for i in image_ids]
-            record_id = client.add_record(values)
-            added = {"post_id": post.post_id, "title": post.title, "record_id": record_id,
-                     "image_count": len(post.images), "verified": False}
-            receipt["added"].append(added)
-            emit({"phase": "record_created", **added})
-            fresh = client.get_records()
-            saved = [r for r in fresh if r.get("recordID") == record_id]
-            if len(saved) != 1:
-                raise ImportErrorDetail("已新增记录未能查回，请按已返回的 record_id 核查")
-            checks = check_readback(saved[0], values, post, fields)
-            added.update({"verified": all(checks.values()), "checks": checks})
-            receipt["rows_after"] = len(fresh)
-            emit({"phase": "readback", **added})
-            if not added["verified"]:
-                raise ImportErrorDetail("已新增记录读回不一致，停止后续记录")
-        except ImportErrorDetail as exc:
-            emit({**receipt, "phase": "stopped", "post_id": post.post_id,
-                  "source_link": post.link, "unknown_record_outcome": isinstance(exc, UnknownWriteResult),
-                  "error": str(exc)})
-            raise
-    return receipt
+    from toolbox.tcdoc.import_pending import review_cli
+    records = [{'key': post.key, 'columns': post.columns(dynamic_type, position),
+                '_images': list(post.images)} for post in posts]
+    return review_cli(client, records, apply=apply, emit=emit, kind='weibo')
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -1134,7 +1091,7 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tab-id", required=True)
     parser.add_argument("--allow-test-document", action="store_true", help="仅允许只读检查指定测试表格/智能表1，不允许写入")
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--apply", action="store_true", help="明确执行新增；默认仅在线预览")
+    modes.add_argument("--apply", action="store_true", help="实时校对后在终端确认本批新增，默认仅在线预览")
     modes.add_argument("--inspect", action="store_true", help="只读取目标字段及已有选项")
     modes.add_argument("--offline-preview", action="store_true", help="只检查本地素材；未验证在线字段与重复记录")
     parser.add_argument("--export", action="append", type=Path, default=[], help="本项目 JSON 列表导出，可重复指定")
@@ -1183,6 +1140,9 @@ def main(argv=None) -> int:
     except ImportErrorDetail as exc:
         emit({"phase": "error", "error": str(exc), "unknown_record_outcome": isinstance(exc, UnknownWriteResult)})
         return 3 if isinstance(exc, UnknownWriteResult) else 2
+    except ValueError as exc:
+        emit({"phase": "error", "error": "校对或保护检查未通过，请重新核对本批数据"})
+        return 2
     except Exception as exc:  # 不转储 traceback、服务器响应、原始导出或认证对象
         emit({"phase": "error", "error": "本地导入异常：" + type(exc).__name__})
         return 2
@@ -1191,5 +1151,6 @@ def main(argv=None) -> int:
 if __name__ == "__main__":
     if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    install_readonly_guard()
-    sys.exit(main())
+    from toolbox.tcdoc import import_local as cli
+    cli.install_readonly_guard()
+    sys.exit(cli.main())

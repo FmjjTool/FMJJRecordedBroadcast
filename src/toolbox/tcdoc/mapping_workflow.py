@@ -19,6 +19,7 @@ from typing import Callable
 
 from toolbox.tcdoc import data_protection, openapi
 from toolbox.tcdoc.proofreading.contracts import normalize_row_policy
+from toolbox.tcdoc.proofreading import dispatch
 
 CLOUD_EDITABLE_TYPES = openapi.SUPPORTED_TYPES | {7, 16}
 MAX_CLOUD_EDIT_RECORDS = 300
@@ -238,8 +239,26 @@ def _record_field_value(record, field):
     return values.get(title, values.get(fid))
 
 
+_CLOUD_REVIEWS = dispatch.PendingReviews()
+
+
+class _CloudPlans(list):
+    """校对身份跟随内存中的整批结果，普通行列表、前端 JSON 不能替代。"""
+
+
+def _review_cloud(plans, file_id, sheet_id, action):
+    result = _CloudPlans(plans)
+    result.review_id = secrets.token_urlsafe(24)
+    try:
+        checked = dispatch.review(openapi.WRITABLE_DOC_KEY, sheet_id, action, (file_id, sheet_id, action, plans))
+        _CLOUD_REVIEWS.remember(result.review_id, checked)
+    except dispatch.ProtectionError as exc:
+        raise MappingError(str(exc)) from None
+    return result
+
+
 def prepare_cloud_updates(field_by_id: dict[str, dict], records: list[dict],
-                          updates: list[dict]) -> list[dict]:
+                          updates: list[dict], *, file_id='', sheet_id='') -> list[dict]:
     """把用户暂存的云端单元格编辑变成按 recordID 锁定的预览计划。"""
     if not isinstance(updates, list) or not updates or len(updates) > MAX_CLOUD_EDIT_RECORDS:
         raise MappingError(f"请选择 1–{MAX_CLOUD_EDIT_RECORDS} 条记录并编辑后再预览")
@@ -300,14 +319,15 @@ def prepare_cloud_updates(field_by_id: dict[str, dict], records: list[dict],
             plans.append({
                 "record_id": rid, "values": values, "changes": changes,
                 "_snapshot": snapshot,
+                "_strict_snapshot": {fid: _strict_value_key(_record_field_value(record, field))
+                                     for fid, field in fields_used.items()},
                 "_fields": _field_signature(
                     {fid: fid for fid in fields_used}, fields),
             })
     if not plans:
         raise MappingError("没有检测到可回写的字段变化")
-    return plans
-
-
+    # 不带目标的调用只能用作本地预演。
+    return _review_cloud(plans, file_id, sheet_id, 'cloud') if file_id and sheet_id else plans
 
 
 def compare(headers: list[str], rows: list[dict], mapping: dict[str, str],
@@ -410,9 +430,9 @@ def _public_receipt(receipt):
     return deepcopy({key: value for key, value in receipt.items() if not key.startswith("_")})
 
 
-def _ensure_gate():
+def _ensure_gate(doc_key, tab_id):
     from toolbox import sync_refresh
-    allowed, reason = sync_refresh.upload_allowed()
+    allowed, reason = sync_refresh.upload_allowed(doc_key, tab_id)
     if not allowed:
         raise MappingError(f"暂不允许写入：{reason}。请先在中间层完成「同步前刷新」。")
 
@@ -465,6 +485,13 @@ def _execute_cloud_actions(client, file_id, sheet_id, preview_actions, log,
     if (len(ids) != len(preview_actions) or any(not rid for rid in ids)
             or len(set(ids)) != len(ids)):
         raise MappingError("编辑预览包含无效或重复记录，请重新载入云端数据")
+    preview_actions = deepcopy(preview_actions)
+    mode = 'restore' if restore_state is not None else 'cloud'
+    basis = (file_id, sheet_id, mode, preview_actions)
+    try:
+        checked, _ = _CLOUD_REVIEWS.take(getattr(preview_actions, 'review_id', ''), basis)
+    except dispatch.ProtectionError as exc:
+        raise MappingError(str(exc)) from None
     data_protection.validate_batch_count(len(preview_actions))
     receipt = {"added": 0, "updated": 0, "verified": True,
                "record_ids": [], "unknown_record_outcome": False,
@@ -473,10 +500,10 @@ def _execute_cloud_actions(client, file_id, sheet_id, preview_actions, log,
         receipt["restored"] = 0
     capture_started = False
     _check_cancelled(is_cancelled, receipt)
-    _ensure_gate()
+    _ensure_gate(openapi.WRITABLE_DOC_KEY, sheet_id)
     try:
         with _selected_write_lock(receipt):
-            _ensure_gate()
+            _ensure_gate(openapi.WRITABLE_DOC_KEY, sheet_id)
             _check_cancelled(is_cancelled, receipt)
             fields, records = _read_cloud_state(client, file_id, sheet_id, log)
             for action in preview_actions:
@@ -510,9 +537,9 @@ def _execute_cloud_actions(client, file_id, sheet_id, preview_actions, log,
                     current = _record_field_value(record, field)
                     if _value_key(field, current) != old_key:
                         raise MappingError("该记录在预览后已被修改，未继续写入；请重新载入后核对")
-                    if (restore_state is not None and _strict_value_key(current) !=
+                    if (_strict_value_key(current) !=
                             (action.get("_strict_snapshot") or {}).get(str(fid))):
-                        raise MappingError("回写后的字段已被再次修改，未恢复旧值；请人工核对")
+                        raise MappingError("字段原值在校对后已变化，未继续写入，请人工核对")
                     fields_to_check[str(fid)] = field
                 for change in action.get("changes") or []:
                     fid = str(change.get("field_id") or "")
@@ -537,8 +564,8 @@ def _execute_cloud_actions(client, file_id, sheet_id, preview_actions, log,
                     restore_state._consume(rid)
                 receipt["_attempted"] = True
                 try:
-                    client.update_records(file_id, sheet_id, [{
-                        "recordID": rid, "values": values}])
+                    with dispatch.sending(client, checked, basis, dispatch.row_update(rid, values)):
+                        client.update_records(file_id, sheet_id, [{"recordID": rid, "values": values}])
                     receipt["updated"] += 1
                     saved_fields, saved_records = _read_cloud_state(
                         client, file_id, sheet_id, log)
@@ -633,7 +660,7 @@ def prepare_cloud_undo(client, file_id: str, sheet_id: str,
             for fid, expected in plan["_strict_snapshot"].items():
                 if _strict_value_key(_record_field_value(matches[0], current_fields[fid])) != expected:
                     raise MappingError("回写后的字段已被再次修改，未恢复旧值；请人工核对")
-        return plans
+        return _review_cloud(plans, file_id, sheet_id, "restore")
 
 
 def execute_cloud_undo(client, file_id: str, sheet_id: str,
@@ -647,6 +674,6 @@ def execute_cloud_undo(client, file_id: str, sheet_id: str,
             expected = list(undo_state._entries.values())
             if not isinstance(preview_actions, list) or preview_actions != expected:
                 raise MappingError("恢复预览已失效，请重新预览最近一次回写")
-            plans = deepcopy(expected)
+            plans = deepcopy(preview_actions)
         return _execute_cloud_actions(client, file_id, sheet_id, plans, log,
                                       is_cancelled, restore_state=undo_state)

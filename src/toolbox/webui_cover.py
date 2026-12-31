@@ -202,10 +202,10 @@ def preview_backfill(payload: dict | None = None) -> dict:
 
 
 @checked_public
-def apply_backfill(payload: dict | None = None) -> dict:
+def apply_backfill(payload: dict | None = None, *, cancel=None) -> dict:
     if not isinstance(payload, dict) or payload.get("confirmed") is not True:
         raise ValueError("请先确认要回填的腾讯文档记录")
     root, rows = _backfill_rows(payload)
     doc_key, tab_id = _backfill_target(payload)
     return cover_backfill.apply(root, rows, doc_key=doc_key, tab_id=tab_id,
-                                confirmed=True)
+                                confirmed=True, preview_id=payload.get("preview_id"), cancel=cancel)

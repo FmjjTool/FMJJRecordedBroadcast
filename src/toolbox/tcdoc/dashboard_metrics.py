@@ -21,6 +21,7 @@ from urllib.request import Request, build_opener
 
 from .import_local import ImportErrorDetail, ManagedAuth, NoRedirects
 from . import table_scope
+from .proofreading import dispatch
 
 API_ROOT = "https://docs.qq.com/openapi"
 DASHBOARD_DOC_KEY = table_scope.DOC_KEY
@@ -416,7 +417,13 @@ class DashboardMetricsClient:
                 raise DashboardWriteError("数据防护已阻止请求：读取操作不能携带写入正文")
             body = None
         elif method == "POST":
+            from copy import deepcopy
+            payload = deepcopy(payload)
             self._check_write_payload(path, payload)
+            try:
+                dispatch.consume(self, DASHBOARD_DOC_KEY, DASHBOARD_SHEET_ID, payload)
+            except dispatch.ProtectionError as exc:
+                raise DashboardWriteError(str(exc)) from None
             body = json.dumps(payload, ensure_ascii=False,
                               separators=(",", ":")).encode("utf-8")
         else:
@@ -602,7 +609,9 @@ class DashboardMetricsClient:
             }})
         return {"requests": requests_out}
 
-    def write_cells(self, changes: dict[str, int]) -> None:
+    def write_cells(self, changes: dict[str, int], *, checked=None, basis=None) -> None:
+        if not checked or checked.action != 'metrics' or changes != basis['changes']:
+            raise DashboardWriteError('请从本次指标采集结果校对后写入')
         if not isinstance(changes, dict) or not changes:
             raise DashboardWriteError("写入内容为空")
         if not set(changes) <= set(CELL_SPECS):
@@ -618,7 +627,8 @@ class DashboardMetricsClient:
             clean[key] = number
         payload = self._write_requests(clean)
         path = f"/spreadsheet/v3/files/{quote(file_id, safe='')}/batchUpdate"
-        self._request("POST", path, payload)
+        with dispatch.sending(self, checked, basis, payload):
+            self._request("POST", path, payload)
 
     def read_schedule_grid(self) -> list:
         if not self.file_id:
@@ -657,7 +667,9 @@ class DashboardMetricsClient:
                 cells[row_index][col_index] = cell_value
         return cells
 
-    def _send_schedule_updates(self, updates: list) -> None:
+    def _send_schedule_updates(self, updates: list, *, checked=None, basis=None) -> None:
+        if not checked or checked.action != 'schedule' or updates != basis['updates']:
+            raise DashboardWriteError('请从本次已校对的日程快照写入')
         if not updates:
             return
         if not self.file_id:
@@ -673,9 +685,32 @@ class DashboardMetricsClient:
                     "rows": [{"values": [cell]}],
                 },
             }} for row, col, cell in chunk]}
-            self._request("POST", path, payload)
+            if start:
+                # 一次请求最多五格。下一次发送前确认前一组已生效，后续待改格仍为原值。
+                try:
+                    grid = self.read_schedule_grid()
+                    for index, (row, col, change) in enumerate(updates):
+                        r, c = row - SCHEDULE_START_ROW, col - SCHEDULE_START_COL
+                        actual = grid[r][c]
+                        if index >= start:
+                            same = actual == basis['old'][r][c]
+                        elif (row, col) in _SCHEDULE_DATE_CELLS:
+                            same = _cell_date_from_value(actual) == _cell_date_from_value(change['cellValue'])
+                        else:
+                            same = _cell_text_from_value(actual) == _cell_text_from_value(change['cellValue'])
+                        if not same:
+                            raise DashboardUnknownResult('日程分批读回不一致，已停止')
+                except DashboardWriteError:
+                    raise DashboardUnknownResult('日程写回无法确认，已停止后续批次') from None
+            with dispatch.sending(self, checked, basis, payload):
+                self._request("POST", path, payload)
 
     def sync_schedule(self, events: list, today: date) -> dict:
+        from .import_pending import _write_lock
+        with _write_lock():
+            return self._sync_schedule(events, today)
+
+    def _sync_schedule(self, events: list, today: date) -> dict:
         if not isinstance(today, date) or isinstance(today, datetime):
             raise DashboardWriteError("近期日程基准日期无效")
         if not isinstance(events, list) or len(events) > len(SCHEDULE_SLOTS):
@@ -731,7 +766,10 @@ class DashboardMetricsClient:
             }
         write_unknown = False
         try:
-            self._send_schedule_updates(updates)
+            basis = {'today': today.isoformat(), 'old': cells, 'updates': updates,
+                     'events': [(name, day.isoformat()) for name, day in clean_events]}
+            checked = dispatch.review(DASHBOARD_DOC_KEY, DASHBOARD_SHEET_ID, 'schedule', basis)
+            self._send_schedule_updates(updates, checked=checked, basis=basis)
         except DashboardUnknownResult:
             write_unknown = True
         read_ok = True
@@ -771,6 +809,11 @@ class DashboardMetricsClient:
         }
 
     def sync(self, views: int, members: int) -> dict:
+        from .import_pending import _write_lock
+        with _write_lock():
+            return self._sync(views, members)
+
+    def _sync(self, views: int, members: int) -> dict:
         if not self.file_id:
             self.connect()
         targets = {"views": views, "members": members}
@@ -792,7 +835,9 @@ class DashboardMetricsClient:
             }
         write_unknown = False
         try:
-            self.write_cells(changes)
+            basis = {'old': old, 'new': targets, 'changes': changes}
+            checked = dispatch.review(DASHBOARD_DOC_KEY, DASHBOARD_SHEET_ID, 'metrics', basis)
+            self.write_cells(changes, checked=checked, basis=basis)
         except DashboardUnknownResult:
             write_unknown = True
         read_ok = True

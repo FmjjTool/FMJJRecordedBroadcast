@@ -5,14 +5,17 @@
 每次写入前后都由 `LocalImportClient` 的 `validate_target` 校验白名单，
 并与桌面上传共用 `import_pending` 的写入锁。
 
-关于「同步前刷新」门禁：该门禁约束的是把**本地采集数据**写进表格时的
-新鲜度；本模块只改云端已有行、预览时实时读取云端记录，不存在陈旧本地
-数据，因此不套用刷新门禁，改为「执行前重新读取云端记录、执行后读回核对」。
+按当前表检查同步前刷新。校对和执行分别读取实时值，写入后按 ID 核验。
 """
 
 from __future__ import annotations
 
+import secrets
+from copy import deepcopy
+
 from toolbox import sync_refresh
+from toolbox.tcdoc import data_protection, table_scope
+from toolbox.tcdoc.proofreading import changes, dispatch
 from toolbox.tcdoc import import_pending as pending
 from toolbox.tcdoc.import_local import (ImportErrorDetail, LocalImportClient,
                                         ManagedAuth, UnknownWriteResult)
@@ -39,19 +42,18 @@ MAX_DELETE = 20
 
 
 def status() -> dict:
-    allowed, message = sync_refresh.upload_allowed()
     return {
         "doc_name": DOC_NAME,
         "targets": [{"key": key, "name": item["name"],
-                     "tab_id": item["tab_id"]}
+                     "tab_id": item["tab_id"], "refresh": _refresh_state(item)}
                     for key, item in TARGETS.items()],
         "max_delete": MAX_DELETE,
-        "refresh": {"allowed": bool(allowed), "message": str(message)},
+        "refresh": _refresh_state(TARGETS["official"]),
         "bypass": bool(sync_refresh.bypass_enabled()),
         "note": "只允许「官方动态」「直播记录」的行级修改与删除，按 recordID "
                 "逐条操作；不碰表结构、不改下拉选项。修改仅限文本列，"
                 "删除与修改都需要预览 + 二次确认，写后读回核对；"
-                "与上传同样需要「同步前刷新」门禁（或桌面端免校对模式）。",
+                "与上传同样需要「同步前刷新」门禁（或桌面端跳过同步前刷新）。",
     }
 
 
@@ -70,15 +72,14 @@ def preview(tab: str, query: str = "", limit: int = MAX_ROWS) -> dict:
         summary = {}
         for title in target["keys"]:
             field = _by_title(fields, title)
-            summary[title] = display_value(field, values.get(by_id_of(field))) \
+            summary[title] = display_value(field, _cell(values, field)) \
                 if field else ""
         texts = {}
         for field in text_fields:
             title = str(field.get("fieldTitle") or "")
             if not title:
                 continue
-            texts[title] = display_value(field, values.get(
-                str(field.get("fieldID"))))
+            texts[title] = display_value(field, _cell(values, field))
         haystack = " ".join([str(record.get("recordID") or "")]
                             + list(summary.values()) + list(texts.values()))
         if query and query not in haystack.lower():
@@ -89,7 +90,14 @@ def preview(tab: str, query: str = "", limit: int = MAX_ROWS) -> dict:
             "values": texts,
         })
     total = len(rows)
-    return {
+    view_id = ''
+    if table_scope.write_access(target['doc_key'], target['tab_id']):
+        view_id = secrets.token_urlsafe(24)
+        shown = {r['record_id'] for r in rows[:limit]}
+        snapshots = {r['recordID']: _identity(fields, r) for r in records if r.get('recordID') in shown}
+        checked = dispatch.review(target['doc_key'], target['tab_id'], 'edit', {'tab': tab, 'view': view_id})
+        _VIEWS.remember(view_id, checked, (dispatch.connection(client), snapshots))
+    return {'view_id': view_id,
         "tab": tab,
         "name": target["name"],
         "doc_name": DOC_NAME,
@@ -102,164 +110,169 @@ def preview(tab: str, query: str = "", limit: int = MAX_ROWS) -> dict:
         "total": total,
         "shown": min(total, limit),
         "query": query,
-        "refresh": _refresh_state(),
+        "refresh": _refresh_state(target),
         "note": "只读预览：读取的是云端当前记录；修改 / 删除都要再确认一次。",
     }
 
 
-def update(tab: str, record_id: str, values: dict,
-           confirmed: bool = False) -> dict:
-    """按 recordID 修改指定文本列：编码 → 写入 → 读回核对。"""
-    if not confirmed:
-        raise ValueError("缺少修改确认")
-    rid = str(record_id or "").strip()
-    if not rid:
-        raise ValueError("请选择要修改的记录")
-    if not isinstance(values, dict) or not values:
-        raise ValueError("请填写要修改的字段")
-    _ensure_gate()
+_VIEWS = dispatch.PendingReviews(limit=32)
+_CHANGES = dispatch.PendingReviews(limit=32)
+
+
+def _cell(values, field):
+    title, fid = field['fieldTitle'], field['fieldID']
+    if title in values and fid in values and values[title] != values[fid]:
+        raise ValueError('同一字段存在不一致的值，无法核对')
+    return values.get(title, values.get(fid))
+
+
+def _identity(fields, record):
+    return dispatch.fingerprint([changes.field_signature(fields), record]).hex()
+
+
+def _request(tab, mode, ids, values):
     target = _target(tab)
-    client = _client(target)
-    fields, records = _read_all(client)
-    payload: dict = {}
-    planned = []
-    for title, raw in values.items():
-        title = str(title or "").strip()
-        field = _by_title(fields, title)
-        if field is None:
-            raise ValueError(f"云端没有「{title}」这一列")
-        if int(field.get("fieldType") or 0) not in EDITABLE_TYPES:
-            raise ValueError(f"「{title}」不是文本列，本页不提供修改")
-        ok, encoded = encode_value(field, raw)
-        if not ok:
-            raise ValueError(str(encoded))
-        fid = str(field.get("fieldID"))
-        payload[fid] = encoded
-        planned.append({"title": title, "field_id": fid,
-                        "value": str(raw or "").strip()})
-    records = _read_records(client)
-    current = _find(records, rid)
-    if current is None:
-        raise ValueError("该记录已不存在（可能已被删除），请重新读取后再试")
-    try:
-        with pending._write_lock():
-            client.update_record(rid, payload)
-    except UnknownWriteResult as exc:
-        raise ValueError(f"修改结果不明（{exc}），请到表格核对后再操作") from exc
-    except ImportErrorDetail as exc:
-        raise ValueError(str(exc)) from exc
-    after = _find(_read_records(client), rid)
-    if after is None:
-        raise ValueError("修改后读回不到该记录，请到表格核对")
-    values_after = after.get("values") or {}
-    changed = []
-    verified = True
-    for item in planned:
-        field = _by_title(fields, item["title"])
-        got = display_value(field, values_after.get(item["field_id"]))
-        same = got.strip() == item["value"]
-        item["after"] = got
-        item["ok"] = same
-        verified = verified and same
-        changed.append(item)
-    return {
-        "tab": tab,
-        "tab_name": target["name"],
-        "doc_name": DOC_NAME,
-        "tab_id": target["tab_id"],
-        "record_id": rid,
-        "updated": len(changed),
-        "fields": changed,
-        "verified": verified,
-        "summary": ("已修改 %d 个字段并读回一致" % len(changed) if verified
-                    else "已提交修改，但读回内容与预期不一致，请到表格核对"),
-    }
+    if (mode not in ('edit', 'delete') or not isinstance(ids, list) or
+            not 1 <= len(ids) <= (1 if mode == 'edit' else MAX_DELETE) or
+            any(type(rid) is not str or not rid.strip() or rid.strip() != rid for rid in ids)
+            or len(ids) != len(set(ids))):
+        raise ValueError('修改限一条，删除限 1 至 20 条，必须提供不重复的记录 ID')
+    if not isinstance(values, dict) or (bool(values) != (mode == 'edit')):
+        raise ValueError('请核对修改字段与当前动作')
+    _ensure_gate(target)
+    return target, {'tab': tab, 'mode': mode, 'ids': ids, 'values': values}
 
 
-def delete(tab: str, record_ids: list, confirmed: bool = False) -> dict:
-    """按 recordID 删除白名单表记录：先校验仍存在，再逐条删除并读回。"""
-    if not confirmed:
-        raise ValueError("缺少删除确认")
-    ids = []
-    for item in record_ids or []:
-        rid = str(item or "").strip()
-        if rid and rid not in ids:
-            ids.append(rid)
-    if not ids:
-        raise ValueError("请选择要删除的记录")
-    if len(ids) > MAX_DELETE:
-        raise ValueError(f"单次最多删除 {MAX_DELETE} 条")
-    from toolbox.tcdoc import data_protection
+def prepare_change(tab, mode, ids, values, view_id):
+    """只接受刚刚展示的记录。删除和编辑分别确认，筛选条件不参与生成动作。"""
+    target, request = _request(tab, mode, ids, values)
+    if not isinstance(view_id, str) or not view_id:
+        raise ValueError('请先读取云端记录')
+    connection, snapshots = _VIEWS.inspect(view_id, {'tab': tab, 'view': view_id})
+    if any(rid not in snapshots for rid in ids):
+        raise ValueError('仅能操作已展示且明确选择的记录')
     data_protection.validate_batch_count(len(ids))
-    _ensure_gate()
-    target = _target(tab)
     client = _client(target)
+    dispatch.check_connection(client, connection)
     fields, records = _read_all(client)
-    existing = {str(rec.get("recordID") or "") for rec in records}
-    missing = [rid for rid in ids if rid not in existing]
-    if missing:
-        raise ValueError("有记录已不存在（可能已被他人删除），请重新读取后再试")
-    titles = {str(rec.get("recordID") or ""): _title_of(rec, fields, target)
-              for rec in records
-              if str(rec.get("recordID") or "") in ids}
-    deleted = []
-    try:
-        with pending._write_lock():
-            for rid in ids:
-                client.delete_record(rid)
-                deleted.append(rid)
-    except UnknownWriteResult as exc:
-        raise ValueError(
-            f"删除结果不明（{exc}），已删除 {len(deleted)} 条，请到表格核对"
-        ) from exc
-    except ImportErrorDetail as exc:
-        raise ValueError(
-            f"删除中断：已删除 {len(deleted)} 条，原因：{exc}") from exc
-    remain = {str(rec.get("recordID") or "")
-              for rec in _read_records(client)}
-    leftover = [rid for rid in ids if rid in remain]
-    return {
-        "tab": tab,
-        "tab_name": target["name"],
-        "doc_name": DOC_NAME,
-        "tab_id": target["tab_id"],
-        "record_ids": ids,
-        "titles": titles,
-        "deleted": len(deleted),
-        "leftover": leftover,
-        "verified": not leftover,
-        "summary": (f"已删除 {len(deleted)} 条并读回确认"
-                    if not leftover else
-                    f"已删除 {len(deleted) - len(leftover)} 条，"
-                    f"仍有 {len(leftover)} 条未消失，请到表格核对"),
-    }
+    prepared, details = [], []
+    for rid in ids:
+        row = changes.unique(records, rid)
+        if _identity(fields, row) != snapshots[rid]:
+            raise ValueError('所选记录或列已变化，请重新读取后核对')
+        title = _title_of(row, fields, target)
+        plan, changeset = {}, []
+        if mode == 'edit':
+            for name, raw in values.items():
+                field = _by_title(fields, name)
+                if (not field or int(field.get('fieldType') or 0) not in EDITABLE_TYPES
+                        or not isinstance(raw, str)):
+                    raise ValueError('请选择已有且唯一的文本列')
+                original = _cell(row['values'], field)
+                old = display_value(field, original)
+                if old == raw:
+                    continue
+                ok, encoded = encode_value(field, raw)
+                if not ok or encoded is None:
+                    raise ValueError('文本列内容无效，不能通过此操作清空字段')
+                key = name if name in row['values'] else field['fieldID']
+                plan[key] = encoded
+                changeset.append({'title': name, 'field_id': field['fieldID'], 'old': old, 'value': raw})
+            if not plan:
+                raise ValueError('没有需要提交的修改')
+        body = dispatch.row_update(rid, plan) if mode == 'edit' else dispatch.row_delete(rid)
+        data_protection.validate_write(target['doc_key'], target['tab_id'], body, fields=fields)
+        prepared.append({'record_id': rid, 'snapshot': snapshots[rid], 'body': body})
+        details.append({'record_id': rid, 'title': title, 'changes': changeset})
+    token = secrets.token_urlsafe(24)
+    checked = dispatch.review(target['doc_key'], target['tab_id'], mode, request)
+    _CHANGES.remember(token, checked, (connection, deepcopy(prepared), deepcopy(details)))
+    return {'preview_id': token, 'rows': details, 'mode': mode, 'tab': tab, 'name': target['name']}
 
 
-def _refresh_state() -> dict:
-    allowed, message = sync_refresh.upload_allowed()
-    return {"allowed": bool(allowed), "message": str(message),
-            "bypass": bool(sync_refresh.bypass_enabled())}
+def _execute(tab, mode, ids, values, confirmed, preview_id):
+    if confirmed is not True or type(preview_id) is not str or not preview_id:
+        raise ValueError('请先校对并确认本次操作')
+    target, request = _request(tab, mode, ids, values)
+    checked, (connection, plans, details) = _CHANGES.take(preview_id, request)
+    client = _client(target)
+    dispatch.check_connection(client, connection)
+    verified = []
+    with pending._write_lock():
+        _ensure_gate(target)
+        fields, rows = _read_all(client)
+        for plan in plans:
+            if _identity(fields, changes.unique(rows, plan['record_id'])) != plan['snapshot']:
+                raise ValueError('所选记录或列在校对后已改变，未提交操作')
+        for index, plan in enumerate(plans):
+            rid, body = plan['record_id'], plan['body']
+            if index:
+                fields, rows = _read_all(client)
+                if _identity(fields, changes.unique(rows, rid)) != plan['snapshot']:
+                    raise ValueError(f'后续记录已变化，停止删除。已核验 {len(verified)} 条')
+            with dispatch.sending(client, checked, request, body):
+                if not index:
+                    sync_refresh.invalidate('网页修改或删除即将提交')
+                    if sync_refresh.is_fresh(target['doc_key'], target['tab_id'])[0]:
+                        raise ValueError('刷新凭证未能作废，已停止提交')
+                try:
+                    if mode == 'delete':
+                        client.delete_record(rid)
+                    else:
+                        client.update_record(rid, body['updateRecords']['records'][0]['values'])
+                    after_fields, after = _read_all(client)
+                    if changes.field_signature(fields) != changes.field_signature(after_fields):
+                        raise UnknownWriteResult('读回列定义变化')
+                    if mode == 'delete':
+                        if any(r.get('recordID') == rid for r in after):
+                            raise UnknownWriteResult('删除结果无法确认')
+                    else:
+                        saved = changes.unique(after, rid)['values']
+                        for change in details[0]['changes']:
+                            field = _by_title(fields, change['title'])
+                            actual = display_value(field, _cell(saved, field))
+                            if actual != change['value']:
+                                raise UnknownWriteResult('修改读回不一致')
+                            change.update(after=actual, ok=True)
+                    verified.append(rid)
+                except dispatch.ProtectionError:
+                    raise
+                except Exception:
+                    raise ValueError(f'已核验 {len(verified)} 条。记录 {rid} 的结果未确认，已停止，不会自动重试') from None
+    common = {'tab': tab, 'tab_name': target['name'], 'doc_name': DOC_NAME,
+              'tab_id': target['tab_id'], 'verified': True}
+    if mode == 'edit':
+        return {**common, 'record_id': ids[0], 'updated': len(details[0]['changes']),
+                'fields': details[0]['changes'], 'summary': '已修改并逐字段读回确认'}
+    return {**common, 'record_ids': verified, 'deleted': len(verified), 'leftover': [],
+            'titles': {r['record_id']: r['title'] for r in details},
+            'summary': f'已删除 {len(verified)} 条并逐条读回确认'}
 
 
-def _ensure_gate() -> None:
-    """与上传同一条「同步前刷新」门禁；免校对模式下自动放行。"""
-    allowed, message = sync_refresh.upload_allowed()
-    if not allowed:
-        raise ValueError(
-            f"当前数据未刷新，暂不允许修改 / 删除：{message}。"
-            "请先在桌面端完成「同步前刷新」，或在桌面端开启免校对模式。")
+def update(tab, record_id, values, confirmed=False, *, preview_id=''):
+    return _execute(tab, 'edit', [record_id], values, confirmed, preview_id)
+
+
+def delete(tab, record_ids, confirmed=False, *, preview_id=''):
+    return _execute(tab, 'delete', record_ids, {}, confirmed, preview_id)
+
+
+def _refresh_state(target) -> dict:
+    if not table_scope.write_access(target['doc_key'], target['tab_id']):
+        return {'allowed': False, 'message': '尚未明确勾选该表，当前仅供查看', 'bypass': False}
+    allowed, message = sync_refresh.upload_allowed(target['doc_key'], target['tab_id'])
+    return {'allowed': allowed, 'message': message, 'bypass': bool(sync_refresh.bypass_enabled())}
+
+
+def _ensure_gate(target):
+    state = _refresh_state(target)
+    if not state['allowed']:
+        raise ValueError(state['message'])
 
 
 def _read_all(client):
     try:
         return normalize_fields(client.get_fields()), client.get_records()
-    except ImportErrorDetail as exc:
-        raise ValueError(str(exc)) from exc
-
-
-def _read_records(client):
-    try:
-        return client.get_records()
     except ImportErrorDetail as exc:
         raise ValueError(str(exc)) from exc
 
@@ -276,7 +289,7 @@ def _client(target: dict) -> LocalImportClient:
     if not cookie:
         raise ValueError("尚未登录腾讯文档，请先在桌面端完成登录后重试")
     try:
-        client = LocalImportClient(ManagedAuth(cookie), target["doc_key"],
+        client = LocalImportClient(ManagedAuth(_read_cookie), target["doc_key"],
                                    target["tab_id"])
         client.connect()
     except ImportErrorDetail as exc:
@@ -294,22 +307,13 @@ def _by_title(fields: list, title: str):
                  if str(field.get("fieldTitle") or "") == title), None)
 
 
-def by_id_of(field) -> str:
-    return str(field.get("fieldID") or "") if field else ""
-
-
-def _find(records: list, record_id: str):
-    return next((rec for rec in records
-                 if str(rec.get("recordID") or "") == record_id), None)
-
-
 def _title_of(record: dict, fields: list, target: dict) -> str:
     values = record.get("values") or {}
     for name in target["keys"]:
         field = _by_title(fields, name)
         if field is None:
             continue
-        text = display_value(field, values.get(by_id_of(field))).strip()
+        text = display_value(field, _cell(values, field)).strip()
         if text:
             return text
     return str(record.get("recordID") or "")

@@ -855,9 +855,9 @@ def _merch_candidate(item: dict):
 
 
 def _event_synced(candidate: dict, remote_rows: list[dict],
-                  doc_key: str = "", tab_id: str = "") -> bool:
+                  doc_key: str = "", tab_id: str = "", *, names=None) -> bool:
     """按日期 + 名称（或城市）判断远端是否已有该活动。"""
-    names = {name: field_maps.target(doc_key, tab_id, name) for name in
+    names = names or {name: field_maps.target(doc_key, tab_id, name) for name in
              ("活动名称", "活动日期", "开始时间", "活动类型")}
 
     def cell(values, name):
@@ -889,12 +889,12 @@ def _event_synced(candidate: dict, remote_rows: list[dict],
 
 
 def _merch_synced(candidate: dict, remote_rows: list[dict],
-                  doc_key: str = "", tab_id: str = "") -> bool:
+                  doc_key: str = "", tab_id: str = "", *, names=None) -> bool:
     """按周边名称判断远端是否已有该周边。"""
     c_name = _song_title_key(candidate.get("name"))
     if not c_name:
         return False
-    title = field_maps.target(doc_key, tab_id, "周边名称")
+    title = names.get("周边名称") if names else field_maps.target(doc_key, tab_id, "周边名称")
     if not title:
         return False
     for row in remote_rows:

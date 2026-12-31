@@ -27,6 +27,7 @@ from music import playlist_link
 from . import field_maps
 from .import_local import ImportErrorDetail, LocalImportClient, ManagedAuth, NoRedirects, UnknownWriteResult
 from . import protection_rules
+from .proofreading import changes, dispatch
 
 EVENT_DOC = "DRnd3bkhkQUR1aEJr"
 EVENT_TAB = "ss_e1kkm2"
@@ -271,8 +272,11 @@ def _write_links(event, links, *, reader=None, client_factory=None,
                 item.update(status="unverified", message="公开歌单网页校验未通过，未回填")
                 continue
         try:
-            client.update_playlist_link(record_id, column, link["url"], field_type=kind,
-                                        text=link.get("playlist_name") or "")
+            name = link.get('playlist_name') or ''
+            basis = changes.playlist_change(record, column, fields, link['url'], kind, name)
+            checked = dispatch.review(EVENT_DOC, EVENT_TAB, 'playlist', basis)
+            with dispatch.sending(client, checked, basis, basis['update']):
+                client.update_playlist_link(record_id, column, link['url'], field_type=kind, text=name)
         except UnknownWriteResult as exc:
             item.update(status="unknown", message=str(exc))
             break

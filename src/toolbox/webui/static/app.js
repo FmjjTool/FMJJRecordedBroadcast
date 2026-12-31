@@ -17957,11 +17957,12 @@ function renderMusicTag(root) {
         var isTableDoc = current.kind === 'sheet' || current.kind === 'smartsheet';
         var jobHost = h('div');
         var latest = data.latest || {};
+        function metricNumber(value) { return value == null ? '-' : fmtNumber(value); }
         var latestText = latest.ts
           ? '最近采集 ' + fmtTime(latest.ts)
-            + ' · 浏览 ' + fmtNumber(latest.views)
-            + ' · 成员 ' + fmtNumber(latest.members)
-            + ' · 浏览人 ' + fmtNumber(latest.readers)
+            + ' · 浏览量 ' + metricNumber(latest.views)
+            + ' · 成员数 ' + metricNumber(latest.members)
+            + ' · 已查看人数 ' + metricNumber(latest.readers)
           : '暂无采集记录。';
         var collectBtn = h('button', {
           class: 'btn primary', type: 'button'
@@ -18038,12 +18039,13 @@ function renderMusicTag(root) {
 
         var tabs = h('div', { class: 'tabs' });
         var tabHost = h('div');
+        var showWriteback = false;
+        var stopSheetResize = null;
         var TABS = [
           ['bridge', '中间层同步'], ['sync', isTableDoc ? '表格同步' : '正文预览'],
-          ['daily', '指标历史'], ['snapshot', '采集明细'],
-          ['revision', '修订记录'], ['members', '成员名单'],
-          ['docs', '文档管理'], ['writeback', '云端回写'],
-          ['edit', '修改 / 删除'], ['promo', '宣传图追加']
+          ['daily', '指标历史'], ['revision', '修订记录'], ['members', '成员名单'],
+          ['docs', '文档管理'],
+          ['edit', '修改 / 删除']
         ];
         TABS.forEach(function (item) {
           tabs.appendChild(h('button', {
@@ -18075,6 +18077,7 @@ function renderMusicTag(root) {
         renderTab();
 
         function renderTab() {
+          if (stopSheetResize) stopSheetResize();
           tabHost.replaceChildren();
           if (state.tcdoc.tab === 'versions') {
             window.renderTcdocVersions(tabHost,
@@ -18082,6 +18085,7 @@ function renderMusicTag(root) {
                 columnTools: columnTools },
               { doc_key: data.selected, onLatest: function () {
                 state.tcdoc.tab = 'sync';
+                showWriteback = false;
                 tabs.querySelectorAll('.tab').forEach(function (button, index) {
                   button.classList.toggle('active', TABS[index][0] === 'sync');
                 });
@@ -18094,13 +18098,10 @@ function renderMusicTag(root) {
             else renderBodyTab();
           }
           else if (state.tcdoc.tab === 'daily') renderDailyTab();
-          else if (state.tcdoc.tab === 'snapshot') renderSnapshotTab();
           else if (state.tcdoc.tab === 'revision') renderMaintenanceTab('revisions', renderRevisionTab);
           else if (state.tcdoc.tab === 'members') renderMaintenanceTab('members', renderMembersTab);
           else if (state.tcdoc.tab === 'docs') renderDocsTab();
-          else if (state.tcdoc.tab === 'writeback') renderWritebackTab();
           else if (state.tcdoc.tab === 'edit') renderTcdocEdit(tabHost);
-          else if (state.tcdoc.tab === 'promo') renderTcdocPromo(tabHost);
           else renderBridgeTab();
         }
 
@@ -18150,10 +18151,6 @@ function renderMusicTag(root) {
           var optBtn = h('button', {
             class: 'btn', type: 'button', disabled: true
           }, '检查新下拉选项');
-          var optAllow = h('input', { type: 'checkbox' });
-          var optLabel = h('label', {
-            class: 'check', style: 'display:none'
-          }, optAllow, ' 允许新建下拉选项（仅本次）');
           var optPanel = h('div');
           var selLabel = h('span', { class: 'muted small' }, '已选 0 条');
           var manualBtn = h('button', {
@@ -18183,13 +18180,13 @@ function renderMusicTag(root) {
               || selected.size === 0 || selected.size > maxUpload;
             uploadBtn.textContent = busy ? '处理中…'
               : (canUpload ? '上传选中' : '该表只读');
-            optBtn.disabled = busy || !canUpload || selected.size === 0;
+            optBtn.disabled = busy || !canUpload || selected.size === 0 || selected.size > maxUpload;
             uploadBtn.style.display = isSnapshot ? 'none' : '';
             optBtn.style.display = isSnapshot ? 'none' : '';
             selLabel.style.display = isSnapshot ? 'none' : '';
             compareBtn.textContent = isSnapshot ? '刷新快照' : '重新比对';
             compareBtn.disabled = busy;
-            refreshBtn.disabled = busy;
+            refreshBtn.disabled = busy || !target;
             tableSel.disabled = busy || !targets.length;
           }
 
@@ -18228,8 +18225,6 @@ function renderMusicTag(root) {
             accSel.style.display = (isLives || isSnapshot) ? 'none' : '';
             daysSel.disabled = isSnapshot;
             manualBtn.style.display = isSnapshot ? 'none' : '';
-            optAllow.checked = false;
-            optLabel.style.display = 'none';
             optPanel.replaceChildren();
             dupSel.style.display = isLives ? '' : 'none';
             manualBtn.disabled = busy || !target;
@@ -18441,9 +18436,7 @@ function renderMusicTag(root) {
               accounts: accSel.value, keys: Array.from(selected)
             }).then(function (data) {
               var columns = data.columns || [];
-              optAllow.checked = false;
               if (!columns.length) {
-                optLabel.style.display = 'none';
                 optPanel.replaceChildren(h('div', {
                   class: 'muted small', style: 'margin-top:6px'
                 }, '勾选的记录不需要新建下拉选项。'));
@@ -18456,7 +18449,6 @@ function renderMusicTag(root) {
                   h('td', null, item.column),
                   h('td', null, item.values.join('、'))));
               });
-              optLabel.style.display = '';
               optPanel.replaceChildren(h('div', {
                 class: 'table-wrap', style: 'margin-top:8px'
               }, h('table', { class: 'db-table' },
@@ -18480,31 +18472,28 @@ function renderMusicTag(root) {
               toast('单次最多上传 ' + maxUpload + ' 条', 'warning');
               return;
             }
-            var withImages = lastPreview.items.filter(function (item) {
-              return selected.has(item.key) && item.images;
-            }).length;
-            var allowNew = optAllow.checked
-              && optLabel.style.display !== 'none';
-            var ok = window.confirm('确定向「' + target.doc_name + ' / '
-              + target.tab_name + '」新增 ' + selected.size + ' 条记录？\n'
-              + (withImages ? '其中 ' + withImages + ' 条带本地图片（含评论区图片）。\n' : '')
-              + (allowNew ? '本次允许为下拉列新建上面列出的选项值。\n' : '')
-              + '只新增 / 追加，不修改或删除已有行；写入后读回校验并记录推送历史。');
-            if (!ok) return;
+            var request = { doc_key: target.doc_key, tab_id: target.tab_id,
+              days: Number(daysSel.value) || 30, accounts: accSel.value, dup_mode: dupSel.value,
+              keys: Array.from(selected) };
             busy = true;
             syncButtons();
-            post('/api/tcdoc/bridge/upload', {
-              doc_key: target.doc_key, tab_id: target.tab_id,
-              days: Number(daysSel.value) || 30,
-              accounts: accSel.value, dup_mode: dupSel.value,
-              keys: Array.from(selected), confirmed: true,
-              allow_new_options: allowNew
+            post('/api/tcdoc/bridge/review', request).then(async function (review) {
+              if (!uploadBtn.isConnected || !await confirmTcdocReview(review)) return null;
+              if (!uploadBtn.isConnected || targetNow().tab_id !== request.tab_id ||
+                  targetNow().doc_key !== request.doc_key || JSON.stringify(Array.from(selected)) !== JSON.stringify(request.keys)
+                  || (Number(daysSel.value) || 30) !== request.days || accSel.value !== request.accounts || dupSel.value !== request.dup_mode) {
+                throw new Error('勾选或范围已变化，请重新校对');
+              }
+              return post('/api/tcdoc/bridge/upload', Object.assign({}, request, {
+                preview_id: review.preview_id, confirmed: true, approved_options: review.new_options
+              }));
             }).then(function (data) {
+              if (!data) { busy = false; syncButtons(); return; }
               watchJob(jobHost2, data.job, function (job) {
                 busy = false;
                 var result = job.result || {};
                 toast(result.summary || '上传完成',
-                  result.failed_verify ? 'warning' : 'success');
+                  result.verified ? 'success' : 'warning');
                 if (jobHost2) {
                   var lines = [
                     h('div', { class: 'muted small' }, result.summary || ''),
@@ -18567,9 +18556,13 @@ function renderMusicTag(root) {
           });
 
           refreshBtn.addEventListener('click', function () {
+            var refreshTarget = targetNow();
+            if (!refreshTarget) return;
             busy = true;
             syncButtons();
-            post('/api/tcdoc/bridge/refresh', {}).then(function (data) {
+            post('/api/tcdoc/bridge/refresh', {
+              doc_key: refreshTarget.doc_key, tab_id: refreshTarget.tab_id
+            }).then(function (data) {
               watchJob(jobHost2, data.job, function (job) {
                 busy = false;
                 toast('同步前刷新完成，可以上传', 'success');
@@ -18599,11 +18592,6 @@ function renderMusicTag(root) {
             manualBtn.disabled = true;
             post('/api/tcdoc/bridge/manual/schema', identity).then(function (schema) {
               var overlay = h('div', { class: 'preview-overlay', tabindex: '-1' });
-              var mode = h('select', { class: 'select', style: 'flex:1' },
-                h('option', { value: 'new' }, '新增待复制行'));
-              if (schema.playlist_allowed) {
-                mode.appendChild(h('option', { value: 'playlist' }, '补充已有活动歌单'));
-              }
               var fields = {};
               var panel = h('div');
               var message = h('div', { class: 'muted small', style: 'margin-top:8px;white-space:pre-wrap' });
@@ -18611,11 +18599,6 @@ function renderMusicTag(root) {
                 style: 'font-family:monospace;font-size:12px;display:none' });
               var copy = h('button', { class: 'btn', type: 'button' }, '复制 TSV');
               var submit = h('button', { class: 'btn primary', type: 'button' }, '生成 TSV');
-              var playlistPanel = h('div', { style: 'display:none' });
-              var playlistInputs = {};
-              var evSel = h('select', { class: 'select', style: 'width:100%' });
-              var overwrite = h('input', { type: 'checkbox' });
-              var events = [];
               var dirty = false;
               function labelRow(text, input) {
                 return h('label', { style: 'display:grid;grid-template-columns:30% minmax(0,1fr);gap:8px;align-items:center;margin-top:8px' },
@@ -18628,54 +18611,16 @@ function renderMusicTag(root) {
                 fields[field.internal] = input;
                 panel.appendChild(labelRow(field.name, input));
               });
-              var eventNote = h('div', { class: 'muted small', style: 'margin-top:8px' });
-              playlistPanel.appendChild(labelRow('活动 *', evSel));
-              [['netease', '活动歌单_网易云'], ['kugou', '活动歌单_酷狗'], ['qq', '活动歌单_QQ']].forEach(function (pair) {
-                var input = h('input', { class: 'input', type: 'text', placeholder: pair[0] === 'kugou' ? '完整链接或 collection_3_<uid>_<listid>_0' : '歌单链接或歌单 ID（可留空）', style: 'width:100%;min-width:0' });
-                input.addEventListener('input', function () { dirty = true; });
-                playlistInputs[pair[0]] = input;
-                playlistPanel.appendChild(labelRow(pair[1], input));
-              });
-              playlistPanel.appendChild(h('label', { class: 'check small', style: 'display:block;margin-top:12px' }, overwrite, ' 覆盖该列已有的其它链接'));
-              function loadEvents() {
-                eventNote.textContent = '正在读取活动快照…';
-                api('/api/tcdoc/bridge/events?doc_key=' + encodeURIComponent(identity.doc_key) + '&tab_id=' + encodeURIComponent(identity.tab_id)).then(function (data) {
-                  events = data.events || [];
-                  evSel.replaceChildren(h('option', { value: '' }, '选择一场活动'));
-                  events.forEach(function (event) { evSel.appendChild(h('option', { value: String(event.row_no) }, [event.name, event.date, event.city].filter(Boolean).join(' · '))); });
-                  eventNote.textContent = events.length ? '只更新已选活动的歌单列；已有其它链接默认保留。' : '本地没有线下活动快照，请先同步表格。';
-                  submit.disabled = !events.length;
-                }).catch(function (error) { eventNote.textContent = '读取活动失败：' + error.message; });
-              }
-              function updateMode() {
-                var playlist = mode.value === 'playlist';
-                panel.style.display = playlist ? 'none' : '';
-                playlistPanel.style.display = playlist ? '' : 'none';
-                submit.textContent = playlist ? '推送到腾讯文档' : '生成 TSV';
-                if (playlist && !events.length) loadEvents();
-              }
-              mode.addEventListener('change', updateMode);
               copy.addEventListener('click', function () { tsv.focus(); tsv.select(); toast('已选中 TSV，请按 Ctrl+C 复制', 'info'); });
               submit.addEventListener('click', function () {
-                if (mode.value === 'new') {
-                  var values = {};
-                  Object.keys(fields).forEach(function (key) { values[key] = fields[key].value.trim(); });
-                  post('/api/tcdoc/bridge/manual/tsv', { doc_key: identity.doc_key, tab_id: identity.tab_id, values: values }).then(function (result) {
-                    tsv.value = result.tsv || ''; tsv.style.display = ''; copy.style.display = ''; message.textContent = '已生成 1 行，请复制后到对应表末尾粘贴。'; dirty = false;
-                  }).catch(function (error) { message.textContent = '生成 TSV 失败：' + error.message; });
-                  return;
-                }
-                var selected = events.filter(function (event) { return String(event.row_no) === evSel.value; })[0];
-                if (!selected) { message.textContent = '请先选择一场线下活动'; return; }
-                var payload = { doc_key: identity.doc_key, tab_id: identity.tab_id, row_no: Number(evSel.value), overwrite: overwrite.checked };
-                var filled = [];
-                Object.keys(playlistInputs).forEach(function (key) { payload[key] = playlistInputs[key].value.trim(); if (payload[key]) filled.push(key); });
-                if (!filled.length) { message.textContent = '至少填写一个平台的歌单链接'; return; }
-                if (!window.confirm('补充「' + selected.name + '」的活动歌单？\n\n只更新该活动填写的平台歌单列，写入后读回核对。')) return;
-                submit.disabled = true;
-                post('/api/tcdoc/bridge/playlist', payload).then(function (res) {
-                  watchJob(jobHost2, res.job, function (job) { var receipt = job.result || {}; if (receipt.ok) { dirty = false; close(); toast(receipt.summary || '已完成歌单补录', 'success'); } else message.textContent = receipt.summary || '没有写入，请检查回执。'; }, { onSettled: function () { submit.disabled = false; } });
-                }).catch(function (error) { submit.disabled = false; message.textContent = '写入失败：' + error.message; });
+                var values = {};
+                Object.keys(fields).forEach(function (key) { values[key] = fields[key].value.trim(); });
+                post('/api/tcdoc/bridge/manual/tsv', { doc_key: identity.doc_key, tab_id: identity.tab_id, values: values }).then(function (result) {
+                  tsv.value = result.tsv || '';
+                  tsv.style.display = copy.style.display = '';
+                  message.textContent = '已生成 1 行 TSV，未上传。';
+                  dirty = false;
+                }).catch(function (error) { message.textContent = '生成 TSV 失败：' + error.message; });
               });
               function close() {
                 if (dirty && !window.confirm('放弃本次已填写的内容？')) return;
@@ -18685,9 +18630,9 @@ function renderMusicTag(root) {
               overlay.addEventListener('click', function (event) { if (event.target === overlay) close(); });
               overlay.appendChild(h('div', { class: 'preview-box', style: 'width:900px;max-width:96vw;max-height:90vh' },
                 h('div', { class: 'preview-caption' }, h('span', null, '手动录入 · ' + schema.tab_name), h('button', { class: 'btn mini', type: 'button', onclick: close }, '关闭')),
-                h('div', { class: 'preview-body', style: 'padding:12px;max-height:68vh' }, schema.playlist_allowed ? h('div', { class: 'toolbar' }, h('span', { class: 'small' }, '录入方式'), mode) : null, h('div', { class: 'muted small', style: 'margin-bottom:8px' }, '新增待复制行只生成 TSV，不写入腾讯文档。'), panel, playlistPanel, eventNote, message, tsv, copy),
+                h('div', { class: 'preview-body', style: 'padding:12px;max-height:68vh' }, h('div', { class: 'muted small', style: 'margin-bottom:8px' }, '新增待复制行只生成 TSV，不写入腾讯文档。'), panel, message, tsv, copy),
                 h('div', { class: 'toolbar', style: 'padding:12px;margin:0' }, h('span', { style: 'flex:1' }), h('button', { class: 'btn', type: 'button', onclick: close }, '取消'), submit)));
-              copy.style.display = 'none'; updateMode(); document.body.appendChild(overlay); overlay.focus();
+              copy.style.display = 'none'; document.body.appendChild(overlay); overlay.focus();
             }).catch(function (error) { manualBtn.disabled = false; toast('读取录入字段失败：' + error.message, 'error'); });
           });
 
@@ -18724,12 +18669,11 @@ function renderMusicTag(root) {
             h('div', { class: 'toolbar', style: 'margin-top:8px' },
               refreshBtn, gateBadge, tsvBtn, optBtn, uploadBtn, manualBtn,
               h('span', { style: 'flex:1' }), selLabel),
-            optLabel,
             optPanel,
             refreshInfo,
             h('div', { class: 'muted small', style: 'margin-top:4px' },
               '比对只读本地快照与本地采集数据；批量上传只限「官方动态」「直播记录」且仅新增，'
-              + '需先「同步前刷新」（或桌面端免校对模式），单次最多 50 条。')));
+              + '需先「同步前刷新」（或桌面端跳过同步前刷新），单次最多 50 条。')));
           box.appendChild(summary);
           box.appendChild(tableHost);
           box.appendChild(jobHost2);
@@ -18765,7 +18709,7 @@ function renderMusicTag(root) {
                 ? '已刷新，可上传' : '需同步前刷新';
               refreshInfo.textContent = (data.refresh.allowed
                 ? '刷新门禁通过：' : '') + (data.refresh.message || '')
-                + (data.bypass ? '（桌面端已开启免校对模式）' : '');
+                + (data.bypass ? '（桌面端已开启跳过同步前刷新）' : '');
               applyTargetOptions();
               if (targets.length) runCompare();
               else {
@@ -19163,7 +19107,41 @@ function renderMusicTag(root) {
           loadBody();
         }
 
+        function sortableHeader(label, key, order, redraw) {
+          var active = order.order === key;
+          function sort() { cycleSort(order, key); redraw(); }
+          return h('th', { class: 'sortable', tabIndex: 0,
+            'aria-sort': active ? (order.asc ? 'ascending' : 'descending') : 'none',
+            title: label + '：点击切换升序、降序和默认顺序',
+            onclick: sort, onkeydown: function (event) {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault(); sort();
+              }
+            }
+          }, label + (active ? (order.asc ? ' ↑' : ' ↓') : ''));
+        }
+
         function renderSyncTab() {
+          var toolbar = h('div', { class: 'toolbar tcdoc-sheet-bar' });
+          tabHost.appendChild(toolbar);
+          if (data.is_writeback_doc === true) {
+            var views = h('div', { class: 'tcdoc-sheet-views', role: 'group', 'aria-label': '表格同步视图' });
+            ['本地快照', '云端回写'].forEach(function (title, index) {
+              var cloud = index === 1;
+              views.appendChild(h('button', { type: 'button', 'aria-pressed': String(showWriteback === cloud),
+                onclick: function () {
+                  if (cloud === showWriteback) return;
+                  showWriteback = cloud;
+                  renderTab();
+                  tabHost.querySelector('.tcdoc-sheet-views [aria-pressed="true"]').focus();
+                } }, title));
+            });
+            toolbar.appendChild(views);
+            if (showWriteback) {
+              renderWritebackTab(toolbar);
+              return;
+            }
+          }
           var sheets = data.tables.sheets || [];
           var docKey = data.selected;
           var cacheStamp = (data.tables || {}).cache_stamp || '';
@@ -19197,10 +19175,10 @@ function renderMusicTag(root) {
             disabled: !docKey }, '最近变更');
           var rowsHost = h('div');
           var pagerHost = h('div', { class: 'col-pager' });
-          tabHost.appendChild(h('div', { class: 'toolbar' },
+          toolbar.append(
             h('span', { class: 'muted small' }, '工作表'), sheetSelect,
             h('label', { class: 'check' }, newest, ' 最新在前'),
-            h('span', { style: 'flex:1' }), changesBtn));
+            h('span', { class: 'spacer' }), changesBtn);
           tabHost.appendChild(rowsHost);
           tabHost.appendChild(pagerHost);
           sheetSelect.addEventListener('change', function () {
@@ -19235,20 +19213,11 @@ function renderMusicTag(root) {
             });
           }
           window.addEventListener('resize', rowsResized);
-
-          function sortableHeader(label, key, order, redraw) {
-            var active = order.order === key;
-            function sort() { cycleSort(order, key); redraw(); }
-            return h('th', { class: 'sortable', tabIndex: 0,
-              'aria-sort': active ? (order.asc ? 'ascending' : 'descending') : 'none',
-              title: label + '：点击切换升序、降序和默认顺序',
-              onclick: sort, onkeydown: function (event) {
-                if (event.key === 'Enter' || event.key === ' ') {
-                  event.preventDefault(); sort();
-                }
-              }
-            }, label + (active ? (order.asc ? ' ↑' : ' ↓') : ''));
-          }
+          stopSheetResize = function () {
+            window.removeEventListener('resize', rowsResized);
+            if (resizeFrame !== null) cancelAnimationFrame(resizeFrame);
+            stopSheetResize = null;
+          };
 
           function openChanges() {
             if (changesOverlay && changesOverlay.isConnected) {
@@ -19463,68 +19432,97 @@ function renderMusicTag(root) {
         }
 
         function renderDailyTab() {
-          var daily = (data.daily || []).slice().reverse();
-          if (!daily.length) {
-            tabHost.appendChild(empty(
-                '暂无指标记录。点页面顶部「采集指标」开始第一次采集。'));
-            return;
-          }
-          var body = h('tbody');
-          daily.forEach(function (row) {
-            body.appendChild(h('tr', null,
-              h('td', null, fmtTime(row.ts)),
-              h('td', { class: 'num' }, fmtNumber(row.views)),
-              h('td', { class: 'num' }, row.views_delta == null
-                ? '-' : fmtNumber(row.views_delta)),
-              h('td', { class: 'num' }, fmtNumber(row.members)),
-              h('td', { class: 'num' }, row.members_delta == null
-                ? '-' : fmtNumber(row.members_delta)),
-              h('td', { class: 'num' }, fmtNumber(row.readers))));
+          var docKey = data.selected;
+          var view = h('div', { class: 'tcdoc-metrics' });
+          var tools = h('div', { class: 'toolbar', style: 'margin:0' });
+          var summary = h('span', { class: 'muted small', role: 'status' });
+          var toggle = h('button', { class: 'btn', type: 'button',
+            disabled: !docKey,
+            title: '查看最近 2,000 次采集中的失败记录和补充说明' }, '查看异常');
+          var issues = false, request = 0;
+          var dailyOrder = { order: '', asc: true }, dailyWidths = [], dailyScroll = 0;
+          tabHost.append(view, h('div', { class: 'toolbar tcdoc-metric-bar' },
+            summary, toggle, tools));
+          toggle.addEventListener('click', function () {
+            var previous = view.querySelector('.table-wrap');
+            if (!issues && previous) dailyScroll = previous.scrollTop;
+            issues = !issues;
+            toggle.textContent = issues ? '返回指标' : '查看异常';
+            toggle.title = issues ? '返回指标历史' : '查看最近 2,000 次采集中的失败记录和补充说明';
+            if (issues) loadIssues();
+            else showMetrics();
           });
-          tabHost.appendChild(h('div', { class: 'table-wrap' },
-            h('table', null, h('thead', null, h('tr', null,
-              h('th', null, '采集时间'), h('th', { class: 'num' }, '浏览量'),
-              h('th', { class: 'num' }, '浏览增量'),
-              h('th', { class: 'num' }, '成员数'),
-              h('th', { class: 'num' }, '成员增量'),
-              h('th', { class: 'num' }, '已查看人数'))), body)));
-        }
+          showMetrics();
 
-        function renderSnapshotTab() {
-          setLoading(tabHost, '正在读取采集明细…');
-          api('/api/tcdoc/snapshots?doc_key='
-            + encodeURIComponent(state.tcdoc.docKey) + '&limit=2000')
-            .then(function (result) {
-              var rows = (result.rows || []).slice().reverse();
-              if (!rows.length) {
-                tabHost.replaceChildren(empty('暂无采集明细。'));
-                return;
-              }
-              var body = h('tbody');
-              rows.forEach(function (row) {
-                body.appendChild(h('tr', null,
-                  h('td', null, fmtTime(row.ts)),
-                  h('td', null, h('span', {
-                    class: 'badge ' + (row.ok ? 'ok' : 'warn')
-                  }, row.ok ? '成功' : '失败')),
-                  h('td', { class: 'num' }, row.views == null
-                    ? '-' : fmtNumber(row.views)),
-                  h('td', { class: 'num' }, row.members == null
-                    ? '-' : fmtNumber(row.members)),
-                  h('td', { class: 'ellipsis' }, row.message || '')));
+          function showMetrics() {
+            ++request;
+            summary.textContent = '';
+            draw((data.daily || []).slice().reverse(), [
+              { key: 'ts', label: '采集时间' }, { key: 'views', label: '浏览量' },
+              { key: 'views_delta', label: '浏览增量' }, { key: 'members', label: '成员数' },
+              { key: 'members_delta', label: '成员增量' }, { key: 'readers', label: '已查看人数' }
+            ], '暂无指标记录，点页面顶部「采集指标」开始第一次采集。');
+            var grid = view.querySelector('.table-wrap');
+            if (grid) grid.scrollTop = dailyScroll;
+          }
+
+          function loadIssues() {
+            var ticket = ++request;
+            function currentRequest() {
+              return view.isConnected && request === ticket && state.tcdoc.docKey === docKey;
+            }
+            tools.replaceChildren();
+            setLoading(view, '正在读取采集结果…');
+            api('/api/tcdoc/snapshots?doc_key=' + encodeURIComponent(docKey) + '&limit=2000')
+              .then(function (result) {
+                if (!currentRequest()) return;
+                var rows = result.rows || [];
+                var problems = rows.filter(function (row) { return !row.ok || row.message; }).reverse();
+                if (rows.length) summary.textContent = '最近 ' + fmtNumber(rows.length) + ' 次采集，有 '
+                  + fmtNumber(problems.length) + ' 条失败或带说明的记录';
+                draw(problems, [{ key: 'ts', label: '采集时间' }, { key: 'ok', label: '状态', bool: true },
+                  { key: 'message', label: '说明' }], rows.length ? '最近的采集没有异常。' : '尚无采集记录，可点「采集指标」开始。');
+              }).catch(function (error) {
+                if (currentRequest()) setError(view, error, loadIssues);
               });
-              tabHost.replaceChildren(
-                h('div', { class: 'muted small', style: 'margin-bottom:8px' },
-                  '共 ' + fmtNumber(result.total) + ' 条（最新在前）'),
-                h('div', { class: 'table-wrap' },
-                  h('table', null, h('thead', null, h('tr', null,
-                    h('th', null, '采集时间'), h('th', null, '状态'),
-                    h('th', { class: 'num' }, '浏览量'),
-                    h('th', { class: 'num' }, '成员数'),
-                    h('th', null, '说明'))), body)));
-            }).catch(function (error) {
-              setError(tabHost, error, renderSnapshotTab);
-            });
+          }
+
+          function draw(rows, columns, emptyText) {
+            tools.replaceChildren();
+            if (!rows.length) {
+              view.replaceChildren(empty(emptyText));
+              return;
+            }
+            var order = issues ? { order: '', asc: true } : dailyOrder;
+            var widths = issues ? [] : dailyWidths;
+            function redraw() {
+              var head = h('tr'), body = h('tbody');
+              columns.forEach(function (column) {
+                var th = sortableHeader(column.label, column.key, order, redraw);
+                if (!issues && column.key !== 'ts') th.classList.add('num');
+                head.appendChild(th);
+              });
+              sortRows(rows, columns, order).forEach(function (row) {
+                var tr = h('tr');
+                columns.forEach(function (column) {
+                  var value = row[column.key];
+                  if (column.key === 'ts') tr.appendChild(h('td', null, fmtTime(value)));
+                  else if (column.key === 'ok') tr.appendChild(h('td', null,
+                    h('span', { class: 'badge ' + (value ? '' : 'warn') }, value ? '有说明' : '失败')));
+                  else if (column.key === 'message') tr.appendChild(h('td', { title: value,
+                    style: 'white-space:normal;overflow-wrap:anywhere' }, value || '未记录失败原因'));
+                  else tr.appendChild(h('td', { class: 'num' }, metricNumber(value)));
+                });
+                body.appendChild(tr);
+              });
+              var table = h('table', { class: issues ? 'db-table tcdoc-issues' : 'db-table tcdoc-daily' },
+                h('thead', null, head), body);
+              view.replaceChildren(h('div', { class: 'table-wrap' }, table));
+              tools.replaceChildren();
+              columnTools(table, tools, columns, rows, widths, { menuHost: view });
+            }
+            redraw();
+          }
         }
 
         function renderRevisionTab(target) {
@@ -19636,12 +19634,12 @@ function renderMusicTag(root) {
           });
         }
 
-        function renderWritebackTab() {
+        function renderWritebackTab(toolbar) {
           var writeHost = h('div');
           var pushHost = h('div', { style: 'margin-top:12px' });
           tabHost.appendChild(writeHost);
           tabHost.appendChild(pushHost);
-          renderTcdocWriteback(writeHost);
+          renderTcdocWriteback(writeHost, toolbar);
           renderTcdocPushHistory(pushHost, data.push_history || []);
         }
       }).catch(function (error) {
@@ -19679,146 +19677,56 @@ function renderMusicTag(root) {
         h('th', { class: 'num' }, '失败'))), body)));
   }
 
-  function renderTcdocPromo(host) {
-    var daysInput = h('input', {
-      class: 'input', type: 'number', value: '365', min: '1', max: '3650',
-      style: 'width:90px'
-    });
-    var query = h('input', {
-      class: 'input', placeholder: '按活动名 / 日期 / 城市筛选',
-      style: 'min-width:200px'
-    });
-    var loadBtn = h('button', { class: 'btn', type: 'button' }, '读取可追加活动');
-    var applyBtn = h('button', {
-      class: 'btn primary', type: 'button', disabled: true
-    }, '追加选中');
-    var selInfo = h('span', { class: 'muted small' }, '未选择');
-    var note = h('div', { class: 'muted small', style: 'margin:8px 0' },
-      '正在读取…');
-    var tableHost = h('div');
-    var items = [];
-    var selected = new Set();
-    var gateOk = true;
-
-    function updateSel() {
-      var images = 0;
-      items.forEach(function (item) {
-        if (selected.has(item.key)) images += item.add_count || 0;
+  function confirmTcdocReview(data) {
+    return new Promise(function (resolve) {
+      var dialog = h('dialog', { class: 'card', 'aria-label': '确认腾讯文档校对结果',
+        style: 'width:min(840px,92vw);max-height:86vh;overflow:auto;margin:auto;color:inherit;overflow-wrap:anywhere' });
+      var cancel = h('button', { type: 'button', class: 'btn', autofocus: true }, '取消');
+      var records = data.records || data.rows || [];
+      var count = records.filter(function (r) { return !r.operation || r.operation === 'add'; }).length;
+      var action = data.mode === 'delete' ? '删除' : data.mode === 'edit' ? '修改' : '新增';
+      var confirm = h('button', { type: 'button', class: 'btn primary' }, '确认' + action + ' ' + count + ' 条');
+      dialog.appendChild(h('div', { class: 'card-title' }, '腾讯文档校对 · ' + (data.tab_name || data.name)));
+      dialog.appendChild(h('p', { class: 'muted small' }, data.mode === 'delete' ? '删除后无法在此撤销。请逐条核对标题和记录 ID。'
+        : data.mode === 'edit' ? '提交前将重查旧值。' : '方案 · ' + data.plan_name + '。已有记录跳过，新增后逐条读回。'));
+      records.forEach(function (r) {
+        var lines = [];
+        if (r.message) lines.push(r.message);
+        if (r.record_id || r.key) lines.push(r.record_id || r.key);
+        if (r.record_ids && r.record_ids.length) lines.push(r.record_ids.join('、'));
+        (r.changes || []).forEach(function (i) { lines.push(i.title + ' · ' + i.old + ' → ' + i.value); });
+        Object.keys(r.values || {}).forEach(function (name) { lines.push(name + ' · ' + r.values[name]); });
+        Object.keys(r.images || {}).forEach(function (name) { lines.push(name + ' · ' + r.images[name].join('、')); });
+        if (r.missing_images) lines.push('缺图 ' + r.missing_images + ' 张');
+        if (r.comment_note) lines.push(r.comment_note);
+        Object.keys(r.skipped_fields || {}).forEach(function (name) { lines.push(name + ' · ' + r.skipped_fields[name]); });
+        var section = h('details', { open: records.length < 4 || data.mode === 'delete' },
+          h('summary', null, (r.operation === 'skip' ? '跳过' : action) + ' · ' + r.title
+            + (r.message ? ' · ' + r.message : '')),
+          h('p', { style: 'white-space:pre-wrap' }, lines.join('\n')));
+        dialog.appendChild(section);
       });
-      selInfo.textContent = selected.size
-        ? ('已选 ' + selected.size + ' 场 · ' + images + ' 张图') : '未选择';
-      applyBtn.disabled = !selected.size || !gateOk;
-    }
-
-    function render() {
-      if (!items.length) {
-        tableHost.replaceChildren(empty('没有可追加宣传图的活动。'));
-        return;
+      var names = Object.keys(data.new_options || {});
+      confirm.disabled = !count || !!names.length;
+      if (names.length) {
+        var approve = h('input', { type: 'checkbox' });
+        dialog.appendChild(h('p', null, names.map(function (col) {
+          return col + ' · ' + data.new_options[col].join('、');
+        }).join(' / ')));
+        dialog.appendChild(h('label', { class: 'check' }, approve, ' 本次允许新增以上下拉选项'));
+        approve.addEventListener('change', function () { confirm.disabled = !approve.checked || !count; });
       }
-      var head = h('tr');
-      ['选择', '活动', '日期', '城市', '表内图片', '待追加', '状态']
-        .forEach(function (title, index) {
-          head.appendChild(h('th', {
-            class: index >= 4 && index <= 5 ? 'num' : ''
-          }, title));
-        });
-      var body = h('tbody');
-      items.forEach(function (item) {
-        var box = h('input', {
-          type: 'checkbox', checked: selected.has(item.key),
-          disabled: !!item.blocked || !gateOk
-        });
-        box.addEventListener('change', function () {
-          if (box.checked) selected.add(item.key);
-          else selected.delete(item.key);
-          updateSel();
-        });
-        body.appendChild(h('tr', null,
-          h('td', null, box),
-          h('td', { class: 'ellipsis' }, item.name || item.key),
-          h('td', null, item.date),
-          h('td', null, item.city),
-          h('td', { class: 'num' }, item.existing_images),
-          h('td', { class: 'num' }, item.add_count),
-          h('td', {
-            style: item.blocked ? 'color: var(--danger)' : ''
-          }, item.blocked ? ('受阻：' + item.blocked)
-            : ('可追加 ' + item.add_count + ' 张'))));
-      });
-      tableHost.replaceChildren(h('div', { class: 'table-wrap' },
-        h('table', { class: 'db-table' },
-          h('thead', null, head), body)));
-    }
-
-    function load() {
-      selected.clear();
-      setLoading(tableHost, '正在对比云端「宣传图」与本地图片…');
-      post('/api/tcdoc/promo/preview', {
-        days: Number(daysInput.value) || 365, query: query.value.trim(), limit: 200
-      }).then(function (data) {
-        items = data.items || [];
-        var refresh = data.refresh || {};
-        gateOk = !!refresh.allowed;
-        note.textContent = '「' + data.tab_name + '」' + data.doc_name
-          + ' · ' + data.tab_id + ' · 可追加 ' + fmtNumber(data.total)
-          + ' 场 / ' + fmtNumber(data.images) + ' 张 · 已补齐 '
-          + fmtNumber(data.synced) + ' 场 · ' + data.note
-          + (gateOk ? '' : (' · 当前不可写：' + (refresh.message || '需要先同步前刷新')));
-        updateSel();
-        render();
-        loadBtn.disabled = false;
-      }).catch(function (error) {
-        loadBtn.disabled = false;
-        setError(tableHost, error, load);
-      });
-    }
-
-    applyBtn.addEventListener('click', function () {
-      if (!selected.size || !gateOk) return;
-      var images = 0;
-      items.forEach(function (item) {
-        if (selected.has(item.key)) images += item.add_count || 0;
-      });
-      if (!window.confirm('将向 ' + selected.size + ' 场线下活动追加 '
-        + images + ' 张宣传图。\n\n只更新这些行的「宣传图」列，'
-        + '不改其它字段、不删或替换已有图片。\n\n确定追加？')) {
-        return;
-      }
-      applyBtn.disabled = true;
-      applyBtn.textContent = '正在追加…';
-      post('/api/tcdoc/promo/apply', {
-        days: Number(daysInput.value) || 365,
-        keys: Array.from(selected), confirmed: true
-      }).then(function (result) {
-        applyBtn.textContent = '追加选中';
-        toast(result.summary, result.failed_verify ? 'warning' : 'success');
-        load();
-      }).catch(function (error) {
-        applyBtn.textContent = '追加选中';
-        applyBtn.disabled = false;
-        toast('追加失败：' + error.message, 'error');
-      });
+      dialog.appendChild(h('div', { class: 'toolbar', style: 'margin-top:12px' }, cancel, confirm));
+      cancel.onclick = function () { dialog.close(); };
+      confirm.onclick = function () { dialog.close('confirmed'); };
+      dialog.addEventListener('close', function () { dialog.remove(); resolve(dialog.returnValue === 'confirmed'); });
+      document.body.appendChild(dialog);
+      dialog.showModal();
     });
-    loadBtn.addEventListener('click', load);
-    query.addEventListener('keydown', function (event) {
-      if (event.key === 'Enter') load();
-    });
-
-    host.appendChild(h('div', { class: 'card' },
-      h('div', { class: 'toolbar' },
-        h('span', { class: 'muted small' }, '时间范围（天）'), daysInput,
-        h('span', { class: 'muted small' }, '筛选'), query,
-        loadBtn, h('span', { style: 'flex:1' }), selInfo, applyBtn),
-      h('div', { class: 'muted small', style: 'margin-top:6px' },
-        '仅「线下活动」（ss_e1kkm2）的「宣传图」列：把本地 cover / images '
-        + '里云端还没有的图片追加到已存在的活动行；不改其它字段、'
-        + '不删或替换已有图片。需要先「同步前刷新」或在桌面端开启免校对模式。'),
-      note, tableHost));
-    loadBtn.disabled = true;
-    load();
   }
 
   function renderTcdocEdit(host) {
+    var viewId = null, generation = 0;
     var rows = [];
     var selected = new Set();
     var tabSel = h('select', { class: 'select' },
@@ -19877,7 +19785,7 @@ function renderMusicTag(root) {
         }, '修改');
         editBtn.addEventListener('click', function () {
           if (!gateOk) {
-            toast('需要先完成「同步前刷新」或在桌面端开启免校对模式', 'warning');
+            toast('需要先完成「同步前刷新」或在桌面端开启跳过同步前刷新', 'warning');
             return;
           }
           openEditor(row);
@@ -19899,6 +19807,7 @@ function renderMusicTag(root) {
     }
 
     function openEditor(row) {
+      var initialView = viewId;
       var overlay = h('div', { class: 'preview-overlay' });
       overlay.addEventListener('click', function (event) {
         if (event.target === overlay) overlay.remove();
@@ -19918,50 +19827,24 @@ function renderMusicTag(root) {
       var submit = h('button', {
         class: 'btn primary', type: 'button'
       }, '预览改动');
-      var stage = 'preview';
-      var diffRows = [];
       submit.addEventListener('click', function () {
-        if (stage === 'preview') {
-          diffRows = Object.keys(inputs).filter(function (title) {
-            return inputs[title].value.trim() !== (row.values[title] || '').trim();
-          }).map(function (title) {
-            return { title: title, old: row.values[title] || '',
-                     value: inputs[title].value.trim() };
-          });
-          if (!diffRows.length) {
-            toast('没有改动', 'warning');
-            return;
-          }
-          var tbody = h('tbody');
-          diffRows.forEach(function (item) {
-            tbody.appendChild(h('tr', null,
-              h('td', null, item.title),
-              h('td', { class: 'ellipsis' }, item.old),
-              h('td', {
-                class: 'ellipsis', style: 'color: var(--link)'
-              }, item.value)));
-          });
-          diffBox.replaceChildren(h('div', {
-            class: 'table-wrap', style: 'margin-top:10px'
-          }, h('table', { class: 'db-table' }, h('thead', null, h('tr', null,
-            h('th', null, '字段'), h('th', null, '当前'),
-            h('th', null, '改为'))), tbody)));
-          stage = 'confirm';
-          submit.textContent = '确认提交（' + diffRows.length + ' 项）';
-          return;
-        }
-        if (!window.confirm('将修改记录 ' + row.record_id + ' 的 '
-          + diffRows.length + ' 个字段。\n\n只改这一行、只改这些列，'
-          + '不改表结构、不改其它行。\n\n确定提交？')) {
-          return;
-        }
         var values = {};
-        diffRows.forEach(function (item) { values[item.title] = item.value; });
+        Object.keys(inputs).forEach(function (title) {
+          if (inputs[title].value.trim() !== (row.values[title] || '').trim()) values[title] = inputs[title].value.trim();
+        });
+        if (!Object.keys(values).length) { toast('没有改动', 'warning'); return; }
+        var tab = tabSel.value;
         submit.disabled = true;
-        post('/api/tcdoc/edit/update', {
-          tab: tabSel.value, record_id: row.record_id,
-          values: values, confirmed: true
+        post('/api/tcdoc/edit/review', { tab: tab, mode: 'edit', record_ids: [row.record_id],
+          view_id: initialView, values: values }).then(async function (review) {
+          if (!overlay.isConnected || !await confirmTcdocReview(review)) return null;
+          if (!overlay.isConnected || tab !== tabSel.value || initialView !== viewId || Object.keys(inputs).some(function (title) {
+            return inputs[title].value.trim() !== (Object.hasOwn(values, title) ? values[title] : (row.values[title] || '').trim());
+          })) throw new Error('编辑内容已变化，请重新校对');
+          return post('/api/tcdoc/edit/update', { tab: tab, record_id: row.record_id, values: values,
+            preview_id: review.preview_id, confirmed: true });
         }).then(function (result) {
+          if (!result) { submit.disabled = false; return; }
           overlay.remove();
           toast(result.summary, result.verified ? 'success' : 'warning');
           load();
@@ -19989,13 +19872,18 @@ function renderMusicTag(root) {
     function load() {
       selected.clear();
       updateSel();
+      var request = ++generation;
+      gateOk = false;
+      viewId = null;
       setLoading(tableHost, '正在读取腾讯文档…');
       post('/api/tcdoc/edit/preview', {
         tab: tabSel.value, query: query.value.trim(), limit: 200
       }).then(function (data) {
+        if (generation !== request) return;
+        viewId = data.view_id;
         rows = data.rows || [];
         var refresh = data.refresh || {};
-        gateOk = !!refresh.allowed;
+        gateOk = !!viewId && !!refresh.allowed;
         gateText = gateOk ? '' : ('当前不可写：' + (refresh.message || '需要先同步前刷新'));
         note.textContent = '「' + data.name + '」共 ' + fmtNumber(data.total)
           + ' 条，显示 ' + fmtNumber(data.shown) + ' 条（' + data.doc_name
@@ -20016,33 +19904,23 @@ function renderMusicTag(root) {
       var ids = Array.from(selected);
       if (!ids.length) return;
       if (!gateOk) {
-        toast('需要先完成「同步前刷新」或在桌面端开启免校对模式', 'warning');
-        return;
-      }
-      var titles = ids.map(function (rid) {
-        var row = rows.filter(function (item) {
-          return item.record_id === rid;
-        })[0];
-        var names = row ? Object.keys(row.summary || {}).map(function (key) {
-          return row.summary[key];
-        }) : [];
-        return (names[0] || rid) + '（' + rid.slice(0, 12) + '）';
-      });
-      if (!window.confirm('将删除「' + (tabSel.value === 'live'
-        ? '直播记录' : '官方动态') + '」的 ' + ids.length + ' 条记录：\n\n'
-        + titles.slice(0, 10).join('\n')
-        + (ids.length > 10 ? '\n…' : '')
-        + '\n\n删除后本页无法撤销，请确认。')) {
+        toast('需要先完成「同步前刷新」或在桌面端开启跳过同步前刷新', 'warning');
         return;
       }
       delBtn.disabled = true;
-      post('/api/tcdoc/edit/delete', {
-        tab: tabSel.value, record_ids: ids, confirmed: true
-      }).then(function (result) {
+      var tab = tabSel.value, source = viewId;
+      post('/api/tcdoc/edit/review', { tab: tab, mode: 'delete', record_ids: ids, view_id: source })
+        .then(async function (review) {
+          if (!delBtn.isConnected || !await confirmTcdocReview(review)) return null;
+          if (!delBtn.isConnected || source !== viewId || tab !== tabSel.value ||
+              JSON.stringify(ids) !== JSON.stringify(Array.from(selected))) throw new Error('勾选已变化，请重新校对');
+          return post('/api/tcdoc/edit/delete', { tab: tab, record_ids: ids, preview_id: review.preview_id, confirmed: true });
+        }).then(function (result) {
+        if (!result) { updateSel(); return; }
         toast(result.summary, result.verified ? 'success' : 'warning');
         load();
       }).catch(function (error) {
-        delBtn.disabled = false;
+        load();
         toast('删除失败：' + error.message, 'error');
       });
     });
@@ -20058,18 +19936,21 @@ function renderMusicTag(root) {
       note, tableHost));
   }
 
-  function renderTcdocWriteback(host) {
-    var body = h('div');
-    var mode = state.tcdoc.mappingMode === 'collected' ? 'collected' : 'cloud';
-    var tabs = h('div', { class: 'tabs', style: 'margin-bottom:12px' });
-    [['cloud', '云端记录'], ['collected', '本地采集记录']].forEach(function (item) {
-      tabs.appendChild(h('button', { class: 'tab' + (mode === item[0] ? ' active' : ''),
-        type: 'button', onclick: function () { state.tcdoc.mappingMode = item[0]; renderTcdocWriteback(host); } }, item[1]));
-    });
-    host.replaceChildren(tabs, body);
-    if (mode === 'collected') renderTcdocCollectedWriteback(body);
-    else window.renderTcdocMapping(body, { h: h, api: api, post: post, toast: toast,
-      pager: pager, cycleSort: cycleSort, watchJob: watchJob, empty: empty });
+  function renderTcdocWriteback(host, toolbar) {
+    var source = h('select', { class: 'select', 'aria-label': '记录来源' },
+      h('option', { value: 'cloud' }, '云端记录'),
+      h('option', { value: 'collected', selected: state.tcdoc.mappingMode === 'collected' }, '本地采集记录'));
+    toolbar.append(h('span', { class: 'muted small' }, '记录来源'), source);
+    function showSource() {
+      state.tcdoc.mappingMode = source.value;
+      var body = h('div');
+      host.replaceChildren(body);
+      if (source.value === 'collected') renderTcdocCollectedWriteback(body);
+      else window.renderTcdocMapping(body, { h: h, api: api, post: post, toast: toast,
+        pager: pager, columnTools: columnTools, cycleSort: cycleSort, watchJob: watchJob, empty: empty });
+    }
+    source.addEventListener('change', showSource);
+    showSource();
   }
 
   function renderTcdocCollectedWriteback(host) {
@@ -20172,26 +20053,19 @@ function renderMusicTag(root) {
           return;
         }
         if (!allowed) {
-          toast('数据未刷新：请先在桌面端完成同步前刷新或开启免校对模式',
+          toast('数据未刷新：请先在桌面端完成同步前刷新或开启跳过同步前刷新',
             'warning');
           return;
         }
-        var lines = '将真实新增 1 条到「' + (preview.name || '') +
-          '」（《' + (preview.doc_name || status.doc_name || '封茗囧菌数据汇总库') +
-          '》）\n\n'
-          + (row.title ? '标题：' + row.title + '\n' : '')
-          + (row.time ? '时间：' + row.time + '\n' : '')
-          + (row.account ? '账号：' + row.account + '\n' : '')
-          + '\n只新增，不修改、不删除；写入后立即读回校验并记录推送历史。\n'
-          + '确定写入这 1 条吗？';
-        if (!window.confirm(lines)) return;
+        var request = { tab: state.tcdoc.writeTab, key: row.key, days: state.tcdoc.writeDays };
         writeBtn.disabled = true;
-        post('/api/tcdoc/writeback/upload', {
-          tab: state.tcdoc.writeTab,
-          key: row.key,
-          days: state.tcdoc.writeDays,
-          confirmed: true
+        post('/api/tcdoc/writeback/review', request).then(async function (review) {
+          if (!writeBtn.isConnected || !await confirmTcdocReview(review)) return null;
+          if (!writeBtn.isConnected || request.tab !== state.tcdoc.writeTab || request.days !== state.tcdoc.writeDays
+              || request.key !== state.tcdoc.writeKey) throw new Error('记录已变化，请重新校对');
+          return post('/api/tcdoc/writeback/upload', Object.assign({}, request, { preview_id: review.preview_id, confirmed: true }));
         }).then(function (data2) {
+          if (!data2) { updateWriteButton(); return; }
           watchJob(writeJobHost, data2.job, function (job) {
             writeBtn.disabled = false;
             var result = job.result || {};

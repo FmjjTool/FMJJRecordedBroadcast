@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 
 from platforms import fan_groups as fg
+from toolbox import fan_groups_control as control
 from toolbox import fan_groups_task as task
 from toolbox import qq_groups_store as store
 
@@ -189,6 +190,15 @@ class QQProfileError(ValueError):
     """只含可直接显示的固定提示，不携带链接、路径或远端响应。"""
 
 
+def _ensure_enabled(no: str) -> None:
+    try:
+        enabled = control.group_enabled("qqgroup", "", no)
+    except ValueError as exc:
+        raise QQProfileError(str(exc)) from None
+    if not enabled:
+        raise QQProfileError("该群已停用，请先在粉丝群主管理页启用后再操作")
+
+
 def _profile_target(no):
     if type(no) is not str or not re.fullmatch(r'[0-9]{5,12}', no):
         raise QQProfileError('请选择一个有效的 QQ 群')
@@ -272,6 +282,7 @@ def group_profile(no: str, *, refresh=False, cancel=None) -> dict:
                 updated=history_time(history[0]['fetched_at']) if history else '',
                 revision=_revision(value))
     if refresh:
+        _ensure_enabled(no)
         data = _fetch_profile(no, value, cancel)
         if _profile_target(no)[2] != binding:
             raise QQProfileError('订阅名单已变化，请重新加载列表后再查询')
@@ -293,6 +304,7 @@ def edit_source(no: str, value: str, *, revision: str, confirmed: bool, cancel=N
     value = _checked_source(no, value)
     if current == value:
         raise QQProfileError('订阅来源没有变化，请输入新链接或当前群号')
+    _ensure_enabled(no)
     profile = _fetch_profile(no, value, cancel)
     with task.safe_target_session(write=True) as session:
         if session.binding != binding:
@@ -314,6 +326,12 @@ def save_link(target_input: str, name: str = "") -> QQGroupRow:
     source = "share" if fg.is_qq_share_text(target_input) else "login"
     if source == "share":
         target_input = fg.qq_share_url(target_input)
+    try:
+        group_no = fg.extract_qq_group_no(target_input)
+    except ValueError:
+        group_no = ""
+    if group_no and not control.group_enabled("qqgroup", "", group_no):
+        raise ValueError("该群已停用，请先在粉丝群主管理页启用后再订阅")
     plan = batch.preview({"mode": "custom", "text": target_input}, name=name)
     if plan["total"] != 1:
         raise ValueError("单条订阅只接受一个群号或完整群资料分享链接")
@@ -364,12 +382,24 @@ def refresh_all(progress=None, cancel=None, *, only_no=None) -> dict:
     results: list[QQGroupRow] = []
     errors: list[tuple[str, str]] = []
     cancelled = False
+    skipped = 0
     with net.scope(cancel.is_set if cancel is not None else None) as budget:
         with task.safe_target_session() as session:
             targets = {fg.extract_qq_group_no(row["input"]): row
                        for row in session.items if row["platform"] == "qqgroup"}
+            disabled = control.disabled_group_ids("qqgroup", "")
             if only_no is not None:
+                if only_no in disabled:
+                    raise ValueError("该群已停用，请先在粉丝群主管理页启用后再刷新")
                 targets = {no: item for no, item in targets.items() if no == only_no}
+            if only_no is None and disabled:
+                kept = {}
+                for no, item in targets.items():
+                    if no in disabled:
+                        skipped += 1
+                    else:
+                        kept[no] = item
+                targets = kept
             total = len(targets)
             for index, (group_no, target) in enumerate(targets.items(), 1):
                 try:
@@ -419,16 +449,18 @@ def refresh_all(progress=None, cancel=None, *, only_no=None) -> dict:
                         errors[-1] = (label, "历史保存结果未能核对，请保留恢复备份并刷新检查")
                         break
     return {"total": total, "ok": len(results), "errors": errors,
-            "results": results, "cancelled": cancelled}
+            "results": results, "cancelled": cancelled, "skipped": skipped}
 
 
 def subscribe_catalog_by_login(progress=None, cancel=None) -> dict:
-    """登录态下按群号订阅官方目录中的群；已有分享链接的群不覆盖。"""
+    """登录态下按群号订阅官方目录中的群；已有分享链接或已停用的群跳过。"""
     targets = _qq_targets()
+    disabled = control.disabled_group_ids("qqgroup", "")
     catalog = fg.qq_group_catalog()
     results: list[QQGroupRow] = []
     errors: list[tuple[str, str]] = []
     cancelled = False
+    skipped = 0
     for index, item in enumerate(catalog, 1):
         if cancel is not None and cancel.is_set():
             cancelled = True
@@ -439,6 +471,9 @@ def subscribe_catalog_by_login(progress=None, cancel=None) -> dict:
             continue
         existing = targets.get(no)
         if existing and fg.is_qq_share_text(str(existing.get("input") or "")):
+            continue
+        if no in disabled:
+            skipped += 1
             continue
         if progress:
             progress(index, len(catalog), name)
@@ -467,16 +502,19 @@ def subscribe_catalog_by_login(progress=None, cancel=None) -> dict:
         except Exception as exc:  # noqa: BLE001 - 单个群失败不影响其他群
             errors.append((name, str(exc)))
     return {"total": len(catalog), "ok": len(results), "errors": errors,
-            "results": results, "cancelled": cancelled}
+            "results": results, "cancelled": cancelled, "skipped": skipped}
 
 
 def refresh_avatars(force: bool = True, progress=None) -> dict:
-    """重下已订阅群的群头像到各自群目录（不动人数与快照历史）。"""
+    """重下已订阅且启用群的群头像到各自群目录（不动人数与快照历史）。"""
     targets = _qq_targets()
-    total = len(targets)
+    disabled = control.disabled_group_ids("qqgroup", "")
+    skipped = sum(1 for group_no in targets if group_no in disabled)
+    active = {no: target for no, target in targets.items() if no not in disabled}
+    total = len(active)
     ok = 0
     errors: list[tuple[str, str]] = []
-    for index, (group_no, target) in enumerate(targets.items(), 1):
+    for index, (group_no, target) in enumerate(active.items(), 1):
         label = str(target.get("name") or "").strip() or group_no
         if progress:
             progress(index, total, label)
@@ -487,7 +525,7 @@ def refresh_avatars(force: bool = True, progress=None) -> dict:
             ok += 1
         else:
             errors.append((label, "头像下载失败"))
-    return {"total": total, "ok": ok, "errors": errors}
+    return {"total": total, "ok": ok, "errors": errors, "skipped": skipped}
 
 
 def history(group_no: str, limit: int = 500) -> list[dict]:

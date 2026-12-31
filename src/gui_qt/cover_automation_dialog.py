@@ -708,6 +708,9 @@ class CoverAutomationDialog(QDialog):
             f"将追加到《封茗囧菌数据汇总库》→「{data.get('tab_name') or '目标表'}」→「{data.get('field') or '图片字段'}」，保留已有图片；"
             f"未匹配 {counts.get('unmatched', 0)} 条、多条匹配 {counts.get('ambiguous', 0)} 条将跳过。"
             "写入前仍需通过同步前刷新门禁。")
+        confirm.setDetailedText('\n'.join(
+            f"{r['date']} · {r['title']} · {r['record_id']} · 原有 {r['existing_images']} 张 · {r['cover']}"
+            for r in data['items'] if r.get('status') == 'matched'))
         cancel = confirm.addButton("仅保留本地封面", QMessageBox.ButtonRole.RejectRole)
         go = confirm.addButton("回填腾讯文档", QMessageBox.ButtonRole.AcceptRole)
         confirm.setDefaultButton(cancel)
@@ -734,11 +737,11 @@ class CoverAutomationDialog(QDialog):
         root = self._root
         selected = [{"video": row.get("video"), "title": row.get("title"),
                      "date": row.get("date"), "cover": row.get("cover")}
-                    for row in rows if row.get("status") == "matched" and not row.get("duplicate")]
+                    for row in rows]
         data = target_data or {}
         run_bg(lambda: cover_backfill.apply(
             root, selected, doc_key=data.get("doc_key") or cover_backfill.DOC_KEY,
-            tab_id=data.get("tab_id") or cover_backfill.TAB_ID, confirmed=True),
+            tab_id=data.get("tab_id") or cover_backfill.TAB_ID, preview_id=data.get("preview_id"), confirmed=True),
                self._backfill_apply_done, owner=self.parentWidget())
 
     def _backfill_apply_done(self, result, error):

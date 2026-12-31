@@ -74,7 +74,7 @@ class UploadReviewDialog(QDialog):
         target.setProperty("variant", "toolbar")
         target_layout = QVBoxLayout(target)
         target_layout.setContentsMargins(12, 10, 12, 10)
-        target_layout.addWidget(_label("封茗囧菌数据汇总库 · 官方动态", "sectionTitle"))
+        target_layout.addWidget(_label(f"封茗囧菌数据汇总库 · 官方动态 · {review.plan_name}", "sectionTitle"))
         counts = Counter(row["status"] for row in review.rows)
         target_layout.addWidget(_label("    ".join(f"{name} {count} 条"
                                                      for name, count in counts.items())))
@@ -227,7 +227,11 @@ class UploadReviewDialog(QDialog):
             editor.setAccessibleName(field["label"])
             editor.setObjectName("uploadField_" + name)
             self._editors[name] = (kind, editor)
+            if field.get('source') != value:
+                editor.setToolTip(f"来源值 · {field.get('source', '')}")
             form.addRow(field["label"], editor)
+            if field.get('suffix'):
+                form.addRow('', _label('自动追加 · ' + field['suffix']))
         if not fields:
             form.addRow(_label("此作品不在本次新增范围内。"))
         old = self._scroll.takeWidget()

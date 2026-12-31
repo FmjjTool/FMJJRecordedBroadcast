@@ -35,6 +35,7 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 | playwright | >= 1.40.0（可选） | Apache-2.0 | <https://github.com/microsoft/playwright-python> |
 | onnxruntime | >= 1.17.0（可选） | MIT | <https://github.com/microsoft/onnxruntime> |
 | 7-Zip（内置 `7z.exe` / `7z.dll`） | 26.06 | LGPL-2.1-or-later（含 unRAR 限制条款） | <https://www.7-zip.org/> |
+| Dolt（内置 `src/toolbox/bin/dolt/dolt.exe`，可执行文件仅本地保留不入 Git） | 2.9.1 | Apache-2.0；全文见 `src/toolbox/bin/dolt/LICENSES` | <https://github.com/dolthub/dolt> |
 | PyYAML | >= 6.0 | MIT | <https://github.com/yaml/pyyaml> |
 | PyMuPDF | 本次固定 2.2 | wheel 元数据：Dual Licensed - GNU AFFERO GPL 3.0 or Artifex Commercial License；2.0 的精确tag AGPLv3证据见2026-12-02复核L-02，2.2精确tag/源码对应待复核 | 见2026-12-02许可复核L-02 与 2026-12-17依赖升级记录 |
 | pymupdf4llm | 本次固定 2.2 | 占位wheel仅含元数据；2.0 的精确tag AGPLv3证据见L-05，代码已迁入PyMuPDF2.x；2.2生成映射与实际随包材料待验 | 见2026-12-02许可复核L-05 与 2026-12-17依赖升级记录 |

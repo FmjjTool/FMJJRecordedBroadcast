@@ -224,14 +224,18 @@ def _ensure_migrated(conn, *, commit=True):
 
 def _strict_schema(conn):
     allowed = {"bilibili", "acfun", "douyin", "weibo", "kuaishou", "xiaohongshu"}
+    # 旧版跨平台去重表随历史库保留。仅核对原结构，不创建、回填或参与去重。
+    internal = {"_meta": ("key", "value"), "_content_keys": ("content_key", "platform")}
     normalize = lambda value: re.sub(r'[\s"`\[\]]+', '', value or '').lower().replace('ifnotexists', '')
     schema = conn.execute('SELECT type,name,tbl_name,sql FROM sqlite_master').fetchall()
     for kind, name, table, sql in schema:
         if kind == 'table':
-            if name == '_meta':
-                fields = [(r[1], r[2], r[5]) for r in conn.execute('PRAGMA table_info(_meta)')]
-                if (fields != [('key', 'TEXT', 1), ('value', 'TEXT', 0)]
-                        or normalize(sql) != normalize('CREATE TABLE _meta (key TEXT PRIMARY KEY, value TEXT)')):
+            if name in internal:
+                key, value = internal[name]
+                fields = [(r[1], r[2], r[5]) for r in conn.execute(f'PRAGMA table_info("{name}")')]
+                ddl = f'CREATE TABLE "{name}" ("{key}" TEXT PRIMARY KEY, "{value}" TEXT)'
+                if (table != name or fields != [(key, 'TEXT', 1), (value, 'TEXT', 0)]
+                        or normalize(sql) != normalize(ddl)):
                     raise ValueError('增量归档元数据结构未知')
             elif name in allowed:
                 fields = [(r[1], r[2], r[5]) for r in conn.execute(f'PRAGMA table_info("{name}")')]
@@ -241,11 +245,11 @@ def _strict_schema(conn):
                            for key,typ in columns) + ')' for columns in (COLUMNS, COLUMNS[:-1])]
                 if fields not in (expected, expected[:-1]) or normalize(sql) not in {normalize(s) for s in schemas}:
                     raise ValueError('增量归档字段结构未知')
-                if conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] > 100_000:
-                    raise ValueError('增量归档超过行数预算')
             else:
                 raise ValueError('增量归档含未知表结构')
-        elif not (kind == 'index' and table in allowed | {'_meta'}
+            if conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] > 100_000:
+                raise ValueError('增量归档超过行数预算')
+        elif not (kind == 'index' and (table in allowed or table in internal)
                   and name == 'sqlite_autoindex_' + table + '_1' and sql is None):
             raise ValueError('增量归档含未知索引或执行结构')
     if (conn.execute('PRAGMA user_version').fetchone() != (0,)
@@ -307,8 +311,8 @@ def _write_platform_rows(conn, platform, rows, budget):
 def _strict_save(rows_by_platform):
     from toolbox.collected_sqlite_store import BatchBudget, database
     write_budget = BatchBudget([])
-    with database(db_path(), initialize=lambda conn: _ensure_migrated(conn, commit=False),
-                  validate=_strict_schema) as conn:
+    # 空库也能通过结构校验。Dolt 对已有库同样调用 initialize，不能在校验前迁移。
+    with database(db_path(), initialize=lambda _conn: None, validate=_strict_schema) as conn:
         conn.execute('BEGIN IMMEDIATE')
         _ensure_migrated(conn, commit=False)
         added = {}

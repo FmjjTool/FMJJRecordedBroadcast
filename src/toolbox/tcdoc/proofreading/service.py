@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import time
 
+from . import grid
 from .contracts import ProofreadError, RULES, SCHEMA_VERSION, normalize_row_policy
 _SECRET_KEYS = frozenset({
     "cookie", "cookies", "authorization", "access_token", "refresh_token",
@@ -91,6 +92,19 @@ def list_plans(*, root=None):
 def save_plan(plan, *, root=None):
     from . import store
     return store.save_plan(plan, root=root)
+
+
+def upload_binding(target, origin, *, root=None):
+    """仅读取引用，即使方案已修改，用户也可显式解除失效关联。"""
+    from . import store
+    return store.upload_binding(target.get('doc_key'), target.get('tab_id'), origin, root=root)
+
+
+def set_upload_binding(target, origin, plan, expected, *, root=None):
+    from . import store
+    return store.bind_upload(target.get('doc_key'), target.get('tab_id'), origin,
+                             (plan or {}).get('id'), (plan or {}).get('revision'),
+                             root=root, expected=expected)
 
 
 def delete_plan(identifier, *, root=None):
@@ -576,11 +590,14 @@ def targets(*, roots=None, cancel=None, progress=None):
     doc_names = {str(d.get("key")): str(d.get("name") or d.get("key"))
                  for d in raw_docs if isinstance(d, dict)}
     doc_names.setdefault(openapi.WRITABLE_DOC_KEY, "封茗囧菌数据汇总库")
+    grids = {(str(sheet.get("doc_key") or ""), str(sheet.get("tab_id") or ""))
+             for sheet in by_table.get("sheets", []) if sheet.get("kind") == "grid"}
     records = {}
     for row in by_table.get("rows", []):
         _check(cancel)
         pair = (str(row.get("doc_key") or ""), str(row.get("tab_id") or ""))
         records.setdefault(pair, []).append({"recordID": str(row.get("record_id") or ""),
+                                              **({"row_no": row.get("row_no")} if pair in grids else {}),
                                               "values": _decode_json(row.get("data_json"), dict)})
     result = []
     for sheet in by_table.get("sheets", []):
@@ -595,11 +612,13 @@ def targets(*, roots=None, cancel=None, progress=None):
             normalized.append({**col, "fieldID": str(col.get("fieldID") or col.get("id") or ""),
                                "fieldTitle": str(col.get("fieldTitle") or col.get("name") or ""),
                                "fieldType": int(col.get("fieldType") or col.get("type") or 0)})
+        is_grid = (key, tab) in grids
         result.append({"doc_key": key, "doc_name": doc_names.get(key, key),
                        "tab_id": tab, "tab_name": str(sheet.get("tab_name") or tab),
+                       **({"kind": "grid", "n_rows": sheet.get("n_rows")} if is_grid else {}),
                        "columns": openapi.normalize_fields(normalized),
                        "records": records.get((key, tab), []),
-                       "writable": table_scope.write_access(
+                       "writable": not is_grid and table_scope.write_access(
                            key, tab, settings=context.get("convert", {})),
                        "snapshot_only": True, "fetched_at": sheet.get("fetched_at") or ""})
     return result
@@ -607,10 +626,19 @@ def targets(*, roots=None, cancel=None, progress=None):
 
 def _fingerprint(payload):
     target = payload.get("target") or {}
-    return _digest({key: payload.get(key) for key in ("schema_version", "headers", "rows",
-                      "mapping", "key_col", "source_signature", "plan", "evidence", "errors")} | {
-        **({"reference_only": payload["reference_only"]} if "reference_only" in payload else {}),
-        "target": {k: target.get(k) for k in ("doc_key", "tab_id", "columns")}})
+    checked = {key: payload.get(key) for key in ("schema_version", "headers", "rows", "mapping",
+               "key_col", "source_signature", "plan", "evidence", "errors")}
+    if "reference_only" in payload:
+        checked["reference_only"] = payload["reference_only"]
+    target_keys = ("doc_key", "tab_id", "columns")
+    if target.get("kind") == "grid":
+        target_keys += ("kind", "n_rows", "fetched_at", "records")
+        checked.update(actions=payload.get("actions"), details=payload.get("details"))
+    checked["target"] = {k: target.get(k) for k in target_keys}
+    try:
+        return _digest(checked)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        raise ProofreadError("无法核对目标快照与处理结果，请重新读取数据") from None
 
 
 def _source_signature(dataset):
@@ -667,13 +695,36 @@ def _target_sample_values(records, field, *, cancel=None):
     return samples
 
 
+def _cell_reference(snapshot, address, target):
+    column, row = grid.parse_address(address)
+    address = f"{column}{row}"
+    value = snapshot.lookup(address)
+    return {"target_state": "matched", "target_values": [_text(value)], "address": address,
+            "target_message": f"单元格 {address} 的已有值", "snapshot_at": str(target.get("fetched_at") or "")}
+
+
+def _check_grid_source(row, cancel):
+    # 直接调用也检查整条来源，避免选择父对象或正则转换时带出受保护的嵌套值。
+    from . import readers
+    if not isinstance(row, dict):
+        raise ProofreadError("普通表格的来源记录格式无效")
+    try:
+        readers._tree(row, lambda: _check(cancel))
+    except readers.ReaderError as exc:
+        raise ProofreadError(str(exc)) from None
+
+
 def target_reference(target, field_id, *, cancel=None):
-    """只读当前目标列的最多三个已有值样例；不依赖来源或生成交接许可。"""
+    """只读指定单元格的值或当前目标列的三个样例；不依赖来源或生成交接许可。"""
     _check(cancel)
     if not isinstance(target, dict):
         raise ProofreadError("目标表格快照不可用，请重新同步后重试")
     if not isinstance(field_id, str) or not field_id.strip():
         raise ProofreadError("请先选择腾讯目标列")
+    if target.get("kind") == "grid":
+        snapshot = grid.Snapshot(target, cancel=cancel)
+        if field_id not in snapshot.columns:
+            return _cell_reference(snapshot, field_id, target)
     columns = target.get("columns")
     if not isinstance(columns, list) or any(not isinstance(field, dict) for field in columns):
         raise ProofreadError("目标字段快照不完整，请重新同步后重试")
@@ -701,6 +752,7 @@ def field_reference(dataset, plan, target, source, *, row_no=1, roots=None, mapp
     列样例，并明确区分状态；不拿相似行或首行冒充当前行的已有值。
     """
     from toolbox.tcdoc import mapping_workflow as workflow, openapi
+    is_grid = grid.is_grid(plan, target)
     dataset = filter_dataset(dataset, plan.get("account_filter"), cancel=cancel)
     rows = dataset.get("rows") or []
     if isinstance(row_no, bool) or not isinstance(row_no, int) or not 1 <= row_no <= len(rows):
@@ -709,6 +761,8 @@ def field_reference(dataset, plan, target, source, *, row_no=1, roots=None, mapp
         raise ProofreadError("请先选择来源字段")
     _business_pointer(source)
     _check(cancel)
+    if is_grid:
+        _check_grid_source(rows[row_no - 1], cancel)
     data = _automatic_dataset({**dataset, "rows": [_clean(rows[row_no - 1])]},
                               target=target, roots=roots, mappings=mappings, cancel=cancel)
     original = data["rows"][0]
@@ -720,12 +774,10 @@ def field_reference(dataset, plan, target, source, *, row_no=1, roots=None, mapp
         raw = None
     source_state = ("missing" if not source_present else
                     "empty" if raw is None or isinstance(raw, (str, list, dict)) and len(raw) == 0 else "value")
-    columns = {str(f.get("fieldID") or f.get("id")): f for f in target.get("columns") or []}
     bindings = plan.get("bindings") or []
+    if is_grid and (not isinstance(bindings, list) or any(not isinstance(item, dict) for item in bindings)):
+        raise ProofreadError("普通表格的单元格对应格式无效")
     binding = next((b for b in bindings if b.get("source") == source), {})
-    field = columns.get(str(binding.get("target"))) or {}
-    if str(field.get("fieldTitle") or field.get("name") or "").casefold().replace("-", "_") in _SECRET_KEYS:
-        raise ProofreadError("此目标列不能作为业务参考")
     result = {"row_no": row_no, "row_count": len(rows),
               "row_name": _text(read_value(original, plan["row_name_source"]))
                           if plan.get("row_name_source") else "",
@@ -735,6 +787,23 @@ def field_reference(dataset, plan, target, source, *, row_no=1, roots=None, mapp
               "target_state": "unconfigured", "target_values": [], "record_id": "",
               "target_message": "先选择目标列和对应匹配字段，可查看该列已有样例",
               "snapshot_at": str(target.get("fetched_at") or ""), "deferred": False}
+    if is_grid:
+        try:
+            position = grid.binding_target(binding)
+            if position.get("source_row", 0) > len(rows):
+                raise ProofreadError("指定的来源记录已不在当前筛选范围内，请重新选择")
+            address = grid.resolve(position, original, read_value)
+            result.update(_cell_reference(grid.Snapshot(target, cancel=cancel), address, target), row_name=address)
+            result["final"] = _grid_value(raw, binding, present=source_present, cancel=cancel)
+        except ProofreadError as exc:
+            result["error"] = str(exc)
+            if result["target_state"] != "matched":
+                result.update(target_state="invalid", target_message=str(exc))
+        return result
+    columns = {str(f.get("fieldID") or f.get("id")): f for f in target.get("columns") or []}
+    field = columns.get(str(binding.get("target"))) or {}
+    if str(field.get("fieldTitle") or field.get("name") or "").casefold().replace("-", "_") in _SECRET_KEYS:
+        raise ProofreadError("此目标列不能作为业务参考")
     if not field:
         result["error"] = "请选择腾讯目标列，查看规则处理后的待录入值"
         return result
@@ -784,6 +853,7 @@ def field_reference(dataset, plan, target, source, *, row_no=1, roots=None, mapp
 def rule_reference(dataset, plan, target, *, missing=(), roots=None, mappings=None, cancel=None, progress=None):
     """最多五条只读规则参考；不生成正式预览或交接许可。"""
     from toolbox.tcdoc import openapi
+
     from . import templates
 
     deadline = time.monotonic() + 30
@@ -801,6 +871,9 @@ def rule_reference(dataset, plan, target, *, missing=(), roots=None, mappings=No
     # 先按用户范围筛选，再限制参考条数；不对截取后的数据二次筛选。
     catalogue = _automatic_dataset(dataset, target=target, roots=roots, mappings=mappings, cancel=check)
     selected = filter_dataset(catalogue, plan.get("account_filter"), cancel=check)
+    if grid.is_grid(plan, target):
+        tested = _grid_preview(selected, plan, target, [], cancel=check, progress=progress, rule_only=True)
+        return {**tested, "missing": list(missing)}
     samples = {**selected, "rows": (selected.get("rows") or [])[:5]}
     if not samples["rows"]:
         raise ProofreadError("当前账号范围没有样例，请调整筛选或重读来源")
@@ -873,6 +946,101 @@ def _regex_values(data, bindings, *, cancel=None):
     return result
 
 
+def _grid_value(raw, binding, *, present, transformed=None, cancel=None):
+    if not present:
+        raise ProofreadError("本条记录未提供新值来源字段")
+    if transformed and transformed.get("error"):
+        raise ProofreadError(transformed["error"])
+    value = _binding_value(transformed["value"] if transformed is not None else raw, binding,
+                           {"fieldType": 1}, transformed=transformed is not None, cancel=cancel)
+    if value is None or isinstance(value, str) and not value.strip():
+        raise ProofreadError("单元格新值为空，不会清空原值")
+    return value
+
+
+def _grid_preview(data, plan, target, errors, *, cancel, progress, rule_only=False):
+    """每项只读一个明确坐标。固定地址只读取选中的来源行，动态地址逐条解析。"""
+    snapshot = grid.Snapshot(target, cancel=cancel)
+    rows = data.get("rows") or []
+    bindings = plan.get("bindings") or []
+    if not isinstance(rows, list) or not rows:
+        errors.append("来源没有可校对的记录，请重新选择来源或筛选范围")
+    if not isinstance(bindings, list) or not bindings:
+        errors.append("请至少添加一条单元格对应")
+    if errors:
+        raise ProofreadError("；".join(dict.fromkeys(errors)))
+    if len(rows) > grid.MAX_ROWS or len(bindings) > grid.MAX_CELLS:
+        raise ProofreadError("单元格对应数量超过普通表格上限")
+    read_value = _value_getter(data)
+    details, actions, visited, checked_rows = [], [], {}, set()
+    absent = object()
+    total = 0
+    for binding in bindings:
+        _check(cancel)
+        position = grid.binding_target(binding)
+        index = position.get("source_row")
+        if index is not None and index > len(rows):
+            raise ProofreadError("指定的来源记录已不在当前筛选范围内，请重新选择")
+        selected = rows if index is None else [rows[index - 1]]
+        if rule_only:
+            selected = selected[:5]
+        total += len(selected)
+        if total > grid.MAX_CELLS:
+            raise ProofreadError("单元格对应数量超过普通表格上限")
+        for number, original in enumerate(selected, index or 1):
+            _check(cancel)
+            if number not in checked_rows:
+                _check_grid_source(original, cancel)
+                checked_rows.add(number)
+        # 复用受限正则批处理。固定地址不触及其它来源行，动态规则每列只调度一次。
+        transformed = _regex_values({**data, "rows": selected}, [(binding, None, "cell")],
+                                    cancel=cancel).get("cell")
+        for offset, original in enumerate(selected):
+            _check(cancel)
+            source_row = index or offset + 1
+            address, old, new, raw = "", None, None, None
+            issues = []
+            try:
+                address = grid.resolve(position, original, read_value)
+                old = snapshot.lookup(address)
+                if address in visited:
+                    problem = f"目标单元格 {address} 重复，请确保每格只有一个新值"
+                    previous = visited[address]
+                    if problem not in details[previous]["errors"]:
+                        details[previous]["errors"].append(problem)
+                        actions[previous].update(op="错误", message=problem)
+                    raise ProofreadError(problem)
+                visited[address] = len(details)
+                raw = read_value(original, binding["source"], missing=absent)
+                new = _grid_value(raw, binding, present=raw is not absent,
+                                  transformed=transformed[offset] if transformed is not None else None,
+                                  cancel=cancel)
+            except ProofreadError as exc:
+                issues.append(str(exc))
+                errors.append(f"第 {source_row} 条：{exc}")
+            changed = _text(old) != _text(new)
+            message = issues[0] if issues else f"{_text(old) or '（空值）'} → {_text(new)}"
+            actions.append({"row_no": source_row, "key": address, "old": old, "new": new,
+                            "op": "错误" if issues else "更新" if changed else "不变", "message": message})
+            details.append({"row_no": source_row, "address": address, "row_name": address,
+                            "source": {address: None if raw is absent else raw},
+                            "final": {} if issues else {address: new}, "errors": issues})
+            if progress and len(details) % 200 == 0:
+                progress(f"已核对 {len(details)} 个单元格")
+    _check(cancel)
+    if rule_only:
+        for detail in details:
+            detail["rule_only"] = True
+        return {"details": details, "errors": errors}
+    result = {"schema_version": SCHEMA_VERSION, "headers": [], "mapping": {}, "key_col": "",
+              "rows": [d["final"] for d in details], "details": details, "actions": actions,
+              "errors": list(dict.fromkeys(errors)), "warnings": ["仅校对本地单元格快照，不提交云端修改"],
+              "target": target, "plan": plan, "source_signature": _source_signature(data),
+              "evidence": deepcopy(data.get("evidence") or []), "reference_only": True}
+    result["fingerprint"] = _fingerprint(result)
+    return result
+
+
 def preview(dataset, plan, target, *, roots=None, mappings=None, cancel=None, progress=None):
     from toolbox.tcdoc import mapping_workflow as workflow, openapi
     catalogue = _automatic_dataset(dataset, target=target, roots=roots, mappings=mappings, cancel=cancel)
@@ -887,6 +1055,8 @@ def preview(dataset, plan, target, *, roots=None, mappings=None, cancel=None, pr
         if plan.get(name) and plan[name] != actual:
             errors.append("方案的数据来源已变化，请重新选择并校对")
     selected_target = plan.get("target") or {}
+    if grid.is_grid(plan, target):
+        return _grid_preview(data, plan, target, errors, cancel=cancel, progress=progress)
     if any(selected_target.get(k) != target.get(k) for k in ("doc_key", "tab_id")):
         errors.append("方案的目标表已变化，请重新选择并校对")
     columns = target.get("columns") or []
@@ -993,7 +1163,12 @@ def confirm_bindings(preview_result, *, dataset, plan, target, roots=None, mappi
         raise ProofreadError("临时测试组未通过，请测试成功后再确认绑定")
     expected = _clean(deepcopy(plan))
     expected["row_policy"] = normalize_row_policy(expected.get("row_policy"))
-    if expected != preview_result.get("plan") or any(
+    if grid.is_grid(expected, target):
+        # 直接比较 dict 会把 True 和 1、False 和 0 视为相同，坐标和值需同时核对类型。
+        current = {**preview_result, "target": target, "plan": expected}
+        if preview_result.get("reference_only") is not True or _fingerprint(current) != preview_result["fingerprint"]:
+            raise ProofreadError("单元格快照或对应规则已变化，请重新测试")
+    elif expected != preview_result.get("plan") or any(
             (preview_result.get("target") or {}).get(key) != target.get(key)
             for key in ("doc_key", "tab_id", "columns", "records")):
         raise ProofreadError("测试后对应规则或目标已变化，请重新测试")
@@ -1085,6 +1260,8 @@ def _automatic_dataset(dataset, *, target=None, roots=None, mappings=None, cance
     """
     _check(cancel)
     result = deepcopy(dataset)
+    if (target or {}).get("kind") == "grid":
+        target = None  # 可复用来源计算字段，不将字母列解释成智能表的业务字段。
     sid = result.get("source_id")
     if sid not in {"collected", "increment", "tracker_lives", "music_info"}:
         return result
@@ -1143,6 +1320,10 @@ def default_plan(dataset, target, *, roots=None, mappings=None, cancel=None):
             "default_origin": "empty", "message": "请先选择有数据的来源和已保存快照的目标表"}
     description = templates.describe(dataset)
     plan.update({key: description.get(key, "") for key in ("template_id", "template_version")})
+    if target.get("kind") == "grid":
+        plan["target"]["kind"] = "grid"
+        plan["message"] = "请选择固定单元格，或指定列标来源与行号来源"
+        return plan
     if not target.get("columns"):
         return plan
     if mappings is None:
@@ -1256,6 +1437,8 @@ def legacy_plan(target, rows, *, roots=None, mappings=None):
     from toolbox.tcdoc import field_maps, openapi
     from . import sources
     target = deepcopy(target or {})
+    if target.get("kind") == "grid":
+        raise ProofreadError("普通表格须按单元格坐标校对，不能套用原有智能表格映射")
     key, tab = str(target.get("doc_key") or ""), str(target.get("tab_id") or "")
     if mappings is None:
         mappings = sources.resolve_roots(roots).get("convert", {}).get(field_maps.CONFIG_KEY, {})

@@ -212,7 +212,7 @@
             + (target.tab_name || data.tab_name || '目标表') + '」的「'
             + (target.field || data.field || '图片字段') + '」字段，已有图片与未匹配记录会跳过。确定继续吗？')) return;
           state.busy = true; refreshButtons(); apply.disabled = true;
-          post('/api/cover/backfill/apply', backfillPayload({ confirmed: true }))
+          post('/api/cover/backfill/apply', backfillPayload({ confirmed: true, preview_id: data.preview_id }))
             .then(function (result) {
               state.backfill.job = result.job;
               watchJob(backfillJobHost, result.job, function (job) {

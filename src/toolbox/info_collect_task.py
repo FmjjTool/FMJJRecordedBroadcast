@@ -47,10 +47,10 @@ def log(message: str) -> None:
 
 def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None, stats=None,
                 failures=None, *, feedback=None) -> tuple[int, int]:
-    """抓取全部信息获取账号的最新作品，返回 (账号数, 入库条数)。"""
+    """抓取全部信息获取账号的最新作品，返回 (账号数, 新增归档条数)。"""
     from accounts_manager import Account, open_registry_session, unique_accounts
     from toolbox.account_collection import collect_accounts, validate_collection_limits
-    from toolbox.collected_store import ingest_items
+    from toolbox.collected_store import CollectedIngestError, ingest_items
     from platforms import URLRecognizer
     from urllib.parse import urlsplit
 
@@ -74,8 +74,16 @@ def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None, stats=None,
 
     def persist(posts, incremental):
         nonlocal added
-        receipt = ingest_items(posts, incremental=True, strict=True)
+        try:
+            receipt = ingest_items(posts, incremental=True, strict=True)
+        except CollectedIngestError as exc:
+            # 仅记录主库已确认的账号，仍由采集用例按归档失败处理并继续其余账号。
+            if stats is not None and exc.primary_saved is True:
+                stats["archive_unconfirmed"] += 1
+            raise
         added += sum(receipt.values())
+        if stats is not None:
+            stats["added"] = added
         return "", receipt
 
     def on_event(event):
@@ -133,7 +141,7 @@ def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None, stats=None,
             accounts.append(account)
         accounts = unique_accounts([account for account in accounts if account.info_enabled])
         if stats is not None:
-            stats["accounts"] = len(accounts)
+            stats.update(accounts=len(accounts), added=0, archive_unconfirmed=0)
         if not accounts:
             return 0, 0
         if feedback:
@@ -142,8 +150,6 @@ def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None, stats=None,
             accounts, count, incremental=True, on_event=on_event, persist_batch=persist,
             cancel_event=feedback,
             max_items=MAX_TASK_ITEMS, max_seconds=MAX_TASK_SECONDS)
-        if stats is not None:
-            stats["added"] = added
         if failed:
             raise RuntimeError("信息获取未全部完成，已入库的完整记录保留")
         return len(accounts), added
@@ -168,9 +174,10 @@ def run_once(*, feedback=None) -> dict:
                 return {"status": "skipped", "ok": True,
                         "summary": "信息获取里没有可用账号，本次跳过",
                         "total": 0, "succeeded": 0, "failed": 0, "failures": []}
-            log(f"===== 信息获取增量定时任务结束：{n} 个账号 / 本次入库 {total} 条 =====")
+            summary = f"作品增量已完成 {n} 个账号，新增归档 {total} 条"
+            log(f"===== {summary} =====")
             return {"status": "success", "ok": True,
-                    "summary": f"作品增量：{n} 个账号 / 本次入库 {total} 条",
+                    "summary": summary,
                     "total": n, "succeeded": n, "failed": 0, "failures": []}
         except RuntimeError:
             accounts = int(stats.get("accounts") or 0)
@@ -180,9 +187,13 @@ def run_once(*, feedback=None) -> dict:
             status = "partial" if done > 0 else "failed"
             if not failures:
                 failures.append({"name": "信息获取", "reason": "部分账号未完成，请查看任务日志"})
-            log(f"定时任务失败：信息获取未全部完成，已入库 {stats.get('added', 0)} 条")
+            summary = f"作品增量未全部完成，新增归档 {stats['added']} 条"
+            unconfirmed = stats.get("archive_unconfirmed", 0)
+            if unconfirmed:
+                summary += f"。{unconfirmed} 个账号的主数据已保存，归档未确认"
+            log(summary)
             return {"status": status, "ok": False,
-                    "summary": f"信息获取未全部完成，已入库 {stats.get('added', 0)} 条",
+                    "summary": summary,
                     "total": accounts, "succeeded": done,
                     "failed": max(1, accounts - done), "failures": failures}
         except Exception as exc:  # noqa: BLE001 - 计划任务不能把异常抛到控制台

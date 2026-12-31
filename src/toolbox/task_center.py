@@ -85,6 +85,63 @@ _LABELS = {
     "netease_fans": ("网易云乐迷团统计", "已订阅歌手的乐迷团今日听歌与成员统计定时保存快照"),
 }
 
+_FAN_GROUPS_PLATFORMS = (("douyin", "抖音"), ("weibo", "微博"),
+                         ("bilibili", "B站"), ("qqgroup", "QQ群"))
+_FAN_GROUPS_PLATFORM_KEYS = tuple(key for key, _label in _FAN_GROUPS_PLATFORMS)
+
+
+def _fangroups_platforms(cfg: dict) -> list[str]:
+    """读取并校验粉丝群快照勾选的平台；未配置时默认四个平台全部抓取。"""
+    if "fangroups_platforms" not in cfg:
+        return list(_FAN_GROUPS_PLATFORM_KEYS)
+    raw = cfg.get("fangroups_platforms")
+    if type(raw) is not list or not 1 <= len(raw) <= len(_FAN_GROUPS_PLATFORM_KEYS):
+        raise ValueError("粉丝群快照抓取平台设置无效，请到任务页重新保存")
+    selected = set()
+    for value in raw:
+        if type(value) is not str or value not in _FAN_GROUPS_PLATFORM_KEYS or value in selected:
+            raise ValueError("粉丝群快照抓取平台设置无效，请到任务页重新保存")
+        selected.add(value)
+    return [key for key in _FAN_GROUPS_PLATFORM_KEYS if key in selected]
+
+
+def _normalize_fangroups_collection(collection) -> list[str]:
+    if type(collection) is not dict or set(collection) != {"platforms"}:
+        raise ValueError("粉丝群快照抓取平台设置无效")
+    raw = collection.get("platforms")
+    if type(raw) is not list or not raw:
+        raise ValueError("请至少选择一个粉丝群抓取平台")
+    selected = set()
+    for value in raw:
+        if type(value) is not str or value not in _FAN_GROUPS_PLATFORM_KEYS or value in selected:
+            raise ValueError("粉丝群快照抓取平台设置无效")
+        selected.add(value)
+    return [key for key in _FAN_GROUPS_PLATFORM_KEYS if key in selected]
+
+
+def get_fangroups_platforms(cfg: dict | None = None) -> tuple[str, ...]:
+    """供粉丝群快照任务读取勾选平台；配置损坏时抛出错误而不是擅自抓全平台。"""
+    if cfg is None:
+        cfg = load_convert_config_readonly()
+    if type(cfg) is not dict:
+        raise ValueError("粉丝群快照配置无法读取")
+    return tuple(_fangroups_platforms(cfg))
+
+
+def _fangroups_collection(cfg: dict) -> dict:
+    return {
+        "fields": [{
+            "name": "platforms",
+            "type": "multiselect",
+            "label": "抓取平台",
+            "required": True,
+            "choices": [{"value": key, "label": label}
+                        for key, label in _FAN_GROUPS_PLATFORMS],
+        }],
+        "values": {"platforms": _fangroups_platforms(cfg)},
+        "hint": "只抓取勾选平台中已启用且已订阅的账号 / 群；停用的群会跳过，历史保留。",
+    }
+
 
 def _parse_times(values, fallback="09:00") -> list[str]:
     times = []
@@ -316,6 +373,8 @@ def get_schedule(task_id: str) -> dict:
     elif task_id == "tcdoc":
         from toolbox.tcdoc.schedule_settings import get_settings
         result["collection"] = get_settings(cfg)
+    elif task_id == "fangroups":
+        result["collection"] = _fangroups_collection(cfg)
     return result
 
 
@@ -355,6 +414,10 @@ def save_schedule(task_id: str, mode: str, time_text: str, interval: int,
             CONFIG_KEY, get_settings, validate_settings)
         values = get_settings(cfg)["values"] if collection is None else collection
         cfg[CONFIG_KEY] = validate_settings(values)["actions"]
+    if task_id == "fangroups":
+        platforms = (_fangroups_platforms(cfg) if collection is None
+                     else _normalize_fangroups_collection(collection))
+        cfg["fangroups_platforms"] = platforms
     if mode_key:
         cfg[mode_key] = mode
     cfg[time_key] = times[0]
@@ -376,6 +439,8 @@ def save_schedule(task_id: str, mode: str, time_text: str, interval: int,
         keys.append(interval_key)
     if task_id == "webwiki":
         keys.extend(_WEBWIKI_EXTRA_TIME_KEYS)
+    if task_id == "fangroups":
+        keys.append("fangroups_platforms")
     if any(persisted.get(key) != cfg.get(key) for key in keys):
         raise ValueError("计划设置保存后无法核实")
     if task_id == "tcdoc":
@@ -417,6 +482,8 @@ def install(task_id: str, mode: str, time_text: str, interval: int,
     """Register first, then persist settings so native failure preserves config."""
     mode, times, interval = _validate_schedule(
         task_id, mode, time_text, interval, extra_times)
+    if task_id == "fangroups" and collection is not None:
+        _normalize_fangroups_collection(collection)
     if mode == "interval":
         registration = _scheduler._install_schedule(task_id, (), interval)
     elif mode == "both":

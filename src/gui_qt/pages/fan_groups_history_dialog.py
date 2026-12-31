@@ -5,17 +5,19 @@ from datetime import datetime, timedelta
 from html import escape
 
 from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QActionGroup, QColor
+from PySide6.QtGui import QActionGroup, QColor, QPixmap
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QInputDialog, QLabel,
+    QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QInputDialog, QLabel,
     QMenu, QProgressBar, QPushButton, QSpinBox, QStackedWidget, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from gui_qt import table_sort, theme
 from gui_qt.common import run_bg
+from gui_qt.safe_image import qimage_from_raster
 from gui_qt.table_columns import configure_table_columns
 from toolbox import fan_groups_history as history
+from toolbox.image_safety import image_raster
 
 
 def _count_text(count, change):
@@ -52,6 +54,7 @@ class FanGroupHistoryDialog(QDialog):
         self._platform, self._owner_id = platform, owner_id
         self._requested_group = group_id
         self._records, self._filtered, self._overview, self._detail_records = [], [], [], []
+        self._preview_cache = {}
         self._page = self._overview_page = 1
         self._read_limit = 200
         self._positioned = False
@@ -146,6 +149,36 @@ class FanGroupHistoryDialog(QDialog):
         detail = QWidget()
         detail_layout = QVBoxLayout(detail)
         detail_layout.setContentsMargins(0, 0, 0, 0)
+        preview = QFrame()
+        preview.setProperty('variant', 'card')
+        preview_row = QHBoxLayout(preview)
+        preview_row.setContentsMargins(12, 10, 12, 10)
+        preview_row.setSpacing(12)
+        self.preview_avatar = QLabel('无头像')
+        self.preview_avatar.setFixedSize(64, 64)
+        self.preview_avatar.setAlignment(Qt.AlignCenter)
+        self.preview_avatar.setProperty('role', 'caption')
+        self.preview_avatar.setToolTip('本地群头像')
+        self.preview_avatar.setStyleSheet(
+            'border: 1px solid palette(mid); border-radius: 6px; '
+            'background: palette(alternate-base);')
+        preview_row.addWidget(self.preview_avatar, 0, Qt.AlignTop)
+        preview_info = QVBoxLayout()
+        preview_info.setSpacing(4)
+        self.preview_title = QLabel('')
+        self.preview_title.setProperty('role', 'sectionTitle')
+        self.preview_title.setTextFormat(Qt.PlainText)
+        self.preview_title.setWordWrap(True)
+        self.preview_title.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        preview_info.addWidget(self.preview_title)
+        self.preview_meta = QLabel('')
+        self.preview_meta.setTextFormat(Qt.PlainText)
+        self.preview_meta.setWordWrap(True)
+        self.preview_meta.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        preview_info.addWidget(self.preview_meta)
+        preview_row.addLayout(preview_info, 1)
+        self.preview_card = preview
+        detail_layout.addWidget(self.preview_card)
         heading = QHBoxLayout()
         self.back_btn = QPushButton('返回概览')
         self.back_btn.clicked.connect(lambda: self.select_group(''))
@@ -238,6 +271,7 @@ class FanGroupHistoryDialog(QDialog):
         if not self.refresh_btn.isEnabled():
             return
         self._load_error = False
+        self._preview_cache.clear()
         for control in (self.refresh_btn, self.group_box, self.more_btn):
             control.setEnabled(False)
         self.progress.show()
@@ -328,6 +362,7 @@ class FanGroupHistoryDialog(QDialog):
         self._update_status(rows)
         self._render_overview()
         self._render()
+        self._update_preview()
 
     def _update_status(self, rows):
         if self._load_error:
@@ -481,6 +516,82 @@ class FanGroupHistoryDialog(QDialog):
             if id(row) == selected_id:
                 self.table.setCurrentCell(index, 0)
         self.table.verticalScrollBar().setValue(scroll)
+
+    @staticmethod
+    def _short_text(value, limit=120):
+        text = ' '.join(str(value or '').split())
+        return text if len(text) <= limit else text[:limit - 1] + '…'
+
+    def _set_preview_avatar(self, data):
+        self.preview_avatar.clear()
+        self.preview_avatar.setText('无头像')
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            return
+        try:
+            raster = image_raster(bytes(data), side=64)
+            image = qimage_from_raster(raster)
+            pixmap = QPixmap.fromImage(image)
+            if pixmap.isNull():
+                return
+            self.preview_avatar.setText('')
+            self.preview_avatar.setPixmap(pixmap.scaled(
+                self.preview_avatar.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        except Exception:
+            self.preview_avatar.clear()
+            self.preview_avatar.setText('无头像')
+
+    def _update_preview(self):
+        group_id = self.group_box.currentData() or ''
+        self.preview_card.setVisible(bool(group_id))
+        if not group_id:
+            return
+        record = self._detail_records[0] if self._detail_records else {}
+        if group_id in self._preview_cache:
+            preview = self._preview_cache[group_id]
+        else:
+            try:
+                preview = history.load_group_preview(self._platform, self._owner_id, group_id)
+            except Exception:
+                preview = None
+            self._preview_cache[group_id] = preview
+        preview = preview if isinstance(preview, dict) else {}
+
+        name = str(preview.get('name') or record.get('name') or group_id)
+        self.preview_title.setText(name)
+        self.preview_title.setToolTip(escape(name))
+        first_line = f'群ID：{group_id}'
+        group_no = str(preview.get('group_no') or '')
+        if group_no and group_no != group_id:
+            first_line += f'    群号：{group_no}'
+        lines = [first_line]
+
+        count = record.get('member_count')
+        if count is None:
+            count = preview.get('member_count')
+        limit = record.get('member_limit')
+        if limit is None:
+            limit = preview.get('member_limit')
+        entry = record.get('entry_limit') or preview.get('entry_limit') or ''
+        info = [f"人数：{_count_text(count, record.get('change'))}"]
+        if limit is not None:
+            info.append(f'人数上限：{limit}')
+        if entry:
+            info.append(f'进群条件：{self._short_text(entry, 48)}')
+        lines.append('    '.join(info))
+
+        extra = []
+        if preview.get('owner_uid'):
+            extra.append(f"群主UID：{self._short_text(preview['owner_uid'], 60)}")
+        if preview.get('tags'):
+            extra.append(f"标签：{self._short_text(preview['tags'], 80)}")
+        if extra:
+            lines.append('    '.join(extra))
+        notice = str(preview.get('notice') or '')
+        if notice:
+            lines.append(f'公告/简介：{self._short_text(notice, 140)}')
+        self.preview_meta.setText('\n'.join(lines))
+        self.preview_meta.setToolTip(escape(notice) if notice else '')
+        self._set_preview_avatar(preview.get('avatar_bytes'))
 
     def changeEvent(self, event):
         super().changeEvent(event)

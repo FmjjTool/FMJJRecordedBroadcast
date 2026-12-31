@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import functools
 import hashlib
 import json
 import os
@@ -20,7 +19,7 @@ import time
 from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 from unittest.mock import patch
 
 
@@ -35,12 +34,14 @@ ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
+from toolbox.tcdoc.proofreading import dispatch
+from toolbox.tcdoc.proofreading.matching import link_key
 from toolbox import increment_db
 from toolbox.tcdoc import bridge, comment_images, config as tc_cfg, data_protection, field_maps, push_history, tables
 from toolbox.tcdoc.import_local import (
     ALIASES, BEIJING, CHOICE_COLUMNS, MAX_IMAGE_BYTES, ImportErrorDetail, LocalImage,
-    LocalImportClient, ManagedAuth, TEST_TARGET, UnknownWriteResult, field_options,
-    _ImageOperation, install_readonly_guard, managed_cookie_reader, validate_target, weibo_key,
+    LocalImportClient, ManagedAuth, UnknownWriteResult, field_options,
+    _ImageOperation, install_readonly_guard, managed_cookie_reader, validate_target,
 )
 from toolbox.tcdoc.image_delivery import DeliveryBatch, MAX_IMAGES, fetch_source
 from toolbox.tcdoc.resource_guard import ResourceLimitError
@@ -48,7 +49,7 @@ from toolbox.utils import PLATFORM_CN, sanitize_filename
 
 
 _WRITE_THREAD_LOCK = threading.Lock()
-_PROOFREAD_CONSUMED = set()
+_PENDING_UPLOADS = dispatch.PendingReviews()
 
 
 @contextmanager
@@ -56,14 +57,15 @@ def _write_lock():
     """上传互斥：同进程线程锁 + 跨进程文件锁，抢占失败立即报错。
 
     桌面批量上传 / 单条试写 / 资产页单条上传与 WebUI 写回都经过
-    run() / write_lives() / run_proofread()，统一在此拦截并发写入。
+    run_proofread()，统一在此拦截并发写入。
     """
     if not _WRITE_THREAD_LOCK.acquire(blocking=False):
         raise ImportErrorDetail("另一个上传任务正在进行，请稍后再试")
     handle = None
     try:
         try:
-            path = tc_cfg.data_dir() / "上传互斥.lock"
+            from toolbox.config_manager import get_export_subdir_path
+            path = get_export_subdir_path("tcdoc") / "上传互斥.lock"
             path.parent.mkdir(parents=True, exist_ok=True)
             handle = open(path, "a+b")
         except OSError as exc:
@@ -93,42 +95,6 @@ def _write_lock():
                 pass
             handle.close()
         _WRITE_THREAD_LOCK.release()
-
-
-def _serialized_write(fn):
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        if kwargs.get("apply", False):
-            with _write_lock():
-                return fn(*args, **kwargs)
-        return fn(*args, **kwargs)
-    return wrapper
-
-
-def link_key(link: str) -> str | None:
-    """按平台分开主键，禁止标题相同的跨平台作品相互去重。"""
-    key = weibo_key(link)
-    if key:
-        return key
-    try:
-        url = urlsplit(str(link).strip())
-    except ValueError:
-        return None
-    host = (url.hostname or "").lower().removeprefix("www.").removeprefix("m.")
-    if url.scheme not in {"https", "http"}:
-        return None
-    patterns = {
-        "bilibili.com": ("bilibili:video:", r"^/video/(BV[0-9A-Za-z]+|av\d+)/?$"),
-        "t.bilibili.com": ("bilibili:dynamic:", r"^/(\d+)/?$"),
-        "douyin.com": ("douyin:", r"^/(?:video|note)/(\d+)/?$"),
-        "kuaishou.com": ("kuaishou:", r"^/short-video/([A-Za-z0-9_-]+)/?$"),
-        "xiaohongshu.com": ("xiaohongshu:", r"^/(?:explore|discovery/item)/([A-Fa-f0-9]+)/?$"),
-    }
-    if host not in patterns:
-        return None
-    prefix, pattern = patterns[host]
-    match = re.match(pattern, url.path)
-    return prefix + match[1] if match else None
 
 
 def read_db(path: Path):
@@ -713,7 +679,7 @@ SONG_DATE_FIELDS = ("首发日期",)
 
 
 def _remark_plan(columns: dict, fields: list[dict], skipped: dict,
-                 doc_key="", tab_id=""):
+                 doc_key="", tab_id="", *, when=None):
     """备注列计划：返回 (写入值, 字段类型, 字段名)；没有备注列时返回 (None, None, None)。
 
     任何程序写入（批量/单行/自动推送）都会调用它把
@@ -745,13 +711,19 @@ def _remark_plan(columns: dict, fields: list[dict], skipped: dict,
         return None, None, None
     existing = next((columns.get(name) for name in bridge.REMARK_ALIASES
                      if columns.get(name)), columns.get(title))
-    text = bridge.append_auto_remark(existing)
+    text = bridge.append_auto_remark(existing, now=when)
     return [{"type": "text", "text": text}], 1, title
 
 
 # B站链接是搜索匹配得到的（song_bili.py），按用户规矩「新字段先单条试写 + 读回校验」
 # 再放批量白名单：试写通过前保持 False，预览里显式标「未写入」，不静默跳过。
 SONG_BILI_WRITE_ENABLED = False
+
+
+def _validate_song_target(doc_key, tab_id):
+    validate_target(doc_key, tab_id)
+    if (doc_key, tab_id) != (bridge.SONG_DOC_KEY, bridge.SONG_TAB_ID):
+        raise ImportErrorDetail("歌曲与上传目标不一致，请重新选择完整歌曲")
 
 
 def make_song_plan(record: dict, fields: list[dict], doc_key="", tab_id=""):
@@ -961,7 +933,7 @@ def make_candidate_plan(record: dict, fields: list[dict], profile: str = "events
                         doc_key="", tab_id=""):
     """线下活动 / 周边图鉴字段计划：只写明确支持的列，不新建下拉选项。
 
-    线下活动可写「宣传图」图片列（本地封面/宣传图）；已存在行只追加该图片列。
+    线下活动仅在新增行时写入本地封面和宣传图，已有活动一律不追加。
     周边图鉴图片由独立的商品图片流程处理；来源提供的价格和发布日期必须映射到
     唯一且类型兼容的表字段，否则预检阻止该候选。字段映射（config tcdoc_field_maps）
     把这些内部列改写到目标表别的列；映射成空串的字段不写。
@@ -989,20 +961,8 @@ def make_candidate_plan(record: dict, fields: list[dict], profile: str = "events
         _validate_merch_fields(record, fields, doc_key, tab_id)
 
     values, kinds, skipped = {}, {}, {}
-    is_existing = bool(record.get("_existing"))
-    if is_existing:
-        # 已存在行只追加「宣传图」：文本/日期/选项/链接一律不重写
-        for name in spec.get("image") or ():
-            if not record.get("_images"):
-                continue
-            field = one(name)
-            if field is None:
-                skipped[name] = "目标缺少字段或已配置为不写"
-            elif int(field.get("fieldType") or 0) == 5:
-                kinds[str(field.get("fieldTitle"))] = 5
-            else:
-                skipped[name] = "字段不是图片类型"
-        return values, kinds, skipped
+    if record.get('_existing'):
+        raise ImportErrorDetail('已有活动不允许追加宣传图')
     for name in spec["text"]:
         value = str(columns.get(name) or "").strip()
         if not value:
@@ -1093,7 +1053,8 @@ def make_candidate_plan(record: dict, fields: list[dict], profile: str = "events
     # 场馆地址（type 22 地理位置列）写不进去：2026-11-24 用真实腾讯地图 POI 实测仍
     # ret=22037。这里显式标注「未写入」，避免再出现「预览有值、表里永远空」。
     if str(columns.get("场馆地址") or "").strip() and one("场馆地址") is not None:
-        skipped["场馆地址"] = "地址列（地理位置）不支持 OpenAPI 写入，已写「场馆地址（文本）」"
+        skipped["场馆地址"] = ("地理位置列不支持写入，使用「场馆地址（文本）」"
+                             if target_of("场馆地址（文本）") in values else "地理位置列和地址文本均未写入")
 
     for name in spec.get("image") or ():
         if not record.get("_images"):
@@ -1170,7 +1131,7 @@ def _promo_local_images(row: dict, media_root: Path) -> list:
 
 
 def event_records_from_rows(rows: list[dict]) -> list[dict]:
-    """线下活动候选行 → 可上传记录：新增行带本地宣传图，已存在行只追加图片。"""
+    """线下活动候选行 → 可上传记录：仅新增行可带本地宣传图。"""
     from toolbox.config_manager import export_category_path, get_export_dir
 
     media_root = export_category_path("tickets", Path(get_export_dir()))
@@ -1178,7 +1139,7 @@ def event_records_from_rows(rows: list[dict]) -> list[dict]:
     for row in rows:
         columns = _candidate_columns(row)
         name = str(columns.get("活动名称") or "").strip()
-        if not name:
+        if not name or row.get("_existing"):
             continue
         records.append(_candidate_record(
             columns, event_key(columns), name,
@@ -1280,11 +1241,22 @@ def load_manifest(path: Path, project=ROOT, skip_missing=False):
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (ValueError, OSError):
         raise ImportErrorDetail("无法读取中间层导入清单") from None
-    if data.get("version") != 1 or not isinstance(data.get("records"), list) or not 1 <= len(data["records"]) <= 50:
+    if (not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('records'), list)
+            or not 1 <= len(data['records']) <= 50):
         raise ImportErrorDetail("中间层导入清单版本或记录数异常")
     records = copy.deepcopy(data["records"])
     seen = set()
     for record in records:
+        if (not isinstance(record, dict) or set(record) - {'key', 'columns', 'images', 'expected_images',
+                                                         'missing_slots', '_raw'}
+                or not isinstance(record.get('columns'), dict)
+                or any(k not in bridge.COLUMNS or not isinstance(v, str) for k, v in record['columns'].items())
+                or not isinstance(record.get('_raw', {}), dict)
+                or not isinstance(record.get('images'), list)
+                or any(not isinstance(item, str) for item in record['images'])
+                or not isinstance(record.get('missing_slots', []), list)
+                or type(record.get('expected_images')) is not int):
+            raise ImportErrorDetail('清单字段不符合本地导出格式，请重新生成')
         columns = record["columns"]
         key = link_key(columns.get("作品链接") or columns.get("动态链接(b站)"))
         if not key or key != record.get("key") or key in seen:
@@ -1467,13 +1439,11 @@ def _ms_to_day(raw) -> str:
     return text[:10]
 
 
-@_serialized_write
 def write_lives(client, rows: list[dict], *, limit: int = 1, apply: bool = True,
                 verify_each: bool = True, emit=lambda event: None) -> dict:
-    """直播记录写回：预演 → 去重 → addRecords → 读回校验。
-
-    limit=1 时只写第一条（单条试写）；apply=False 只返回预演结果，不调用任何写接口。
-    """
+    """保留原直播只读预演。单条试写同样需要校对确认。"""
+    if apply:
+        raise ImportErrorDetail('请先校对并确认本次直播记录')
     fields = client.get_fields()
     before = client.get_records()
     known = {live_key_from_values(record.get("values") or {},
@@ -1485,67 +1455,7 @@ def write_lives(client, rows: list[dict], *, limit: int = 1, apply: bool = True,
                "rows_after": len(before), "sent": 0,
                "added": [], "skipped": [item["key"] for item in preview["duplicates"]],
                "errors": preview["errors"]}
-    if not apply:
-        receipt["preview"] = preview
-        return receipt
-
-    todo = preview["records"]
-    if limit and int(limit) > 0:
-        todo = todo[:int(limit)]
-    if todo:
-        data_protection.validate_batch_count(len(todo))
-        for item in todo:
-            data_protection.validate_write(client.doc_key, client.tab_id, {
-                "addRecords": {"records": [{"values": item["values"]}]}}, fields=fields)
-
-    def save_history(status="成功", note=""):
-        remark_text = ""
-        remark_titles = set(bridge.REMARK_ALIASES) | {
-            field_maps.target(client.doc_key, client.tab_id, name)
-            for name in bridge.REMARK_ALIASES}
-        for item in todo:
-            for title in remark_titles:
-                if not title:
-                    continue
-                block = (item.get("values") or {}).get(title)
-                if isinstance(block, list) and block and isinstance(block[0], dict):
-                    remark_text = str(block[0].get("text") or "")
-                    break
-            if remark_text:
-                break
-        push_history.record(
-            tab_name=getattr(client, "sheet_title", "") or "",
-            tab_id=str(getattr(client, "tab_id", "") or ""),
-            doc_key=str(getattr(client, "doc_key", "") or ""),
-            profile="lives", source="单条试写", status=status,
-            added=len(receipt["added"]), skipped=len(receipt["skipped"]),
-            failed=sum(1 for added in receipt["added"] if not added.get("verified")),
-            record_ids=[added.get("record_id") for added in receipt["added"]],
-            remark=remark_text, note=note)
-
-    try:
-        for item in todo:
-            rid = client.add_record(item["values"])
-            receipt["sent"] += 1
-            added = {"key": item["key"], "title": item["title"], "record_id": rid,
-                     "verified": False, "skipped_fields": item["skipped_fields"]}
-            if verify_each:
-                fresh = client.get_records()
-                saved = [row for row in fresh if row.get("recordID") == rid]
-                if len(saved) != 1:
-                    raise ImportErrorDetail(f"新增记录未查回：{rid}")
-                checks = verify(saved[0], item["values"], item["kinds"], [])
-                added["checks"] = checks
-                added["verified"] = bool(checks) and all(checks.values())
-                if not added["verified"]:
-                    raise ImportErrorDetail(f"读回不一致，停止后续写入：{rid}")
-                receipt["rows_after"] = len(fresh)
-            receipt["added"].append(added)
-            emit({"phase": "record_created", **added})
-    except ImportErrorDetail as exc:
-        save_history("失败", str(exc))
-        raise
-    save_history()
+    receipt["preview"] = preview
     return receipt
 
 
@@ -1611,7 +1521,7 @@ def make_plan(record: dict, fields: list[dict], available_only=False,
         values[title] = encoded
         kinds[title] = kind
     remark, remark_kind, remark_title = _remark_plan(columns, fields, skipped,
-                                                     doc_key, tab_id)
+                                                     doc_key, tab_id, when=record.get("_remark_time"))
     if remark is not None:
         values[remark_title] = remark
         kinds[remark_title] = remark_kind
@@ -1716,114 +1626,19 @@ def verify(row: dict, values: dict, kinds: dict, images: list[LocalImage],
                       if isinstance(expected, list) else expected)
             checks[title] = _plain_text(actual_text) == _plain_text(target)
         elif kind == 8:
-            checks[title] = isinstance(actual, list) and any(i.get("link") == expected[0]["link"] for i in actual if isinstance(i, dict))
+            checks[title] = (isinstance(actual, list) and len(actual) == len(expected)
+                             and all(isinstance(a, dict) and a.get('link') == b.get('link')
+                                     and (not b.get('text') or a.get('text') == b['text'])
+                                     for a, b in zip(actual, expected)))
         elif kind == 4:
             checks[title] = str(actual) == str(expected)
         else:
             # 单选/多选：按文本核对（新选项由表格快速添加，写入时还没有 id）
-            checks[title] = (isinstance(actual, list)
-                             and [str(i.get("text") or "") for i in actual if isinstance(i, dict)]
-                             == [str(i.get("text") or "") for i in expected if isinstance(i, dict)])
+            checks[title] = (isinstance(actual, list) and len(actual) == len(expected)
+                             and all(isinstance(a, dict) and a.get('text') == b.get('text')
+                                     and (not b.get('id') or a.get('id') == b['id'])
+                                     for a, b in zip(actual, expected)))
     return checks
-
-
-CHOICE_TITLES = ("发布账号", "发布平台", "动态类型", "发布位置")
-
-
-def choice_values(record: dict, fields: list[dict], doc_key="", tab_id=""):
-    """为四个单选列构造写入值：已有同名选项复用其 id，缺失时只给文本由表内快速添加。"""
-    values, skipped = {}, {}
-    for name in CHOICE_TITLES:
-        target = field_maps.target(doc_key, tab_id, name)
-        text = str(record["columns"].get(name) or "").strip()
-        if not target:
-            continue
-        hits = [f for f in fields if f.get("fieldTitle") == target]
-        if len(hits) != 1:
-            skipped[name] = "目标缺少字段"
-            continue
-        field = hits[0]
-        if field.get("fieldType") not in {9, 17}:
-            skipped[name] = "字段不是单选类型"
-            continue
-        if not text:
-            skipped[name] = "本地值为空"
-            continue
-        title = str(field.get("fieldTitle"))
-        existing = [o for o in field_options(field) if o.get("text") == text and o.get("id")]
-        values[title] = [{"id": existing[0]["id"], "text": text}] if existing else [{"text": text}]
-    return values, skipped
-
-
-class ChoiceFillClient(LocalImportClient):
-    """仅补写四个单选列：沿用同一身份校验，拒绝其他改动。"""
-
-    def update_records(self, records: list[dict]) -> list[dict]:
-        validate_target(self.doc_key, self.tab_id, self.allow_test)
-        if (self.doc_key, self.tab_id) != TEST_TARGET:
-            raise ImportErrorDetail("补写选项仅允许本次授权测试目标")
-        if not records:
-            return []
-        allowed = {field_maps.target(self.doc_key, self.tab_id, name)
-                   for name in CHOICE_TITLES}
-        for record in records:
-            if (not str(record.get("recordID") or "")
-                    or set(record.get("values") or {}) - allowed):
-                raise ImportErrorDetail("只允许按 recordID 补写四个单选列")
-        path = (f"/smartbook/v2/files/{quote(self.file_id, safe='')}"
-                f"/sheets/{quote(self.tab_id, safe='')}")
-        data = self._request("POST", path, {"updateRecords": {"records": records}}, record_write=True)
-        result = data.get("updateRecords")
-        rows = result.get("records") if isinstance(result, dict) else None
-        if not isinstance(rows, list) or len(rows) != len(records):
-            raise UnknownWriteResult("补写结果缺少逐条回执，请按 recordID 读回核对")
-        return rows
-
-
-def fill_choices(client, records, *, apply=False, emit=lambda event: None):
-    """按中间层清单补写四个单选列，并逐条读回核对文本。"""
-    fields = client.get_fields()
-    before = client.get_records()
-    by_key = {}
-    for row in before:
-        for key, ids in remote_keys([row], client.doc_key, client.tab_id).items():
-            by_key.setdefault(key, ids[0])
-    plan, updates = [], []
-    for record in records:
-        rid = by_key.get(record["key"])
-        values, skipped = choice_values(record, fields, client.doc_key, client.tab_id)
-        plan.append({"key": record["key"], "title": record["columns"]["作品标题"],
-                     "record_id": rid, "values": {k: v[0].get("text") for k, v in values.items()},
-                     "skipped_fields": skipped})
-        if values and rid:
-            updates.append({"recordID": rid, "values": values})
-    emit({"phase": "fill_preview", "apply": apply, "rows_before": len(before),
-          "planned": len(updates), "records": plan})
-    result = {"phase": "fill_complete", "apply": apply, "rows_before": len(before),
-              "updated": 0, "verified": 0, "failed": []}
-    if not apply:
-        return result
-    if client.get_fields() != fields:
-        raise ImportErrorDetail("字段在预览后变化，请重新预览")
-    receipts = client.update_records(updates)
-    result["updated"] = len(receipts)
-    after = {row["recordID"]: row for row in client.get_records()}
-    for item in updates:
-        saved = after.get(item["recordID"])
-        ok = bool(saved)
-        if ok:
-            for title, expected in item["values"].items():
-                actual = [i.get("text") for i in (saved.get("values") or {}).get(title) or [] if isinstance(i, dict)]
-                if actual != [expected[0].get("text")]:
-                    ok = False
-        if ok:
-            result["verified"] += 1
-        else:
-            result["failed"].append(item["recordID"])
-    emit(result)
-    if result["failed"]:
-        raise ImportErrorDetail("补写后读回不一致，请按 record_id 核对")
-    return result
 
 
 def _record_title(record: dict) -> str:
@@ -1840,8 +1655,10 @@ def _image_write_entries(values: dict, title: str = "宣传图") -> list[dict]:
         raise ImportErrorDetail("目标行图片列格式异常，无法安全追加")
     entries = []
     for item in raw:
-        image_id = str(item.get("id") or item.get("imageID") or "")
-        if not image_id:
+        image_id = item.get('id') or item.get('imageID')
+        if (not isinstance(image_id, str) or not image_id.strip() or image_id != image_id.strip()
+                or {'imageID': image_id} in entries or
+                ('id' in item and 'imageID' in item and item['id'] != item['imageID'])):
             raise ImportErrorDetail("目标行已有图片缺少图片 ID，请在腾讯文档里手动补图")
         entries.append({"imageID": image_id})
     return entries
@@ -1852,20 +1669,6 @@ def _image_titles(values: dict, title: str = "宣传图") -> list[str]:
     if not isinstance(raw, list):
         return []
     return [str(i.get("title") or "") for i in raw if isinstance(i, dict)]
-
-
-def _event_live_index(rows: list[dict], doc_key="", tab_id="") -> dict:
-    """线上记录 → 活动键对应的 record；同名只取第一条。"""
-    index = {}
-    title = field_maps.target(doc_key, tab_id, "活动名称")
-    if not title:
-        return index
-    for row in rows:
-        values = row.get("values") or {}
-        key = "event:" + bridge._song_title_key(_live_cell_text(values.get(title)))
-        if key != "event:" and key not in index:
-            index[key] = row
-    return index
 
 
 def _validate_merch_fields(record, fields, doc_key, tab_id):
@@ -1964,459 +1767,110 @@ def _merch_digests(groups):
             for name, images in groups.items()}
 
 
-def _merch_upload(client, groups, receipt, emit, key):
-    """按已预检的目标列上传，同一文件（含首图封面）只提交一次。"""
-    tickets, entries = {}, {}
-    for title, images in groups.items():
-        entries[title] = []
-        for image in images:
-            if image.path not in tickets:
-                image.read_verified()
-                ticket = client.upload_image(image)
-                if not isinstance(ticket, str) or not ticket.strip():
-                    raise ImportErrorDetail("商品图片上传未返回有效 ID，未新增该行")
-                tickets[image.path] = ticket
-                receipt["uploaded_images"] += 1
-                emit({"phase": "image_uploaded", "key": key,
-                      "name": image.upload_name, "kind": "merch"})
-            entry = {"imageID": tickets[image.path]}
-            if entry in entries[title]:
-                raise ImportErrorDetail("同一商品图片列返回重复 ID，未新增该行")
-            entries[title].append(entry)
-    return entries, len(tickets)
-
-
-def append_candidates(records: list[dict], live: dict, doc_key="",
-                      tab_id="") -> list[dict]:
-    """已存在活动只保留还有本地图片可追加的行；已补齐的丢弃。
-
-    `live` 是 `_event_live_index(get_records())` 的结果；桌面与 WebUI 共用。
-    保留下来的行会把 `_images` 收紧成待追加的图片，并写入 `_record_id`。
-    """
-    promo_title = field_maps.target(doc_key, tab_id, "宣传图") or "宣传图"
-    kept = []
-    for record in records:
-        if not record.get("_existing"):
-            continue
-        row = live.get(record["key"])
-        if row is None:
-            record["blocked"] = "目标活动行已不存在，请重新比对"
-            kept.append(record)
-            continue
-        values = row.get("values") or {}
-        present = set(_image_titles(values, promo_title))
-        missing = [image for image in record.get("_images") or []
-                   if image.upload_name not in present]
-        if not missing:
-            continue
-        record["_images"] = missing
-        record["images"] = [str(image.path) for image in missing]
-        record["_record_id"] = str(row.get("recordID") or "")
-        record["_existing_images"] = len(present)
-        kept.append(record)
-    return kept
-
-
-def _validate_song_target(doc_key, tab_id):
-    validate_target(doc_key, tab_id)
-    if (doc_key, tab_id) != (bridge.SONG_DOC_KEY, bridge.SONG_TAB_ID):
-        raise ImportErrorDetail("歌曲与上传目标不一致，请重新选择完整歌曲")
-
-
-@_serialized_write
 def run(client, records, *, apply=False, available_only=False, verify_each=True,
         emit=lambda event: None, profile="posts", allow_new_options=False,
         source="上传", approved_options=None, post_review=None):
-    """预览并导入记录。
-
-    verify_each=True（命令行默认）逐条新增后立刻读回，异常即停；
-    周边图鉴始终逐条读回。其它界面批量上传传 False 时整批新增完只读回一次。
-    profile="songs" 仅用于完整歌曲：按歌曲名去重，只新增。
-    新增下拉选项须通过 approved_options 精确批准；旧布尔参数本身不授予新增权限。
-    source 只用于推送历史（批量上传 / 单行上传等）。
-    post_review 仅供资产页在同一写入锁内复核已确认的作品、刷新状态及取消请求。
-    """
-    if post_review is not None:
-        if profile != "posts" or not apply or not verify_each or available_only:
-            raise ImportErrorDetail("资产上传须逐条新增并读回核验")
-        post_review.check_target(client, records)
-    if profile == "songs":
-        _validate_song_target(client.doc_key, client.tab_id)
-        verify_each = True
-    if profile == "merch":
-        verify_each = True
-        validate_target(client.doc_key, client.tab_id)
-        if client.tab_id != bridge.MERCH_TAB_ID:
-            raise ImportErrorDetail("商品与上传目标不一致，请重新选择周边图鉴")
-    if available_only and (client.doc_key, client.tab_id) != TEST_TARGET:
-        raise ImportErrorDetail("只写可用字段的例外仅允许本次授权测试目标")
-    fields = client.get_fields()
-    doc_key, tab_id = client.doc_key, client.tab_id
-    if profile == "songs":
-        plans = [(record, *make_song_plan(record, fields, doc_key, tab_id))
-                 for record in records]
-    elif profile in ("events", "merch"):
-        plans = [(record, *make_candidate_plan(record, fields, profile, doc_key, tab_id))
-                 for record in records]
-    else:
-        plans = [(record, *make_plan(record, fields, available_only, bool(apply) or allow_new_options,
-                                     doc_key, tab_id))
-                 for record in records]
-    comment_field = None
-    if profile == "posts":
-        comment_title = field_maps.target(doc_key, tab_id,
-                                          comment_images.COMMENT_FIELD_TITLE)
-        comment_field = next(
-            (field for field in fields
-             if str(field.get("fieldTitle") or "") == comment_title
-             and int(field.get("fieldType") or 0) == 5), None)
-    before = client.get_records()
-    if profile == "songs":
-        known = {"song:" + key for key in song_remote_keys(before, doc_key, tab_id)}
-    elif profile == "events":
-        known = event_remote_keys(before, doc_key, tab_id)
-    elif profile == "merch":
-        known = merch_remote_keys(before, doc_key, tab_id)
-    elif post_review is not None:
-        known = post_review.known_keys(fields, before)
-    else:
-        known = set(remote_keys(before, doc_key, tab_id))
-    live_events = (_event_live_index(before, doc_key, tab_id)
-                   if profile == "events" else {})
-
-    def operation(record) -> str:
-        if record.get("_existing"):
-            return "append_images"
-        return "skip" if record["key"] in known else "add"
-
-    emit({"phase": "preview", "apply": apply, "doc_key": client.doc_key, "tab_id": client.tab_id,
-          "records": [{"key": r["key"], "title": _record_title(r),
-                       "images": r["expected_images"] if profile == "merch" else len(r["_images"]),
-                       "comment_images": len(r.get("_comment_images") or []),
-                       "comment_note": r.get("comment_note") or "",
-                       "missing_images": len(r["missing_slots"]), "skipped_fields": skipped,
-                       "operation": operation(r)}
-                      for r, v, k, skipped in plans]})
-    receipt = {"phase": "complete", "doc_key": client.doc_key, "tab_id": client.tab_id, "apply": apply,
-               "rows_before": len(before), "rows_after": len(before), "added": [], "skipped": [],
-               "appended": [],
-               "uploaded_images": 0, "uploaded_comment_images": 0,
-               "comment_image_failures": 0,
-               "missing_images": sum(len(r["missing_slots"]) for r in records),
-               "updated": 0, "deleted": 0}
-    if not apply:
-        return receipt
-
-    writing = [(record, values, kinds) for record, values, kinds, _ in plans
-               if operation(record) != "skip"]
-    if profile == "posts":
-        needed = new_choice_options([record for record, _, _ in writing], fields, doc_key, tab_id)
-        approved = approved_options if approved_options is not None else {}
-        if post_review is not None and not writing:
-            approved = {}  # 确认期间全部已上传，本次不会写记录或新增选项。
-        if (type(approved) is not dict
-                or any(type(title) is not str or type(names) is not list
-                       or any(type(name) is not str for name in names)
-                       or len(names) != len(set(names)) for title, names in approved.items())
-                or {title: sorted(names) for title, names in approved.items()}
-                   != {title: sorted(names) for title, names in needed.items()}):
-            raise ImportErrorDetail("本批新增下拉选项与已确认内容不一致，请重新确认后上传")
-    merch_groups = {}
-    if writing:
-        data_protection.validate_batch_count(len(writing))
-        for record, values, kinds in writing:
-            if post_review is not None:
-                post_review.check_choices(values, kinds)
-            if profile == "posts" and not record.get("_comment_images_prepared"):
-                emit({"phase": "comment_prepare", "key": record["key"],
-                      "title": _record_title(record)})
-                prepare_comment_images(record)
-                emit({"phase": "comment_prepared", "key": record["key"],
-                      "count": len(record.get("_comment_images") or []),
-                      "note": record.get("comment_note") or ""})
-            proposed = copy.deepcopy(values)
-            if profile == "merch":
-                if record.get("blocked"):
-                    raise ImportErrorDetail(str(record["blocked"]))
-                groups = _merch_image_groups(record)
-                if _merch_digests(groups) != record.get("_merch_digests"):
-                    raise ImportErrorDetail("预览后商品图片发生变化，请重新比对并确认")
-                mapped = {field_maps.target(doc_key, tab_id, title): group
-                          for title, group in groups.items()}
-                if not all(mapped) or len(mapped) != len(groups) or mapped.keys() & values.keys():
-                    raise ImportErrorDetail("商品图片列映射无效，请重新核对")
-                merch_groups.setdefault(record["key"], mapped)
-                for title, group in mapped.items():
-                    proposed[title] = [{"imageID": "pending-local-validation"} for _ in group]
-            cover_source = ("宣传图" if profile == "events"
-                            else "封面图" if profile in ("posts", "songs") else "")
-            cover_title = (field_maps.target(doc_key, tab_id, cover_source)
-                           if cover_source else "")
-            image_title = (cover_title if cover_title and kinds.get(cover_title) == 5
-                           else next((title for title, kind in kinds.items() if kind == 5), ""))
-            if cover_title and image_title and record.get("_images"):
-                proposed[image_title] = [{"imageID": "pending-local-validation"}]
-            comment_title = str((comment_field or {}).get("fieldTitle") or "")
-            if (record.get("_comment_images") and comment_title
-                    and comment_title != image_title):
-                proposed[comment_title] = [{"imageID": "pending-local-validation"}]
-            data_protection.validate_write(doc_key, tab_id, {
-                "addRecords": {"records": [{"values": proposed}]}}, fields=fields)
-
-    remark_text = ""
-    remark_titles = set(bridge.REMARK_ALIASES) | {
-        field_maps.target(doc_key, tab_id, name) for name in bridge.REMARK_ALIASES}
-    for _record, values, _kinds, _skipped in plans:
-        for title in remark_titles:
-            if not title:
-                continue
-            block = values.get(title)
-            if isinstance(block, list) and block and isinstance(block[0], dict):
-                remark_text = str(block[0].get("text") or "")
-                break
-        if remark_text:
-            break
-
-    def save_history(status="成功", note=""):
-        push_history.record(
-            tab_name=getattr(client, "sheet_title", "") or "",
-            tab_id=str(getattr(client, "tab_id", "") or ""),
-            doc_key=str(getattr(client, "doc_key", "") or ""),
-            profile=profile, source=source, status=status,
-            added=len(receipt["added"]), skipped=len(receipt["skipped"]),
-            images=receipt["uploaded_images"],
-            failed=sum(1 for item in receipt["added"] if not item.get("verified")),
-            record_ids=[item.get("record_id") for item in receipt["added"]],
-            remark=remark_text, note=note)
-
-    try:
-        pending_verify = []
-        pending_append_verify = []
-        if post_review is not None and writing:
-            post_review.begin_write()
-        for record, values, kinds, skipped in plans:
-            try:
-                if post_review is not None:
-                    post_review.check_cancelled()
-                if record.get("_existing"):
-                    live = live_events.get(record["key"])
-                    if live is None:
-                        raise ImportErrorDetail("目标活动行已不存在，请重新比对后再上传")
-                    rid = str(live.get("recordID") or "")
-                    if not rid:
-                        raise ImportErrorDetail("目标活动行缺少 recordID，无法追加宣传图")
-                    live_values = live.get("values") or {}
-                    promo_title = field_maps.target(doc_key, tab_id, "宣传图") or "宣传图"
-                    existing_entries = _image_write_entries(live_values, promo_title)
-                    existing_names = set(_image_titles(live_values, promo_title))
-                    pending_images = [image for image in record["_images"]
-                                      if image.upload_name not in existing_names]
-                    if not pending_images:
-                        receipt["skipped"].append({"key": record["key"], "record_ids": [rid]})
-                        continue
-                    image_title = next(
-                        (title for title, kind in kinds.items() if kind == 5), "")
-                    if not image_title:
-                        raise ImportErrorDetail("目标表没有可写的「宣传图」图片列")
-                    tickets = []
-                    for image in pending_images:
-                        image.read_verified()
-                        tickets.append(client.upload_image(image))
-                        receipt["uploaded_images"] += 1
-                        emit({"phase": "image_uploaded", "key": record["key"],
-                              "name": image.path.name, "kind": "promo"})
-                    client.update_image_field(
-                        rid, image_title,
-                        existing_entries + [{"imageID": ticket} for ticket in tickets])
-                    item = {"key": record["key"], "title": _record_title(record),
-                            "record_id": rid, "image_count": len(pending_images),
-                            "cover_image_count": 0, "comment_image_count": 0,
-                            "comment_failed_count": 0, "comment_note": "",
-                            "missing_images": 0, "skipped_fields": skipped,
-                            "verified": False, "appended": True,
-                            "existing_images": len(existing_entries)}
-                    receipt["appended"].append(item)
-                    receipt["updated"] += 1
-                    emit({"phase": "images_appended", **item})
-                    pending_append_verify.append(
-                        (item, rid, len(existing_entries), pending_images))
-                    continue
-                if record["key"] in known:
-                    receipt["skipped"].append({"key": record["key"], "record_ids": []})
-                    continue
-                cover_source = ("宣传图" if profile == "events"
-                        else "封面图" if profile in ("posts", "songs") else "")
-                cover_title = (field_maps.target(doc_key, tab_id, cover_source)
-                               if cover_source else "")
-                image_groups = merch_groups.get(record["key"], {})
-                merch_entries, merch_count = {}, 0
-                if profile == "merch":
-                    if not receipt["added"]:
-                        from toolbox import sync_refresh
-                        allowed, why = sync_refresh.upload_allowed(
-                            client.doc_key, client.tab_id)
-                        if not allowed:
-                            raise ImportErrorDetail(str(why))
-                        sync_refresh.invalidate("周边图鉴即将提交")
-                        if sync_refresh.is_fresh(client.doc_key, client.tab_id)[0]:
-                            raise ImportErrorDetail("刷新凭证无法作废，未提交商品图片或记录")
-                    merch_entries, merch_count = _merch_upload(
-                        client, image_groups, receipt, emit, record["key"])
-                # 配置成「不写图片列」时不传图，免得白传一轮
-                images = record["_images"] if cover_title else []
-                for image in images:
-                    image.read_verified()
-                tickets = []
-                for image in images:
-                    tickets.append(client.upload_image(image))
-                    receipt["uploaded_images"] += 1
-                    emit({"phase": "image_uploaded", "key": record["key"],
-                          "name": image.path.name, "kind": "cover"})
-
-                image_title = (cover_title if cover_title and kinds.get(cover_title) == 5
-                               else next((title for title, kind in kinds.items()
-                                          if kind == 5), ""))
-                comment_selected = (list(record.get("_comment_images") or [])
-                                    if profile == "posts" else [])
-                comment_note = str(record.get("comment_note") or "")
-                comment_tickets = []
-                comment_uploaded = []
-                comment_title = str((comment_field or {}).get("fieldTitle") or "")
-                if comment_selected and image_title == comment_title:
-                    comment_note = _join_notes(
-                        comment_note, "封面图与评论区图片是同一字段，未写入评论区图片")
-                    comment_selected = []
-                if comment_selected and comment_field is None:
-                    comment_note = _join_notes(
-                        comment_note, "目标表没有可写的「评论区图片」字段")
-                elif comment_selected:
-                    for image in comment_selected:
-                        try:
-                            image.read_verified()
-                        except ImportErrorDetail:
-                            comment_note = _join_notes(
-                                comment_note, "评论区图片跳过：文件已变化")
-                            continue
-                        try:
-                            ticket = client.upload_image(image)
-                        except ImportErrorDetail:
-                            comment_note = _join_notes(
-                                comment_note, "评论区图片上传失败")
-                            continue
-                        comment_tickets.append(ticket)
-                        comment_uploaded.append(image)
-                        receipt["uploaded_images"] += 1
-                        receipt["uploaded_comment_images"] += 1
-                        emit({"phase": "image_uploaded", "key": record["key"],
-                              "name": image.path.name, "kind": "comment"})
-                comment_failed = len(comment_selected) - len(comment_uploaded)
-
-                values = copy.deepcopy(values)
-                values.update(merch_entries)
-                kinds.update(dict.fromkeys(merch_entries, 5))
-                if tickets and image_title:
-                    values[image_title] = [{"imageID": ticket} for ticket in tickets]
-                if comment_tickets and comment_field is not None:
-                    values[comment_title] = [
-                        {"imageID": ticket} for ticket in comment_tickets]
-                    kinds[comment_title] = 5
-                if image_title:
-                    image_groups[image_title] = images
-                if comment_tickets:
-                    image_groups[comment_title] = comment_uploaded
-
-                rid = client.add_record(values)
-                known.add(record["key"])
-                added = {"key": record["key"], "title": _record_title(record), "record_id": rid,
-                         "image_count": len(images) + len(comment_uploaded) + merch_count,
-                         "cover_image_count": 1 if merch_entries else len(images),
-                         "comment_image_count": len(comment_uploaded),
-                         "comment_failed_count": comment_failed,
-                         "comment_note": comment_note,
-                         "missing_images": len(record["missing_slots"]),
-                         "skipped_fields": skipped, "verified": False}
-                receipt["added"].append(added)
-                receipt["comment_image_failures"] += comment_failed
-                receipt["rows_after"] = receipt["rows_before"] + len(receipt["added"])
-                emit({"phase": "record_created", **added})
-                if verify_each:
-                    fresh = client.get_records()
-                    saved = [row for row in fresh if row.get("recordID") == rid]
-                    if len(saved) != 1:
-                        raise ImportErrorDetail("新增记录未查回，请按 record_id 核对")
-                    checks = verify(saved[0], values, kinds, images, image_groups,
-                                    match_image_ids=profile == "merch")
-                    added.update({"verified": all(checks.values()), "checks": checks})
-                    receipt["rows_after"] = len(fresh)
-                    if post_review is not None and added["verified"]:
-                        # 复用逐条读回的最新清单，不再给刚被其他端上传的后续作品传图。
-                        try:
-                            known.update(post_review.known_keys(fields, fresh, saved_key=record["key"]))
-                        except ImportErrorDetail:
-                            added["verified"] = False
-                            raise
-                    emit({"phase": "readback", **added})
-                    if not added["verified"]:
-                        raise ImportErrorDetail("读回不一致，停止后续条目")
-                else:
-                    pending_verify.append((added, values, kinds, images, image_groups))
-            except ImportErrorDetail as exc:
-                emit({**receipt, "phase": "stopped", "key": record["key"], "error": str(exc),
-                      "unknown_record_outcome": isinstance(exc, UnknownWriteResult)})
-                raise
-
-        if pending_verify:
-            fresh = client.get_records()
-            saved_by_id = {str(row.get("recordID")): row for row in fresh if row.get("recordID")}
-            counts = (count_song_title_keys(fresh, doc_key, tab_id) if profile == "songs"
-                      else count_remote_keys(fresh, doc_key, tab_id))
-            for added, values, kinds, images, image_groups in pending_verify:
-                if profile in ("events", "merch"):
-                    # 候选表只给「新增」授权，重复性由名称键在上方 already-skip 判断
-                    added["duplicate"] = False
-                    lookup = ""
-                else:
-                    lookup = added["key"][5:] if profile == "songs" else added["key"]
-                    added["duplicate"] = counts.get(lookup, 0) > 1
-                saved = saved_by_id.get(str(added["record_id"]))
-                if saved is None:
-                    emit({"phase": "readback", **added})
-                    continue
-                checks = verify(saved, values, kinds, images, image_groups)
-                added.update({"verified": all(checks.values()), "checks": checks})
-                emit({"phase": "readback", **added})
-            receipt["rows_after"] = len(fresh)
-            receipt["duplicates"] = [item["key"] for item in receipt["added"] if item.get("duplicate")]
-        if pending_append_verify:
-            fresh = client.get_records()
-            by_id = {str(row.get("recordID")): row for row in fresh if row.get("recordID")}
-            for item, rid, before_count, images in pending_append_verify:
-                row = by_id.get(rid)
-                promo_title = field_maps.target(doc_key, tab_id, "宣传图") or "宣传图"
-                titles = _image_titles((row or {}).get("values") or {}, promo_title)
-                ok = (row is not None
-                      and len(titles) == before_count + len(images)
-                      and all(image.upload_name in titles for image in images))
-                item["verified"] = ok
-                emit({"phase": "readback", **item})
-                if not ok:
-                    raise ImportErrorDetail("追加宣传图后读回不一致，请到表格里核对")
-            receipt["rows_after"] = len(fresh)
-    except ImportErrorDetail as exc:
-        save_history("失败", str(exc))
-        raise
-    save_history(note=(f"追加宣传图 {len(receipt['appended'])} 条"
-                       if receipt["appended"] else ""))
-    return receipt
+    """旧调用只读。正式提交必须持有本次业务校对生成的结果。"""
+    if apply or available_only:
+        raise ImportErrorDetail("请先准备、核对并确认本次上传，禁止从旧接口直接写入")
+    target = {'doc_key': client.doc_key, 'tab_id': client.tab_id}
+    payload, preview = prepare_upload(target, records, profile=profile, source=source,
+                                      client=client, preview_only=True, emit=emit)
+    emit({'phase': 'preview', 'apply': False, **target, 'records': describe_upload(payload, preview)})
+    return {'phase': 'complete', 'apply': False, **target, 'rows_before': preview['rows_before'],
+            'rows_after': preview['rows_before'], 'added': [], 'skipped': [], 'appended': [],
+            'uploaded_images': 0, 'uploaded_comment_images': 0, 'comment_image_failures': 0,
+            'missing_images': sum(len(r['missing_slots']) for r in preview['actions']),
+            'updated': 0, 'deleted': 0, 'errors': preview['errors']}
 
 
+def _checked_merch(record):
+    groups = _merch_image_groups(record)
+    if _merch_digests(groups) != record.get('_merch_digests'):
+        raise ImportErrorDetail('商品图片已变化，请重新比对并确认')
+    return groups
 
 
-def _proofread_client(payload, client=None):
+def _encoder(profile, fields, doc, tab, cli_format=None):
+    if cli_format == 'weibo':
+        from .import_local import weibo_plan
+        return lambda r: weibo_plan(r, fields, doc, tab)
+    if cli_format in ('manifest', 'available'):
+        return lambda r: make_plan(r, fields, cli_format == 'available', False, doc, tab)
+    if profile == 'lives':
+        return lambda r: make_live_plan(r, fields, True, doc, tab)
+    if profile == 'songs':
+        return lambda r: make_song_plan(r, fields, doc, tab)
+    if profile in ('events', 'merch'):
+        return lambda r: make_candidate_plan(r, fields, profile, doc, tab)
+    if profile == 'posts':
+        return lambda r: make_plan(r, fields, False, True, doc, tab)
+    raise ImportErrorDetail('上传来源与目标表不一致')
+
+
+def prepare_upload(target, records, *, profile, source, client=None, origin='bridge',
+                   direct_review=None, preview_only=False, emit=None, cancel=None, cli_format=None):
+    """完整业务候选 → 准备本地附件和字段 → 只读实时校对。返回值本身不能充当授权。"""
     from toolbox.tcdoc.proofreading import business
 
-    business.validate_handoff(payload)
-    target = payload["target"]
+    doc, tab = target['doc_key'], target['tab_id']
+    if business.PROFILE_TABS.get(profile) != tab or not records:
+        raise ImportErrorDetail('请核对本次上传的来源、记录和目标表')
+    if ((origin == 'cli' and (profile != 'posts' or cli_format not in ('weibo', 'manifest', 'available')))
+            or (origin != 'cli' and cli_format is not None)):
+        raise ImportErrorDetail('请按原导入格式重新准备本批数据')
+    if any(r.get('_copy_only') or (r.get('columns') or {}).get('_copy_only') for r in records):
+        raise ImportErrorDetail('待复制行不能用于正式上传')
+    if any(r.get('_existing') or r.get('blocked') for r in records):
+        raise ImportErrorDetail('未通过新增预检，不允许追加已有活动宣传图或周边图片')
+    client = _proofread_client(target, client)
+    emit = emit or (lambda event: None)
+    if origin == 'direct':
+        from .single_upload import UploadReview
+        if not isinstance(direct_review, UploadReview):
+            raise ImportErrorDetail('请从作品实时核验结果确认上传')
+        fields, remote = direct_review.checked_snapshot(client, records)
+    else:
+        fields, remote = _proofread_read(client)
+    records = copy.deepcopy(records)
+    if profile == 'posts':
+        for record in records:
+            if cancel and cancel():
+                raise InterruptedError('校对已取消')
+            if origin == 'cli':
+                # 独立脚本只使用清单或导出中已核对的素材，禁止生成或下载额外图片。
+                record.update(_comment_images_prepared=True, _comment_images=[])
+            if not record.get('_comment_images_prepared'):
+                emit({'phase': 'comment_prepare', 'key': record['key'], 'title': _record_title(record)})
+                prepare_comment_images(record)
+                emit({'phase': 'comment_prepared', 'key': record['key'],
+                      'count': len(record.get('_comment_images') or []), 'note': record.get('comment_note') or ''})
+    encode = _encoder(profile, fields, doc, tab, cli_format)
+    payload = business.prepare(target, records, fields=fields, profile=profile, source=source,
+                               encode=encode, merch_images=_checked_merch, origin=origin,
+                               direct_review=direct_review, cancel=cancel)
+    preview = business.preview(payload, fields, remote, cancel=cancel)
+    if not preview_only:
+        basis = (payload['fingerprint'], preview['fingerprint'])
+        checked = dispatch.review(doc, tab, 'add', basis)
+        _PENDING_UPLOADS.remember(preview['request_id'], checked,
+                                  (dispatch.connection(client), records if profile == 'merch' else None))
+    return payload, preview
+
+
+def describe_upload(payload, preview):
+    """供精简预览和命令行使用，不把本地路径、文件内容或原始资料发到网页。"""
+    return [{'source_id': a['source_id'], 'operation': a['operation'], 'title': a['title'],
+             'key': a['key'], 'message': a.get('message', ''), 'record_ids': a['record_ids'],
+             'values': a.get('display', a['values']), 'skipped_fields': a['skipped_fields'],
+             'new_options': a['created_options'], 'comment_note': a['comment_note'],
+             'missing_images': len(a['missing_slots']),
+             'images': {name: [i['name'] for i in images]
+                        for name, images in a['image_groups_metadata'].items()}}
+            for a in preview['actions']]
+
+
+def _proofread_client(target, client=None):
     validate_target(str(target["doc_key"]), str(target["tab_id"]))
     if client is None:
         import auth as auth_module
@@ -2442,9 +1896,7 @@ def proofread_cloud_preview(payload, *, client=None, cancel=None):
     from toolbox.tcdoc.proofreading import business
 
     business.validate_handoff(payload, cancel=cancel)
-    if payload["business"]["request"]["request_id"] in _PROOFREAD_CONSUMED:
-        raise ImportErrorDetail("这份校对结果已经执行过，请重新读取校对")
-    client = _proofread_client(payload, client)
+    client = _proofread_client(payload["target"], client)
     fields, rows = _proofread_read(client)
     return business.preview(payload, fields, rows, cancel=cancel)
 
@@ -2471,10 +1923,10 @@ def _proofread_schema_unchanged(before, after, allowed_options):
     return True
 
 
-def _proofread_verify(row, values, kinds, images, image_groups):
+def _proofread_verify(row, values, kinds, images, image_groups, *, merch=False):
     from toolbox.tcdoc import openapi
     legacy_kinds = {title: kind for title, kind in kinds.items() if kind not in (2, 3)}
-    checks = verify(row, values, legacy_kinds, images, image_groups)
+    checks = verify(row, values, legacy_kinds, images, image_groups, match_image_ids=merch)
     saved = row.get("values") or {}
     for title, kind in kinds.items():
         if kind in (2, 3):
@@ -2490,17 +1942,20 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
 
     Legacy defaults, downloads and comment rendering belong before review. This
     writer never calls make_plan, field_maps, or a media preparation function.
-    A request is consumed at the first remote write attempt, including images.
+    The review is consumed before any recheck, even on cancellation or failure.
     """
     from toolbox import sync_refresh
-    from toolbox.tcdoc.proofreading import business
+    from toolbox.tcdoc.proofreading import business, matching
 
     emit = emit or (lambda event: None)
     payload, cloud_preview = copy.deepcopy(payload), copy.deepcopy(cloud_preview)
-    business.validate_handoff(payload, cancel=cancel)
     request = payload["business"]["request"]
     request_id = str(request["request_id"])
-    client = _proofread_client(payload, client)
+    basis = (payload['fingerprint'], cloud_preview['fingerprint'])
+    checked, (connection, merch_records) = _PENDING_UPLOADS.take(request_id, basis)
+    business.validate_handoff(payload, cancel=cancel)
+    client = _proofread_client(payload['target'], client)
+    selected_ids, approved_options = copy.deepcopy(selected_ids), copy.deepcopy(approved_options)
     receipt = {"phase": "complete", "apply": True,
                "doc_key": client.doc_key, "tab_id": client.tab_id,
                "request_id": request_id, "rows_before": 0, "rows_after": 0,
@@ -2508,7 +1963,7 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
                "uploaded_comment_images": 0, "missing_images": 0,
                "updated": 0, "deleted": 0, "verified": True,
                "unknown_record_outcome": False, "cancelled": False,
-               "created_options": {}}
+               "sent": 0, "appended": [], "comment_image_failures": 0, "created_options": {}}
     attempted = False
     history_remark = ""
 
@@ -2518,25 +1973,31 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
             raise InterruptedError("上传已取消，已完成的记录保留，请重新校对")
 
     def gate():
-        allowed, why = sync_refresh.upload_allowed()
+        dispatch.check_connection(client, connection)
+        checked.check(basis)
+        if request.get('origin') == 'direct':
+            return
+        check_refresh = (sync_refresh.is_fresh if request['profile'] == 'lives' and
+                         request['source'] in ('直播单行上传', '直播首条试写') else sync_refresh.upload_allowed)
+        allowed, why = check_refresh(client.doc_key, client.tab_id)
         if not allowed:
             raise ImportErrorDetail(str(why))
 
     def begin_attempt():
         nonlocal attempted
+        dispatch.check_connection(client, connection)
         if not attempted:
             gate()
             # invalidate() may swallow storage errors. Verify the gate is really
             # stale before the first remote side effect; otherwise do not write.
             sync_refresh.invalidate("校对业务上传即将提交")
-            if sync_refresh.is_fresh()[0]:
+            if sync_refresh.is_fresh(client.doc_key, client.tab_id)[0]:
                 raise ImportErrorDetail("刷新凭证无法作废，未提交云端操作；请检查本地存储")
-            _PROOFREAD_CONSUMED.add(request_id)
         attempted = True
 
     def history(status, note=""):
         try:
-            push_history.record(
+            recorded = push_history.record(
                 tab_name=str(payload["target"].get("tab_name") or ""),
                 tab_id=client.tab_id, doc_key=client.doc_key,
                 profile=request["profile"], source=request["source"], status=status,
@@ -2545,6 +2006,8 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
                 failed=sum(not item["verified"] for item in receipt["added"]),
                 record_ids=[item["record_id"] for item in receipt["added"]],
                 remark=history_remark, note=note)
+            if recorded is None:
+                receipt["history_warning"] = "云端结果已保留，本地推送历史保存失败"
         except Exception:
             receipt["history_warning"] = "云端结果已保留，本地推送历史保存失败"
 
@@ -2554,13 +2017,18 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
         try:
             check()
             gate()
-            if request_id in _PROOFREAD_CONSUMED:
-                raise ImportErrorDetail("这份校对结果已经执行过，请重新读取校对")
+            if merch_records:
+                for record in merch_records:
+                    check()
+                    _checked_merch(record)
             fields, rows = _proofread_read(client)
             entries = business.validate_selected(
                 payload, cloud_preview, fields, rows, selected_ids,
                 approved_options=approved_options, cancel=cancel)
             writing = [entry for entry in entries if entry["operation"] != "skip"]
+            confirmation = {'review': basis, 'selection': [entry['source_id'] for entry in entries],
+                            'options': approved_options, 'actions': [e['fingerprint'] for e in entries]}
+            permit = dispatch.review(client.doc_key, client.tab_id, 'add', confirmation)
             if writing:
                 data_protection.validate_batch_count(len(writing))
                 for entry in writing:
@@ -2584,7 +2052,8 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
             def recheck(entry):
                 check()
                 current_fields, current_rows = _proofread_read(client)
-                fresh = business.preview(payload, current_fields, current_rows, cancel=cancel)
+                checked.check(basis)
+                fresh = business.recheck(payload, current_fields, current_rows, entry['source_id'], cancel=cancel)
                 current = next((action for action in fresh["actions"]
                                 if action["source_id"] == entry["source_id"]), {})
                 if (not _proofread_schema_unchanged(baseline, fresh["schema"], allowed_created)
@@ -2596,23 +2065,35 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
 
             for index, entry in enumerate(entries):
                 check()
-                if index:
+                if index and entry["operation"] == "add":
                     recheck(entry)
                 if entry["operation"] == "skip":
                     receipt["skipped"].append({
                         key: copy.deepcopy(entry.get(key))
-                        for key in ("source_id", "key", "title", "record_ids")})
+                        for key in ("source_id", "key", "title", "record_ids", "message")})
                     continue
                 values = copy.deepcopy(entry["values"])
                 groups = entry["image_groups"]
+                reused = {}
                 for title, images in groups.items():
                     tickets = []
-                    for image in images:
+                    for image, snapshot in zip(images, entry['image_groups_metadata'][title], strict=True):
                         check()
+                        if image.data is not None:
+                            business.check_image(snapshot, cancel)
                         image.read_verified()
+                        if request['profile'] == 'merch' and image.path in reused:
+                            tickets.append({'imageID': reused[image.path]})
+                            continue
+                        business.check_versions(request)
+                        checked.check(basis)
                         begin_attempt()
                         try:
-                            ticket = client.upload_image(image)
+                            with dispatch.sending(client, permit, confirmation, dispatch.attachment(image), image=True):
+                                ticket = client.upload_image(image)
+                            if not isinstance(ticket, str) or not ticket.strip() or ticket in reused.values():
+                                raise UnknownWriteResult('图片上传未返回唯一身份')
+                            reused[image.path] = ticket
                         except data_protection.ProtectionError:
                             raise
                         except Exception:
@@ -2622,7 +2103,8 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
                         is_comment = any(image is candidate for candidate in entry["comment_images"])
                         receipt["uploaded_comment_images"] += int(is_comment)
                         emit({"phase": "image_uploaded", "key": entry["key"],
-                              "name": image.upload_name, "kind": "comment" if is_comment else "cover"})
+                              "name": image.upload_name, "kind": "comment" if is_comment else
+                              {"merch": "merch", "events": "promo"}.get(request["profile"], "cover")})
                     if tickets:
                         values[title] = tickets
                 # Uploads may take time; another cloud editor is not bound by our lock.
@@ -2630,7 +2112,9 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
                 check()
                 begin_attempt()
                 try:
-                    rid = client.add_record(values)
+                    with dispatch.sending(client, permit, confirmation, dispatch.row_add(values)):
+                        receipt['sent'] += 1
+                        rid = client.add_record(values)
                     if not isinstance(rid, str) or not rid:
                         raise UnknownWriteResult("新增回执缺少记录身份")
                     added = {"source_id": entry["source_id"], "key": entry["key"],
@@ -2638,18 +2122,22 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
                              "verified": False, "image_count": sum(map(len, groups.values())),
                              "cover_image_count": len(entry["images"]),
                              "comment_image_count": len(entry["comment_images"]),
-                             "checks": {}}
+                             "comment_note": entry["comment_note"], "comment_failed_count": 0,
+                             "skipped_fields": entry["skipped_fields"], "checks": {}}
                     receipt["added"].append(added)
                     emit({"phase": "record_created", **added})
                     fresh = client.get_records()
                     matches = [row for row in fresh if str(row.get("recordID") or "") == rid]
                     if len(matches) != 1:
                         raise UnknownWriteResult("新增记录未能唯一读回")
-                    checks = _proofread_verify(matches[0], values, entry["kinds"], entry["images"], groups)
-                    saved_preview = business.preview(payload, client.get_fields(), fresh)
+                    saved = {'values': matching.cell_titles(matches[0].get('values'), baseline)}
+                    checks = _proofread_verify(saved, values, entry["kinds"], entry["images"], groups,
+                                               merch=request['profile'] == 'merch')
+                    saved_preview = business.recheck(payload, client.get_fields(), fresh, entry['source_id'])
                     saved_action = next((action for action in saved_preview["actions"]
                                          if action["source_id"] == entry["source_id"]), {})
-                    checks["唯一对应"] = saved_action.get("record_ids") == [rid]
+                    checks["唯一对应"] = (saved_action.get("operation") == "skip"
+                                      and saved_action.get("record_ids") == [rid])
                     added.update({"verified": bool(checks) and all(checks.values()), "checks": checks})
                     receipt["rows_after"] = len(fresh)
                     emit({"phase": "readback", **added})
@@ -2668,7 +2156,6 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
                         name for name in names if name not in receipt["created_options"][title])
                 added["created_options"] = {title: names for title, names in created_now.items() if names}
                 receipt["missing_images"] += len(entry.get("missing_slots") or [])
-            _PROOFREAD_CONSUMED.add(request_id)
         except Exception as exc:
             receipt["verified"] = False
             receipt["unknown_record_outcome"] = isinstance(exc, UnknownWriteResult)
@@ -2686,6 +2173,44 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
                     receipt["refresh_warning"] = "刷新凭证再次作废失败；本次请求已消费，请人工检查"
     history("成功")
     return receipt
+
+
+def review_cli(client, records, *, apply, emit, kind):
+    """命令行与界面使用同一个完整批次；只有终端核对目标、数量和批次码后才提交。"""
+    from .import_local import cli_submission
+    from .proofreading.contracts import ProofreadError
+    target = {'doc_key': client.doc_key, 'tab_id': client.tab_id,
+              'tab_name': client.sheet_title}
+    try:
+        payload, preview = prepare_upload(
+            target, records, profile='posts', source='微博 JSON 导入' if kind == 'weibo' else '中间层清单导入',
+            origin='cli', client=client, cli_format=kind, preview_only=not apply)
+        planned = sum(row['operation'] == 'add' for row in preview['actions'])
+        emit({'phase': 'preview', 'apply': apply, **target, 'plan': preview['plan_name'],
+              'rows_before': preview['rows_before'], 'planned_adds': planned,
+              'records': describe_upload(payload, preview), 'errors': preview['errors']})
+        if preview['errors'] or preview['new_options']:
+            raise ImportErrorDetail('整批仍有校对错误或需新增选项，已停止')
+        if not apply:
+            return {'phase': 'complete', 'apply': False, **target, 'rows_before': preview['rows_before'],
+                    'rows_after': preview['rows_before'], 'planned_adds': planned, 'added': [],
+                    'skipped': [], 'uploaded_images': 0, 'updated': 0, 'deleted': 0}
+        if not all(stream and stream.isatty() for stream in (sys.stdin, sys.stdout)):
+            raise ImportErrorDetail('请在可查看预览的交互终端确认本批新增，禁止管道提交')
+        code = f"{client.tab_id} {planned} {preview['request_id'][:8]}"
+        try:
+            answer = input(f"核对上述全部记录后，输入「{code}」确认本批，其他输入取消：")
+        except (EOFError, KeyboardInterrupt):
+            answer = ''
+        if answer != code:
+            raise ImportErrorDetail('本次未确认，未发送任何图片或记录')
+        with cli_submission():
+            result = run_proofread(payload, preview, [a['source_id'] for a in preview['actions']],
+                                   client=client, emit=emit)
+        result['planned_adds'] = planned
+        return result
+    except (ProofreadError, data_protection.ProtectionError) as exc:
+        raise ImportErrorDetail(str(exc)) from None
 
 
 def _snapshot_manifest_path(target) -> Path:
@@ -2737,15 +2262,15 @@ def main(argv=None):
     parser.add_argument("--available-fields-only", action="store_true")
     parser.add_argument("--skip-missing-images", action="store_true")
     parser.add_argument("--fill-choices", action="store_true",
-                        help="按清单补写发布账号/发布平台/动态类型/发布位置四个单选列")
+                        help="旧补写入口已停用，提交时拒绝此参数")
     parser.add_argument("--days", type=int, default=30)
     args = parser.parse_args(argv)
     def emit(event):
         print(json.dumps(event, ensure_ascii=False), flush=True)
     try:
         validate_target(args.doc_key, args.tab_id, args.allow_test_document)
-        if args.snapshot and args.fill_choices:
-            raise ImportErrorDetail("生成清单与补写单选列不能同时执行")
+        if args.fill_choices:
+            raise ImportErrorDetail("命令行不能补写已有记录或新增选项")
         if args.snapshot:
             target = _snapshot_manifest_path(args.manifest)
             data, missing = make_manifest(days=args.days)
@@ -2758,21 +2283,21 @@ def main(argv=None):
         install_readonly_guard()
         records = load_manifest(args.manifest, skip_missing=args.skip_missing_images)
         auth = ManagedAuth(managed_cookie_reader())
-        client_cls = ChoiceFillClient if args.fill_choices else LocalImportClient
-        client = client_cls(auth, args.doc_key, args.tab_id, args.allow_test_document)
+        client = LocalImportClient(auth, args.doc_key, args.tab_id, args.allow_test_document)
         client.connect()
-        if args.fill_choices:
-            emit(fill_choices(client, records, apply=args.apply, emit=emit))
-        else:
-            emit(run(client, records, apply=args.apply,
-                     available_only=args.available_fields_only, emit=emit))
+        emit(review_cli(client, records, apply=args.apply, emit=emit,
+                        kind='available' if args.available_fields_only else 'manifest'))
         return 0
     except ImportErrorDetail as exc:
         emit({"phase": "error", "error": str(exc), "unknown_record_outcome": isinstance(exc, UnknownWriteResult)})
         return 3 if isinstance(exc, UnknownWriteResult) else 2
+    except Exception as exc:
+        emit({'phase': 'error', 'error': '清单导入未完成：' + type(exc).__name__})
+        return 2
 
 
 if __name__ == "__main__":
     if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    sys.exit(main())
+    from toolbox.tcdoc import import_pending as cli
+    sys.exit(cli.main())

@@ -99,9 +99,7 @@ def default_dolt_exe() -> Path | None:
     if override:
         return Path(override)
     for candidate in (
-        TOOL_ROOT / "tools" / "dolt" / "dolt.exe",
-        TOOL_ROOT / "tools" / "dolt" / "bin" / "dolt.exe",
-        TOOL_ROOT / "runtime" / "dolt" / "dolt-windows-amd64" / "bin" / "dolt.exe",
+        TOOL_ROOT / "src" / "toolbox" / "bin" / "dolt" / "dolt.exe",
     ):
         if candidate.is_file():
             return candidate
@@ -148,13 +146,13 @@ def write_config(force: bool = False, dolt_exe: Path | None = None) -> Path:
         "enabled": True,
         "root": str(TOOL_ROOT),
         "dolt_exe": str(exe),
-        "data_dir": str(TOOL_ROOT / "dolt_data"),
+        "data_dir": str(TOOL_ROOT / "config" / "dolt_data"),
         "host": "127.0.0.1",
         "port": DEFAULT_PORT,
         "user": "root",
         "password": "",
-        "log_file": str(TOOL_ROOT / "dolt_server.log"),
-        "pid_file": str(TOOL_ROOT / "dolt_server.pid"),
+        "log_file": str(TOOL_ROOT / "config" / "dolt_server.log"),
+        "pid_file": str(TOOL_ROOT / "config" / "dolt_server.pid"),
         "databases": [{"rel": rel, "db": db} for rel, db in DB_MANIFEST],
     }
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

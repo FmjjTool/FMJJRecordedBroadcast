@@ -75,7 +75,7 @@ class CoverService:
     def _backfill(self, job, payload: dict) -> dict:
         job.update("正在读取腾讯文档目标表记录…", 0.1)
         try:
-            result = webui_cover.apply_backfill(payload)
+            result = webui_cover.apply_backfill(payload, cancel=lambda: bool(job.cancel_requested))
             job.update(result.get("summary", "腾讯文档回填完成"), 1.0)
             return result
         finally:

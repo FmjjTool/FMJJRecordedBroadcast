@@ -346,7 +346,7 @@ ADD_DATA = [
     ("src/toolbox/abogus_cli.js", "toolbox"),
     ("src/toolbox/share_codes", "toolbox/share_codes"),  # 资料分享图固定双二维码
     ("src/toolbox/_unlock_keys.json", "toolbox"),
-    ("src/toolbox/bin", "toolbox/bin"),  # 内置 7-Zip（rar/7z/zip 解压与压缩）
+    ("src/toolbox/bin", "toolbox/bin"),  # 内置二进制（7-Zip、Dolt）
     ("src/toolbox/cctv_cast", "toolbox/cctv_cast"),  # CCTV 投屏取流 worker 与 vendor 引擎
     ("src/skills", "skills"),  # 内置 AI Skill（设置页「下载 Skill」导出用）
     ("src/gui_qt/assets", "gui_qt/assets"),  # 音乐标签页官方风格图标
@@ -488,7 +488,14 @@ _PRIVACY_REVIEWED_PUBLIC = {
         ("quoted", "8ae98686084cc6b028ca96f944209dbbefa5f6b54140aff3bc52ef954c8ab250"),
         ("quoted", "88fe05620c41b3f766545ded3e521944eeda74e2652b43881346632b9a2a3432"),
     })),
+    # Dolt 2.9.1 Windows AMD64 official binary (src/toolbox/bin/dolt/dolt.exe):
+    # embedded SQL message "MASTER_PASSWORD = '%s'" false-positive.
+    "deafdb5c65ec60dee7ff1cef3b30a12e20ce87747b201d7d173f8e49db537616": (130090496, frozenset({
+        ("quoted", "cbdacf7375d14c9cc911ec5ded1a1752bab408ed0a9567b99eaa0a538d027d31"),
+    })),
+    # 内置二进制均放在 src/toolbox/bin，经 ADD_DATA 随包携带并在隐私扫描中检查。
 }
+
 _PRIVACY_REVIEWED_SIGNATURES = frozenset(
     item for _size, findings in _PRIVACY_REVIEWED_PUBLIC.values() for item in findings)
 

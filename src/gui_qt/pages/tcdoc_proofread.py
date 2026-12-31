@@ -11,7 +11,7 @@ import time
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
-    QAbstractItemView, QAbstractSpinBox, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QFormLayout, QGridLayout, QInputDialog, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
     QSpinBox, QSplitter, QStyle, QStyleOptionButton, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from gui_qt import table_columns, table_sort
 from gui_qt.common import post_to_main, run_bg
+from gui_qt.pages.tcdoc_grid_editor import GridCellEditor, binding_caption
 from gui_qt.pages.tcdoc_proofread_navigation import ProofreadHierarchy
 from toolbox.tcdoc.proofreading import business, service
 
@@ -210,6 +211,9 @@ class TcDocProofreadPanel(QWidget):
         self._loaded_selection = None
         self._source_field_key = ""
         self._target_field_id = ""
+        self._grid_active = False
+        self._grid_pending = False
+        self._grid_focus_request = None
         self._editor_state = None
         self._editing_pair = False
         self._pending_target_field = None
@@ -324,8 +328,10 @@ class TcDocProofreadPanel(QWidget):
         self.plan_name_action.triggered.connect(self._edit_plan_name)
         self.delete_btn = QAction("删除方案", self)
         self.delete_btn.triggered.connect(self._delete_plan)
+        self.upload_plan_action = QAction('上传方案关联…', self)
+        self.upload_plan_action.triggered.connect(self._manage_upload_binding)
         self.plan_options_btn = self._options_button(
-            "方案管理", (self.save_btn, self.plan_name_action, None, self.delete_btn))
+            "方案管理", (self.save_btn, self.plan_name_action, self.upload_plan_action, None, self.delete_btn))
         plans.addWidget(self.plan_options_btn)
         bar.addLayout(plans)
         # 下拉只保留为原状态机的载体，用户在两侧层级导航中选择。
@@ -447,7 +453,7 @@ class TcDocProofreadPanel(QWidget):
         match_box = QVBoxLayout(self.match_setup)
         match_box.setContentsMargins(10, 10, 10, 10)
         match_box.setSpacing(8)
-        match_title = QLabel("行匹配设置")
+        match_title = self.match_title = QLabel("行匹配设置")
         match_title.setProperty("role", "sectionTitle")
         match_box.addWidget(match_title)
         match_hint = QLabel("先完成字段规则测试，再设置行名称和唯一匹配字段")
@@ -456,8 +462,12 @@ class TcDocProofreadPanel(QWidget):
         match_hint.setTextFormat(Qt.PlainText)
         self.match_hint = match_hint
         match_box.addWidget(match_hint)
-        match_box.addLayout(rows)
-        match_box.addLayout(policies)
+        self.record_options = QWidget()
+        options = QVBoxLayout(self.record_options)
+        options.setContentsMargins(0, 0, 0, 0)
+        options.addLayout(rows)
+        options.addLayout(policies)
+        match_box.addWidget(self.record_options)
         match_actions = QHBoxLayout()
         self.match_btn = QPushButton("开始行匹配")
         self.match_btn.setProperty("variant", "primary")
@@ -519,6 +529,8 @@ class TcDocProofreadPanel(QWidget):
         self.target_browser = ProofreadHierarchy("B 腾讯文档 / 子表 / 列", mirrored=True)
         self.source_browser.selected.connect(self._source_node_selected)
         self.target_browser.selected.connect(self._target_node_selected)
+        self.target_browser.tree.itemClicked.connect(self._focus_selected_grid_row)
+        self.target_browser.tree.itemActivated.connect(self._focus_selected_grid_row)
         for browser, info in ((self.source_browser, self.source_path),
                               (self.target_browser, self.target_info)):
             info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -684,6 +696,7 @@ class TcDocProofreadPanel(QWidget):
             return [b.get("source"), service.RULES.get(b.get("rule"), b.get("rule") or "保留原值")
                     + (f" · {b['argument']}" if b.get("argument") else "")
                     + (f" → {b['replacement']}" if b.get("replacement") else ""),
+                    binding_caption(b) if target.get("kind") == "grid" else
                     f"{names.get(b.get('target')) or '目标列'} [{b.get('target')}]"]
         records = self._slice(self._ordered(plan.get("bindings") or [], self.history_table,
                                            lambda b, c: values(b)[c]), "history")
@@ -717,6 +730,7 @@ class TcDocProofreadPanel(QWidget):
             return [b["source"], service.RULES.get(b.get("rule"), b.get("rule") or "")
                     + (f" · {b['argument']}" if b.get("argument") else "")
                     + (f" → {b['replacement']}" if b.get("replacement") else ""),
+                    binding_caption(b) if self._grid_active else
                     (targets.get(b["target"]) or {}).get("fieldTitle") or b["target"]]
         records = self._slice(self._ordered(list(self._trial_bindings.values()), self.trial_table,
                                            lambda b, c: values(b)[c]), "trial")
@@ -761,6 +775,8 @@ class TcDocProofreadPanel(QWidget):
             heading = QLabel(label)
             heading.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
             if control is self.mapping_target:
+                self.target_heading = heading
+                target_layout = column
                 heading.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             column.addWidget(heading)
             control.setReadOnly(True)
@@ -838,8 +854,11 @@ class TcDocProofreadPanel(QWidget):
         self.discard_binding_btn = QAction("撤销选择", self)
         self.discard_binding_btn.triggered.connect(self._discard_mapping_draft)
         self.discard_binding_btn.setVisible(False)
+        self.grid_editor = GridCellEditor()
+        self.grid_editor.changed.connect(self._coordinate_changed)
+        target_layout.addWidget(self.grid_editor)
         self.binding_options_btn = self._options_button(
-            "对应选项", (self.remove_binding_btn, self.discard_binding_btn))
+            "对应选项", (self.grid_editor.by_source_action, None, self.remove_binding_btn, self.discard_binding_btn))
         self.apply_binding_btn = QPushButton("加入测试组")
         self.apply_binding_btn.clicked.connect(self._bind_selected)
         self.value_row = QSpinBox()
@@ -849,7 +868,7 @@ class TcDocProofreadPanel(QWidget):
         self.value_row.setRange(1, 1)
         self.value_row.setToolTip("切换来源记录，同时查看完整原值、当前规则值与目标快照；不改变已核对状态")
         self.value_row.setFocusPolicy(Qt.StrongFocus)
-        self.value_row.valueChanged.connect(self._refresh_pair_values)
+        self.value_row.valueChanged.connect(self._reference_row_changed)
         self.value_row.hide()
         reference_row = QHBoxLayout()
         reference_row.addWidget(QLabel("参考记录"))
@@ -882,7 +901,7 @@ class TcDocProofreadPanel(QWidget):
         self.pair_status = QLabel("选择来源字段和目标列，加入临时测试组；测试通过后再确认绑定")
         self.pair_status.setWordWrap(True)
         self.pair_status.setAlignment(Qt.AlignCenter)
-        editor_scroll = _ProofreadOptionsScroll()
+        editor_scroll = self.mapping_scroll = _ProofreadOptionsScroll()
         editor_scroll.setFrameShape(QFrame.NoFrame)
         editor_scroll.setWidgetResizable(True)
         editor_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -1051,7 +1070,7 @@ class TcDocProofreadPanel(QWidget):
                        "payload": {}, "children": []}
                 document_nodes[doc_key] = doc
                 documents.append(doc)
-            scope = "已授权写入" if target.get("writable") else "未授权写入"
+            scope = self._scope_caption(target)
             table = {"id": self._node_id("target", doc_key, tab_id),
                      "text": f"{target.get('tab_name') or '未命名表'} · {scope}",
                      "detail": f"{target.get('tab_name') or '未命名表'}\n表 ID：{tab_id}\n{scope} · 使用本地快照",
@@ -1116,17 +1135,47 @@ class TcDocProofreadPanel(QWidget):
                 return
             self._manual_target_field = (*identity, str(node.get("field_id") or ""))
             self._pending_target_field = self._manual_target_field
+            if self._grid_active and self._busy and QApplication.mouseButtons() & Qt.LeftButton:
+                # 跨表会重建右树，等来源载入后再聚焦本次点击的行号框。
+                self._grid_focus_request = self._manual_target_field
             if not self._busy:
                 self._sync_mapping_editor()
+                if self._grid_active and self._has_mapping_draft() and self._preview:
+                    self._invalidate("目标单元格已变化，请更新测试项并重新核对")
+
+    def _focus_selected_grid_row(self, *_args):
+        # 同一列再次点击时没有 currentItemChanged，仍应能直接覆盖行号。
+        if self._closed or not self._grid_active:
+            return
+        node = self.target_browser.current_payload()
+        if node.get("kind") == "target-field":
+            self._grid_focus_request = (node.get("doc_key"), node.get("tab_id"), node.get("field_id"))
+            if not self._busy:
+                self._finish_grid_focus()
+
+    def _finish_grid_focus(self):
+        requested, self._grid_focus_request = self._grid_focus_request, None
+        if not requested or self._closed or self._busy or not self._grid_active:
+            return
+        target = self.target_combo.currentData() or {}
+        if requested != (target.get("doc_key"), target.get("tab_id"), self.grid_editor.selected_column()):
+            return
+        self.detail_tabs.setCurrentIndex(0)
+        self.mapping_scroll.verticalScrollBar().setValue(0)
+        self.workspace_scroll.ensureWidgetVisible(self.grid_editor, 0, 12)
+        self.grid_editor.focus_row()
 
     def _select_source_field(self, key, *, prefer_target=True):
         if key not in {field["key"] for field in self._fields} and key not in self._bindings:
             return
         if not prefer_target:
+            self._grid_pending = False
             self._manual_target_field = self._pending_target_field = None
             self._editor_state = None
         if key != self._source_field_key:
             self._allow_mapping_navigation()
+            if key in self._trial_bindings or key in self._bindings:
+                self._grid_pending = False
         # Only an explicit right-side choice carries into another field.
         # A completed pair must not become the next field's draft.
         if self._manual_target_field:
@@ -1159,11 +1208,71 @@ class TcDocProofreadPanel(QWidget):
     def _discard_mapping_draft(self):
         if self._busy:
             return
+        self._grid_pending = False
         self._manual_target_field = self._pending_target_field = None
         self._editor_state = None
         self._sync_mapping_editor()
         self._render_navigation()
         self.status.setText("已撤销当前未应用的选择，已建立的对应关系保持原值")
+
+    def _sync_grid_mode(self, target):
+        active = target.get("kind") == "grid" and self._business_request is None
+        if self._grid_active != active:
+            self._grid_active = active
+            self._grid_pending = False
+            self.grid_editor.set_active(active)
+            self.mapping_target.setVisible(not active)
+            self.target_heading.setText("B 目标单元格" if active else "B 腾讯目标列")
+            self.binding_options_btn.setToolTip("批量核对可选择「按来源列定位」" if active else "")
+            self.record_options.setVisible(not active)
+            self.match_title.setText("单元格核对" if active else "行匹配设置")
+            self.match_options_scroll.setMinimumHeight(64 if active else 100)
+            self.detail_tabs.setTabText(2, "单元格差异" if active else "行匹配 / 差异")
+            self.match_btn.setText("核对单元格" if active else "开始行匹配")
+            self.match_setup_btn.setText("查看差异" if active else "设置行匹配")
+            self.existing_value_label.setToolTip("按原表坐标读取本地快照中的单元格" if active else
+                "选择右侧目标列即可查看最多 3 条本地快照样例；唯一匹配后显示匹配行已有值")
+            self.result_table.setHorizontalHeaderLabels(
+                ("来源行", "单元格", "来源值", "拟改值", "校对结果") if active else
+                ("行号", "行名称", "A来源值", "最终字段数据", "校对结果"))
+            self.action_table.setHorizontalHeaderLabels(
+                ("来源行", "预览结果", "单元格", "原值 → 拟改值") if active else
+                ("行号", "录入操作", "对应匹配值", "差异说明"))
+            self.trial_table.horizontalHeaderItem(2).setText("目标单元格" if active else "目标列")
+            self.binding_table.horizontalHeaderItem(2).setText("目标单元格" if active else "B 腾讯目标列")
+            if not active:
+                self.value_row.setToolTip("切换来源记录，同时查看完整原值、当前规则值与目标快照；不改变已核对状态")
+        if active:
+            self.grid_editor.configure(target, self._fields)
+
+    def _reference_row_changed(self):
+        if self._grid_active and not self.grid_editor.dynamic and not self._loading:
+            self._coordinate_changed()
+        else:
+            self._refresh_pair_values()
+
+    def _coordinate_changed(self):
+        if not self._grid_active or self._editing_pair or self._loading:
+            return
+        self._grid_pending = True
+        self._manual_target_field = self._pending_target_field = None
+        self._target_field_id = self.grid_editor.selected_column()
+        target = self.target_combo.currentData() or {}
+        self._select_target_node(target)
+        if self._preview is not None or self._rule_test is not None:
+            self._invalidate("单元格定位已变化，请更新测试项并重新核对")
+        self._mapping_draft_changed()
+
+    def _destination(self):
+        return (self.grid_editor.selection(self.value_row.value()) if self._grid_active else
+                {"target": self._target_field_id})
+
+    def _select_target_node(self, target):
+        identity = (target.get("doc_key") or "", target.get("tab_id") or "")
+        if self._target_field_id:
+            self.target_browser.select_node(self._node_id("target-field", *identity, self._target_field_id))
+        elif self._grid_active:
+            self.target_browser.select_node(self._node_id("target", *identity))
 
     def _sync_mapping_editor(self):
         key = self._source_field_key
@@ -1176,6 +1285,13 @@ class TcDocProofreadPanel(QWidget):
         if state != self._editor_state:
             self._editor_state = state
             self._target_field_id = str(binding.get("target") or "")
+            if self._grid_active and not self._grid_pending:
+                self.grid_editor.restore(binding)
+                if "source_row" in binding:
+                    self.value_row.blockSignals(True)
+                    self.value_row.setMaximum(max(1, len(self._active_dataset().get("rows") or [])))
+                    self.value_row.setValue(binding["source_row"])
+                    self.value_row.blockSignals(False)
             self.rule_combo.setCurrentIndex(max(0, self.rule_combo.findData(binding.get("rule") or "original")))
             self.rule_argument.setText(str(binding.get("argument") or ""))
             self.rule_replacement.setText(str(binding.get("replacement") or ""))
@@ -1187,9 +1303,13 @@ class TcDocProofreadPanel(QWidget):
                 and any(str(column.get("fieldID") or column.get("id")) == pending[2]
                         for column in columns)):
             self._target_field_id = pending[2]
+            if self._grid_active:
+                self.grid_editor.choose_column(pending[2])
             self._pending_target_field = None
         elif self._manual_target_field:
             self._manual_target_field = self._pending_target_field = None
+        if self._grid_active:
+            self._target_field_id = self.grid_editor.selected_column()
         column = next((column for column in target.get("columns") or []
                        if str(column.get("fieldID") or column.get("id")) == self._target_field_id), {})
         self.mapping_source.setText(field.get("label") or key)
@@ -1199,17 +1319,18 @@ class TcDocProofreadPanel(QWidget):
         title = column.get("fieldTitle") or column.get("name") or self._target_field_id
         self.mapping_target.setText(str(title))
         self.mapping_target.setToolTip(f"{title} [{self._target_field_id}]")
-        self.target_browser.select_node(self._node_id("target-field",
-            target.get("doc_key") or "", target.get("tab_id") or "", self._target_field_id))
+        self._select_target_node(target)
         self._editing_pair = False
-        self._refresh_pair_values()
         self._mapping_draft_changed()
 
     def _has_mapping_draft(self):
-        if not self._source_field_key or not self._target_field_id:
+        if not self._source_field_key or not (self._target_field_id or self._grid_active):
             return False
         binding = self._trial_bindings.get(self._source_field_key) or self._bindings.get(self._source_field_key) or {}
-        return (str(binding.get("target") or "") != self._target_field_id
+        destination = self._destination()
+        if self._grid_active and not binding and not destination["target"]:
+            return False
+        return (any(binding.get(k) != v for k, v in destination.items())
                 or (binding.get("rule") or "original") != self.rule_combo.currentData()
                 or str(binding.get("argument") or "") != self.rule_argument.text()
                 or (self.rule_combo.currentData() == "regex_replace"
@@ -1238,6 +1359,13 @@ class TcDocProofreadPanel(QWidget):
             "测试项已保存；点击「测试临时组」查看结果，完整匹配通过后再绑定" if self._source_field_key in self._trial_bindings else
             "当前字段已绑定；调整后需重新加入测试组并测试，可在「已绑定 / 历史」查看" if binding else
             "选择来源字段和目标列，加入临时测试组")
+        if self._grid_active:
+            self.pair_status.setText(self.grid_editor.problem() or (
+                "选择左侧提供拟改值的来源字段" if not self._source_field_key else
+                "每条来源记录定位一个单元格，重复坐标需先处理" if self.grid_editor.dynamic else
+                "只使用当前参考记录，切换后需重新核对"))
+            self.value_row.setToolTip("切换参考记录查看对应坐标" if self.grid_editor.dynamic else
+                                      "指定单元格只取本条记录，切换后需更新测试项")
         self.apply_binding_btn.setText("更新测试项" if self._source_field_key in self._trial_bindings else "加入测试组")
         self.apply_binding_btn.setToolTip("保存当前字段和规则到临时组；点击旁边「测试临时组」执行测试")
         self.apply_binding_btn.setEnabled(not self._busy and dirty)
@@ -1263,7 +1391,7 @@ class TcDocProofreadPanel(QWidget):
         column = next((column for column in target.get("columns") or []
                        if str(column.get("fieldID") or column.get("id")) == str(binding.get("target"))), {})
         title = column.get("fieldTitle") or column.get("name") or ""
-        generated = bool(records and binding and not self._has_mapping_draft())
+        generated = bool(not self._grid_active and records and binding and not self._has_mapping_draft())
         self.source_value_label.setText("已抓取原值（完整）")
         self.final_value_label.setText("待录入值（已生成）" if generated else "待录入值（规则参考）")
         if generated:
@@ -1279,6 +1407,18 @@ class TcDocProofreadPanel(QWidget):
         self.existing_value.setPlainText("正在核对目标快照…" if self._target_field_id else
                                          "先从右侧选择目标列，即可查看已有值")
         self.reference_info.setText("正在读取字段参考…" if count else "尚无来源记录，请先读取来源")
+        destination = self._destination()
+        if self._grid_active:
+            self.final_value_label.setText("拟改值（规则参考）")
+            self.existing_value_label.setText("单元格原值")
+            problem = self.grid_editor.problem()
+            if problem:
+                self.source_value.clear()
+                self.final_value.clear()
+                self.existing_value.setPlainText("尚未定位")
+                self.reference_info.setText("本地快照：" + str(target.get("fetched_at") or "时间未记录"))
+                return
+            self.existing_value.setPlainText("正在核对目标快照…")
         if not count or not self._source_field_key:
             self.source_value.setPlainText("先从左侧选择来源字段" if count else "本组未提供参考记录")
             self.final_value.setPlainText("选择字段与目标列后显示规则参考值")
@@ -1286,14 +1426,16 @@ class TcDocProofreadPanel(QWidget):
                 "账号筛选范围内没有记录，请重新选择来源账号" if self._account_filter else
                 "固定字段已列出；可配置并保存草稿，补充真实样例后再测试绑定" if self._fields else
                 "尚无来源记录，请先读取来源")
-            if self._target_field_id:
+            if self._grid_active and self.grid_editor.dynamic:
+                self.existing_value.setPlainText("需要来源记录才能定位单元格")
+            elif destination["target"]:
                 self._reference_pending = (self._reference_revision, dataset, None, target,
-                                           "", self.value_row.value(), False, self._target_field_id)
+                                           "", self.value_row.value(), False, destination["target"])
                 self._reference_timer.start(120)
             return
         plan = self._plan(include_trials=True)
         if not generated:
-            draft = {"source": self._source_field_key, "target": self._target_field_id,
+            draft = {"source": self._source_field_key, **destination,
                      "rule": self.rule_combo.currentData() or "original",
                      "argument": self.rule_argument.text(), "replacement": self.rule_replacement.text()}
             plan["bindings"] = [b for b in plan["bindings"] if b["source"] != self._source_field_key] + [draft]
@@ -1304,11 +1446,19 @@ class TcDocProofreadPanel(QWidget):
     def _render_target_reference(self, result):
         matched = result["target_state"] == "matched"
         self.existing_value_label.setText("匹配行已有值" if matched else "目标列样例（非匹配行）")
+        if self._grid_active:
+            address = result.get("address") or ""
+            self.existing_value_label.setText(f"{address} 原值" if matched else "单元格原值")
+            if not matched:
+                self.existing_value.setPlainText("尚未定位")
+                return result.get("target_message") or "请检查当前记录的列标与行号"
         values = result.get("target_values") or []
         self.existing_value.setPlainText("\n".join(
-            ("" if matched else f"样例 {i}：") + (value or "（空值）")
+            ("" if matched else f"样例 {i}：") + (_text(value) or "（空值）")
             for i, value in enumerate(values, 1)) if values else "本地快照中该列没有可用参考值")
         snapshot = result.get("snapshot_at") or "时间未记录"
+        if self._grid_active:
+            return f"本地快照：{snapshot}"
         return f"{result['target_message']} · 本地快照：{snapshot}"
 
     def _load_pair_reference(self):
@@ -1351,6 +1501,8 @@ class TcDocProofreadPanel(QWidget):
                     name = name[:80] + ("…" if len(name) > 80 else "")
                     message = (f"第 {row_no} / {result['row_count']} 行 · {name}\n"
                                f"{target_message}")
+                    if self._grid_active:
+                        message = f"来源第 {row_no} / {result['row_count']} 条 · {target_message}"
                     if result.get("deferred"):
                         message += "\n目标选项不完整，待录入页面实时校验"
                     self.reference_info.setText(message)
@@ -1366,24 +1518,32 @@ class TcDocProofreadPanel(QWidget):
     def _bind_selected(self):
         if self._busy or not self._has_mapping_draft():
             return
-        key, fid = self._source_field_key, self._target_field_id
+        key, destination = self._source_field_key, self._destination()
+        fid = destination["target"]
         if key not in {field["key"] for field in self._fields}:
             self.status.setText("来源字段已失效，请重读来源后选择")
             return
         columns = (self.target_combo.currentData() or {}).get("columns") or []
         column = next((column for column in columns
                        if str(column.get("fieldID") or column.get("id")) == fid), None)
-        if column is None or (self._business_request is not None and int(column.get("fieldType") or 0) == 5):
+        if self._grid_active:
+            problem = self.grid_editor.problem()
+            if problem:
+                self.status.setText(problem)
+                return
+            # 多个列标来源有可能解析到同一地址，统一在完整预览时逐格核验。
+            self._grid_pending = False
+        elif column is None or (self._business_request is not None and int(column.get("fieldType") or 0) == 5):
             self.status.setText("请选择有效的腾讯目标列；图片使用单独的附件对应")
             return
-        if any(str(binding.get("target")) == fid and source != key
+        elif any(str(binding.get("target")) == fid and source != key
                for source, binding in self._bindings.items()):
             self.status.setText("此目标列已有其它来源绑定，请在「已绑定 / 历史」取消原绑定后再测试")
             return
-        if any(str(b.get("target")) == fid and source != key for source, b in self._trial_bindings.items()):
+        elif any(str(b.get("target")) == fid and source != key for source, b in self._trial_bindings.items()):
             self.status.setText("此目标列已在临时测试组中，请先移出原测试项")
             return
-        self._trial_bindings[key] = {"source": key, "target": fid,
+        self._trial_bindings[key] = {"source": key, **destination,
                                "rule": self.rule_combo.currentData() or "original",
                                "argument": self.rule_argument.text(), "replacement": self.rule_replacement.text()}
         field = next(field for field in self._fields if field["key"] == key)
@@ -1397,6 +1557,7 @@ class TcDocProofreadPanel(QWidget):
     def _unbind_selected(self):
         if self._busy:
             return
+        self._grid_pending = False
         if self._source_field_key in self._trial_bindings:
             self._trial_bindings.pop(self._source_field_key)
             message = "已移出临时测试组，原有绑定保留"
@@ -1572,24 +1733,28 @@ class TcDocProofreadPanel(QWidget):
         self.preview_btn.setToolTip(
             "缺少真实样例，可先保存草稿；补充样例后再测试" if not has_samples else
             "请先将当前选择加入测试组" if draft else
+            "核对目标单元格的原值和拟改值，仅使用本地快照" if self._grid_active else
             "缺少行匹配设置时先查看最多5条规则参考；点击「设置行匹配」补齐后开始匹配")
         self.match_setup_btn.setEnabled(not self._busy)
         self.match_setup_btn.setVisible(
             not matching_tab and bool(self._rule_test or self._preview))
-        self.match_setup_btn.setToolTip("打开「行匹配 / 差异」并定位第一个待补设置")
+        self.match_setup_btn.setToolTip("打开单元格差异" if self._grid_active else "打开「行匹配 / 差异」并定位第一个待补设置")
         self.match_btn.setEnabled(not self._busy and not draft and has_samples)
         self.match_btn.setToolTip(
             "请先将当前选择加入测试组" if draft else
             "缺少真实样例，可先保存草稿；补充样例后再匹配" if not has_samples else
+            "按列标和原表行号核对单元格，仅使用本地快照" if self._grid_active else
             "按当前行名称、匹配字段和处理策略执行完整匹配；仅比对本地快照")
         missing = self._matching_requirements()
         self.match_target.setText("当前目标：" + self._matching_target_name())
         if missing and not draft and has_samples:
-            self.match_btn.setToolTip("行匹配尚未开始：" + missing[0][0])
+            self.match_btn.setToolTip(missing[0][0])
         self.match_hint.setText(
             "当前字段有未加入的修改，请先回到「临时测试组」更新测试项" if draft else
             "待补设置：\n" + "\n".join("• " + text for text, _ in missing)
-            if missing else "设置已齐全，点击「开始行匹配」查看记录差异")
+            if missing else "按原表坐标核对本地快照，确认绑定只保存规则，不修改线上单元格。"
+            if self._grid_active else "设置已齐全，点击「开始行匹配」查看记录差异")
+        check_name = "单元格核对" if self._grid_active else "行匹配"
         if self._busy:
             reason = "任务进行中，请等待结束后确认绑定"
         elif draft:
@@ -1597,22 +1762,31 @@ class TcDocProofreadPanel(QWidget):
         elif not self._trial_bindings:
             reason = "当前没有待确认的测试项"
         elif not self._preview:
-            reason = ("行匹配尚未开始：" + missing[0][0] if missing else
-                      "请点击「开始行匹配」，通过后再确认绑定")
+            reason = (f"{check_name}尚未开始：" + missing[0][0] if missing else
+                      f"请点击「{self.match_btn.text()}」，通过后再确认绑定")
         elif self._preview.get("errors"):
-            reason = "行匹配未通过，请修正结果中的错误后重新匹配"
+            reason = f"{check_name}未通过，请修正结果中的错误后重新测试"
         else:
             reason = "确认本次通过测试的字段对应；成功后显示已绑定关系"
         self.handoff_btn.setToolTip(reason)
+        problem = self.grid_editor.problem() if self._grid_active else ""
         if not self._busy:
-            if draft:
+            if self._grid_active and (draft or not (self._trial_bindings or self._bindings)):
+                if problem or not self._source_field_key:
+                    step = "步骤 1/3：选择拟改值来源和目标单元格"
+                else:
+                    step = f"步骤 1/3：核对原值和拟改值后，点击「{self.apply_binding_btn.text()}」"
+            elif draft:
                 step = "步骤 1/3：字段有未加入的修改，请先更新测试项"
             elif tested and self._trial_bindings:
-                step = f"步骤 3/3：行匹配已通过，可确认 {len(self._trial_bindings)} 项绑定"
+                step = f"步骤 3/3：{check_name}已通过，可确认 {len(self._trial_bindings)} 项绑定"
             elif tested and self._bindings:
                 step = f"已确认 {len(self._bindings)} 项绑定，可查看已绑定关系或继续配置"
             elif self._preview and self._preview.get("errors"):
-                step = "步骤 2/3：行匹配未通过，请查看差异并调整"
+                step = f"步骤 2/3：{check_name}未通过，请查看差异并调整"
+            elif self._grid_active:
+                step = (f"步骤 2/3：点击「{self.preview_btn.text()}」核对单元格原值和拟改值" if has_samples else
+                        "暂无来源记录，可先保存草稿，补充样例后再核对单元格")
             elif self._rule_test and self._rule_test.get("errors"):
                 step = "步骤 1/3：字段规则未通过，请查看错误并重新测试"
             elif self._rule_test:
@@ -1623,12 +1797,15 @@ class TcDocProofreadPanel(QWidget):
             else:
                 step = "步骤 1/3：先加入字段并测试规则"
             self.workflow_state.setText(step)
-        self.apply_binding_btn.setEnabled(not self._busy and draft)
+        self.apply_binding_btn.setEnabled(not self._busy and draft and not problem)
+        if problem:
+            self.apply_binding_btn.setToolTip(problem)
         has_binding = (self._source_field_key in self._bindings
                        or self._source_field_key in self._trial_bindings)
         self.remove_binding_btn.setEnabled(not self._busy and has_binding)
-        self.binding_options_btn.setVisible(draft or has_binding)
+        self.binding_options_btn.setVisible(self._grid_active or draft or has_binding)
         self.binding_options_btn.setEnabled(not self._busy)
+        self.grid_editor.by_source_action.setEnabled(self._grid_active and not self._busy)
         saving_draft = bool(self._trial_bindings) or not self._preview or bool(self._preview.get("errors"))
         self.save_btn.setText("保存草稿" if saving_draft else "保存方案")
         self.save_btn.setToolTip("保存当前规则供下次继续；草稿需测试并确认绑定后才能用于录入"
@@ -1636,6 +1813,8 @@ class TcDocProofreadPanel(QWidget):
         self.save_btn.setEnabled(not self._busy and not draft
                                  and self._business_request is None
                                  and self._loaded_selection is not None)
+        self.upload_plan_action.setEnabled(not self._busy and self._business_request is None
+                                           and bool(self.target_combo.currentData()) and not self._grid_active)
         self.history_load_btn.setEnabled(not self._busy and bool(self.history_combo.currentData())
                                          and self._business_request is None)
         self.defaults_btn.setEnabled(not self._busy)
@@ -1753,7 +1932,7 @@ class TcDocProofreadPanel(QWidget):
                 self._pending_plan = None
             self.target_combo.clear()
             for target in targets:
-                scope = "已授权写入" if target.get("writable") else "未授权写入"
+                scope = self._scope_caption(target)
                 self.target_combo.addItem(
                     f"{target.get('doc_name') or target.get('doc_key')} · "
                     f"{target.get('tab_name') or '未命名表'} [{target.get('tab_id')}] · {scope}", target)
@@ -1827,6 +2006,7 @@ class TcDocProofreadPanel(QWidget):
 
     def _editor_snapshot(self):
         return {"trials": copy.deepcopy(self._trial_bindings),
+                "coordinate": self._destination() if self._grid_active else None,
                 "field": self._source_field_key, "target": self._target_field_id,
                 "row": self.value_row.value(), "rule": self.rule_combo.currentData(),
                 "argument": self.rule_argument.text(), "replacement": self.rule_replacement.text()}
@@ -1843,6 +2023,7 @@ class TcDocProofreadPanel(QWidget):
                plan["target"].get("doc_key") or "", plan["target"].get("tab_id") or "")
         self._session_drafts[key] = {**self._editor_snapshot(), "plan": copy.deepcopy(plan)}
         self._loaded_selection = None
+        self._grid_pending = False
 
     def _mark_loaded_selection(self):
         dataset, target = self.dataset_combo.currentData() or {}, self.target_combo.currentData() or {}
@@ -1850,7 +2031,7 @@ class TcDocProofreadPanel(QWidget):
         self._loaded_selection = {
             "source_id": dataset.get("source_id") or self.source_combo.currentData() or "",
             "dataset_id": dataset.get("id") or "",
-            "target": {key: target.get(key) or "" for key in ("doc_key", "doc_name", "tab_id", "tab_name")},
+            "target": self._plan_target(target),
             "plan_id": current.get("id") or "", "plan_revision": current.get("revision"),
         }
         self._update_buttons()
@@ -2076,7 +2257,8 @@ class TcDocProofreadPanel(QWidget):
 
         def done(result):
             datasets, legacy_plan = result
-            if legacy_plan:
+            if legacy_plan and (self._pending_plan or {}).get('source_id') != 'bridge_context':
+                legacy_plan['row_policy'] = {'matched': 'skip', 'unmatched': 'add'}
                 self._pending_plan = legacy_plan
                 self.plan_name.setText(legacy_plan.get("name") or "沿用原有字段对应")
             self._datasets = list(datasets or [])
@@ -2152,6 +2334,7 @@ class TcDocProofreadPanel(QWidget):
                                 for key in ("doc_key", "tab_id"))]
             pending = copy.deepcopy(max(matching, key=lambda plan: plan.get("updated_at") or "")) if matching else None
         missing_plan_target = False
+        incompatible_plan = False
         if pending:
             desired = pending.get("target") or {}
             target = copy.deepcopy(next((item for item in self._targets
@@ -2160,7 +2343,10 @@ class TcDocProofreadPanel(QWidget):
             if not target:
                 missing_plan_target = True
                 self._pending_plan = pending = None
-                self._select_target(desired)
+            elif (desired.get("kind") == "grid") != (target.get("kind") == "grid"):
+                incompatible_plan = True
+                self._pending_plan = pending = cached = None
+                self._sample_reload_state = None
 
         def work():
             fields = service.fields(dataset, target=target, cancel=self._cancel.is_set)
@@ -2175,6 +2361,8 @@ class TcDocProofreadPanel(QWidget):
         def done(result):
             fields, defaults, filtered, references = result
             self._loading = True
+            if missing_plan_target or incompatible_plan:
+                self._select_target(desired)
             self._fill_source_fields(fields)
             self._set_field_references(references, len(filtered.get("rows") or []))
             plan = pending
@@ -2185,7 +2373,10 @@ class TcDocProofreadPanel(QWidget):
                 self._fill_plans(plan.get("id") or "")
                 self.plan_name.setText(plan.get("name") or "")
             elif defaults is not None:
+                # 第一次先指定地址再读取来源时，保留同一工作表上手选的坐标。
+                keep_address = self._grid_pending and not self.grid_editor.dynamic and not incompatible_plan
                 self._apply_rule_plan(defaults, is_default=True, filtered=filtered)
+                self._grid_pending = keep_address
                 self._fill_plans()
                 self.plan_name.clear()
             else:
@@ -2206,12 +2397,19 @@ class TcDocProofreadPanel(QWidget):
             self._render_bindings()
             if restored:
                 self._editing_pair = True
+                if self._grid_active and restored.get("coordinate") and not self._manual_target_field:
+                    self.grid_editor.restore(restored["coordinate"])
+                    self._target_field_id = self.grid_editor.selected_column()
+                    self._select_target_node(target)
+                    self.value_row.setValue(restored["row"])
+                    self._grid_pending = self._has_mapping_draft()
                 self.rule_combo.setCurrentIndex(max(0, self.rule_combo.findData(restored["rule"])))
                 self.rule_argument.setText(restored["argument"])
                 self.rule_replacement.setText(restored["replacement"])
                 self._editing_pair = False
                 self._mapping_draft_changed()
             self._mark_loaded_selection()
+            self._finish_grid_focus()
             fixed_fields = sum(field.get("origin") == "template" for field in fields)
             template = dataset.get("template") or {}
             coverage = ("仅附件属性，未解析正文" if template.get("coverage") == "metadata" else
@@ -2232,14 +2430,17 @@ class TcDocProofreadPanel(QWidget):
                     + (f"；已列出 {len(fields)} 个字段，可配置并保存草稿" if fields else "；可重读来源重试"))
             elif missing_plan_target:
                 self.status.setText("方案目标表没有本地快照，未载入字段对应；请先同步原目标表")
+            elif incompatible_plan:
+                self.status.setText("旧方案与当前表格的定位方式不符，未载入旧对应。请重新指定坐标或匹配字段。")
             else:
                 self.status.setText(
                     (f"参考样本已读取：{row_count} 条，{len(fields)} 个字段；仅用于配置和测试对应"
                      if dataset.get("reference_only") else
                      f"本批数据集已读取：{row_count} 行，{len(fields)} 个字段；其它批次尚未载入"
                      if dataset.get("source_batch_id") else
+                     f"已读取 {row_count} 行，{len(fields)} 个字段" if self._grid_active else
                      f"来源已读取：{row_count} 行，{len(fields)} 个字段；请选择目标并校对规则"))
-                if defaults:
+                if defaults and not self._grid_active:
                     self.status.setText(self.status.text() + "\n" + self._default_message(defaults))
             if restored:
                 self.status.setText(self.status.text() + "\n已保留字段对应和临时测试组；参考数据已重读，请重新测试")
@@ -2357,6 +2558,7 @@ class TcDocProofreadPanel(QWidget):
 
     def _apply_rule_plan(self, plan, *, is_default=False, filtered=None):
         self._trial_bindings = {}
+        self._grid_pending = False
         self._account_filter = copy.deepcopy(plan.get("account_filter") or {})
         self._filtered_dataset = (filtered if filtered is not None else
             service.filter_dataset(self.dataset_combo.currentData() or {}, self._account_filter))
@@ -2443,9 +2645,17 @@ class TcDocProofreadPanel(QWidget):
         index = next((i for i, target in enumerate(self._targets)
                       if target.get("doc_key") == desired.get("doc_key")
                       and target.get("tab_id") == desired.get("tab_id")), -1)
+        if index != self.target_combo.currentIndex():
+            self.target_check.setChecked(False)
         self.target_combo.setCurrentIndex(index)
         self._target_caption()
         return index >= 0
+
+    @staticmethod
+    def _scope_caption(target):
+        if target.get("kind") == "grid":
+            return "普通表格 · 本地校对"
+        return "已授权写入" if target.get("writable") else "未授权写入"
 
     def _target_caption(self):
         target = self.target_combo.currentData() or {}
@@ -2455,7 +2665,8 @@ class TcDocProofreadPanel(QWidget):
                 f"文档：{document.get('doc_name') or '尚未选择'} [{document.get('doc_key') or '—'}]"
                 "\n尚未选择目标子表；请在右侧展开该文档并选择子表，再加入临时测试组")
             return
-        scope = ("已授权写入，交接前仍需核验" if target.get("writable") else
+        scope = ("按单元格坐标校对本地快照" if target.get("kind") == "grid" else
+                 "已授权写入，交接前仍需核验" if target.get("writable") else
                  "未授权写入，可继续本地校对")
         self.target_info.setText(
             f"文档：{target.get('doc_name') or '无本地快照'} [{target.get('doc_key') or '—'}]"
@@ -2473,16 +2684,16 @@ class TcDocProofreadPanel(QWidget):
         self._cancel.set()
         for target in self._targets:
             if target.get("doc_key") == doc_key:
-                target["writable"] = table_scope.write_access(
+                target["writable"] = target.get("kind") != "grid" and table_scope.write_access(
                     doc_key, target.get("tab_id"), settings=settings)
         for index in range(self.target_combo.count()):
             target = self.target_combo.itemData(index) or {}
             if target.get("doc_key") != doc_key:
                 continue
-            target["writable"] = table_scope.write_access(
+            target["writable"] = target.get("kind") != "grid" and table_scope.write_access(
                 doc_key, target.get("tab_id"), settings=settings)
             self.target_combo.setItemData(index, target)
-            scope = "已授权写入" if target["writable"] else "未授权写入"
+            scope = self._scope_caption(target)
             self.target_combo.setItemText(index,
                 f"{target.get('doc_name') or doc_key} · "
                 f"{target.get('tab_name') or '未命名表'} [{target.get('tab_id')}] · {scope}")
@@ -2499,6 +2710,8 @@ class TcDocProofreadPanel(QWidget):
         self._bindings = {}
         self._trial_bindings = {}
         self._target_field_id = ""
+        self._grid_pending = False
+        self._grid_focus_request = None
         self._manual_target_field = None
         self._pending_target_field = None
         self._default_state = None
@@ -2555,8 +2768,10 @@ class TcDocProofreadPanel(QWidget):
 
     def _render_bindings(self):
         table = self.binding_table
+        selected = self.target_combo.currentData() or {}
+        self._sync_grid_mode(selected)
         targets = {str(field.get("fieldID") or field.get("id")): field
-                   for field in (self.target_combo.currentData() or {}).get("columns") or []}
+                   for field in selected.get("columns") or []}
         fields = {field["key"]: field for field in self._fields}
 
         def values(binding):
@@ -2567,13 +2782,14 @@ class TcDocProofreadPanel(QWidget):
                     service.RULES.get(binding.get("rule"), binding.get("rule") or "")
                     + (f" · {binding['argument']}" if binding.get("argument") else "")
                     + (f" → {binding['replacement']}" if binding.get("replacement") else ""),
-                    target.get("fieldTitle") or target.get("name")
+                    binding_caption(binding) if self._grid_active else target.get("fieldTitle") or target.get("name")
                     or f"目标列失效 [{binding.get('target') or '未选择'}]"]
 
         records = self._ordered(list(self._bindings.values()), table, lambda b, c: values(b)[c])
         records = self._slice(records, "binding")
         if self._source_field_key not in fields and self._source_field_key not in self._bindings:
-            self._source_field_key = next((key for key in self._bindings if key in fields),
+            bound = (self._bindings | self._trial_bindings) if self._grid_active else self._bindings
+            self._source_field_key = next((key for key in bound if key in fields),
                                           next(iter(fields), ""))
         self._loading = True
         table.blockSignals(True)
@@ -2600,10 +2816,14 @@ class TcDocProofreadPanel(QWidget):
         item = self.binding_table.item(self.binding_table.currentRow(), 0)
         if item is not None:
             self._select_source_field(item.data(Qt.UserRole), prefer_target=False)
-            target = self.target_combo.currentData() or {}
-            self.target_browser.select_node(self._node_id("target-field",
-                target.get("doc_key") or "", target.get("tab_id") or "", self._target_field_id))
 
+
+    @staticmethod
+    def _plan_target(target):
+        identity = {key: target.get(key) or "" for key in ("doc_key", "doc_name", "tab_id", "tab_name")}
+        if target.get("kind") == "grid":
+            identity["kind"] = "grid"
+        return identity
 
     def _plan(self, *, include_trials=False):
         current = self.plan_combo.currentData() or {}
@@ -2617,11 +2837,10 @@ class TcDocProofreadPanel(QWidget):
                 "dataset_id": dataset.get("id") or "",
                 **{key: str(template.get(key) or "") for key in ("template_id", "template_version")
                    if template.get(key)},
-                "target": {key: target.get(key) or "" for key in
-                           ("doc_key", "doc_name", "tab_id", "tab_name")},
+                "target": self._plan_target(target),
                 "bindings": [dict(b) for b in (self._bindings | (self._trial_bindings if include_trials else {})).values()],
-                "match_field": self.match_combo.currentData() or "",
-                "row_name_source": self.row_name_combo.currentData() or "",
+                "match_field": "" if self._grid_active else self.match_combo.currentData() or "",
+                "row_name_source": "" if self._grid_active else self.row_name_combo.currentData() or "",
                 "row_policy": self._row_policy(), "account_filter": copy.deepcopy(self._account_filter)}
 
     def _row_policy(self):
@@ -2651,6 +2870,8 @@ class TcDocProofreadPanel(QWidget):
             self._invalidate("行处理策略已变化，请重新测试对应并确认")
 
     def _complete_matching_from_bindings(self):
+        if (self.target_combo.currentData() or {}).get("kind") == "grid":
+            return False
         bindings = list((self._bindings | self._trial_bindings).values())
         target_counts = Counter(binding.get("target") for binding in bindings)
         candidates = [binding for binding in bindings
@@ -2686,6 +2907,10 @@ class TcDocProofreadPanel(QWidget):
         if not self.target_check.isChecked():
             missing.append((f"核对当前目标「{self._matching_target_name()}」：勾选「确认此表」或开始时弹窗确认",
                             self.target_check))
+        if self._grid_active:
+            if not plan["bindings"]:
+                missing.append(("在临时测试组选择来源字段并指定目标单元格", self.apply_binding_btn))
+            return missing
         if not plan["row_name_source"]:
             missing.append(("选择行名称来源", self.row_name_combo))
         if not plan["match_field"]:
@@ -2696,6 +2921,9 @@ class TcDocProofreadPanel(QWidget):
         return missing
 
     def _report_match_blocked(self, reasons):
+        if self._grid_active:
+            self.status.setText("未核对单元格。" + "、".join(reasons))
+            return
         if self._rule_test is not None:
             evidence = "现有字段规则参考保留；补齐设置后将重新测试规则和行匹配。"
         elif self._preview is not None:
@@ -2711,6 +2939,10 @@ class TcDocProofreadPanel(QWidget):
 
     def _open_match_setup(self):
         if self._busy or self._closed:
+            return
+        if self._grid_active:
+            self.detail_tabs.setCurrentIndex(2)
+            self._update_buttons()
             return
         if self._complete_matching_from_bindings():
             self._invalidate("已沿用现有字段对应补齐行匹配设置，可直接开始匹配")
@@ -2737,14 +2969,14 @@ class TcDocProofreadPanel(QWidget):
         choice = QMessageBox(self)
         choice.setWindowTitle("确认匹配目标")
         choice.setTextFormat(Qt.PlainText)
+        criteria = ("按列标和原表行号核对单元格，仅预览本地差异。" if self._grid_active else
+                    f"行名称来源：{self.row_name_combo.currentText()}\n匹配字段：{self.match_combo.currentText()}")
         choice.setText(
             f"文档：{target.get('doc_name') or target.get('doc_key') or '未选择文档'}"
             f" [{target.get('doc_key') or '无文档ID'}]\n"
-            f"目标表：{self._matching_target_name()}\n"
-            f"行名称来源：{self.row_name_combo.currentText()}\n"
-            f"匹配字段：{self.match_combo.currentText()}")
+            f"目标表：{self._matching_target_name()}\n{criteria}")
         choice.setInformativeText("将使用已读取的参考数据和字段对应进行本地比对。")
-        confirm = choice.addButton("确认并开始匹配", QMessageBox.AcceptRole)
+        confirm = choice.addButton("确认并核对" if self._grid_active else "确认并开始匹配", QMessageBox.AcceptRole)
         confirm.setProperty("variant", "primary")
         cancel = choice.addButton("取消", QMessageBox.RejectRole)
         choice.setDefaultButton(confirm)
@@ -2761,7 +2993,8 @@ class TcDocProofreadPanel(QWidget):
                 self._report_match_blocked(["确认期间来源或目标已变化，请核对后重新开始"])
             return False
         if choice.clickedButton() is not confirm:
-            self._report_match_blocked(["已取消目标确认；再次点击「开始行匹配」可继续"])
+            self._report_match_blocked(["已取消目标确认，可重新测试" if self._grid_active else
+                                        "已取消目标确认；再次点击「开始行匹配」可继续"])
             return False
         self.target_check.setChecked(True)
         return True
@@ -2780,7 +3013,7 @@ class TcDocProofreadPanel(QWidget):
         self._run_preview(show_match=True)
 
     def _run_preview(self, _checked=False, *, show_match=False):
-        if self._busy or self._closed:
+        if self._busy or self._closed or self._confirming_match:
             return
         if self._has_mapping_draft():
             self._invalidate("请先点击「加入测试组」或「更新测试项」，再测试")
@@ -2793,9 +3026,14 @@ class TcDocProofreadPanel(QWidget):
             return
         plan = self._plan(include_trials=True)
         if not plan["bindings"]:
-            self._invalidate("请先选择来源字段和目标列，加入临时测试组")
-            self.detail_tabs.setCurrentIndex(1)
+            self._invalidate("请先选择拟改值来源并指定单元格，加入临时测试组" if self._grid_active else
+                             "请先选择来源字段和目标列，加入临时测试组")
+            self.detail_tabs.setCurrentIndex(0 if self._grid_active else 1)
             return
+        if self._grid_active:
+            if not self.target_check.isChecked() and not self._confirm_matching_target():
+                return
+            show_match = True
         missing = [text for text, _ in self._matching_requirements(plan)]
         self._invalidate("正在测试临时组与已有对应")
         self._test_message = "正在测试字段规则…"
@@ -2819,7 +3057,9 @@ class TcDocProofreadPanel(QWidget):
                            + ("规则存在错误，请查看结果并调整" if errors else
                               "点击「设置行匹配」补齐设置，再开始行匹配并确认绑定"))
             else:
-                message = ("校对未通过：" + "；".join(map(str, errors)) if errors else
+                message = (f"有 {len(errors)} 项错误，请查看单元格差异。{errors[0]}" if errors and self._grid_active else
+                    "校对未通过：" + "；".join(map(str, errors)) if errors else
+                    f"已核对 {len(preview['actions'])} 个单元格，确认绑定后可保存方案" if self._grid_active else
                     f"已测试 {len(preview.get('details') or [])} 条记录；请查看结果和差异，再确认绑定")
             self._test_message = message
             self._refresh_pair_values()
@@ -2875,7 +3115,7 @@ class TcDocProofreadPanel(QWidget):
             "请先测试对应，再按“已匹配 → 未匹配 → 全部”循环筛选")
         self.match_filter_btn.setEnabled(not self._busy and self._preview is not None)
         self.match_filter_btn.setVisible(
-            self._preview is not None and self.detail_tabs.currentIndex() in {1, 2})
+            not self._grid_active and self._preview is not None and self.detail_tabs.currentIndex() in {1, 2})
 
     def _cycle_match_filter(self):
         if self._busy or self._preview is None:
@@ -2924,6 +3164,10 @@ class TcDocProofreadPanel(QWidget):
         table_columns.fit_table_columns(self.result_table)
 
     def _result_values(self, record):
+        if self._grid_active:
+            address = record.get("address") or record.get("row_name") or ""
+            return [record.get("row_no"), address, (record.get("source") or {}).get(address),
+                    (record.get("final") or {}).get(address), "；".join(record.get("errors") or []) or "通过"]
         final = _text(record.get("final"))
         for role, label in (("cover", "封面图"), ("comment", "评论区图片")):
             attachment = (record.get("attachments") or {}).get(role)
@@ -2960,7 +3204,10 @@ class TcDocProofreadPanel(QWidget):
         records = self._slice(records, "action")
         self.action_table.setRowCount(len(records))
         for row, record in enumerate(records):
-            self._fill_values(self.action_table, row, [record.get(key) for key in keys])
+            values = [record.get(key) for key in keys]
+            if self._grid_active and values[1] == "更新":
+                values[1] = "拟修改"
+            self._fill_values(self.action_table, row, values)
             self.action_table.item(row, 3).setToolTip(_text(record.get("changes") or record.get("message") or ""))
         table_columns.fit_table_columns(self.action_table)
 
@@ -3017,7 +3264,8 @@ class TcDocProofreadPanel(QWidget):
         self._sample_reload_state = None
         self._pending_plan = copy.deepcopy(plan)
         self.source_combo.blockSignals(True)
-        index = self.source_combo.findData(plan.get("source_id"))
+        source_id = plan.get('source_id')
+        index = self.source_combo.findData('bridge-context' if source_id == 'bridge_context' else source_id)
         if index < 0:
             entry = next((item for item in service.catalog()
                           if item["id"] == plan.get("source_id")), None)
@@ -3036,7 +3284,8 @@ class TcDocProofreadPanel(QWidget):
             self.dataset_combo.blockSignals(False)
             self._dataset_changed()
             self.status.setText("请先选择同结构的导出文件，再载入此方案" if plan.get("source_id") == "local-file"
-                                else "方案来源当前不可用，请重新选择A来源")
+                                else "请在中间层用当前候选打开校对，再载入上传方案" if source_id == 'bridge_context'
+                                 else "方案来源当前不可用，请重新选择A来源")
             return
         self._load_source()
 
@@ -3059,9 +3308,6 @@ class TcDocProofreadPanel(QWidget):
                 return
             plan["name"] = name.strip()
             self.plan_name.setText(plan["name"])
-        if self.source_combo.currentData() == "bridge-context":
-            self.status.setText("当前候选行只在本次会话有效；请选可自动定位的业务来源后保存方案")
-            return
 
         def work():
             saved = service.save_plan(plan)
@@ -3078,6 +3324,45 @@ class TcDocProofreadPanel(QWidget):
                 self.window().hide()
 
         self._run(work, done, "正在保存校对方案…")
+
+    def _manage_upload_binding(self):
+        if self._busy or self._business_request is not None:
+            return
+        target = self._plan_target(self.target_combo.currentData() or {})
+        saved = self.plan_combo.currentData() or {}
+        choices = {'中间层（桌面和网页）': 'bridge'}
+        if target.get('tab_id') == 'ss_h2uh2s':
+            choices.update({'作品直传': 'direct', '命令行导入': 'cli'})
+        label, ok = QInputDialog.getItem(self, '上传方案关联', '选择使用此方案的入口', list(choices), 0, False)
+        if not ok:
+            return
+        origin = choices[label]
+
+        def show(link):
+            if target != self._plan_target(self.target_combo.currentData() or {}):
+                return
+            before = link.get('name') or '内置规则'
+            if link.get('expired'):
+                before += '（已变化，需重测）'
+            options = []
+            if saved.get('id') and not saved.get('draft') and saved.get('source_id') == 'bridge_context':
+                options.append('关联已保存的「' + saved['name'] + '」')
+            if link:
+                options.append('解除关联，恢复内置规则')
+            note = f"{target.get('tab_name') or target['tab_id']} · {label}\n当前使用 {before}"
+            if not options:
+                QMessageBox.information(self, '上传方案关联', note +
+                    '\n请用中间层当前候选测试并保存方案，匹配已有行时选择跳过。')
+                return
+            action, ok = QInputDialog.getItem(self, '上传方案关联', note, options, 0, False)
+            if not ok:
+                return
+            plan = saved if action.startswith('关联') else None
+            self._run(lambda: service.set_upload_binding(target, origin, plan, link),
+                      lambda _result: self.status.setText(f"{label} · {action}，下次校对时生效"),
+                      '正在保存上传方案关联…')
+
+        self._run(lambda: service.upload_binding(target, origin), show, '正在读取上传方案关联…')
 
     def _delete_plan(self):
         if self._busy or self._business_request is not None:

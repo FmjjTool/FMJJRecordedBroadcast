@@ -116,3 +116,37 @@ def load_history(platform, owner_id, *, limit=200):
             records.append(dict(row, fetched_at=snapshot['fetched_at'], change=change))
     return {'groups': list(groups.values()), 'records': records,
             'snapshot_count': len(snapshots), 'truncated': history['truncated']}
+
+
+def load_group_preview(platform, owner_id, group_id):
+    """Read local preview fields and cached avatar bytes for one non-QQ group."""
+    if (platform not in ('douyin', 'weibo', 'bilibili')
+            or type(group_id) is not str
+            or re.fullmatch(r'[A-Za-z0-9_-]{1,128}', group_id) is None):
+        return None
+    store.validate_history_target(platform, owner_id, 1)
+    from platforms import fan_groups as fg
+    latest = fg.load_latest(platform, owner_id)
+    if type(latest) is not dict:
+        return None
+    row = next((item for item in latest.get('groups') or []
+                if type(item) is dict and item.get('group_id') == group_id), None)
+    if row is None:
+        return None
+    preview = {'group_id': group_id, 'platform': platform}
+    for key in ('name', 'group_no', 'owner_uid', 'entry_limit',
+                'tags', 'notice', 'url', 'avatar'):
+        value = row.get(key, '')
+        preview[key] = (
+            value if type(value) is str and len(value) <= 8192
+            and not any(ord(ch) < 32 and ch not in '\n\t' for ch in value)
+            else '')
+    for key in ('member_count', 'member_limit'):
+        value = row.get(key)
+        preview[key] = (value if type(value) is int
+                        and 0 <= value <= 2 ** 53 - 1 else None)
+    try:
+        preview['avatar_bytes'] = store.read_group_avatar(platform, owner_id, group_id)
+    except Exception:
+        preview['avatar_bytes'] = None
+    return preview

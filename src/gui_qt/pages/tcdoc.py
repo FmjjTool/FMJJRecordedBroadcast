@@ -6,8 +6,8 @@
 功能：
 - 文档下拉切换（每个文档独立记录），登录态统一由管理层持有（平台：腾讯文档）
 - 立即采集（纯 HTTP 接口），每次采集追加一行并算增量，各自出 Excel
-- 校对由顶部按钮打开独立窗口；子页签顺序：中间层同步 → 表格同步 → 历史记录 → 采集明细 → 修订记录 →
-  成员名单；文档添加 / 编辑 / 删除等操作集中在顶部「文档维护」面板
+- 校对由顶部按钮打开独立窗口。子页签依次为中间层同步、表格同步、指标历史、修订记录、成员名单。
+  表格同步内切换本地快照与云端回写，指标历史按需查看采集异常。
 - 中间层同步：比对本地已获取与当前表格，列出未上传条目，一键复制 TSV（不自动写入）；
   OpenAPI 凭证由统一管理入口维护（Client-Id / Access-Token / Open-Id）
 - 校对：自动定位业务来源，核对字段、规则与目标行后交给中间层；原本地表格兼容和云端编辑保留，
@@ -46,12 +46,11 @@ from toolbox.tcdoc import config as tc_cfg, metrics_reader, tables
 from toolbox.tcdoc import display_config, preview_content, table_cache
 from toolbox.tcdoc.preview_images import BodyPreviewBatch, PreviewBatch, PreviewStopped, cached_body_resources
 from gui_qt.tcdoc_image_resources import RasterTextBrowser
-from gui_qt.tcdoc_table_view import SheetPageModel, SheetTableView
+from gui_qt.tcdoc_table_view import SheetPageModel, SheetTableView, configure_sheet_columns
 
 DAILY_COLS = [("采集时间", 170), ("浏览量", 110), ("浏览增量", 110),
               ("成员数", 110), ("成员增量", 110), ("已查看人数", 110)]
-SNAP_COLS = [("采集时间", 170), ("状态", 90), ("浏览量", 110), ("成员数", 110),
-             ("说明", 420)]
+ISSUE_COLS = [("采集时间", 170), ("状态", 90), ("说明", 420)]
 
 REV_COLS = [("时间", 165), ("版本", 90), ("编辑人", 140), ("修订号", 100), ("类型", 90)]
 MEMBER_COLS = [("昵称", 220), ("权限等级", 110), ("账号来源", 100), ("UID", 210),
@@ -1281,21 +1280,27 @@ class TcDocPage(BasePage):
 
         # ---------- 子页签：中间层同步 → 表格同步 / 历史 ----------
         self.tabs = QTabWidget()
-        self._panel_builders = (
-            self._build_bridge_panel, self._build_content_panel,
-            self._build_daily_panel, self._build_snapshot_panel,
-            self._build_revision_tab, self._build_members_tab,
+        self.tabs.tabBar().setObjectName("tcdocSections")
+        self.tabs.tabBar().setStyleSheet(
+            "QTabBar#tcdocSections::tab { background: transparent; color: palette(text);"
+            "border: none; border-bottom: 2px solid transparent; padding: 6px 12px; }"
+            "QTabBar#tcdocSections::tab:hover { color: palette(link); }"
+            "QTabBar#tcdocSections::tab:selected { color: palette(link);"
+            "border-bottom-color: palette(highlight); }")
+        sections = (
+            ("中间层同步", self._build_bridge_panel), ("表格同步", self._build_content_panel),
+            ("指标历史", self._build_daily_panel), ("修订记录", self._build_revision_tab),
+            ("成员名单", self._build_members_tab),
         )
-        for title in ("中间层同步", "表格同步", "指标历史", "采集明细",
-                      "修订记录", "成员名单"):
+        self._panel_builders = tuple(builder for _, builder in sections)
+        for title, _ in sections:
             stack = QStackedWidget()
             skeleton = LoadingSkeleton(text="正在准备页面…")
             stack.addWidget(skeleton)
             self._skeletons[self.tabs.count()] = skeleton
             self.tabs.addTab(stack, title)
         (self.bridge_tab_index, self.content_tab_index, self.daily_tab_index,
-         self.snapshot_tab_index, self.revision_tab_index,
-         self.members_tab_index) = range(6)
+         self.revision_tab_index, self.members_tab_index) = range(len(sections))
         self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs, 1)
 
@@ -1359,7 +1364,6 @@ class TcDocPage(BasePage):
             except Exception:
                 if index == self.bridge_tab_index:
                     self.bridge_panel = None
-                    self.mapping_panel = None
                 panel.deleteLater()
                 raise
             self._panels[index] = panel
@@ -1465,6 +1469,9 @@ class TcDocPage(BasePage):
         self._loaded_tabs.discard(index)
         self._local_errors[index] = message[:200]
         self.status_label.setText(message[:200])
+        if index == self.daily_tab_index:
+            self.metric_notes[self.metric_views.currentIndex()].setText("读取未完成，请重试。")
+            self.metric_retries[self.metric_views.currentIndex()].show()
         if index == self.content_tab_index and hasattr(self, "_sheet_page_loading"):
             self._sheet_page_loading = False
             self._sheet_view_request = None
@@ -1514,98 +1521,78 @@ class TcDocPage(BasePage):
             sorter.apply()
 
     def _build_bridge_panel(self):
-        """日常待处理与低频云端回写各有独立入口。"""
-        from gui_qt.pages.tcdoc_mapping import TcDocMappingPanel
+        """直接展示待处理项。云端编辑只在表格同步中按需创建。"""
         wrapper = QWidget(self)
         layout = QVBoxLayout(wrapper)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(8)
-        self.bridge_header = QFrame(wrapper)
-        self.bridge_header.setProperty("variant", "toolbar")
-        self.bridge_header.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
-        header_layout = QVBoxLayout(self.bridge_header)
-        header_layout.setContentsMargins(12, 10, 12, 10)
-        header_layout.setSpacing(8)
-        mode_bar = QHBoxLayout()
-        mode_bar.setContentsMargins(0, 0, 0, 0)
-        self.bridge_mode_tabs = QTabBar(self.bridge_header)
-        self.bridge_mode_tabs.setObjectName("tcdocBridgeViews")
-        self.bridge_mode_tabs.setAccessibleName("中间层视图")
-        self.bridge_mode_tabs.setExpanding(False)
-        self.bridge_mode_tabs.setDrawBase(False)
-        self.bridge_mode_tabs.setFocusPolicy(Qt.StrongFocus)
-        self.bridge_mode_tabs.setStyleSheet(
-            "QTabBar#tcdocBridgeViews { background: palette(alternate-base);"
-            "border-radius: 6px; font-size: 12px; }"
-            "QTabBar#tcdocBridgeViews::tab { background: transparent;"
-            "color: palette(text); border: 1px solid transparent;"
-            "border-radius: 4px; padding: 4px 10px; margin: 2px; }"
-            "QTabBar#tcdocBridgeViews::tab:hover {"
-            "background: palette(midlight); color: palette(link); }"
-            "QTabBar#tcdocBridgeViews::tab:selected { background: palette(base);"
-            "color: palette(link); border-color: palette(shadow); }")
-        for title, mode in (("待处理项", "business"), ("云端回写", "cloud")):
-            index = self.bridge_mode_tabs.addTab(title)
-            self.bridge_mode_tabs.setTabData(index, mode)
-        mode_bar.addWidget(self.bridge_mode_tabs)
-        mode_bar.addStretch(1)
-        header_layout.addLayout(mode_bar)
-        layout.addWidget(self.bridge_header)
-        self.bridge_stack = QStackedWidget()
-        layout.addWidget(self.bridge_stack, 1)
+        layout.setContentsMargins(6, 8, 6, 6)
+        try:
+            panel = TcDocBridgePanel(wrapper, self.app, embedded=True, defer_load=True)
+            panel.header_widget.setProperty("variant", "toolbar")
+            panel.header_widget.layout().setContentsMargins(12, 10, 12, 10)
+            layout.addWidget(panel)
+        except Exception:
+            wrapper.deleteLater()
+            raise
+        self.bridge_panel = panel
+        return wrapper
+
+    def _ensure_cloud_panel(self):
+        if self.mapping_panel is not None:
+            return self.mapping_panel
+        from gui_qt import common, theme
+        from gui_qt.pages.tcdoc_mapping import TcDocMappingPanel
         previous = set(self.findChildren(TcDocMappingPanel, options=Qt.FindDirectChildrenOnly))
         try:
-            bridge_panel = TcDocBridgePanel(wrapper, self.app, embedded=True, defer_load=True)
-            self.bridge_stack.addWidget(bridge_panel)
-            mapping_panel = TcDocMappingPanel(self, self.current_doc, embedded=True)
-            self.bridge_stack.addWidget(mapping_panel)
-            mapping_panel.set_doc(self.current_doc())
-            # 两组现有头部只在构造时归入共用框，切换时不重建或搬动导航。
-            for panel in (bridge_panel, mapping_panel):
-                panel.layout().removeWidget(panel.header_widget)
-                header_layout.addWidget(panel.header_widget)
-            mapping_panel.header_widget.hide()
+            panel = TcDocMappingPanel(self, self.current_doc, embedded=True)
+            common.bind_checkbox_toasts(panel)
+            theme.adapt(panel)
+            self.sheet_stack.addWidget(panel)
+            self.sheet_toolbar.addWidget(panel.header_widget, 1)
+            panel.header_widget.hide()
         except Exception:
-            # 构造期间尚未开始读取；连同未完成构造的 Qt 子对象一起释放。
             for child in self.findChildren(TcDocMappingPanel, options=Qt.FindDirectChildrenOnly):
                 if child not in previous:
                     child.deleteLater()
-            wrapper.deleteLater()
             raise
-        self.bridge_panel = bridge_panel
-        self.mapping_panel = mapping_panel
-        self.bridge_mode_tabs.currentChanged.connect(self._on_bridge_mode_changed)
-        return wrapper
+        self.mapping_panel = panel
+        return panel
 
-    def _commit_bridge_view(self, mode):
-        blocked = self.bridge_mode_tabs.blockSignals(True)
-        index = next((i for i in range(self.bridge_mode_tabs.count())
-                      if self.bridge_mode_tabs.tabData(i) == mode), -1)
-        self.bridge_mode_tabs.setCurrentIndex(index)
-        self.bridge_mode_tabs.blockSignals(blocked)
-        self.bridge_panel.header_widget.setVisible(mode == "business")
-        self.mapping_panel.header_widget.setVisible(mode != "business")
-        self.bridge_stack.setCurrentWidget(
-            self.bridge_panel if mode == "business" else self.mapping_panel)
+    def _set_sheet_view(self, cloud):
+        blocked = self.sheet_views.blockSignals(True)
+        self.sheet_views.setCurrentIndex(1 if cloud else 0)
+        self.sheet_views.blockSignals(blocked)
+        self.sheet_controls.setVisible(not cloud)
+        if self.mapping_panel is not None:
+            self.mapping_panel.header_widget.setVisible(cloud)
+        self.sheet_stack.setCurrentWidget(self.mapping_panel if cloud else self.local_sheet)
 
-    def _select_bridge_view(self, mode):
-        """外层只在任务状态与文档确认通过后改变视图。"""
-        if mode not in ("business", "cloud") or self._closed:
-            return False
+    def _select_sheet_view(self, index):
+        """切换视图只更新界面，连接、预览、确认沿用回写面板的独立操作。"""
+        was_cloud = self.sheet_stack.currentWidget() is self.mapping_panel
         panel = self.mapping_panel
-        if panel._closed or panel._busy:
+        if self._closed or (panel is not None and (panel._busy or panel._closed)):
+            self._set_sheet_view(was_cloud)
             return False
-        if mode != "business":
-            if not panel.set_doc(self.current_doc()):
+        if index == 1:
+            try:
+                if not self._can_show_cloud() or not self._ensure_cloud_panel().set_doc(self.current_doc()):
+                    self._set_sheet_view(was_cloud)
+                    return False
+            except Exception:
+                logging.getLogger(__name__).exception("腾讯文档云端回写面板加载失败")
+                self._set_sheet_view(was_cloud)
+                self.app.toast("云端回写面板加载失败，请重新选择云端回写。", "error")
                 return False
-        self._commit_bridge_view(mode)
+        self._set_sheet_view(index == 1)
+        if index == 0:
+            self._refresh_tab(self.content_tab_index)
         return True
 
-    def _on_bridge_mode_changed(self, index):
-        if not self._select_bridge_view(self.bridge_mode_tabs.tabData(index)):
-            actual = ("business" if self.bridge_stack.currentWidget() is self.bridge_panel
-                      else "cloud")
-            self._commit_bridge_view(actual)
+    def _can_show_cloud(self):
+        from toolbox.tcdoc import table_scope
+        doc = self.current_doc() or {}
+        return (doc.get("key") == table_scope.DOC_KEY
+                and (doc.get("kind") or "").lower() in tables.SYNC_KINDS)
 
     def _open_data_protection(self):
         if self._closed:
@@ -1646,14 +1633,18 @@ class TcDocPage(BasePage):
     def open_tcdoc_cloud(self):
         if self._closed:
             return False
-        self._ensure_panel(self.bridge_tab_index)
-        if not self._select_bridge_view("cloud"):
+        if not self._can_show_cloud():
+            self.app.toast("云端回写仅支持封茗囧菌数据汇总库中的授权子表。", "warning")
             return False
+        self._ensure_panel(self.content_tab_index)
+        if not self._select_sheet_view(1):
+            return False
+        self.content_stack.setCurrentWidget(self.table_panel)
         show_page = getattr(self.app, "show_page", None)
         if callable(show_page):
             show_page("tcdoc")
-        self.tabs.setCurrentIndex(self.bridge_tab_index)
-        self._show_panel(self.bridge_tab_index)
+        self.tabs.setCurrentIndex(self.content_tab_index)
+        self._show_panel(self.content_tab_index)
         if self.proofread_window is not None:
             self.proofread_window.hide()
         return True
@@ -1666,8 +1657,8 @@ class TcDocPage(BasePage):
                 self, "无法交接校对结果", "仅支持从业务上传入口返回本次校对结果；普通校对可查看、测试和保存字段方案。")
             return False
         self._ensure_panel(self.bridge_tab_index)
-        if self.mapping_panel._busy or self.mapping_panel._closed:
-            QMessageBox.information(self, "任务进行中", "请等待或取消中间层当前任务后再交接。")
+        if self.mapping_panel is not None and (self.mapping_panel._busy or self.mapping_panel._closed):
+            QMessageBox.information(self, "任务进行中", "请等待或取消云端回写任务后再交接。")
             return False
         if self.bridge_panel._targets_loading:
             QMessageBox.information(self, "正在读取表格", "请等表格清单读取完成后再交接。")
@@ -1688,7 +1679,6 @@ class TcDocPage(BasePage):
             show_page("tcdoc")
         self.tabs.setCurrentIndex(self.bridge_tab_index)
         self._show_panel(self.bridge_tab_index)
-        self._commit_bridge_view("business")
         if self.proofread_window is not None:
             self.proofread_window.hide()
         return True
@@ -1708,16 +1698,58 @@ class TcDocPage(BasePage):
         return self.content_stack
 
     def _build_daily_panel(self):
+        self.metric_views = QStackedWidget()
+        self.metric_notes = []
+        self.metric_retries = []
+        self._daily_revision = None
         self.table_daily = self._make_table(DAILY_COLS, stretch_all=True, fit_cols=(0,))
-        self._daily_sorter = table_sort.install(self.table_daily, skip_columns=())
-        self.table_daily.setToolTip("每次采集追加一行；增量相对该文档上一次采集")
-        return self._wrap(self.table_daily)
+        self.table_daily.setToolTip("每次成功采集追加一行，增量相对该文档上一次成功采集")
+        self.table_issues = self._make_table(ISSUE_COLS)
+        table_columns.configure_table_columns(self.table_issues, stretch=(2,))
+        for table, action, index in ((self.table_daily, "查看异常", 1),
+                                     (self.table_issues, "返回指标", 0)):
+            sorter = table_sort.install(table, skip_columns=())
+            sorter.tri_state = True
+            # 通用表格第三次点击仅清除排序指示，重新读取以恢复默认顺序。
+            table.horizontalHeader().sectionClicked.connect(
+                lambda _, order=sorter: self._refresh_tables() if order.col < 0 else None)
+            box = QWidget()
+            layout = QVBoxLayout(box)
+            layout.setContentsMargins(6, 8, 6, 6)
+            layout.setSpacing(8)
+            layout.addWidget(table, 1)
+            footer = QHBoxLayout()
+            note = QLabel()
+            note.setProperty("role", "caption")
+            note.setWordWrap(True)
+            self.metric_notes.append(note)
+            footer.addWidget(note, 1)
+            retry = QPushButton("重试")
+            retry.clicked.connect(self._refresh_tables)
+            retry.hide()
+            self.metric_retries.append(retry)
+            footer.addWidget(retry)
+            button = QPushButton(action)
+            if index:
+                button.setToolTip("查看最近 2,000 次采集中的失败记录和补充说明")
+            button.clicked.connect(lambda _=False, target=index: self._switch_metrics(target))
+            footer.addWidget(button)
+            layout.addLayout(footer)
+            self.metric_views.addWidget(box)
+        return self.metric_views
 
-    def _build_snapshot_panel(self):
-        self.table_snap = self._make_table(SNAP_COLS)
-        self._snap_sorter = table_sort.install(self.table_snap, skip_columns=())
-        self.table_snap.setToolTip("每次采集的成功/失败明细，失败原因留档便于回溯")
-        return self._wrap(self.table_snap)
+    def _switch_metrics(self, index):
+        self.metric_views.setCurrentIndex(index)
+        if index == 0 and self._daily_revision == self._data_revision:
+            # 同一文档与刷新批次下，保留原指标表的位置和排序。迟到的异常结果作废。
+            tab = self.daily_tab_index
+            self._local_requests.pop(tab, None)
+            self._loaded_tabs.add(tab)
+            message = self._local_errors.pop(tab, "")
+            if message and self.status_label.text() == message:
+                self.status_label.clear()
+            return
+        self._refresh_tables()
 
     def _make_table(self, columns, stretch_all=False, fit_cols=()) -> QTableWidget:
         table = QTableWidget(0, len(columns))
@@ -1737,23 +1769,51 @@ class TcDocPage(BasePage):
         header.setStretchLastSection(not stretch_all)
         return table
 
-    def _wrap(self, table: QTableWidget) -> QWidget:
-        box = QWidget()
-        v = QVBoxLayout(box)
-        v.setContentsMargins(6, 8, 6, 6)
-        v.addWidget(table)
-        return box
-
-
     def _build_sheet_tab(self) -> QWidget:
-        """表格同步：工作表切换 + 数据预览 + 分页 + 本地变更入口。"""
+        """表格同步默认显示本地快照，视图切换和对应操作共用一行工具栏。"""
         box = QWidget()
-        v = QVBoxLayout(box)
-        v.setContentsMargins(6, 8, 6, 6)
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(6, 8, 6, 6)
+        layout.setSpacing(8)
+        toolbar = QFrame()
+        toolbar.setProperty("variant", "toolbar")
+        self.sheet_toolbar = QHBoxLayout(toolbar)
+        self.sheet_toolbar.setContentsMargins(12, 8, 12, 8)
+        self.sheet_toolbar.setSpacing(12)
+        self.sheet_views = QTabBar()
+        self.sheet_views.setObjectName("tcdocSheetViews")
+        self.sheet_views.setAccessibleName("表格同步视图")
+        self.sheet_views.setExpanding(False)
+        self.sheet_views.setDrawBase(False)
+        self.sheet_views.setFocusPolicy(Qt.StrongFocus)
+        self.sheet_views.setStyleSheet(
+            "QTabBar#tcdocSheetViews { background: palette(alternate-base);"
+            "border: 1px solid palette(mid); border-radius: 6px; font-size: 12px; }"
+            "QTabBar#tcdocSheetViews::tab { background: transparent;"
+            "color: palette(text); border: 1px solid transparent;"
+            "border-radius: 4px; padding: 4px 10px; margin: 2px; }"
+            "QTabBar#tcdocSheetViews::tab:hover {"
+            "background: palette(midlight); color: palette(link); }"
+            "QTabBar#tcdocSheetViews::tab:selected { background: palette(base);"
+            "color: palette(link); border-color: palette(shadow); }")
+        self.sheet_views.addTab("本地快照")
+        self.sheet_views.addTab("云端回写")
+        self.sheet_views.setVisible(self._can_show_cloud())
+        self.sheet_views.currentChanged.connect(self._select_sheet_view)
+        self.sheet_toolbar.addWidget(self.sheet_views, 0, Qt.AlignTop)
+        self.sheet_controls = QWidget()
+        self.sheet_toolbar.addWidget(self.sheet_controls, 1)
+        layout.addWidget(toolbar)
+        self.sheet_stack = QStackedWidget()
+        layout.addWidget(self.sheet_stack, 1)
+        self.local_sheet = QWidget()
+        self.sheet_stack.addWidget(self.local_sheet)
+        v = QVBoxLayout(self.local_sheet)
+        v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(6)
-
-        bar = QHBoxLayout()
-        bar.setSpacing(6)
+        bar = QHBoxLayout(self.sheet_controls)
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.setSpacing(8)
         bar.addWidget(QLabel("工作表"))
         self.sheet_combo = QComboBox()
         self.sheet_combo.setMinimumWidth(160)
@@ -1788,7 +1848,6 @@ class TcDocPage(BasePage):
         self.changes_btn.setToolTip("查看当前文档的本地同步检测记录，不读取云端编辑历史")
         self.changes_btn.clicked.connect(self._open_changes)
         bar.addWidget(self.changes_btn)
-        v.addLayout(bar)
 
         self.table_data = SheetTableView()
         self._sheet_model = SheetPageModel(self.table_data)
@@ -1948,6 +2007,7 @@ class TcDocPage(BasePage):
         self.mem_hint = QLabel(
             "接口返回的记录会按 UID 去重（腾讯会重复返回同一成员）；"
             "权限等级：所有者 / 可编辑 / 可查看 等。需要该文档的管理权限。")
+        self.mem_hint.setWordWrap(True)
         self.mem_hint.setStyleSheet("color: #888;")
         v.addWidget(self.mem_hint)
         return box
@@ -2113,8 +2173,6 @@ class TcDocPage(BasePage):
         self._last_reload_at = time.monotonic()
         self._refresh_summary()
         self._refresh_content_tab()
-        if self.mapping_panel is not None:
-            self.mapping_panel.set_doc(self.current_doc())
         self._refresh_active_tab()
 
 
@@ -2261,7 +2319,10 @@ class TcDocPage(BasePage):
                 self.doc_combo.setCurrentIndex(index)
         finally:
             self.doc_combo.blockSignals(blocked)
-
+        self._sync_mapping_doc()
+        if (self.daily_tab_index in self._panels
+                and request["selected"] != (self.current_doc() or {}).get("key")):
+            self.metric_views.setCurrentIndex(0)
 
     def _refresh_auto_state(self):
         """Only render a published display snapshot; unknown values cannot save."""
@@ -2513,19 +2574,28 @@ class TcDocPage(BasePage):
 
         self._render_table(table, rows, bounded_items, complete, guarded)
 
-    def _refresh_tables(self, index=None):
-        """填指定历史/明细页；预载隐藏页时不改变当前页签。"""
-        index = self.tabs.currentIndex() if index is None else index
-        daily = index == self.daily_tab_index
-        table = self.table_daily if daily else self.table_snap
+    def _refresh_tables(self):
+        """指标按原口径完整读取。仅在查看异常时读取最近一批采集结果。"""
+        index = self.daily_tab_index
+        view = self.metric_views.currentIndex()
+        daily = view == 0
+        table = self.table_daily if daily else self.table_issues
         table.setRowCount(0)
+        note = self.metric_notes[view]
+        self.metric_retries[view].hide()
+        if daily:
+            self._daily_revision = None
+            note.clear()
+        else:
+            note.setText("正在读取采集结果…")
+            self._show_panel(index)
         doc = self.current_doc()
         revision = self._data_revision
 
         def work():
             data, receipts = [], []
             if not doc:
-                return receipts, data
+                return receipts, data, 0
             rows, previous, offset, total = [], None, 0, None
             while True:
                 request = self._local_requests.get(index)
@@ -2561,22 +2631,38 @@ class TcDocPage(BasePage):
                                  "-" if row["readers"] is None else row["readers"]))
             else:
                 for row in rows:
-                    data.append((row["ts"], "成功" if row["ok"] else "失败",
-                                 "-" if row["views"] is None else row["views"],
-                                 "-" if row["members"] is None else row["members"],
-                                 row["message"] or ""))
+                    if not row["ok"] or row["message"]:
+                        data.append((row["ts"], "有说明" if row["ok"] else "失败",
+                                     row["message"] or "未记录失败原因"))
             for receipt in receipts:
                 metrics_reader.check_result(receipt)
-            return receipts, data
+            return receipts, data, len(rows)
 
         def items(values):
-            return [_cell(value, center=not (not daily and c == 4),
-                          tip=str(value) if not daily and c == 4 else "")
+            return [_cell(value, center=daily or c != 2,
+                          tip=str(value) if not daily and c == 2 else "")
                     for c, value in enumerate(values)]
 
-        self._load_local(self.daily_tab_index if daily else self.snapshot_tab_index,
-                         work, lambda result, done, valid: self._render_metric_table(
-                             table, result[1], items, result[0], done, valid))
+        def apply(result, done, valid):
+            receipts, data, count = result
+
+            def finish(error=None):
+                if valid() and not error:
+                    if daily:
+                        self._daily_revision = revision
+                        if not data:
+                            note.setText("暂无指标记录，可点「采集指标」开始。")
+                    elif not count:
+                        note.setText("尚无采集记录，可点「采集指标」开始。")
+                    elif data:
+                        note.setText(f"最近 {count:,} 次采集，有 {len(data):,} 条失败或带说明的记录")
+                    else:
+                        note.setText(f"最近 {count:,} 次采集没有异常。")
+                done(error)
+
+            self._render_metric_table(table, data, items, receipts, finish, valid)
+
+        self._load_local(index, work, apply, show_loading=daily)
 
     def _refresh_summary(self):
         doc = self.current_doc()
@@ -2626,7 +2712,31 @@ class TcDocPage(BasePage):
             return self.docs[idx]
         return self.docs[0]
 
+    def _sync_mapping_doc(self):
+        """手动选择和重新加载文档清单共用同一套草稿确认。"""
+        mapping = self.mapping_panel
+        if mapping is None:
+            return True
+        doc = self.current_doc()
+        old_key = (mapping.doc or {}).get("key")
+        if old_key == (doc or {}).get("key"):
+            return mapping.set_doc(doc)
+        if not mapping._busy and mapping.set_doc(doc):
+            return True
+        if mapping._busy:
+            self.app.toast("云端任务进行中，请结束任务后再切换文档。", "warning")
+        old_index = self.doc_combo.findData(old_key)
+        if old_index < 0:
+            # 清单已移除旧文档，保留内存草稿，但不能在新文档中展示旧表。
+            self._set_sheet_view(False)
+            return True
+        blocked = self.doc_combo.blockSignals(True)
+        self.doc_combo.setCurrentIndex(old_index)
+        self.doc_combo.blockSignals(blocked)
+        return False
+
     def _on_doc_changed(self, _index, *, refresh_active=True, sync_mapping=True):
+        invalidate_handoff = False
         if sync_mapping and self._has_business_handoff():
             panel = self.bridge_panel
             target = (panel._proofread_upload.get("payload") or {}).get("target") or {}
@@ -2641,8 +2751,12 @@ class TcDocPage(BasePage):
                     QMessageBox.information(
                         self, "任务进行中", "请等待当前校对交接或写入任务结束后再切换文档。")
                     return
-                # 显式换文档应作废旧批次；普通切页和交接内部同步仍保留它。
-                panel.invalidate_proofread_upload()
+                invalidate_handoff = True
+        if sync_mapping and not self._sync_mapping_doc():
+            return
+        if invalidate_handoff:
+            # 草稿确认通过后才作废交接，取消切换时继续保留原批次。
+            self.bridge_panel.invalidate_proofread_upload()
         self._refresh_auto_state()
         if not self._ready_done:
             return
@@ -2650,8 +2764,8 @@ class TcDocPage(BasePage):
         self._refresh_summary()
         self._refresh_content_tab()
         self._loaded_tabs.clear()
-        if sync_mapping and self.mapping_panel is not None:
-            self.mapping_panel.set_doc(self.current_doc())
+        if self.daily_tab_index in self._panels:
+            self.metric_views.setCurrentIndex(0)
         if refresh_active:
             self._refresh_active_tab()
 
@@ -2662,6 +2776,10 @@ class TcDocPage(BasePage):
         self.tabs.setTabText(self.content_tab_index,
                              "表格同步" if syncable else "正文预览")
         if self.content_tab_index in self._panels:
+            can_show_cloud = self._can_show_cloud()
+            self.sheet_views.setVisible(can_show_cloud)
+            if not can_show_cloud:
+                self._set_sheet_view(False)
             self.content_stack.setCurrentWidget(
                 self.table_panel if syncable else self.preview_panel)
             if not syncable and self.tabs.currentIndex() == self.content_tab_index:
@@ -2706,13 +2824,16 @@ class TcDocPage(BasePage):
         elif index == self.members_tab_index:
             self._refresh_members()
 
-        elif index in (self.daily_tab_index, self.snapshot_tab_index):
-            self._refresh_tables(index)
+        elif index == self.daily_tab_index:
+            self._refresh_tables()
         elif index == self.content_tab_index:
             self._refresh_content_tab()
             doc = self.current_doc()
             if not doc or (doc.get("kind") or "").lower() in tables.SYNC_KINDS:
-                self._refresh_sheet_tabs()
+                if self.sheet_views.currentIndex() == 1:
+                    self._show_panel(index)
+                else:
+                    self._refresh_sheet_tabs()
             else:
                 self.preview_panel.set_doc(doc)
                 self._show_panel(index)
@@ -2945,9 +3066,7 @@ class TcDocPage(BasePage):
         self._sheet_model.add_rows(data["offset"], rows)
         self.table_data.scrollToTop()
         if columns_changed:
-            table_columns.configure_table_columns(
-                self.table_data, minimums={i: 120 for i in range(len(names))},
-                stretch=range(len(names)), auto_fit=True, allow_horizontal_scroll=True)
+            configure_sheet_columns(self.table_data)
         pages = max(1, (total + page_size - 1) // page_size)
         current = self._sheet_offset // page_size + 1 if total else 0
         self.page_label.setText(f"第 {current} / {pages} 页")
@@ -3501,7 +3620,8 @@ class TcDocPage(BasePage):
         if self.content_tab_index in self._panels:
             self.preview_panel.set_enabled(not busy)
             self._update_sheet_paging()
-            if not busy and refresh and self.tabs.currentIndex() == self.content_tab_index:
+            if (not busy and refresh and self.tabs.currentIndex() == self.content_tab_index
+                    and self.table_data.isVisible()):
                 self._load_sheet_page()
         if refresh and not busy and self._page_visible:
             self._refresh_active_tab()

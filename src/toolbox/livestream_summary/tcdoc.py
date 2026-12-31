@@ -25,6 +25,7 @@ from toolbox.tcdoc.import_local import (
     ImportErrorDetail, LocalImportClient, ManagedAuth, UnknownWriteResult,
 )
 from toolbox.tcdoc.openapi import display_value, encode_value, normalize_fields
+from toolbox.tcdoc.proofreading import changes, dispatch
 
 log = logging.getLogger(__name__)
 
@@ -189,13 +190,14 @@ def prepare(text: str, source_name: str = "", query: str = "") -> dict:
         fingerprints[rid] = _fingerprint(fields, record)
     rows.sort(key=lambda item: (bool(preferred) and item["date"][:10] == preferred,
                                 item["date"], item["record_id"]), reverse=True)
+    checked = dispatch.review(DOC_KEY, TAB_ID, 'summary', changes.summary_basis(text, fingerprints))
     preview_id = secrets.token_urlsafe(24)
     with _preview_lock:
         now = time.monotonic()
         _prune(now)
         while len(_previews) >= MAX_PREVIEWS:
             del _previews[next(iter(_previews))]
-        _previews[preview_id] = {"created": now, "text": text,
+        _previews[preview_id] = {"created": now, "text": text, "review": checked,
                                  "identity": identity, "rows": fingerprints}
     return {"preview_id": preview_id, "doc_name": DOC_NAME, "doc_key": DOC_KEY,
             "tab_name": TAB_NAME, "tab_id": TAB_ID, "field": FIELD_NAME,
@@ -238,7 +240,10 @@ def apply(preview_id: str, record_id: str, confirmed: bool = False) -> dict:
         if not ok or encoded is None:
             raise ValueError("AI 摘要内容无法写入，请重新生成并核对总结")
         try:
-            client.update_record(rid, {FIELD_NAME: encoded})
+            basis = changes.summary_basis(preview['text'], preview['rows'])
+            values = {FIELD_NAME: encoded}
+            with dispatch.sending(client, preview['review'], basis, dispatch.row_update(rid, values)):
+                client.update_record(rid, values)
             # 提交后任何读取失败或不一致都属于未知结果，不能再次尝试写入。
             try:
                 after_fields, after_records = _read(client)

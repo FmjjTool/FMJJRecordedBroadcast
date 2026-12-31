@@ -4,7 +4,10 @@
 - 命令：pythonw main.py --fan-groups-snapshot（打包后 FengMingToolbox.exe --fan-groups-snapshot）
 - 订阅名单：粉丝群账号与 QQ 群共用 config/fan_groups_targets.json，
   每行 {platform, input, name?}；QQ 群记录 platform=qqgroup、input=<分享链接>。
-- 定时任务逐个重新查询并保存快照（人数变化以上次快照对比）。
+- 抓取平台：任务设置 config/fan_groups_platforms（多选，缺省四个平台全选）；
+  群级启停：config/fan_groups_group_state.json（toolbox.fan_groups_control 唯一读写）。
+- 定时任务逐个重新查询并保存快照（人数变化以上次快照对比）；停用群按平台规则跳过，
+  抖音/微博/B站停用群不写入新数据，仅保留上次资料。
 - 日志：config/fan_groups_task.log（1 MiB 写前上限，满额保留旧记录）；
   QQ 群日志只写群号/群名，不写含 token 的分享链接。
 """
@@ -291,6 +294,15 @@ def remove_target(platform: str, owner_input: str) -> bool:
         return False
     from toolbox.durable_io import atomic_write_json
     atomic_write_json(_targets_path(), _share_inputs(kept, opening=False))
+    try:
+        from platforms import fan_groups as fg
+        from toolbox import fan_groups_control as control
+        if platform == "qqgroup":
+            control.clear_group_state("qqgroup", "", fg.extract_qq_group_no(owner_input))
+        else:
+            control.clear_owner_state(platform, fg.extract_owner_id(platform, owner_input))
+    except Exception:
+        pass
     return True
 
 
@@ -308,10 +320,11 @@ def log(message: str) -> None:
 # ==================== 采集 ====================
 
 def snapshot_all(progress=None, failures=None, *, feedback=None) -> tuple[int, int]:
-    """逐个订阅账号重新查询并写快照，返回 (成功, 总数)。"""
+    """按勾选平台和启用群逐个查询并写快照，返回 (成功, 实际处理总数)。"""
     from platforms import fan_groups as fg
     from toolbox import qq_groups_store as store
     from toolbox.fan_groups_http import scope
+    from toolbox import fan_groups_control as control
     from urllib.parse import urlsplit
     import re
 
@@ -342,11 +355,31 @@ def snapshot_all(progress=None, failures=None, *, feedback=None) -> tuple[int, i
             elif re.fullmatch(r'[A-Za-z0-9_-]{20,256}' if platform == "douyin"
                               else r'[0-9]{1,20}', value) is None:
                 raise ValueError("粉丝群订阅须为完整官方链接或有效账号标识")
-        return _snapshot_targets(targets, fg, store, progress, failures, feedback=feedback)
+        from toolbox.task_center import get_fangroups_platforms
+        selected_platforms = set(get_fangroups_platforms())
+        disabled = control.load_disabled_groups()
+        active = []
+        skipped_platform = 0
+        skipped_disabled = 0
+        for target in targets:
+            platform = target["platform"]
+            if platform not in selected_platforms:
+                skipped_platform += 1
+                continue
+            if platform == "qqgroup":
+                group_no = fg.extract_qq_group_no(target["input"])
+                if ("qqgroup", "", group_no) in disabled:
+                    skipped_disabled += 1
+                    continue
+            active.append(target)
+        if skipped_platform or skipped_disabled:
+            log(f"本次跳过未勾选平台 {skipped_platform} 个、已停用群 {skipped_disabled} 个")
+        return _snapshot_targets(active, fg, store, progress, failures, feedback=feedback)
 
 
 def _snapshot_targets(targets, fg, store, progress, failures=None, *, feedback=None):
     """Run only the prevalidated, natively pinned scheduled target list."""
+    from toolbox import fan_groups_control as control
     ok = 0
     if feedback and targets:
         feedback.report("已处理订阅", 0, len(targets))
@@ -359,6 +392,11 @@ def _snapshot_targets(targets, fg, store, progress, failures=None, *, feedback=N
         if progress:
             progress(clean_message(f"[{index}/{len(targets)}] {label} {safe}"))
         try:
+            if platform == "qqgroup":
+                group_no = fg.extract_qq_group_no(value)
+                if not control.group_enabled("qqgroup", "", group_no):
+                    log(f"{label} {group_no}：已停用，跳过")
+                    continue
             owner_id, groups = fg.fetch_groups(platform, value)
             if platform == "qqgroup":
                 from toolbox.fan_groups_http import check, reserve_output
@@ -377,11 +415,16 @@ def _snapshot_targets(targets, fg, store, progress, failures=None, *, feedback=N
                 ok += 1
                 continue
             previous = fg.load_latest(platform, owner_id)
+            groups, skipped_ids = control.merge_disabled_groups(
+                platform, owner_id, groups, previous)
             changes = fg.diff_members(groups, previous)
+            for group_id in skipped_ids:
+                changes.pop(group_id, None)
             snap = fg.save_snapshot(platform, owner_id, groups)
             moved = sum(1 for v in changes.values() if v)
+            skipped_text = f"，跳过 {len(skipped_ids)} 个停用群" if skipped_ids else ""
             log(f"{label} {owner_id}：{len(groups)} 个群，人数变化 {moved} 个，"
-                f"快照 {snap.name}")
+                f"快照 {snap.name}{skipped_text}")
             ok += 1
         except Exception as exc:  # noqa: BLE001 - 单个账号失败不影响其它账号
             log(f"{label} {safe} 失败：{type(exc).__name__}: {exc}")
@@ -410,9 +453,9 @@ def run_once(*, feedback=None) -> dict:
             if feedback and feedback.is_set() and ok + len(failures) < total:
                 return cancelled_result(total, ok, failures)
             if total == 0:
-                log("尚未订阅任何粉丝群账号或 QQ 群，跳过")
+                log("所选平台没有已启用的订阅对象，跳过")
                 return {"status": "skipped", "ok": False,
-                        "summary": "尚未订阅任何粉丝群账号或 QQ 群，本次跳过",
+                        "summary": "所选平台没有已启用的订阅对象，本次跳过",
                         "total": 0, "succeeded": 0, "failed": 0, "failures": []}
             status = "success" if ok == total else ("partial" if ok else "failed")
             log(f"===== 粉丝群快照定时任务结束：成功 {ok}/{total} =====")

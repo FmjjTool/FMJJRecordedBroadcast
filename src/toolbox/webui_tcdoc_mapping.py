@@ -222,7 +222,9 @@ class MappingSessions:
                 if not isinstance(updates, list):
                     raise ValueError("修改清单格式无效")
                 fields = {str(field.get("fieldID")): field for field in item["fields"]}
-                plans = workflow.prepare_cloud_updates(fields, item.get("cloud_records") or [], updates)
+                plans = workflow.prepare_cloud_updates(
+                    fields, item.get("cloud_records") or [], updates,
+                    file_id=item["file_id"], sheet_id=_target(item["tab"])["tab_id"])
             if not plans:
                 raise ValueError("没有可撤销的回写，请重新读取后核对" if mode == "undo" else "没有可回写的修改")
             if is_cancelled():

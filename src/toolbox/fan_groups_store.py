@@ -304,3 +304,26 @@ def read_avatar(platform,owner_id,*,metadata_only=False):
     except FileNotFoundError:
         pass
     return False if metadata_only else None
+
+
+def read_group_avatar(platform, owner_id, group_id):
+    """Read one group's cached avatar bytes from the existing safe avatar directory."""
+    if (platform not in LABELS or type(owner_id) is not str or not owner_id
+            or len(owner_id) > 256 or not valid_name(owner_id)
+            or type(group_id) is not str or not valid_name(group_id)):
+        return None
+    suffix = '_' + group_id
+    try:
+        with session(platform, owner_id) as (parent, _):
+            with locked_directory(parent.path / '头像') as guard:
+                with recording_directory(guard.path) as owner:
+                    names = [name for name in owner.names(4096)
+                             if re.search(r'\.(?:jpe?g|png|gif|webp)$', name, re.I)
+                             and os.path.splitext(name)[0].endswith(suffix)]
+                    for name in sorted(names):
+                        snap = owner.snapshot(name)
+                        if 0 < snap['size'] <= 2 * 1024 ** 2:
+                            return owner.read(name, 2 * 1024 ** 2)
+    except FileNotFoundError:
+        pass
+    return None

@@ -4,17 +4,21 @@
 `build_event_pending` / `build_merch_pending` 全部读本地快照与本地采集数据，不联网。
 
 写回：仅允许《封茗囧菌数据汇总库》的「官方动态」（ss_h2uh2s）与「直播记录」
-（ss_1xgstm）批量新增，且必须满足刷新门禁（或桌面端免校对模式）、带二次确认；
-写入走与桌面端相同的 `import_pending.run` / `write_lives`，读回校验并记录推送历史。
+（ss_1xgstm）批量新增，且必须满足刷新门禁（或桌面端跳过同步前刷新）、带二次确认；
+写入走与桌面端相同的业务校对和逐条读回流程，记录推送历史。
 完整歌曲 / 线下活动 / 周边图鉴在网页端只读预览（仅新增授权未覆盖到 Web）。
 
-「同步前刷新」直接复用 `sync_refresh.run`（采集平台资料 + 拉取腾讯文档快照）。
+「同步前刷新」按所选文档和工作表定向执行。
 本模块 Qt-free，只依赖 L3/L4 用例。
 """
 
 from __future__ import annotations
 
+import secrets
+from copy import deepcopy
+
 from toolbox import sync_refresh
+from toolbox.tcdoc.proofreading import dispatch
 from toolbox.tcdoc import bridge, tables
 from toolbox.tcdoc import import_pending as pending
 from toolbox.tcdoc.import_local import (ImportErrorDetail, LocalImage,
@@ -45,8 +49,8 @@ def _write_mode(target: dict) -> str:
 
 
 def manual_schema(payload: dict) -> dict:
-    """手动录入字段（只读）；普通新增仅生成 TSV，活动歌单补录另行确认。"""
-    from toolbox.tcdoc import event_playlist, manual_entry
+    """手动录入仅生成 TSV。"""
+    from toolbox.tcdoc import manual_entry
 
     target = _find_target(payload.get("doc_key"), payload.get("tab_id"))
     return {
@@ -54,8 +58,7 @@ def manual_schema(payload: dict) -> dict:
         "tab_id": target["tab_id"],
         "tab_name": target.get("tab_name") or "",
         "profile": target.get("profile") or "posts",
-        "playlist_allowed": (target["doc_key"], target["tab_id"]) == (
-            event_playlist.EVENT_DOC, event_playlist.EVENT_TAB),
+        "playlist_allowed": False,
         "fields": [{"name": shown, "internal": internal}
                    for shown, internal in manual_entry.field_pairs(target)],
     }
@@ -111,29 +114,15 @@ def event_list(payload: dict) -> dict:
 
 
 def write_event_playlist(payload: dict) -> dict:
-    """线下活动：把三个平台的歌单链接写入「活动歌单_*」三列。"""
-    from music import playlist_service
-    from toolbox.tcdoc import event_playlist
+    """旧网页接口保持拒绝，成功建单后的专用回填由歌单制作处理。"""
+    raise ValueError('手工补充歌单未开放，请在歌单制作成功后回填所选活动')
 
-    _playlist_target(payload)
-    row_no = payload.get("row_no")
-    if row_no is None:
-        raise ValueError("请先选择一场线下活动")
-    event = next((item for item in playlist_service.load_offline_events()
-                  if int(item.get("row_no")) == int(row_no)), None)
-    if event is None:
-        raise ValueError("没有找到该线下活动，请刷新腾讯文档快照后重试")
-    entries = {platform: str(payload.get(platform) or "").strip()
-               for platform in ("netease", "kugou", "qq")}
-    if not any(entries.values()):
-        raise ValueError("至少填写一个平台的歌单链接")
-    for platform, text in entries.items():
-        if text:
-            event_playlist.parse_input(platform, text)
-    receipt = event_playlist.write_manual(
-        event, entries, overwrite=bool(payload.get("overwrite")))
-    receipt["summary"] = event_playlist.summary_text(receipt)
-    return receipt
+
+def refresh_state(target):
+    if not target:
+        return {'allowed': False, 'message': '请先选择本次同步的目标表'}
+    allowed, message = sync_refresh.upload_allowed(target['doc_key'], target['tab_id'])
+    return {'allowed': bool(allowed), 'message': str(message)}
 
 
 def overview() -> dict:
@@ -149,20 +138,19 @@ def overview() -> dict:
             "profile": item.get("profile") or "posts",
             "n_rows": int(item.get("n_rows") or 0),
             "columns": len(item.get("columns") or []),
-            "write_mode": _write_mode(item),
+            "write_mode": _write_mode(item), "refresh": refresh_state(item),
         })
-    allowed, message = sync_refresh.upload_allowed()
     return {
         "doc_name": DOC_NAME,
         "targets": targets,
         "days": [{"label": label, "value": value} for label, value in DAYS_OPTIONS],
         "dup_modes": [{"label": label, "value": value}
                       for label, value in LIVE_DUP_MODES],
-        "refresh": {"allowed": bool(allowed), "message": str(message)},
+        "refresh": targets[0]["refresh"] if targets else refresh_state(None),
         "bypass": bool(sync_refresh.bypass_enabled()),
         "max_upload": MAX_UPLOAD,
         "note": ("比对只读本地快照与本地采集数据；批量上传只限「官方动态」「直播记录」"
-                 "两表且仅新增，需要先「同步前刷新」（或桌面端开启免校对模式）。"),
+                 "两表且仅新增，需要先「同步前刷新」（或桌面端开启跳过同步前刷新）。"),
     }
 
 
@@ -207,7 +195,7 @@ def preview(payload: dict, on_progress=None, is_cancelled=None) -> dict:
                bridge.to_tsv(rows, columns, target["doc_key"], target["tab_id"]))
     except Exception:  # noqa: BLE001 - TSV 只是辅助，失败不影响预览
         tsv = ""
-    allowed, message = sync_refresh.upload_allowed()
+    allowed, message = sync_refresh.upload_allowed(target["doc_key"], target["tab_id"])
     write_mode = _write_mode(target)
     _progress(on_progress, 1, 1, "比对完成")
     return {
@@ -238,43 +226,25 @@ def preview(payload: dict, on_progress=None, is_cancelled=None) -> dict:
 
 
 def option_preview(payload: dict) -> dict:
-    """只读检查：勾选的记录会让哪些下拉列新建哪些选项值。
-
-    不写任何东西，也不要求刷新门禁；真正新建发生在勾选「允许新建下拉选项」
-    之后的上传里（腾讯按「快速添加」建值）。
-    """
-    target = _find_target(payload.get("doc_key"), payload.get("tab_id"))
-    if target["profile"] != "posts":
-        return {"tab_name": target.get("tab_name") or "",
-                "tab_id": target["tab_id"], "columns": [], "total": 0,
-                "note": "该表没有需要新建的下拉选项。"}
-    keys = [str(item) for item in (payload.get("keys") or []) if str(item).strip()]
-    if not keys:
-        raise ValueError("请先勾选要比对的记录")
-    days = _days(payload.get("days"))
-    result = bridge.build_pending(target["doc_key"], target["tab_id"], days=days,
-                                  accounts=_accounts(payload.get("accounts")))
-    rows = list(result.get("rows") or [])
-    picked, seen = [], set()
-    for index, row in enumerate(rows):
-        key = _row_key("posts", row, index)
-        if key in keys and key not in seen:
-            seen.add(key)
-            picked.append(row)
-    if not picked:
-        raise ValueError("待上传记录已变化或已同步，请重新比对后再试")
-    sources = bridge.collect_local_items(days)
-    catalogue = pending.build_catalogue(pending.ROOT, sources)
-    try:
-        records, _missing = pending.records_from_rows(pending.ROOT, picked,
-                                                      catalogue)
-    except ImportErrorDetail as exc:
-        raise ValueError(f"待上传记录无法写入：{exc}") from exc
+    """按同一方案和实时判重结果计算选项，只读，不签发任何上传许可。"""
+    target = _find_target(payload.get('doc_key'), payload.get('tab_id'))
+    if target['profile'] != 'posts' or _write_mode(target) != 'append':
+        return {'tab_name': target.get('tab_name') or '', 'tab_id': target['tab_id'],
+                'columns': [], 'total': 0, 'note': '该表没有需要新建的下拉选项。'}
+    _check_keys(payload)
+    scope = _request_scope(target, payload)
+    result = bridge.build_pending(scope['doc'], scope['tab'], days=scope['days'], accounts=scope['accounts'])
+    picked = _pick(result.get('rows') or [], 'posts', scope['keys'])
+    records = _records(picked, scope['days'])
+    for record in records:
+        record.update(_comment_images_prepared=True, _comment_images=[])
     client = _client(target)
     client.connect()
-    fields = client.get_fields()
-    created = pending.new_choice_options(records, fields, target["doc_key"],
-                                         target["tab_id"])
+    _, preview = pending.prepare_upload(target, records, profile='posts', source='网页选项检查',
+                                         client=client, preview_only=True)
+    if preview['errors']:
+        raise ValueError('。'.join(preview['errors'][:5]))
+    created = preview['new_options']
     columns = [{"column": name, "values": values}
                for name, values in created.items() if values]
     return {
@@ -283,220 +253,161 @@ def option_preview(payload: dict) -> dict:
         "tab_id": target["tab_id"],
         "columns": columns,
         "total": sum(len(item["values"]) for item in columns),
-        "note": ("只读检查：这些选项值会在上传时按「快速添加」新建，"
-                 "需要在上传前勾选「允许新建下拉选项」；不新增字段、"
-                 "不改字段名或顺序、不删选项。"),
+        "note": "仅列出所选新增记录需要的新选项。提交时请再次核对具体值。",
     }
 
 
-def refresh(on_status=None) -> dict:
-    """同步前刷新：采集平台资料 + 拉取腾讯文档快照（与桌面端同一套流程）。"""
-    return sync_refresh.run(on_status=on_status or (lambda _text: None))
+def refresh(payload=None, on_status=None) -> dict:
+    """本页只刷新明确选择的目标表。"""
+    if not payload:
+        raise ValueError('请先选择要刷新的表格')
+    target = _find_target(payload.get('doc_key'), payload.get('tab_id'))
+    return sync_refresh.run_target(target['doc_key'], target['tab_id'], target.get('tab_name', ''),
+                                   on_status=on_status or (lambda _text: None))
 
 
-def ensure_uploadable(payload: dict) -> dict:
-    """提交上传任务前的同步校验：二次确认、白名单、刷新门禁与勾选数量。
-
-    在请求线程执行，门禁不通过直接返回 400，不会先建任务再失败。
-    """
-    if payload.get("confirmed") is not True:
-        raise ValueError("请在页面上确认后再上传")
-    target = _find_target(payload.get("doc_key"), payload.get("tab_id"))
-    if _write_mode(target) != "append":
-        raise ValueError("该表在网页端只读；如需写入请在桌面端操作")
+def ensure_uploadable(payload: dict, *, preparing=False) -> dict:
+    if not preparing and (payload.get('confirmed') is not True or not payload.get('preview_id')):
+        raise ValueError('请先核对本批校对结果并确认上传')
+    target = _find_target(payload.get('doc_key'), payload.get('tab_id'))
+    if _write_mode(target) != 'append':
+        raise ValueError('该表在网页端只读')
     try:
-        validate_target(target["doc_key"], target["tab_id"])
+        validate_target(target['doc_key'], target['tab_id'])
     except ImportErrorDetail as exc:
-        raise ValueError(str(exc)) from exc
-    allowed, message = sync_refresh.upload_allowed()
+        raise ValueError(str(exc)) from None
+    allowed, why = sync_refresh.upload_allowed(target['doc_key'], target['tab_id'])
     if not allowed:
-        raise ValueError(f"当前数据未刷新，暂不允许写入：{message}。"
-                         "请先「同步前刷新」，或在桌面端开启免校对模式。")
-    keys = [str(item) for item in (payload.get("keys") or []) if str(item).strip()]
-    if not keys:
-        raise ValueError("请先勾选要上传的记录")
-    if len(keys) > MAX_UPLOAD:
-        raise ValueError(f"单次最多上传 {MAX_UPLOAD} 条，请缩小范围")
-    if payload.get("allow_new_options") and target["profile"] != "posts":
-        raise ValueError("只有「官方动态」支持新建下拉选项")
+        raise ValueError(why)
+    _check_keys(payload)
     return target
 
 
-def upload(payload: dict, on_progress=None, is_cancelled=None) -> dict:
-    """批量新增：重建待同步清单 → 按勾选键过滤 → 写入 → 读回校验。"""
-    target = ensure_uploadable(payload)
-    keys = [str(item) for item in (payload.get("keys") or []) if str(item).strip()]
-    days = _days(payload.get("days"))
-    profile = target["profile"]
-    _progress(on_progress, 0.15, 1, "正在重建待同步清单")
-    if profile == "lives":
-        result = bridge.build_live_pending(
-            days=days, duplicate_mode=str(payload.get("dup_mode") or "skip"))
-    else:
-        result = bridge.build_pending(target["doc_key"], target["tab_id"],
-                                      days=days,
-                                      accounts=_accounts(payload.get("accounts")))
-    rows = list(result.get("rows") or [])
-    picked = []
-    seen = set()
+def _check_keys(payload):
+    keys = payload.get('keys')
+    if (not isinstance(keys, list) or not 1 <= len(keys) <= MAX_UPLOAD or
+            any(type(k) is not str or not k.strip() or k.startswith('row:') for k in keys)
+            or len(set(keys)) != len(keys)):
+        raise ValueError(f'请明确选择 1 至 {MAX_UPLOAD} 条不重复的有效记录')
+    if payload.get('allow_new_options'):
+        raise ValueError('请按本次校对结果逐项确认下拉选项')
+
+
+def _request_scope(target, payload, *, single=False):
+    return {'doc': target['doc_key'], 'tab': target['tab_id'], 'profile': target['profile'],
+            'keys': list(payload['keys']), 'days': _days(payload.get('days')),
+            'dup_mode': str(payload.get('dup_mode') or 'skip'),
+            'accounts': _accounts(payload.get('accounts')), 'single': single}
+
+
+def _pick(rows, profile, keys):
+    found = {}
     for index, row in enumerate(rows):
         key = _row_key(profile, row, index)
-        if key in keys and key not in seen:
-            seen.add(key)
-            picked.append(row)
-    if not picked:
-        raise ValueError("待上传记录已变化或已同步，请重新比对后再试")
-    _check_cancelled(is_cancelled)
-    if profile == "lives":
-        return _upload_lives(target, picked, on_progress, is_cancelled)
-    return _upload_posts(target, picked, days, on_progress, is_cancelled,
-                         allow_new_options=bool(payload.get("allow_new_options")))
+        if key in keys:
+            if key in found:
+                raise ValueError('勾选的候选身份重复，请先核对来源')
+            found[key] = row
+    if set(keys) != set(found):
+        raise ValueError('部分候选已变化或已同步，请重新比对')
+    return [found[key] for key in keys]
 
 
-def _upload_posts(target, rows, days, on_progress, is_cancelled,
-                  allow_new_options=False) -> dict:
-    _progress(on_progress, 0.3, 1, "正在准备记录与本地图片")
+def _records(rows, days):
     sources = bridge.collect_local_items(days)
     catalogue = pending.build_catalogue(pending.ROOT, sources)
+    records, _missing = pending.records_from_rows(pending.ROOT, rows, catalogue)
+    media = pending.ROOT / 'download/已获取数据'
+    for record in records:
+        record['_images'] = [LocalImage.inspect(pending.ROOT / path, media)
+                             for path in record.get('images') or []]
+    if len(records) != len(rows):
+        raise ValueError('选中记录与本地候选不一致，请重新比对')
+    return records
+
+
+_WEB_REVIEWS = dispatch.PendingReviews(limit=12)
+
+
+def _stage(target, records, scope, client):
+    client.connect()
+    source = 'WebUI 单条上传' if scope['single'] else 'WebUI 中间层上传'
+    payload, preview = pending.prepare_upload(target, records, profile=scope['profile'],
+                                               source=source, client=client)
+    if preview['errors']:
+        raise ValueError('请取消勾选有冲突的记录后重试。' + '。'.join(preview['errors'][:5]))
+    if scope['single'] and preview['new_options']:
+        raise ValueError('单条写回不允许新建选项，请在批量上传中核对新选项')
+    scope = dict(scope, options=preview['new_options'])
+    checked = dispatch.review(scope['doc'], scope['tab'], 'add', scope)
+    token = secrets.token_urlsafe(24)
+    _WEB_REVIEWS.remember(token, checked, (payload, preview))
+    return {'preview_id': token, 'plan_name': preview['plan_name'],
+            'tab_name': target.get('tab_name') or target.get('name') or target['tab_id'],
+            'records': deepcopy(pending.describe_upload(payload, preview)),
+            'new_options': deepcopy(preview['new_options'])}
+
+
+def prepare_upload(payload):
+    target = ensure_uploadable(payload, preparing=True)
+    scope = _request_scope(target, payload)
+    if scope['profile'] == 'lives':
+        result = bridge.build_live_pending(days=scope['days'], duplicate_mode=scope['dup_mode'])
+    else:
+        result = bridge.build_pending(scope['doc'], scope['tab'], days=scope['days'], accounts=scope['accounts'])
+    rows = _pick(result.get('rows') or [], scope['profile'], scope['keys'])
+    records = rows if scope['profile'] == 'lives' else _records(rows, scope['days'])
+    return _stage(target, records, scope, _client(target))
+
+
+def _commit(target, scope, token, approved, client_factory, on_progress=None, is_cancelled=None):
+    if not isinstance(token, str) or not token or not isinstance(approved, dict):
+        raise ValueError('请先确认有效的校对结果与选项')
+    _, (payload, preview) = _WEB_REVIEWS.take(token, dict(scope, options=approved))
+    _check_cancelled(is_cancelled)
+    client = client_factory(target)
+    client.connect()
+    ids = [a['source_id'] for a in preview['actions']]
+    done = 0
+
+    def emit(event):
+        nonlocal done
+        if event['phase'] == 'readback':
+            done += int(event.get('verified', False))
+            _progress(on_progress, done, len(ids), f'已核验 {done}/{len(ids)} 条')
+
     try:
-        records, missing = pending.records_from_rows(pending.ROOT, rows, catalogue)
-    except ImportErrorDetail as exc:
-        raise ValueError(f"待上传记录无法写入：{exc}") from exc
-    media = pending.ROOT / "download/已获取数据"
-    for record in records:
-        record["_images"] = [LocalImage.inspect(pending.ROOT / path, media)
-                             for path in record.get("images") or []]
-    _check_cancelled(is_cancelled)
-    _progress(on_progress, 0.45, 1, "正在校验收件字段与下拉选项")
-    client = _client(target)
-    client.connect()
-    fields = client.get_fields()
-    blocked = []
-    for record in records:
-        try:
-            pending.make_plan(record, fields, available_only=False,
-                              allow_new_options=allow_new_options,
-                              doc_key=target["doc_key"], tab_id=target["tab_id"])
-        except ImportErrorDetail as exc:
-            blocked.append({"title": str(record.get("作品标题") or ""),
-                            "reason": str(exc)})
-    if blocked:
-        hint = ("请在页面上勾选「允许新建下拉选项」后重试（只新增选项值）"
-                if not allow_new_options
-                else "请先在桌面端补齐缺失字段后上传")
-        raise ValueError(
-            f"{len(blocked)} 条记录字段不满足写入条件："
-            f"{blocked[0]['title']}（{blocked[0]['reason']}）；{hint}")
-    creating = pending.new_choice_options(records, fields, target["doc_key"],
-                                          target["tab_id"]) \
-        if allow_new_options else {}
-    for record in records:
-        if is_cancelled and is_cancelled():
-            raise BridgeCancelled("任务已取消")
-        pending.prepare_comment_images(record)
-    progress = {"done": 0}
-
-    def emit(event) -> None:
-        if event.get("phase") != "record_created":
-            return
-        progress["done"] += 1
-        _progress(on_progress, 0.5 + 0.4 * progress["done"] / max(1, len(records)),
-                  1, f"正在上传 {progress['done']}/{len(records)}")
-
-    _progress(on_progress, 0.5, 1, "正在连接腾讯文档并新增记录")
-    receipt = pending.run(client, records, apply=True, verify_each=False,
-                          emit=emit, profile="posts",
-                          allow_new_options=allow_new_options,
-                          source="WebUI 中间层上传")
-    added = list(receipt.get("added") or [])
-    skipped = list(receipt.get("skipped") or [])
-    updated = int(receipt.get("updated") or 0)
-    duplicates = list(receipt.get("duplicates") or [])
-    failed = [item for item in added if not item.get("verified")]
-    if added:
-        sync_refresh.invalidate("WebUI 中间层上传完成，需重新刷新后再写")
-    _progress(on_progress, 1, 1, "上传完成")
-    return {
-        "tab_name": target.get("tab_name") or "官方动态",
-        "doc_name": DOC_NAME,
-        "tab_id": target["tab_id"],
-        "profile": "posts",
-        "added": len(added),
-        "updated": updated,
-        "skipped": len(skipped),
-        "duplicates": len(duplicates),
-        "failed_verify": len(failed),
-        "missing_images": len(missing),
-        "record_ids": [str(item.get("record_id") or "") for item in added][:20],
-        "created_options": [{"column": name, "values": values}
-                            for name, values in creating.items() if values],
-        "summary": _summary(len(added), updated, len(skipped), len(failed),
-                            len(missing)),
-        "note": "仅新增 / 追加，不修改或删除已有行。",
-    }
+        receipt = pending.run_proofread(payload, preview, ids, approved_options=approved,
+                                         client=client, emit=emit, cancel=is_cancelled)
+    except Exception as exc:
+        partial = getattr(exc, 'receipt', {})
+        if not partial.get('sent') and not partial.get('uploaded_images'):
+            if isinstance(exc, InterruptedError):
+                raise BridgeCancelled('本次上传已取消') from None
+            raise
+        receipt = partial
+    added = receipt['added']
+    verified = [a for a in added if a['verified']]
+    skipped = len(receipt['skipped'])
+    failed = max(receipt['sent'] - len(verified), int(receipt['unknown_record_outcome']))
+    message = f'已核验 {len(verified)} 条，跳过 {skipped} 条，缺图 {receipt["missing_images"]} 张'
+    if not receipt['verified']:
+        message += '。结果未确认，已停止，请人工核对' if failed else '。已停止后续上传，请重新校对'
+    return {'profile': target['profile'], 'tab': APPEND_TARGETS[(scope['doc'], scope['tab'])],
+            'tab_name': target.get('tab_name') or target.get('name'), 'doc_name': DOC_NAME,
+            'tab_id': scope['tab'], 'added': len(verified), 'updated': 0, 'skipped': skipped,
+            'failed_verify': failed, 'duplicates': 0, 'missing_images': receipt['missing_images'],
+            'verified': receipt['verified'], 'unknown_record_outcome': receipt['unknown_record_outcome'],
+            'sent': receipt['sent'], 'cancelled': receipt['cancelled'], 'summary': message,
+            'record_ids': [r['record_id'] for r in verified],
+            'created_options': [{'column': name, 'values': values}
+                                for name, values in receipt['created_options'].items()]}
 
 
-def _upload_lives(target, rows, on_progress, is_cancelled) -> dict:
-    _progress(on_progress, 0.4, 1, "正在连接腾讯文档")
-    client = _client(target)
-    client.connect()
-    _check_cancelled(is_cancelled)
-    _progress(on_progress, 0.55, 1, f"正在新增 {len(rows)} 条直播记录")
-    receipt = pending.write_lives(client, rows, limit=len(rows), apply=True,
-                                  verify_each=False)
-    added = list(receipt.get("added") or [])
-    skipped = list(receipt.get("skipped") or [])
-    errors = list(receipt.get("errors") or [])
-    failed = [item for item in added if not item.get("verified")]
-    if added:
-        sync_refresh.invalidate("WebUI 中间层上传完成，需重新刷新后再写")
-    _progress(on_progress, 1, 1, "上传完成")
-    return {
-        "tab_name": target.get("tab_name") or "直播记录",
-        "doc_name": DOC_NAME,
-        "tab_id": target["tab_id"],
-        "profile": "lives",
-        "added": len(added),
-        "updated": 0,
-        "skipped": len(skipped),
-        "duplicates": len(skipped),
-        "failed_verify": len(failed),
-        "error": (errors[0].get("error") if errors else ""),
-        "record_ids": [str(item.get("record_id") or "") for item in added][:20],
-        "summary": _live_summary(len(added), len(skipped), len(failed), errors),
-        "note": "仅新增直播记录；人工列（AI 摘要 / 截图 / 标签 / 备注）不会被覆盖。",
-    }
-
-
-def _summary(added, updated, skipped, failed, missing) -> str:
-    if not added and not updated:
-        return ("未写入：云端已存在相同记录" if skipped
-                else "未写入任何记录")
-    parts = [f"新增 {added} 条"]
-    if updated:
-        parts.append(f"追加 {updated} 条")
-    if skipped:
-        parts.append(f"跳过 {skipped} 条")
-    if failed:
-        parts.append(f"{failed} 条读回校验未通过")
-    if missing:
-        parts.append(f"{missing} 张本地图片缺失")
-    return "，".join(parts)
-
-
-def _live_summary(added, skipped, failed, errors) -> str:
-    if not added:
-        if skipped:
-            return "未写入：云端已存在相同直播记录"
-        if errors:
-            return f"未写入：{errors[0].get('error') or '记录无法写入'}"
-        return "未写入任何记录"
-    text = f"新增 {added} 条直播记录"
-    if skipped:
-        text += f"，跳过 {skipped} 条重复"
-    if failed:
-        text += f"，{failed} 条读回校验未通过"
-    return text
+def upload(payload: dict, on_progress=None, is_cancelled=None) -> dict:
+    target = ensure_uploadable(payload)
+    return _commit(target, _request_scope(target, payload), payload['preview_id'],
+                   payload.get('approved_options', {}), _client, on_progress, is_cancelled)
 
 
 def _item(profile: str, row: dict, index: int) -> dict:
@@ -609,7 +520,7 @@ def _client(target: dict) -> LocalImportClient:
     cookie = _read_cookie()
     if not cookie:
         raise ValueError("尚未登录，无法写入；请先在桌面端完成登录后重试")
-    return LocalImportClient(ManagedAuth(lambda: cookie), target["doc_key"],
+    return LocalImportClient(ManagedAuth(_read_cookie), target["doc_key"],
                              target["tab_id"])
 
 

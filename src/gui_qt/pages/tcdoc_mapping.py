@@ -15,14 +15,15 @@ from typing import Callable
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QGroupBox,
-    QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPlainTextEdit, QInputDialog,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame,
+    QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QInputDialog,
     QLineEdit, QProgressBar, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem,
-    QTabWidget, QVBoxLayout, QWidget, QSizePolicy,
+    QStackedWidget, QVBoxLayout, QWidget, QSizePolicy,
 )
 
-from gui_qt import table_columns, table_sort
+from gui_qt import table_sort
 from gui_qt.common import post_to_main, run_bg
+from gui_qt.tcdoc_table_view import configure_sheet_columns
 from toolbox.tcdoc import mapping_workflow as workflow, openapi
 
 FIELD_TYPES = openapi.FIELD_TYPES
@@ -52,6 +53,7 @@ class TcDocMappingPanel(QWidget):
         self._cloud_page_size = 200
         self._cloud_query = ""
         self._cloud_visible_fields: list[str] = []
+        self._cloud_columns: list[tuple[str, str]] = []
         self._cloud_selected: set[str] = set()
         self._cloud_drafts: dict[str, dict[str, str]] = {}
         self._cloud_undo = workflow.CloudUndoState()
@@ -74,36 +76,19 @@ class TcDocMappingPanel(QWidget):
         toolbar = QFrame()
         self.header_widget = toolbar
         if self._embedded:
-            header_layout = QVBoxLayout(toolbar)
-            header_layout.setContentsMargins(0, 0, 0, 0)
-            header_layout.setSpacing(8)
-            bar = QHBoxLayout()
-            bar.setContentsMargins(0, 0, 0, 0)
-            header_layout.addLayout(bar)
+            target_bar = QHBoxLayout(toolbar)
+            target_bar.setContentsMargins(0, 0, 0, 0)
         else:
             toolbar.setProperty("variant", "toolbar")
             bar = QHBoxLayout(toolbar)
             bar.setContentsMargins(10, 8, 10, 8)
-        bar.setSpacing(8)
-
-        self.doc_label = QLabel("当前文档：未选择")
-        self.doc_label.setProperty("role", "caption")
-        self.doc_label.setWordWrap(self._embedded)
-        bar.addWidget(self.doc_label, 1)
-        self.connect_btn = QPushButton("连接当前文档")
-        self.connect_btn.setToolTip("读取当前文档中允许回写的子表")
-        self.connect_btn.clicked.connect(self.on_connect)
-        bar.addWidget(self.connect_btn)
-        self.refresh_btn = QPushButton("刷新字段")
-        self.refresh_btn.setToolTip("重新读取字段与云端记录")
-        self.refresh_btn.setEnabled(False)
-        self.refresh_btn.clicked.connect(self.load_fields)
-        bar.addWidget(self.refresh_btn)
-        self.conn_status = QLabel("")
-        self.conn_status.setProperty("role", "caption")
-        bar.addWidget(self.conn_status)
+            bar.setSpacing(8)
+            self.doc_label = QLabel()
+            self.doc_label.setProperty("role", "caption")
+            bar.addWidget(self.doc_label, 1)
+            target_bar = QHBoxLayout()
         layout.addWidget(toolbar)
-        target_bar = QHBoxLayout()
+        target_bar.setSpacing(8)
         target_bar.addWidget(QLabel("目标子表"))
         self.sheet_combo = QComboBox()
         self.sheet_combo.setMinimumWidth(128 if self._embedded else 140)
@@ -111,10 +96,25 @@ class TcDocMappingPanel(QWidget):
         self.sheet_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.sheet_combo.currentIndexChanged.connect(self.on_sheet_changed)
         target_bar.addWidget(self.sheet_combo, 1)
+        self.connect_btn = QPushButton("连接当前文档")
+        self.connect_btn.setToolTip("读取当前文档中允许回写的子表")
+        self.connect_btn.clicked.connect(self.on_connect)
+        self.refresh_btn = QPushButton("刷新字段")
+        self.refresh_btn.setToolTip("重新读取字段与云端记录")
+        self.refresh_btn.setEnabled(False)
+        self.refresh_btn.clicked.connect(self.load_fields)
+        self.conn_status = QLabel()
+        self.conn_status.setProperty("role", "caption")
         if self._embedded:
-            header_layout.addLayout(target_bar)
+            target_bar.addWidget(self.connect_btn)
+            self.conn_status.setWordWrap(True)
         else:
+            bar.addWidget(self.connect_btn)
+            bar.addWidget(self.refresh_btn)
+            bar.addWidget(self.conn_status)
             layout.addLayout(target_bar)
+        self.log_btn = QPushButton("任务日志")
+        target_bar.addWidget(self.log_btn)
 
         self.busy_bar = QProgressBar()
         self.busy_bar.setRange(0, 0)
@@ -127,11 +127,12 @@ class TcDocMappingPanel(QWidget):
         self.cancel_btn.setVisible(False)
         layout.addWidget(self.cancel_btn, alignment=Qt.AlignRight)
 
-        self.content_tabs = QTabWidget()
+        self.content_stack = QStackedWidget()
         self.cloud_page = self._build_cloud_page()
-        self.content_tabs.addTab(self.cloud_page, "云端数据")
+        self.content_stack.addWidget(self.cloud_page)
         log_page = QWidget()
         log_layout = QVBoxLayout(log_page)
+        log_layout.setContentsMargins(0, 0, 0, 0)
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(3000)
@@ -139,8 +140,12 @@ class TcDocMappingPanel(QWidget):
         clear_btn = QPushButton("清空日志")
         clear_btn.clicked.connect(self.log_view.clear)
         log_layout.addWidget(clear_btn, alignment=Qt.AlignRight)
-        self.content_tabs.addTab(log_page, "任务日志")
-        layout.addWidget(self.content_tabs, 1)
+        self.content_stack.addWidget(log_page)
+        self.log_btn.clicked.connect(lambda: self.content_stack.setCurrentIndex(
+            1 - self.content_stack.currentIndex()))
+        self.content_stack.currentChanged.connect(
+            lambda index: self.log_btn.setText("返回表格" if index else "任务日志"))
+        layout.addWidget(self.content_stack, 1)
 
         self._buttons.extend([
             self.connect_btn, self.refresh_btn, self.cloud_columns_btn,
@@ -151,33 +156,40 @@ class TcDocMappingPanel(QWidget):
         self._controls.extend([self.sheet_combo, self.cloud_table, self.cloud_search])
 
     def _build_cloud_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        card = QGroupBox("云端数据")
+        card = QFrame()
+        card.setProperty("variant", "card")
         box = QVBoxLayout(card)
-        hint = QLabel("双击可写字段即可编辑草稿；勾选记录选择回写范围，预览确认后逐条回写。")
-        hint.setProperty("role", "caption")
-        hint.setWordWrap(True)
-        box.addWidget(hint)
+        box.setContentsMargins(12, 10, 12, 10)
+        box.setSpacing(8)
         bar = QHBoxLayout()
         self.cloud_info = QLabel("连接文档并选择目标子表后加载云端数据")
         self.cloud_info.setProperty("role", "caption")
-        bar.addWidget(self.cloud_info, 1)
+        self.cloud_info.setWordWrap(True)
+        if self._embedded:
+            status = QVBoxLayout()
+            status.setSpacing(0)
+            status.addWidget(self.conn_status)
+            status.addWidget(self.cloud_info)
+            bar.addLayout(status, 1)
+        else:
+            bar.addWidget(self.cloud_info, 1)
         self.cloud_search = QLineEdit()
         self.cloud_search.setPlaceholderText("搜索云端记录")
         self.cloud_search.setClearButtonEnabled(True)
-        self.cloud_search.setMinimumWidth(180)
+        self.cloud_search.setMinimumWidth(140 if self._embedded else 180)
         self.cloud_search.textChanged.connect(self._cloud_search_changed)
         bar.addWidget(self.cloud_search)
         self.cloud_columns_btn = QPushButton("选择显示列")
         self.cloud_columns_btn.clicked.connect(self._choose_cloud_columns)
         bar.addWidget(self.cloud_columns_btn)
+        if self._embedded:
+            bar.addWidget(self.refresh_btn)
         self.cloud_reload_btn = QPushButton("刷新云端")
         self.cloud_reload_btn.clicked.connect(self.reload_cloud)
         bar.addWidget(self.cloud_reload_btn)
         box.addLayout(bar)
-        self.cloud_table = self._make_table([""])
+        self.cloud_table = self._make_table()
+        self.cloud_table.setToolTip("按住 Shift 滚动滚轮可横向浏览，双击可写字段编辑草稿。")
         self.cloud_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._cloud_sorter = table_sort.install_callback(
             self.cloud_table, self._sort_cloud, skip_columns=(0,), tri_state=True)
@@ -213,8 +225,7 @@ class TcDocMappingPanel(QWidget):
         self.cloud_apply_btn.clicked.connect(self._preview_cloud_updates)
         actions.addWidget(self.cloud_apply_btn)
         box.addLayout(actions)
-        layout.addWidget(card)
-        return page
+        return card
 
     def _cloud_search_changed(self, text: str) -> None:
         self._cloud_query = str(text or "").strip().casefold()
@@ -239,10 +250,9 @@ class TcDocMappingPanel(QWidget):
     def _cloud_field_ids(self) -> list[str]:
         valid = [str(fid) for fid, field in self.field_by_id.items()
                  if field.get("fieldTitle")]
-        if not self._cloud_visible_fields:
-            self._cloud_visible_fields = valid[:8]
-        self._cloud_visible_fields = [fid for fid in self._cloud_visible_fields if fid in valid]
-        return self._cloud_visible_fields
+        # 空选列配置表示显示全部，刷新字段后新增列也应直接可见。
+        selected = set(self._cloud_visible_fields)
+        return [fid for fid in valid if fid in selected] or valid
 
     def _choose_cloud_columns(self) -> None:
         if not self.fields:
@@ -284,7 +294,7 @@ class TcDocMappingPanel(QWidget):
         if not selected:
             QMessageBox.information(self, "需要显示字段", "至少选择一个云端字段")
             return
-        self._cloud_visible_fields = selected
+        self._cloud_visible_fields = selected if len(selected) < len(checks) else []
         self._render_cloud_table()
 
     def _sort_cloud(self, *_args) -> None:
@@ -410,6 +420,9 @@ class TcDocMappingPanel(QWidget):
             if not self.fields or not self._cloud_loaded:
                 self.cloud_table.setRowCount(0)
                 self.cloud_table.setColumnCount(0)
+                self._cloud_columns = []
+                self._cloud_sorter.col = -1
+                self.cloud_table.horizontalHeader().setSortIndicatorShown(False)
                 self.cloud_info.setText("连接文档并选择目标子表后加载云端数据")
                 self.cloud_page_label.setText("第 1 / 1 页 · 共 0 条")
                 self.cloud_prev_btn.setEnabled(False)
@@ -419,12 +432,20 @@ class TcDocMappingPanel(QWidget):
             ids = self._cloud_field_ids()
             fields = [self.field_by_id[fid] for fid in ids]
             titles = [str(field.get("fieldTitle") or "") for field in fields]
-            headers = ["选择"] + titles
-            self.cloud_table.setColumnCount(len(headers))
-            self.cloud_table.setHorizontalHeaderLabels(headers)
+            columns = list(zip(ids, titles))
+            if columns != self._cloud_columns:
+                # 选列后仍按原字段排序，避免同一列号落到另一个字段。
+                sorter = self._cloud_sorter
+                if 0 < sorter.col <= len(self._cloud_columns):
+                    fid = self._cloud_columns[sorter.col - 1][0]
+                    sorter.col = ids.index(fid) + 1 if fid in ids else -1
+                self._cloud_columns = columns
+                self.cloud_table.setColumnCount(1 + len(titles))
+                self.cloud_table.setHorizontalHeaderLabels(["选择"] + titles)
+                sorter._update_indicator()
+                configure_sheet_columns(self.cloud_table, fixed={0: 56})
+                self.cloud_table.horizontalScrollBar().setValue(0)
             records = self._cloud_filtered_records()
-            if self._cloud_sorter.col >= len(headers):
-                self._cloud_sorter.col = -1
             records = self._ordered(records, self._cloud_sorter, lambda rec, col:
                 str(rec.get("recordID") or "") if col == 0 else
                 openapi.display_value(fields[col - 1], (rec.get("values") or {}).get(
@@ -455,9 +476,8 @@ class TcDocMappingPanel(QWidget):
                     cell.setToolTip(original if shown == original else f"云端：{original}\n草稿：{shown}")
                     if int(field.get("fieldType") or 0) not in workflow.CLOUD_EDITABLE_TYPES:
                         cell.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                        cell.setToolTip("此字段只读")
+                        cell.setToolTip(f"此字段只读\n{original}" if original else "此字段只读")
                     self.cloud_table.setItem(row_no, col_no, cell)
-            table_columns.fit_table_columns(self.cloud_table)
             self.cloud_page_label.setText(
                 f"第 {self._cloud_page} / {pages} 页 · 共 {len(records)} 条")
             self.cloud_prev_btn.setEnabled(self._cloud_page > 1 and not self._busy)
@@ -547,7 +567,9 @@ class TcDocMappingPanel(QWidget):
                    for rid, values in self._cloud_drafts.items()
                    if rid in self._cloud_selected and values]
         try:
-            plans = workflow.prepare_cloud_updates(self.field_by_id, self._cloud_records, updates)
+            plans = workflow.prepare_cloud_updates(
+                self.field_by_id, self._cloud_records, updates,
+                file_id=self.file_id, sheet_id=self.sheet_combo.currentData())
         except workflow.MappingError as exc:
             QMessageBox.warning(self, "无法预览修改", str(exc))
             return
@@ -699,18 +721,13 @@ class TcDocMappingPanel(QWidget):
             return False
         return True
 
-    def _make_table(self, headers: list[str]) -> QTableWidget:
-        table = QTableWidget(0, len(headers))
-        table.setHorizontalHeaderLabels(headers)
+    def _make_table(self) -> QTableWidget:
+        table = QTableWidget()
         table.verticalHeader().setVisible(False)
-        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setWordWrap(False)
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setAlternatingRowColors(True)
         table.horizontalHeader().setToolTip("点击表头排序（升序 → 降序 → 默认）")
-        header = table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.Interactive)
-        header.setStretchLastSection(True)
-        table_columns.configure_table_columns(table, auto_fit=True)
         return table
 
     @staticmethod
@@ -771,13 +788,12 @@ class TcDocMappingPanel(QWidget):
 
     def _update_doc_label(self) -> None:
         doc = self.doc
-        if not doc:
-            self.doc_label.setText("当前文档：未选择（先在页面顶部选择文档）")
-            self.connect_btn.setEnabled(False)
-            return
-        self.connect_btn.setEnabled(not self._busy)
+        self.connect_btn.setEnabled(bool(doc) and not self._busy)
+        if self._embedded:
+            return  # 页面顶部已经提供文档选择。
         self.doc_label.setText(
-            f"当前文档：{doc.get('name') or doc.get('key')}（{doc.get('kind') or '?'}）")
+            f"当前文档：{doc.get('name') or doc.get('key')}（{doc.get('kind') or '?'}）"
+            if doc else "当前文档：未选择（先在页面顶部选择文档）")
 
     def log(self, text: str) -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
@@ -926,7 +942,7 @@ class TcDocMappingPanel(QWidget):
             self.sheet_combo.blockSignals(False)
             self.conn_status.setText(f"已连接 · {len(self.sheets)} 个可写子表")
             self.refresh_btn.setEnabled(True)
-            self.content_tabs.setCurrentIndex(0)
+            self.content_stack.setCurrentIndex(0)
             if not self.sheets or self.sheet_combo.currentIndex() < 0:
                 self.log("文档里没有允许回写的子表")
                 return

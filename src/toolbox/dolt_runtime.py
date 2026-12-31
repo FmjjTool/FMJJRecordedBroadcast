@@ -40,6 +40,18 @@ def module_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def builtin_dolt_exe() -> Path:
+    """项目内置 Dolt：开发态 src/toolbox/bin/dolt/dolt.exe，打包后 _MEIPASS/toolbox/bin/dolt/dolt.exe。"""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS) / "toolbox" / "bin" / "dolt" / "dolt.exe"
+    return module_root() / "src" / "toolbox" / "bin" / "dolt" / "dolt.exe"
+
+
+def _is_legacy_dolt_exe(path: Path) -> bool:
+    parts = [part.lower() for part in path.parts]
+    return parts[-5:] == ["runtime", "dolt", "dolt-windows-amd64", "bin", "dolt.exe"]
+
+
 def config_path() -> Path:
     raw = os.environ.get("FMJJ_DOLT_CONFIG", "").strip()
     if raw:
@@ -125,9 +137,14 @@ def _parse_config(path: Path) -> DoltConfig | None:
         index[_norm_key(entry.path)] = entry
         # 兼容相对路径 / 未解析路径
         index[_norm_key(root / rel)] = entry
-    dolt_exe = Path(str(data.get("dolt_exe") or ""))
+    raw_exe = str(data.get("dolt_exe") or "")
+    dolt_exe = Path(raw_exe)
     if not dolt_exe.is_absolute():
         dolt_exe = (root / dolt_exe).resolve()
+    builtin_exe = builtin_dolt_exe()
+    if builtin_exe.is_file() and (not raw_exe.strip() or _is_legacy_dolt_exe(dolt_exe)
+                                  or not dolt_exe.is_file()):
+        dolt_exe = builtin_exe
     data_dir = Path(str(data.get("data_dir") or ""))
     if not data_dir.is_absolute():
         data_dir = (root / data_dir).resolve()

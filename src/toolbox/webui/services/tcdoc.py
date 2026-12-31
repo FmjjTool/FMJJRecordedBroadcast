@@ -6,10 +6,11 @@
 
 from __future__ import annotations
 
+import secrets
 import threading
 
 from toolbox.tcdoc import config
-from toolbox.tcdoc import display_config, metrics_reader, push_history, table_cache
+from toolbox.tcdoc import display_config, metrics_reader, push_history, table_cache, table_scope
 from toolbox.tcdoc import job as tcdoc_job
 from toolbox.webui.errors import Conflict
 from toolbox.webui.jobs import JobCancelled
@@ -55,6 +56,8 @@ class TCDocService:
         self._lock = threading.Lock()
         from toolbox.webui_tcdoc_mapping import MappingSessions
         self._mapping = MappingSessions()
+        self._mapping_views: dict[str, tuple[str, str]] = {}
+        self._views_lock = threading.Lock()
 
     def data_protection(self) -> dict:
         from toolbox.tcdoc import data_protection
@@ -94,6 +97,8 @@ class TCDocService:
         return {
             "docs": doc_rows,
             "selected": doc_key,
+            # 仅用于决定是否展示回写入口，实际授权仍由云端用例逐表核验。
+            "is_writeback_doc": doc_key == table_scope.DOC_KEY,
             "auto": display["auto"],
             "latest": latest,
             "daily": daily,
@@ -355,27 +360,59 @@ class TCDocService:
     def writeback_preview(self, tab: str, days: int, limit: int) -> dict:
         return _write_module().preview(tab, days, limit)
 
+    def _mapping_session(self, view):
+        """只接受本服务已完成的读取任务所绑定的页面引用。"""
+        if isinstance(view, str) and len(view) == 32:
+            with self._views_lock:
+                entry = self._mapping_views.get(view)
+            if entry:
+                job = self.jobs.get(entry[0])
+                if (job and job.status == "done" and job.kind in {
+                        "tcdoc_mapping_cloud_schema", "tcdoc_mapping_cloud_refresh"}):
+                    return entry[1]
+        raise ValueError("云端表格视图已失效，请刷新页面后重新读取")
+
     def mapping_cloud_rows(self, session: str, page: int, query: str,
                            sort_column: str, direction: str, visible: list[str]) -> dict:
-        return self._mapping.cloud_rows(session, page, query, sort_column, direction, visible)
+        return self._mapping.cloud_rows(self._mapping_session(session), page, query,
+                                        sort_column, direction, visible)
 
     def start_mapping_cloud(self, operation: str, payload: dict) -> dict:
         if self.jobs is None:
             raise ValueError("任务服务不可用")
         payload = dict(payload or {})
+        reading = operation in {"schema", "refresh"}
+        previous = payload.pop("session", "")
+        view = secrets.token_hex(16) if reading else ""
+
         def run(job):
             cancelled = lambda: bool(job.cancel_requested)
-            if operation in {"schema", "refresh"}:
-                return self._mapping.cloud_schema(
+            if reading:
+                result = self._mapping.cloud_schema(
                     str(payload.get("tab") or "official"), job.log, cancelled,
-                    str(payload.get("session") or ""), preserve_undo=operation == "refresh")
+                    self._mapping_session(previous) if previous else "",
+                    preserve_undo=operation == "refresh")
+                # 内部编辑会话不进入公开任务结果。只在提交响应中返回独立视图引用，
+                # 关联随读取任务回收，字段、预览、确认与写入校验仍由原用例执行。
+                session = result.pop("session", None)
+                if session and not result.get("cancelled"):
+                    with self._views_lock:
+                        self._mapping_views = {
+                            key: value for key, value in self._mapping_views.items()
+                            if key != previous and self.jobs.get(value[0]) is not None}
+                        self._mapping_views[view] = (job.id, session)
+                return result
+            payload["session"] = self._mapping_session(previous)
             if operation == "preview":
                 return self._mapping.cloud_preview(payload, job.log, cancelled)
             if operation == "apply":
                 return self._mapping.cloud_execute(payload, job.log, cancelled)
             raise ValueError("云端映射操作无效")
         job = self.jobs.submit("tcdoc_mapping_cloud_" + operation, run)
-        return {"job": job.id}
+        return {"job": job.id, "view": view} if reading else {"job": job.id}
+
+    def writeback_review(self, payload):
+        return _write_module().prepare_upload(payload.get('tab'), payload.get('key'), payload.get('days'))
 
     def start_writeback_upload(self, payload: dict) -> dict:
         if self.jobs is None:
@@ -386,8 +423,8 @@ class TCDocService:
         key = str(payload.get("key") or "").strip()
         if not key:
             raise ValueError("请选择要写入的记录")
-        if not payload.get("confirmed"):
-            raise ValueError("缺少写入确认")
+        if payload.get('confirmed') is not True or not payload.get('preview_id'):
+            raise ValueError('请先校对并确认写入')
         try:
             days = int(payload.get("days") or 30)
         except (TypeError, ValueError):
@@ -395,10 +432,10 @@ class TCDocService:
         _write_module().ensure_uploadable(tab)
         job = self.jobs.submit(
             "tcdoc_write",
-            lambda task: self._writeback_job(task, tab, key, days))
+            lambda task: self._writeback_job(task, tab, key, days, payload["preview_id"]))
         return {"job": job.id}
 
-    def _writeback_job(self, job, tab: str, key: str, days: int) -> dict:
+    def _writeback_job(self, job, tab: str, key: str, days: int, preview_id) -> dict:
         module = _write_module()
 
         def progress(done, total, name) -> None:
@@ -410,7 +447,7 @@ class TCDocService:
 
         try:
             return module.upload_single(
-                tab, key, confirmed=True, days=days, on_progress=progress,
+                tab, key, confirmed=True, days=days, on_progress=progress, preview_id=preview_id,
                 is_cancelled=cancelled)
         except module.TcdocWriteCancelled as exc:
             raise JobCancelled(str(exc)) from exc
@@ -428,6 +465,11 @@ class TCDocService:
             str(payload.get("tab") or ""),
             str(payload.get("query") or ""), limit)
 
+    def edit_review(self, payload):
+        return _edit_module().prepare_change(payload.get('tab'), payload.get('mode'),
+                                              payload.get('record_ids'), payload.get('values', {}),
+                                              payload.get('view_id'))
+
     def edit_update(self, payload: dict) -> dict:
         payload = payload or {}
         values = payload.get("values")
@@ -436,7 +478,7 @@ class TCDocService:
         return _edit_module().update(
             str(payload.get("tab") or ""),
             str(payload.get("record_id") or ""),
-            values, bool(payload.get("confirmed")))
+            values, payload.get("confirmed"), preview_id=payload.get("preview_id"))
 
     def edit_delete(self, payload: dict) -> dict:
         payload = payload or {}
@@ -445,7 +487,7 @@ class TCDocService:
             raise ValueError("记录清单格式错误")
         return _edit_module().delete(
             str(payload.get("tab") or ""), ids,
-            bool(payload.get("confirmed")))
+            payload.get("confirmed"), preview_id=payload.get("preview_id"))
 
     def bridge_overview(self) -> dict:
         return _bridge_module().overview()
@@ -488,7 +530,12 @@ class TCDocService:
             days = 365
         return _image_module().apply(keys, days, bool(payload.get("confirmed")))
 
-    def start_bridge_refresh(self) -> dict:
+    def bridge_review(self, payload):
+        return _bridge_module().prepare_upload(payload)
+
+    def start_bridge_refresh(self, payload=None) -> dict:
+        if not payload or not payload.get("doc_key") or not payload.get("tab_id"):
+            raise ValueError("请先选择要刷新的表格")
         if self.jobs is None:
             raise ValueError("任务服务不可用")
         if not self._lock.acquire(blocking=False):
@@ -497,16 +544,10 @@ class TCDocService:
 
         def run(job):
             try:
-                job.log("同步前刷新：采集平台资料 + 拉取腾讯文档…")
-                result = module.refresh(on_status=lambda text: job.log(str(text)))
+                job.log("正在刷新选中表…")
+                result = module.refresh(payload, on_status=lambda text: job.log(str(text)))
                 if not result or not result.get("ok"):
-                    detail = "；".join(
-                        f"{label}：{'成功' if (result.get('steps') or {}).get(key, {}).get('ok') else '失败'}"
-                        for key, label in (("info", "信息获取"),
-                                           ("tracker", "网媒账号追踪"),
-                                           ("tcdoc", "拉取腾讯文档")))
-                    raise RuntimeError(
-                        f"{result.get('message') or '刷新未完成'}（{detail}）")
+                    raise RuntimeError((result or {}).get('message') or '同步前刷新未完成')
                 job.log("刷新完成，已允许上传")
                 return {"ok": True, "ts": result.get("ts") or "",
                         "steps": result.get("steps") or {}}

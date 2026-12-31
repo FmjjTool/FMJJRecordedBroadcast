@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import threading
+import time
+from copy import deepcopy
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -11,7 +13,8 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 
 from toolbox.output_privacy import clean_text, public_payload
-from toolbox.tcdoc import bridge, data_protection, field_maps, protection_rules
+from toolbox.tcdoc import bridge, data_protection, field_maps, protection_rules, table_scope
+from toolbox.tcdoc.proofreading import business, candidates, matching
 from toolbox.tcdoc import import_pending as pending
 from toolbox.tcdoc.import_local import (
     ImportErrorDetail, LocalImage, LocalImportClient, ManagedAuth, validate_target,
@@ -278,18 +281,8 @@ def prepare_entry(entry: dict, doc_key: str, tab_id: str) -> list[dict]:
     return [_with_media(entry, row, keys[0])]
 
 
-def _canonical_link(link):
-    # B 站同一条动态既有 t 链接，也有新版 opus 链接。
-    match = re.fullmatch(r"https?://(?:(?:m|www)\.)?bilibili\.com/opus/(\d+)/?(?:[?#].*)?", link)
-    return f"https://t.bilibili.com/{match[1]}" if match else link
-
-
-def _link_key(link):
-    try:
-        key = pending.link_key(_canonical_link(link.strip()))
-    except ValueError:
-        return None
-    return key.lower() if key and key.startswith("xiaohongshu:") else key
+_canonical_link = matching.canonical_link
+_link_key = matching.link_key
 
 
 def _entry_row(entry, index):
@@ -366,50 +359,12 @@ def prepare_request(entry: dict, target: dict, *, cancel=None,
                                    source="资产页单条上传", fields=fields, cancel=cancel)
 
 
-def _cell_keys(cell):
-    """兼容旧行直接保存的原帖文本和腾讯链接单元格。"""
-    for part in cell if isinstance(cell, list) else [cell]:
-        if isinstance(part, dict):
-            part = part.get("link") or part.get("text")
-        if part is None:
-            continue
-        if not isinstance(part, str):
-            raise ImportErrorDetail("云端作品链接格式异常，请检查官方动态表")
-        yield _link_key(part)
-
-
 def _cloud_links(fields, rows):
-    # 不能把缺列、错误映射或无效响应当成一张空表。
-    names = [field_maps.target(OFFICIAL_DOC, OFFICIAL_POSTS_TAB, name) for name in _LINKS]
-    for name in names:
-        aliases = {name, "链接"} if name == "作品链接" else {name}
-        hits = [f for f in fields if f.get("fieldTitle") in aliases]
-        if not name or len(hits) != 1 or hits[0].get("fieldType") != 8:
-            raise ImportErrorDetail("无法唯一核对作品链接和动态链接，请检查官方动态表的字段映射")
-    if len(set(names)) != len(names) or not isinstance(rows, list) or any(
-            not isinstance(r, dict) or not r.get("recordID") or not isinstance(r.get("values"), dict)
-            for r in rows):
-        raise ImportErrorDetail("官方动态记录或链接列异常，无法核验，请检查目标表")
-    cloud = pending.remote_keys(rows, OFFICIAL_DOC, OFFICIAL_POSTS_TAB, cell_keys=_cell_keys)
-    # 旧表可能只留作品 ID。必须由平台给 ID 定界，不能用裸数字跨平台匹配。
-    id_col = field_maps.target(OFFICIAL_DOC, OFFICIAL_POSTS_TAB, "作品ID")
-    platform_col = field_maps.target(OFFICIAL_DOC, OFFICIAL_POSTS_TAB, "发布平台")
-    for row in rows:
-        values = row["values"]
-        if not id_col or not platform_col or not values.get(id_col):
-            continue
-        platform = bridge._cell_text(values.get(platform_col)).strip().lower()
-        platform = bridge.CN_TO_PLATFORM.get(platform, platform)
-        if platform not in bridge.PLATFORM_TO_CN:
-            continue
-        vid = bridge._cell_text(values[id_col]).strip()
-        if not re.fullmatch(r"[a-zA-Z0-9_-]+", vid):
-            continue
-        item = {"platform": platform, "video_id": vid}
-        key = _link_key(bridge._page_url(item) or bridge._dyn_url(item))
-        if key:
-            cloud.setdefault(key, []).append(row["recordID"])
-    return cloud
+    try:
+        names = matching.columns("posts", OFFICIAL_DOC, OFFICIAL_POSTS_TAB, fields, direct=True)
+        return matching.index("posts", names, rows, explain=True, fields=fields)
+    except ValueError as exc:
+        raise ImportErrorDetail(str(exc)) from None
 
 
 def _client():
@@ -434,9 +389,28 @@ class UploadReview:
         self._record_row_indexes = []
         self._fields = None
         self._live_checked = False
+        self._plan = None
+        self._client = self._cloud = None
+        self._attachments = {}
+        self._selection = table_scope.selection_revision(OFFICIAL_DOC)
+        self._expires = time.monotonic() + business.PLAN_TTL
+        self._when = datetime.now(bridge.BEIJING_TZ)
         self._mapping = field_maps.signature(OFFICIAL_DOC, OFFICIAL_POSTS_TAB)
         self._submitted = threading.Lock()
         self._state_lock = threading.RLock()
+
+    @property
+    def plan_name(self):
+        return (self._plan or {}).get('name') or '官方动态内置规则'
+
+    @property
+    def remark(self):
+        return bridge.auto_remark(self._when)
+
+    def rule_plan(self):
+        if self._plan != candidates.rules(OFFICIAL_DOC, OFFICIAL_POSTS_TAB, 'direct'):
+            raise ImportErrorDetail('关联的上传方案已变化，请重新核验')
+        return deepcopy(self._plan)
 
     @property
     def count(self):
@@ -447,8 +421,10 @@ class UploadReview:
         self.check_cancelled()
         if self._submitted.locked():
             raise ImportErrorDetail("本次核验已提交，请重新核对云端记录")
-        if field_maps.signature(OFFICIAL_DOC, OFFICIAL_POSTS_TAB) != self._mapping:
-            raise ImportErrorDetail("字段映射已变化，请重新核验")
+        if (time.monotonic() >= self._expires
+                or table_scope.selection_revision(OFFICIAL_DOC) != self._selection
+                or field_maps.signature(OFFICIAL_DOC, OFFICIAL_POSTS_TAB) != self._mapping):
+            raise ImportErrorDetail('校对已过期、字段映射或子表勾选已变化，请重新核验')
 
     def _record_at(self, row_index):
         self._check_editable()
@@ -519,7 +495,9 @@ class UploadReview:
                 else:
                     value = self._edit_value(value, kind)
                 result.append({"name": title, "label": title, "kind": kind,
-                               "value": value, "choices": options})
+                               "value": value, "choices": options,
+                               "source": self.rows[row_index].get('source', {}).get(internal, ''),
+                               "suffix": self.remark if internal in bridge.REMARK_ALIASES else ''})
             return result
 
     def _validate_record(self, record, *, allow_incomplete=False):
@@ -633,48 +611,24 @@ class UploadReview:
         if self._cancel is not None and self._cancel():
             raise ImportErrorDetail("已停止，未继续处理后续作品")
 
-    def check_target(self, client, records):
+    def _attachment_state(self, record):
+        return [(key, business._image_origin(i.path, self._cancel, root=i.media_root), i.upload_name, i.digest)
+                for key in ('_images', '_comment_images') for i in record.get(key, ())]
+
+    def checked_snapshot(self, client, records):
         validate_target(client.doc_key, client.tab_id)
-        if ((client.doc_key, client.tab_id) != (OFFICIAL_DOC, OFFICIAL_POSTS_TAB)
-                or records is not self._records or not self._submitted.locked()
-                or [r["key"] for r in records] != list(self._keys)
-                or [r["columns"] for r in records] != self._columns
-                or any(r.get("_existing") for r in records)):
-            raise ImportErrorDetail("上传范围已变化，请重新核验")
+        if (not self._live_checked or self._client is not client or records is not self._records
+                or (client.doc_key, client.tab_id) != (OFFICIAL_DOC, OFFICIAL_POSTS_TAB)
+                or not self._submitted.locked() or time.monotonic() >= self._expires
+                or table_scope.selection_revision(OFFICIAL_DOC) != self._selection
+                or field_maps.signature(OFFICIAL_DOC, OFFICIAL_POSTS_TAB) != self._mapping
+                or [r['key'] for r in records] != list(self._keys)
+                or [r['columns'] for r in records] != self._columns
+                or any(self._attachment_state(r) != self._attachments.get(r['key']) for r in records)):
+            raise ImportErrorDetail('本次核验范围、字段或附件已变化，请重新核对后上传')
         self.check_cancelled()
-
-    def known_keys(self, fields, rows, *, saved_key=None):
-        if field_maps.signature(OFFICIAL_DOC, OFFICIAL_POSTS_TAB) != self._mapping:
-            raise ImportErrorDetail("字段映射已变化，请重新核验")
-        cloud = _cloud_links(fields, rows)
-        known = set()
-        for key, identities in self._keys.items():
-            matches = {rid for identity in identities for rid in cloud.get(identity, ())}
-            if key == saved_key and len(matches) != 1:
-                raise ImportErrorDetail("读回时原帖链接未唯一匹配，已停止，请核对官方动态表")
-            if matches:
-                known.add(key)
-        return known
-
-    def check_choices(self, values, kinds):
-        # 有同名但不唯一的选项时 make_plan 可能只返回文本，不可当成已批准的新选项。
-        for title, kind in kinds.items():
-            if kind not in (9, 17):
-                continue
-            for choice in values.get(title) or []:
-                if not choice.get("id") and choice.get("text") not in self.new_options.get(title, ()):
-                    raise ImportErrorDetail("下拉选项未唯一匹配，请检查官方动态表的选项")
-
-    def begin_write(self):
-        """在公共写入锁内复核本次预览确实来自实时云端读取，失败或未知结果也不复用。"""
-        self.check_cancelled()
-        if not self._live_checked:
-            raise ImportErrorDetail("尚未核对云端记录，请重新核验后上传")
-        from toolbox import sync_refresh
-        # 资产上传也会改变云端数据，作废可能残留的中间层刷新凭证。
-        sync_refresh.invalidate("资产上传即将提交")
-        if sync_refresh.is_fresh()[0]:
-            raise ImportErrorDetail("刷新状态未能作废，本次未上传")
+        self.rule_plan()
+        return self._fields, self._cloud
 
     def submit(self, *, confirmed, allow_new_options=False, emit=lambda _event: None):
         with self._state_lock:
@@ -691,19 +645,15 @@ class UploadReview:
                 raise ImportErrorDetail("请先确认本次需要新增的下拉选项")
             if not self._submitted.acquire(blocking=False):
                 raise ImportErrorDetail("本次核验已提交，请重新核对云端记录")
-        receipt = pending.run(
-            _client(), self._records, apply=True, verify_each=True, profile="posts",
-            emit=emit, approved_options=self.new_options, post_review=self,
-            allow_new_options=bool(self.new_options),
-            source="作品直传" if self._single else "作品批量直传")
-        receipt["bypass"] = self.bypass
-        added = {item["key"] for item in receipt["added"]}
-        receipt["created_options"] = {}
-        for title, names in self.new_options.items():
-            used = {record["columns"][title].strip() for record in self._records if record["key"] in added}
-            created = [name for name in names if name in used]
-            if created:
-                receipt["created_options"][title] = created
+        payload, preview = pending.prepare_upload(
+            {'doc_key': OFFICIAL_DOC, 'tab_id': OFFICIAL_POSTS_TAB, 'tab_name': '官方动态'},
+            self._records, profile='posts', origin='direct', client=self._client,
+            emit=emit, direct_review=self, cancel=self._cancel,
+            source='作品直传' if self._single else '作品批量直传')
+        receipt = pending.run_proofread(
+            payload, preview, [a['source_id'] for a in preview['actions']],
+            client=self._client, emit=emit, approved_options=self.new_options, cancel=self._cancel)
+        receipt['bypass'] = self.bypass
         return receipt
 
 
@@ -724,12 +674,13 @@ def review_entries(entries, *, check_only=False, single=False, cancel=None,
     review.check_cancelled()
     records = client.get_records()
     review.check_cancelled()
-    cloud = _cloud_links(fields, records)
+    cloud, reasons = _cloud_links(fields, records)
     review.check_cancelled()
+    review._client, review._cloud = client, records
     review._live_checked = True
     index = bridge._index_of(records, *target)
     seen = {}
-    candidates = []
+    todo = []
     for number, entry in enumerate(entries, 1):
         review.check_cancelled()
         result = {"title": clean_text(str(entry.get("title") or "无标题")),
@@ -745,21 +696,25 @@ def review_entries(entries, *, check_only=False, single=False, cancel=None,
         matches = {rid for key in keys for rid in cloud.get(key, ())}
         previous = next((seen[key] for key in keys if key in seen), None)
         if matches:
-            result.update(status="已上传", detail=f"云端匹配 {len(matches)} 条")
+            reason = '、'.join(dict.fromkeys(reasons[key] for key in keys if key in cloud))
+            result.update(status='已上传', detail=f'按{reason}匹配 {len(matches)} 条' if len(matches) == 1
+                          else f'按{reason}匹配多条，请人工核对')
         elif previous:
             result.update(status="本批重复", detail=f"与第 {previous} 条相同")
         else:
             result.update(status="未查到")
             if not check_only:
-                candidates.append((entry, row, keys, result, len(review.rows) - 1))
+                todo.append((entry, row, keys, result, len(review.rows) - 1))
         for key in keys:
             seen.setdefault(key, number)
-    if not candidates:
+    if not todo:
         return review
-    data_protection.validate_batch_count(len(candidates))
-    for number, (entry, row, keys, result, row_index) in enumerate(candidates, 1):
+    data_protection.validate_batch_count(len(todo))
+    rule_target = {'doc_key': OFFICIAL_DOC, 'tab_id': OFFICIAL_POSTS_TAB, 'tab_name': '官方动态'}
+    planned = []
+    for number, (entry, row, keys, result, row_index) in enumerate(todo, 1):
         review.check_cancelled()
-        emit({"phase": "preparing", "current": number, "total": len(candidates)})
+        emit({"phase": "preparing", "current": number, "total": len(todo)})
         # 原始日期先过内容防护，避免桥接归一化或下方待补齐路径隐藏不安全内容。
         review._edit_value(entry.get("publish_time") or "", "choice")
         try:
@@ -767,6 +722,21 @@ def review_entries(entries, *, check_only=False, single=False, cancel=None,
         except ImportErrorDetail:
             result.update(status="无法上传", detail="请检查本地图片、格式和数量（最多 20 张）")
             continue
+        planned.append((record, keys, result, row_index))
+    if not planned:
+        return review
+    with field_maps.snapshot(*target) as pairs:
+        mapped, review._plan = candidates.apply([item[0] for item in planned], rule_target,
+                                                business._fields(fields), 'posts', 'direct', pairs,
+                                                cancel=cancel)
+    for record, (original, keys, result, row_index) in zip(mapped, planned):
+        review.check_cancelled()
+        if review._plan and review._plan['row_policy']['unmatched'] == 'skip':
+            result.update(status='已跳过', detail='关联方案已选择跳过未匹配的作品')
+            continue
+        record['_remark_time'] = review._when
+        result['title'] = clean_text(record['columns'].get('作品标题', ''))
+        result['source'] = {k: clean_text(v) for k, v in original['columns'].items()}
         initial_date = review._edit_value(record["columns"].get("发布时间", ""), "choice")
         if initial_date:
             try:
@@ -780,6 +750,7 @@ def review_entries(entries, *, check_only=False, single=False, cancel=None,
         review._validate_record(record, allow_incomplete=True)
         review.check_cancelled()
         pending.prepare_comment_images(record)
+        review._attachments[record['key']] = review._attachment_state(record)
         review._records.append(record)
         review._columns.append(record["columns"].copy())
         review._record_row_indexes.append(row_index)

@@ -5,7 +5,7 @@
   function renderTcdocCloudMapping(host, helpers, state) {
     var h = helpers.h, api = helpers.api, post = helpers.post, toast = helpers.toast;
     var c = state.cloud || (state.cloud = {
-      session: '', tab: 'official', fields: [], visible: [], selected: new Set(),
+      session: '', pendingView: '', tab: 'official', fields: [], visible: [], selected: new Set(),
       drafts: {}, page: 1, query: '', order: { order: '', asc: true },
       preview: '', previewMode: '', plans: [], needsRefresh: false,
       undoAvailable: false, undoRecords: 0, undoFields: 0, job: '', action: '', result: ''
@@ -20,10 +20,12 @@
       placeholder: '搜索记录 ID 或字段内容', value: c.query, style: 'min-width:220px' });
     var refresh = h('button', { class: 'btn', type: 'button' }, '刷新云端');
     var status = h('span', { class: 'muted small' }, c.result || '');
-    var columns = h('details', { open: true, style: 'margin-top:8px' },
+    var columns = h('details', null,
       h('summary', { class: 'small' }, '选择显示列'));
     var tableHost = h('div'), paging = h('div', { class: 'pager' });
     var previewHost = h('div'), jobHost = h('div');
+    var log = h('details', { hidden: true }, h('summary', { class: 'small' }, '任务日志'), jobHost);
+    var widths = [], tools = h('div', { class: 'toolbar' });
     view.jobHost = jobHost;
     var selection = h('span', { class: 'small', role: 'status' });
     var clear = h('button', { class: 'btn', type: 'button' }, '取消勾选');
@@ -90,6 +92,7 @@
         if (c.request !== request || c.job !== 'pending') return;
         if (!result || !result.job) throw new Error('未取得任务编号，请先核对云端状态');
         c.job = result.job;
+        c.pendingView = result.view || '';
         var active = currentView(); if (active) active.observe();
       }).catch(function (error) {
         if (c.request !== request || c.job !== 'pending') return;
@@ -104,6 +107,7 @@
       var action = c.action, watchedJob = c.job, handled = false;
       if (!isCurrentView() || !watchedJob || watchedJob === 'pending' || observing === watchedJob) return;
       observing = watchedJob;
+      log.hidden = false; log.open = true;
       function completed(job) {
         if (handled || !isCurrentView() || c.job !== watchedJob) return;
         handled = true;
@@ -111,11 +115,19 @@
         var result = job.result || {};
         if (result.cancelled && action !== 'apply') { invalidatePreview(); message('任务已取消，可重新操作'); update(); return; }
         if (action === 'schema' || action === 'refresh') {
-          c.session = result.session || ''; c.fields = result.fields || [];
-          c.visible = c.visible.filter(function (id) {
-            return c.fields.some(function (field) { return field.id === id; });
+          c.session = c.pendingView; c.pendingView = '';
+          if (!c.session) {
+            message('未取得云端表格视图，请刷新后重试', 'error'); update(); return;
+          }
+          var showAllColumns = !c.visible.length || c.fields.every(function (field) {
+            return c.visible.indexOf(field.id) >= 0;
           });
-          if (!c.visible.length) c.visible = c.fields.slice(0, 8).map(function (field) { return field.id; });
+          c.fields = result.fields || [];
+          rows = []; widths = []; paging.replaceChildren(); tools.replaceChildren();
+          tableHost.replaceChildren(helpers.empty('正在读取云端记录…'));
+          c.visible = c.fields.filter(function (field) { return c.visible.indexOf(field.id) >= 0; })
+            .map(function (field) { return field.id; });
+          if (showAllColumns || !c.visible.length) c.visible = c.fields.map(function (field) { return field.id; });
           c.selected.clear(); c.drafts = {}; invalidatePreview(); c.page = 1; undoInfo(result);
           c.needsRefresh = false;
           message((result.target || '云端数据') + ' · 已读取 ' + (result.total || 0) + ' 条');
@@ -158,6 +170,7 @@
         }
         if (!handled && job.status === 'error') message(job.error || '任务未能完成，请重新预览后重试', 'error');
         if (!handled && job.status === 'cancelled') message('任务已取消，可重新操作');
+        if (!c.job && job.status === 'done' && !c.resultError) log.open = false;
         update();
       }});
     }
@@ -168,6 +181,8 @@
         check.addEventListener('change', function () {
           c.visible = check.checked ? c.visible.concat(field.id) : c.visible.filter(function (id) { return id !== field.id; });
           if (!c.visible.length) { check.checked = true; c.visible = [field.id]; toast('至少保留一列显示', 'info'); return; }
+          c.visible = c.fields.filter(function (item) { return c.visible.indexOf(item.id) >= 0; })
+            .map(function (item) { return item.id; });
           drawTable();
         });
         columns.appendChild(h('label', { class: 'small', style: 'display:inline-flex;gap:4px;margin:6px 12px 0 0' }, check, field.name + ' · ' + field.type));
@@ -187,18 +202,29 @@
         c.needsRefresh = !!result.needs_refresh;
         undoInfo(result);
         drawTable();
-        helpers.pager(paging, result.page, result.pages, result.total, function (page) { c.page = page; loadRows(); });
-      }).catch(function (error) { if (isCurrentView() && request === serial) message(error.message, 'error'); });
+        if (result.pages > 1) {
+          helpers.pager(paging, result.page, result.pages, result.total, function (page) { c.page = page; loadRows(); });
+        } else paging.replaceChildren();
+      }).catch(function (error) {
+        if (!isCurrentView() || request !== serial) return;
+        rows = []; paging.replaceChildren(); tools.replaceChildren();
+        invalidatePreview(); c.needsRefresh = true;
+        tableHost.replaceChildren(helpers.empty('未能读取记录，请刷新后重试。'));
+        message(error.message, 'error'); update();
+      });
     }
     function drawTable() {
-      if (!c.session) { tableHost.replaceChildren(helpers.empty('正在读取云端数据，或请点击刷新云端。')); return; }
+      var previousTable = tableHost.querySelector('.table-wrap');
+      var scrollLeft = previousTable ? previousTable.scrollLeft : 0;
+      tools.replaceChildren();
+      if (!c.session) { paging.replaceChildren(); tableHost.replaceChildren(helpers.empty('正在读取云端数据，或请点击刷新云端。')); return; }
       if (!rows.length) { tableHost.replaceChildren(helpers.empty('当前筛选没有记录。')); return; }
       var fieldsById = {}; c.fields.forEach(function (field) { fieldsById[field.id] = field; });
       var shown = c.visible.map(function (id) { return fieldsById[id]; }).filter(Boolean);
-      var head = h('tr', null, h('th', null, ''));
+      var head = h('tr', null, h('th', null, '选择'));
       var body = h('tbody');
       function header(key, title) {
-        var th = h('th', { class: 'sortable', tabIndex: 0,
+        var th = h('th', { class: 'sortable', tabIndex: 0, title: title,
           'aria-sort': c.order.order === key ? (c.order.asc ? 'ascending' : 'descending') : 'none' },
           title + (c.order.order === key ? (c.order.asc ? ' ↑' : ' ↓') : ''));
         function change() { helpers.cycleSort(c.order, key); c.page = 1; loadRows(); }
@@ -206,7 +232,7 @@
           if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); change(); }
         }); return th;
       }
-      head.appendChild(header('record_id', 'recordID'));
+      head.appendChild(header('record_id', '记录 ID'));
       shown.forEach(function (field) { head.appendChild(header(field.id, field.name)); });
       rows.forEach(function (row) {
         var tr = h('tr');
@@ -239,7 +265,15 @@
         });
         body.appendChild(tr);
       });
-      tableHost.replaceChildren(h('div', { class: 'table-wrap' }, h('table', { class: 'db-table' }, h('thead', null, head), body)));
+      var table = h('table', { class: 'db-table' }, h('thead', null, head), body);
+      var wrap = h('div', { class: 'table-wrap' }, table);
+      tableHost.replaceChildren(wrap);
+      var cols = [{ key: 'row_no', label: '选择' }, { key: 'record_id', label: '记录 ID' }]
+        .concat(shown.map(function (field) { return { key: field.id, label: field.name }; }));
+      helpers.columnTools(table, tools, cols, rows.map(function (row) {
+        return Object.assign({}, row.values, c.drafts[row.record_id], { record_id: row.record_id });
+      }), widths, { menuHost: tableHost, allowHorizontalScroll: true });
+      wrap.scrollLeft = scrollLeft;
       update();
     }
     function drawPreview() {
@@ -266,6 +300,7 @@
       }
       var previousSession = c.session;
       c.tab = nextTab; c.session = ''; c.fields = []; c.visible = []; c.selected.clear();
+      c.order = { order: '', asc: true }; rows = [];
       c.drafts = {}; invalidatePreview(); c.needsRefresh = false; undoInfo({});
       drawColumns(); drawTable(); run('schema', { tab: c.tab, session: previousSession });
     });
@@ -293,14 +328,15 @@
       if (!updates.length) { toast('请先选择含有修改草稿的记录', 'info'); return; }
       invalidatePreview(); run('preview', { session: c.session, mode: 'edit', updates: updates });
     });
+    host.classList.add('tcdoc-cloud');
     host.replaceChildren(
       h('div', { class: 'card' },
-        h('div', { class: 'toolbar', style: 'flex-wrap:wrap;gap:8px' },
-          h('span', { class: 'muted small' }, '目标工作表'), target,
-          h('span', { style: 'flex:1' }), refresh),
-        h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap;gap:8px' }, search, status),
-        columns, jobHost),
-      h('div', { class: 'card' }, tableHost, paging,
+        h('div', { class: 'toolbar' },
+          h('span', { class: 'muted small' }, '目标工作表'), target, refresh,
+          h('span', { class: 'spacer' }), search, status),
+        columns, log),
+      h('div', { class: 'card' }, tableHost,
+        h('div', { class: 'toolbar', style: 'margin-top:8px' }, paging, h('span', { class: 'spacer' }), tools),
         h('div', { class: 'toolbar', style: 'margin-top:12px;flex-wrap:wrap;gap:8px' }, selection, clear, discardBtn, undoBtn,
           h('span', { style: 'flex:1' }), previewBtn)), previewHost);
     drawColumns(); drawPreview(); update();

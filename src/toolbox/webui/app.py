@@ -1376,6 +1376,10 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
                    req.q("tab"), req.q_int("days", 30, 1, 3650),
                    req.q_int("limit", 100, 1, 500)))
 
+    server.post('/api/tcdoc/writeback/review', lambda req: tcdoc.writeback_review(dict(req.json or {})))
+    server.post('/api/tcdoc/bridge/review', lambda req: tcdoc.bridge_review(dict(req.json or {})))
+    server.post('/api/tcdoc/edit/review', lambda req: tcdoc.edit_review(dict(req.json or {})))
+
     def start_tcdoc_writeback(req):
         return tcdoc.start_writeback_upload(dict(req.json or {}))
     server.post("/api/tcdoc/writeback/upload", start_tcdoc_writeback)
@@ -1432,7 +1436,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.post("/api/tcdoc/bridge/manual/tsv", tcdoc_bridge_manual_tsv)
 
     def start_tcdoc_bridge_refresh(req):
-        job = tcdoc.start_bridge_refresh()
+        job = tcdoc.start_bridge_refresh(dict(req.json or {}))
         return {"job": job.id}
     server.post("/api/tcdoc/bridge/refresh", start_tcdoc_bridge_refresh)
 

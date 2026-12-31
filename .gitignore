@@ -77,10 +77,12 @@ models/
 
 # 本地 Dolt 运行时、数据目录与运行日志（大文件/运行数据，仅本地保留，不进仓库）
 /runtime/
-/dolt_data/
-/dolt_server.log
-/dolt_server.pid
-/dolt_server.owner.json
+# 内置 Dolt 可执行文件超过 Git 单文件限制（>100MB），仅本地保留并由 ADD_DATA 打包
+/src/toolbox/bin/dolt/dolt.exe
+/config/dolt_data/
+/config/dolt_server.log
+/config/dolt_server.pid
+/config/dolt_server.owner.json
 
 # 进度报告中的 UI 截图（可再生的展示素材，仅本地保留，不进仓库）
 Progress/*.png

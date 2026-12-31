@@ -3,16 +3,16 @@
 范围硬编码为《封茗囧菌数据汇总库》的「官方动态」（ss_h2uh2s）与
 「直播记录」（ss_1xgstm），只允许各新增 1 条；不提供批量、修改、删除、
 新建下拉选项或图片评论生成。写入前要求「同步前刷新」门禁（或桌面端
-免校对模式），写后读回校验并记录推送历史；并发写入由 import_pending
+跳过同步前刷新），写后读回校验并记录推送历史；并发写入由 import_pending
 的共用写锁拦截。本模块 Qt-free，只调用既有 L3/L4 用例。
 """
 
 from __future__ import annotations
 
-from toolbox import sync_refresh
+from toolbox import sync_refresh, webui_tcdoc_bridge as reviewed
 from toolbox.tcdoc import bridge, tables
 from toolbox.tcdoc import import_pending as pending
-from toolbox.tcdoc.import_local import (ImportErrorDetail, LocalImage,
+from toolbox.tcdoc.import_local import (ImportErrorDetail,
                                         LocalImportClient, ManagedAuth,
                                         validate_target)
 
@@ -40,17 +40,16 @@ class TcdocWriteCancelled(Exception):
 
 def status() -> dict:
     """写回入口状态：固定目标、刷新门禁与范围说明。"""
-    allowed, message = sync_refresh.upload_allowed()
     return {
         "doc_name": DOC_NAME,
         "targets": [
-            {"key": key, "name": item["name"], "tab_id": item["tab_id"]}
+            {"key": key, "name": item["name"], "tab_id": item["tab_id"], "refresh": reviewed.refresh_state(item)}
             for key, item in TARGETS.items()
         ],
-        "refresh": {"allowed": bool(allowed), "message": str(message)},
+        "refresh": reviewed.refresh_state(TARGETS["official"]),
         "bypass": bool(sync_refresh.bypass_enabled()),
         "note": "只允许向「官方动态」「直播记录」各新增单条记录；"
-                "写入前需数据刚刷新过（或在桌面端开启免校对模式），"
+                "写入前需数据刚刷新过（或在桌面端开启跳过同步前刷新），"
                 "写入后读回校验并记录推送历史，不提供修改 / 删除 / 批量。",
     }
 
@@ -60,7 +59,7 @@ def preview(tab: str, days: int = DEFAULT_DAYS, limit: int = 100) -> dict:
     target = _target(tab)
     days = _days(days)
     limit = max(1, min(int(limit or 100), 500))
-    allowed, message = sync_refresh.upload_allowed()
+    allowed, message = sync_refresh.upload_allowed(target["doc_key"], target["tab_id"])
     if target["profile"] == "lives":
         result = bridge.build_live_pending(days=days)
         rows = list(result.get("rows") or [])
@@ -104,144 +103,46 @@ def ensure_uploadable(tab: str) -> dict:
         validate_target(target["doc_key"], target["tab_id"])
     except ImportErrorDetail as exc:
         raise ValueError(str(exc)) from exc
-    allowed, message = sync_refresh.upload_allowed()
+    allowed, message = sync_refresh.upload_allowed(target["doc_key"], target["tab_id"])
     if not allowed:
         raise ValueError(
             f"当前数据未刷新，暂不允许写入：{message}。"
-            "请先在桌面端完成「同步前刷新」，或在桌面端开启免校对模式。")
+            "请先在桌面端完成「同步前刷新」，或在桌面端开启跳过同步前刷新。")
     return target
+
+
+def _scope(target, key, days):
+    if not isinstance(key, str) or not key.strip() or key.startswith('row:'):
+        raise ValueError('请选择有唯一身份的记录')
+    return reviewed._request_scope(target, {'days': _days(days), 'keys': [key]}, single=True)
+
+
+def prepare_upload(tab, key, days=DEFAULT_DAYS):
+    target = ensure_uploadable(tab)
+    scope = _scope(target, key, days)
+    if target['profile'] == 'lives':
+        result = bridge.build_live_pending(days=scope['days'])
+        records = reviewed._pick(result.get('rows') or [], 'lives', [key])
+    else:
+        result = bridge.build_pending(target['doc_key'], target['tab_id'], days=scope['days'])
+        rows = [r for r in result.get('rows') or [] if _post_key(r) == key]
+        if len(rows) != 1:
+            raise ValueError('待写记录已变化或不唯一，请重新预览')
+        records = reviewed._records(rows, scope['days'])
+    return reviewed._stage(target, records, scope, _client(target))
 
 
 def upload_single(tab: str, key: str, confirmed: bool = False,
                   days: int = DEFAULT_DAYS, on_progress=None,
-                  is_cancelled=None) -> dict:
-    """新增 1 条到白名单表：重建待写清单 → 定位记录 → 写入 → 读回校验。"""
-    if not confirmed:
-        raise ValueError("缺少写入确认")
-    key = str(key or "").strip()
-    if not key:
-        raise ValueError("请选择要写入的记录")
+                  is_cancelled=None, *, preview_id='') -> dict:
+    if confirmed is not True or not preview_id:
+        raise ValueError('请先校对并确认本次写入')
     target = ensure_uploadable(tab)
-    days = _days(days)
-    _check_cancelled(is_cancelled)
-    if target["profile"] == "lives":
-        return _upload_live(target, key, days, on_progress, is_cancelled)
-    return _upload_post(target, key, days, on_progress, is_cancelled)
-
-
-def _upload_live(target, key, days, on_progress, is_cancelled) -> dict:
-    result = bridge.build_live_pending(days=days)
-    row = next((item for item in result.get("rows") or []
-                if pending.live_key(item) == key), None)
-    if row is None:
-        raise ValueError("待写记录已变化或已同步，请重新预览后再试")
-    _check_cancelled(is_cancelled)
-    _progress(on_progress, 0.3, 1, "正在连接腾讯文档")
-    client = _client(target)
-    client.connect()
-    _progress(on_progress, 0.5, 1, "正在新增 1 条直播记录并读回校验")
-    receipt = pending.write_lives(client, [row], limit=1, apply=True,
-                                  verify_each=True)
-    added = list(receipt.get("added") or [])
-    skipped = list(receipt.get("skipped") or [])
-    errors = list(receipt.get("errors") or [])
-    verified = bool(added and added[0].get("verified"))
-    if added:
-        sync_refresh.invalidate("WebUI 单条写入完成，需重新刷新后再写")
-    return {
-        "tab": "live",
-        "tab_name": target["name"],
-        "doc_name": DOC_NAME,
-        "tab_id": target["tab_id"],
-        "summary": _live_summary(added, skipped, errors, verified),
-        "added": len(added),
-        "skipped": len(skipped),
-        "verified": verified,
-        "record_ids": [str(item.get("record_id") or "") for item in added],
-        "error": (errors[0].get("error") if errors else ""),
-        "note": "只新增了 1 条；本页不提供修改或删除。",
-    }
-
-
-def _upload_post(target, key, days, on_progress, is_cancelled) -> dict:
-    result = bridge.build_pending(target["doc_key"], target["tab_id"],
-                                  days=days)
-    row = next((item for item in result.get("rows") or []
-                if _post_key(item) == key), None)
-    if row is None:
-        raise ValueError("待写记录已变化或已同步，请重新预览后再试")
-    _check_cancelled(is_cancelled)
-    _progress(on_progress, 0.2, 1, "正在准备记录与本地图片")
-    sources = bridge.collect_local_items(days)
-    catalogue = pending.build_catalogue(pending.ROOT, sources)
     try:
-        records, missing = pending.records_from_rows(pending.ROOT, [row],
-                                                     catalogue)
-    except ImportErrorDetail as exc:
-        raise ValueError(f"该行暂时无法写入：{exc}") from exc
-    record = records[0]
-    media = pending.ROOT / "download/已获取数据"
-    record["_images"] = [
-        LocalImage.inspect(pending.ROOT / path, media)
-        for path in record.get("images") or []
-    ]
-    _check_cancelled(is_cancelled)
-    _progress(on_progress, 0.4, 1, "正在连接腾讯文档")
-    client = _client(target)
-    client.connect()
-    fields = client.get_fields()
-    try:
-        pending.make_plan(record, fields, available_only=False,
-                          allow_new_options=False,
-                          doc_key=target["doc_key"], tab_id=target["tab_id"])
-    except ImportErrorDetail as exc:
-        raise ValueError(
-            f"该行暂时无法写入：{exc}"
-            "（如需新建下拉选项，请在桌面端确认后上传）") from exc
-    _progress(on_progress, 0.5, 1, "正在新增 1 条官方动态并读回校验")
-    receipt = pending.run(client, [record], apply=True, verify_each=True,
-                          profile="posts", allow_new_options=False,
-                          source="WebUI 单条上传")
-    added = list(receipt.get("added") or [])
-    skipped = list(receipt.get("skipped") or [])
-    verified = bool(added and added[0].get("verified"))
-    if added:
-        sync_refresh.invalidate("WebUI 单条写入完成，需重新刷新后再写")
-    summary = _post_summary(added, skipped, verified)
-    return {
-        "tab": "official",
-        "tab_name": target["name"],
-        "doc_name": DOC_NAME,
-        "tab_id": target["tab_id"],
-        "summary": summary,
-        "added": len(added),
-        "skipped": len(skipped),
-        "verified": verified,
-        "record_ids": [str(item.get("record_id") or "") for item in added],
-        "missing_images": len(missing),
-        "note": "只新增了 1 条；未生成评论区长图，"
-                "本页不提供修改或删除。",
-    }
-
-
-def _post_summary(added, skipped, verified) -> str:
-    if added:
-        return ("已新增 1 条并读回校验通过" if verified
-                else "已新增 1 条，读回校验未通过，请到表格核对")
-    if skipped:
-        return "云端已存在相同记录，已跳过写入"
-    return "未写入任何记录"
-
-
-def _live_summary(added, skipped, errors, verified) -> str:
-    if added:
-        return ("已新增 1 条并读回校验通过" if verified
-                else "已新增 1 条，读回校验未通过，请到表格核对")
-    if skipped:
-        return "云端已存在相同直播记录，已跳过写入"
-    if errors:
-        return f"未写入：{errors[0].get('error') or '记录无法写入'}"
-    return "未写入任何记录"
+        return reviewed._commit(target, _scope(target, key, days), preview_id,
+                                {}, _client, on_progress, is_cancelled)
+    except reviewed.BridgeCancelled as exc:
+        raise TcdocWriteCancelled(str(exc)) from None
 
 
 def _post_item(row: dict) -> dict:

@@ -427,6 +427,48 @@ code {
 .tab:hover { background: var(--panel-2); color: var(--link); }
 .tab.active { background: var(--panel); color: var(--link); border-color: var(--border); border-bottom-color: var(--accent); font-weight: bold; }
 
+.tcdoc-sheet-bar {
+  padding: 8px 12px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+}
+.tcdoc-sheet-bar .select { min-width: 128px; max-width: 100%; }
+.tcdoc-sheet-views {
+  display: inline-flex; padding: 2px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--panel-2);
+}
+.tcdoc-sheet-views button {
+  border: 1px solid transparent; border-radius: 4px; padding: 4px 10px;
+  background: transparent; color: inherit; font: inherit; font-size: 12px; cursor: pointer;
+}
+.tcdoc-sheet-views button:hover { background: var(--panel-3); color: var(--link); }
+.tcdoc-sheet-views button[aria-pressed="true"] {
+  background: var(--panel); color: var(--link); border-color: var(--border);
+}
+.tcdoc-metrics .table-wrap { max-height: max(240px, calc(100dvh - 298px)); }
+.tcdoc-metrics thead { position: sticky; top: 0; }
+.tcdoc-metrics table { min-width: 0; }
+.tcdoc-metrics table td:first-child { white-space: normal; min-width: 94px; }
+.tcdoc-metrics .tcdoc-daily th { white-space: normal; text-wrap: balance; vertical-align: middle; }
+.tcdoc-metric-bar { margin-top: 8px; justify-content: flex-end; }
+.tcdoc-metric-bar [role="status"] { margin-right: auto; }
+.tcdoc-cloud .toolbar { margin-bottom: 0; }
+.tcdoc-cloud details { margin-top: 8px; }
+.tcdoc-cloud .pager:empty { display: none; }
+.tcdoc-cloud .table-wrap { max-height: max(230px, calc(100dvh - 540px)); }
+.tcdoc-cloud thead { position: sticky; top: 0; }
+.tcdoc-cloud .db-table { min-width: 0; }
+.tcdoc-cloud .db-table td:not(:first-child) { min-width: 110px; }
+.tcdoc-cloud .db-table th:first-child { width: 42px; }
+@media (max-width: 860px) {
+  .tcdoc-metrics table th, .tcdoc-metrics table td { padding: 7px 4px; }
+  .tcdoc-metrics .tcdoc-daily td { font-size: 12px; }
+  .tcdoc-metrics .tcdoc-daily th { min-width: 44px; }
+}
+@media (max-width: 600px) {
+  .tcdoc-metric-bar [role="status"]:not(:empty) { flex-basis: 100%; }
+  .tcdoc-metrics .table-wrap { max-height: max(240px, calc(100dvh - 415px)); }
+  .tcdoc-cloud .pager button { padding: 4px 6px; }
+}
+
 .table-wrap { overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); }
 table { width: 100%; border-collapse: collapse; min-width: 680px; }
 table.fg-table { min-width: 0; table-layout: fixed; }

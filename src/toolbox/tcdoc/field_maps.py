@@ -24,8 +24,11 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+from toolbox import config_manager
 from . import config as tc_cfg
-from toolbox.config_manager import get_config_dir
 
 CONFIG_KEY = "tcdoc_field_maps"
 WILDCARD = "*"
@@ -86,9 +89,9 @@ def _normalize(raw) -> dict[str, dict[str, str]]:
 
 def _config_stamp():
     try:
-        path = get_config_dir() / "config.json"
+        path = config_manager.get_config_dir_readonly() / "config.json"
         stat = path.stat()
-        return (stat.st_mtime_ns, stat.st_size)
+        return (path, stat.st_mtime_ns, stat.st_size)
     except OSError:
         return None
 
@@ -98,7 +101,7 @@ def load_maps() -> dict[str, dict[str, str]]:
     stamp = _config_stamp()
     if _CACHE["stamp"] == stamp:
         return _CACHE["maps"]
-    maps = _normalize(tc_cfg.load_cfg().get(CONFIG_KEY))
+    maps = _normalize(config_manager.load_convert_config_readonly().get(CONFIG_KEY))
     _CACHE["stamp"], _CACHE["maps"] = stamp, maps
     return maps
 
@@ -109,8 +112,25 @@ def save_maps(maps) -> None:
     _CACHE["stamp"] = None
 
 
+_frozen_mapping = ContextVar("tcdoc_frozen_mapping", default=None)
+
+
+@contextmanager
+def snapshot(doc_key, tab_id):
+    """一次校对只解析一次原有映射，不在行与行之间混用配置。"""
+    pairs = mapping(doc_key, tab_id)
+    token = _frozen_mapping.set((doc_key, tab_id, pairs))
+    try:
+        yield pairs.copy()
+    finally:
+        _frozen_mapping.reset(token)
+
+
 def mapping(doc_key, tab_id) -> dict[str, str]:
     """该目标表生效的映射：先 "*"，再用该表的键覆盖。"""
+    frozen = _frozen_mapping.get()
+    if frozen and frozen[:2] == (doc_key, tab_id):
+        return frozen[2].copy()
     maps = load_maps()
     merged: dict[str, str] = dict(maps.get(WILDCARD) or {})
     merged.update(maps.get(table_key(doc_key, tab_id)) or {})

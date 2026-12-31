@@ -14,7 +14,8 @@ from PySide6.QtWidgets import (
 )
 from shiboken6 import isValid
 
-from gui_qt import table_columns, table_sort
+from gui_qt import table_sort
+from gui_qt.tcdoc_table_view import configure_sheet_columns
 from gui_qt.common import run_bg
 from toolbox.tcdoc import version_service
 from toolbox.tcdoc.preview_images import PreviewBatch, version_resources
@@ -616,10 +617,7 @@ class TcDocVersionsDialog(QDialog):
             button.setEnabled(self._page > 1)
         for button in (self.next_btn, self.last_btn):
             button.setEnabled(self._page < self._pages)
-        table_columns.configure_table_columns(
-            self.table, fixed={0: 48},
-            minimums={i: 120 for i in range(1, len(names) + 1)},
-            stretch=range(1, len(names) + 1), auto_fit=True, allow_horizontal_scroll=True)
+        configure_sheet_columns(self.table, fixed={0: 48})
 
         def render(start=0):
             if self._closed or serial != self._render:

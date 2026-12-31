@@ -14,6 +14,7 @@ import threading
 import time
 
 from platforms import fan_groups as fg
+from . import fan_groups_control as control
 from . import fan_groups_task as targets
 from . import qq_groups_store as history_store
 from . import fan_groups_http as net
@@ -83,11 +84,12 @@ def preview(payload,*,name=''):
     with targets.safe_target_session() as session:
         existing={fg.extract_qq_group_no(row['input']):row for row in session.items
                   if row['platform']=='qqgroup'}
+        disabled=control.disabled_group_ids('qqgroup','')
         seen=set()
         for row in normalized:
             previous=existing.get(row['no'])
             preserve_share=(mode=='catalog' and previous and fg.is_qq_share_text(previous['input']))
-            row['action']=('skip' if row['no'] in seen or preserve_share else
+            row['action']=('skip' if row['no'] in seen or preserve_share or row['no'] in disabled else
                            'update' if previous else 'subscribe')
             if previous and not row['name']:row['name']=previous.get('name','')
             seen.add(row['no'])
@@ -101,7 +103,7 @@ def preview(payload,*,name=''):
         while len(_PLANS)>=8:_PLANS.popitem(last=False)
         _PLANS[token]={'deadline':now+TTL,'binding':binding,'items':normalized,'mode':mode}
     return {'plan_id':token,'expires_in':TTL,'total':len(public),'items':public,
-            'note':'逐条查询并保存订阅；已有分享链接不会被目录群号覆盖。取消保留已完成记录；历史与订阅分别核对。'}
+            'note':'逐条查询并保存订阅；已有分享链接或已停用的群跳过。取消保留已完成记录；历史与订阅分别核对。'}
 
 
 def _safe_error(exc):
@@ -138,6 +140,7 @@ def execute(payload,on_log=None,is_cancelled=None,on_progress=None):
             with targets.safe_target_session(write=True) as session:
                 if session.binding!=plan['binding']:
                     raise ValueError('配置或订阅名单已变化，请重新预览')
+                disabled=control.disabled_group_ids('qqgroup','')
                 session.reserve=reserve
                 for row in plan['items']:
                     try:budget.check()
@@ -148,8 +151,10 @@ def execute(payload,on_log=None,is_cancelled=None,on_progress=None):
                     receipt={'index':row['index'],'no':row['no'],'name':row['name'],
                              'state':'unprocessed','history_saved':False,'subscribed':False,
                              'verified':False,'recovery':[]}
-                    if row['action']=='skip':
+                    if row['action']=='skip' or row['no'] in disabled:
                         receipt.update(state='skipped',verified=True)
+                        if row['no'] in disabled:
+                            receipt['error']='该群已停用，已跳过'
                         result['skipped']+=1;result['receipts'].append(receipt);continue
                     message=f"处理QQ群 {row['index']}/{result['total']}"
                     if on_log:on_log(message)

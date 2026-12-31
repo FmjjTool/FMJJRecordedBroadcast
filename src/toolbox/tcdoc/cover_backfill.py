@@ -11,7 +11,9 @@ import re
 from pathlib import Path
 from typing import Callable
 
-from toolbox.public_json import public_json
+from uuid import uuid4
+
+from toolbox.tcdoc.proofreading import changes, dispatch
 
 from toolbox import sync_refresh
 from toolbox.tcdoc import bridge, data_protection
@@ -31,6 +33,7 @@ DOC_NAME = "封茗囧菌数据汇总库"
 TAB_NAME = "官方动态"
 FIELD_NAME = "封面图"
 MAX_ITEMS = 1000
+_REVIEWS = dispatch.PendingReviews()
 
 # 图片追加字段与匹配字段集中定义，页面不复制目标表规则。
 TARGET_SPECS = {
@@ -94,7 +97,7 @@ def _field(fields: list[dict], semantic: str, doc_key: str, tab_id: str) -> dict
     if not title:
         raise ImportErrorDetail(f"字段已按映射配置为不写：{semantic}")
     hits = [item for item in fields if str(item.get("fieldTitle") or "") == title]
-    if len(hits) != 1:
+    if len(hits) != 1 or not hits[0].get("fieldID"):
         raise ImportErrorDetail(f"字段无法唯一匹配：{semantic}→{title}")
     return hits[0]
 
@@ -147,11 +150,8 @@ def _rows(rows: list[dict], root: Path) -> list[dict]:
 def _client_from_cookie(doc_key: str, tab_id: str) -> LocalImportClient:
     import auth as auth_module
 
-    cookie = auth_module.get_cookie("tcdoc_openapi") or ""
-    if not cookie:
-        raise ValueError("尚未登录腾讯文档，请先在桌面端完成登录后重试")
     try:
-        client = LocalImportClient(ManagedAuth(lambda: cookie), doc_key, tab_id)
+        client = LocalImportClient(ManagedAuth(lambda: auth_module.get_cookie('tcdoc_openapi')), doc_key, tab_id)
         client.connect()
         return client
     except ImportErrorDetail as exc:
@@ -165,12 +165,12 @@ def _match(rows: list[dict], cloud: list[dict], field_title: str,
         values = record.get("values") or {}
         key = (_normalize_title(_cell_text(values.get(title_title))),
                _day(values.get(date_title)))
-        if key[0]:
+        if all(key):
             index.setdefault(key, []).append(record)
     out = []
     for row in rows:
         key = (_normalize_title(row["title"]), row["date"])
-        candidates = index.get(key, [])
+        candidates = index.get(key, []) if re.fullmatch(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", key[1]) else []
         item = {"video": row["video"], "cover": row["cover"], "title": row["title"],
                 "date": row["date"], "status": "unmatched", "reason": "",
                 "record_id": "", "remote_title": "", "remote_date": "",
@@ -287,19 +287,23 @@ def preview(root: Path, rows: list[dict], *, doc_key: str = DOC_KEY,
                    str(title_field.get("fieldTitle")), str(date_field.get("fieldTitle")))
     counts = {key: sum(item.get("status") == key for item in items)
               for key in ("matched", "skipped", "ambiguous", "unmatched", "blocked")}
+    review_id = uuid4().hex
+    basis = changes.cover_basis(local, items, [field, title_field, date_field], cloud)
+    _REVIEWS.remember(review_id, dispatch.review(doc_key, tab_id, 'cover', basis), dispatch.connection(client))
     return {"doc_name": DOC_NAME, "tab_name": spec["tab_name"], "doc_key": spec["doc_key"],
-            "tab_id": spec["tab_id"], "field": str(field.get("fieldTitle")),
+            "preview_id": review_id, "tab_id": spec["tab_id"], "field": str(field.get("fieldTitle")),
             "title_field": str(title_field.get("fieldTitle")),
             "date_field": str(date_field.get("fieldTitle")), "items": items,
             "counts": counts, "refresh": status()["refresh"],
-            "ready": counts["matched"] - counts["skipped"]}
+            "ready": counts["matched"]}
 
 
 def apply(root: Path, rows: list[dict], *, doc_key: str = DOC_KEY,
-          tab_id: str = TAB_ID, confirmed: bool = False,
+          tab_id: str = TAB_ID, confirmed: bool = False, preview_id="", cancel=None,
           client_factory: Callable[[], LocalImportClient] | None = None) -> dict:
-    if not confirmed:
-        raise ValueError("请先确认腾讯文档回填范围")
+    if confirmed is not True or not isinstance(preview_id, str) or not preview_id:
+        raise ValueError("请先校对并确认腾讯文档回填范围")
+    checked, connection = _REVIEWS.claim(preview_id)
     spec = _target_spec(doc_key, tab_id)
     allowed, message = sync_refresh.upload_allowed(spec["doc_key"], spec["tab_id"])
     if not allowed:
@@ -307,18 +311,24 @@ def apply(root: Path, rows: list[dict], *, doc_key: str = DOC_KEY,
     root = _validate_root(root)
     local = _rows(rows, root)
     client = client_factory() if client_factory else _client_from_cookie(spec["doc_key"], spec["tab_id"])
-    fields = client.get_fields()
-    field = _field(fields, spec["field"], spec["doc_key"], spec["tab_id"])
-    title_field = _field(fields, spec["title"], spec["doc_key"], spec["tab_id"])
-    date_field = _field(fields, spec["date"], spec["doc_key"], spec["tab_id"])
-    field_title = str(field.get("fieldTitle"))
-    if int(field.get("fieldType") or 0) != 5:
-        raise ValueError(f"腾讯文档「{field.get('fieldTitle') or spec['field']}」字段不是图片类型，已停止回填")
-    full_reasons = []
-    with pending._write_lock():
+    def read_state(batch):
+        if cancel and cancel():
+            raise InterruptedError('封面回填已取消')
+        fields = client.get_fields()
+        columns = [_field(fields, spec[k], doc_key, tab_id) for k in ('field', 'title', 'date')]
+        if int(columns[0].get('fieldType') or 0) != 5:
+            raise ValueError('回填目标不是图片列')
         cloud = client.get_records()
-        items = _match(local, cloud, field_title,
-                       str(title_field.get("fieldTitle")), str(date_field.get("fieldTitle")))
+        items = _match(batch, cloud, *(col['fieldTitle'] for col in columns))
+        return fields, items, changes.cover_basis(batch, items, columns, cloud)
+
+    with pending._write_lock():
+        fields, items, basis = read_state(local)
+        checked.check(basis)
+        dispatch.check_connection(client, connection)
+        field_title = basis['columns'][0][1]
+        if (client.doc_key, client.tab_id) != (checked.doc, checked.tab):
+            raise ValueError('封面回填目标已变化，请重新预览')
         ready = [item for item in items if item["status"] == "matched" and not item.get("duplicate")]
         if ready:
             data_protection.validate_batch_count(len(ready))
@@ -328,40 +338,53 @@ def apply(root: Path, rows: list[dict], *, doc_key: str = DOC_KEY,
                         "values": {field_title: [{"imageID": "pending-local-validation"}]}}]}},
                     fields=fields)
         updated, skipped, errors = [], [], []
-        by_id = {str(item.get("recordID")): item for item in cloud}
-        for item, local_row in zip(items, local):
-            if item["status"] == "skipped":
-                skipped.append(item)
+        attempted = False
+        for index, (item, local_row) in enumerate(zip(items, local)):
+            if item['status'] != 'matched':
+                (skipped if item['status'] == 'skipped' else errors).append(item)
                 continue
-            if item["status"] != "matched" or item.get("duplicate"):
-                if item["status"] != "matched":
-                    errors.append(item)
-                continue
+            rid = item['record_id']
+            image = local_row['_image']
+            single = {'columns': basis['columns'], 'records': [basis['records'][index]]}
+            permit = dispatch.review(doc_key, tab_id, 'cover', single)
             try:
-                image = local_row["_image"]
-                record = by_id.get(item["record_id"])
-                entries = pending._image_write_entries((record or {}).get("values") or {}, field_title)
-                image_id = client.upload_image(image)
-                client.update_image_field(item["record_id"], field_title,
-                                          entries + [{"imageID": image_id}])
-                fresh = client.get_records()
-                saved = next((row for row in fresh if str(row.get("recordID")) == item["record_id"]), None)
-                names = pending._image_titles((saved or {}).get("values") or {}, field_title)
-                if saved is None or image.upload_name not in names:
-                    raise ValueError("写入后读回未找到新增封面")
-                item.update(status="updated", reason="已回填并读回核对", existing_images=len(entries))
+                if index:
+                    permit.check(read_state([local_row])[2])
+                checked.check(basis)
+                entries = pending._image_write_entries({field_title: single['records'][0][3]}, field_title)
+                image.read_verified()
+                if not attempted:
+                    allowed, message = sync_refresh.upload_allowed(doc_key, tab_id)
+                    if not allowed:
+                        raise ValueError(message)
+                    sync_refresh.invalidate('封面回填即将提交')
+                    if sync_refresh.is_fresh(doc_key, tab_id)[0]:
+                        raise ValueError('未能作废刷新凭证，已停止封面回填')
+                    attempted = True
+                with dispatch.sending(client, permit, single, dispatch.attachment(image), image=True):
+                    image_id = client.upload_image(image)
+                if (not isinstance(image_id, str) or not image_id.strip()
+                        or {'imageID': image_id} in entries):
+                    raise UnknownWriteResult('图片回执无效，请核对腾讯文档')
+                new = entries + [{'imageID': image_id}]
+                # 上传图片期间其他客户端可能修改旧图或动态，追加前再次核对。
+                _, _, latest = read_state([local_row])
+                with dispatch.sending(client, permit, latest, dispatch.row_update(rid, {field_title: new})):
+                    client.update_image_field(rid, field_title, new)
+                saved = changes.unique(client.get_records(), rid)['values']
+                if (pending._image_write_entries(saved, field_title) != new or
+                        pending._image_titles(saved, field_title)[-1:] != [image.upload_name]):
+                    raise UnknownWriteResult('读回封面与已确认的旧图、新图不一致')
+                item.update(status='updated', reason='已回填并读回核对', existing_images=len(entries))
                 updated.append(item)
-            except (UnknownWriteResult, data_protection.ProtectionError):
-                raise
-            except Exception as exc:  # noqa: BLE001 - 单条失败保留已完成结果并汇总
-                full_reason = str(exc)
-                item.update(status="failed", reason=full_reason[:180])
-                full_reasons.append(full_reason)
-                errors.append(item)
-        if updated:
-            sync_refresh.invalidate("批量补封面回填完成，需重新刷新后再写")
-    for full_reason in full_reasons:
-        public_json(str.__str__(full_reason))
+            except Exception as exc:
+                if attempted and not isinstance(exc, (dispatch.ProtectionError, InterruptedError)):
+                    exc = UnknownWriteResult('封面回填未能确认，已停止且不会自动重试，请人工核对')
+                exc.receipt = {'updated': len(updated), 'record_ids': [r['record_id'] for r in updated],
+                               'unknown_record_outcome': isinstance(exc, UnknownWriteResult)}
+                raise exc from None
+        if attempted:
+            sync_refresh.invalidate('封面回填已完成，需重新刷新后再写')
     return {"doc_name": DOC_NAME, "tab_name": spec["tab_name"], "doc_key": spec["doc_key"],
             "tab_id": spec["tab_id"], "field": field_title, "updated": len(updated),
             "skipped": len(skipped), "failed": len(errors),

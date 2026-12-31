@@ -476,6 +476,7 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 | POST | /api/tcdoc/bridge/options |
 | POST | /api/tcdoc/bridge/playlist |
 | POST | /api/tcdoc/bridge/preview |
+| POST | /api/tcdoc/bridge/review |
 | POST | /api/tcdoc/bridge/refresh |
 | POST | /api/tcdoc/bridge/upload |
 | POST | /api/tcdoc/collect |
@@ -487,6 +488,7 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 | POST | /api/tcdoc/documents/update |
 | POST | /api/tcdoc/edit/delete |
 | POST | /api/tcdoc/edit/preview |
+| POST | /api/tcdoc/edit/review |
 | GET | /api/tcdoc/edit/status |
 | POST | /api/tcdoc/edit/update |
 | GET | /api/tcdoc/mapping/cloud/rows |
@@ -509,8 +511,13 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 | GET | /api/tcdoc/versions/open |
 | GET | /api/tcdoc/versions/rows |
 | GET | /api/tcdoc/writeback/preview |
+| POST | /api/tcdoc/writeback/review |
 | GET | /api/tcdoc/writeback/status |
 | POST | /api/tcdoc/writeback/upload |
+
+2026-12-31 起，bridge/review、writeback/review 和 edit/review 准备本次完整候选或所选行的实时校对，返回预览标识及可展示结果。提交上传、修改或删除须携带本次 preview_id 与 confirmed=true，缺校对、过期、重复使用或目标和内容变化会拒绝。官方动态批量上传的 approved_options 须与本次明确批准的新增选项集合完全一致。校对状态只保留在服务端内存，不接受客户端伪造计划或字段许可。Web 行写入仍限官方动态与直播记录，删除最多 20 条。
+
+bridge/refresh 必须提供当前 doc_key 和 tab_id，只刷新所选子表。bridge/manual/tsv 只生成 TSV，bridge/playlist 拒绝旧手工补链。promo/status 与 promo/preview 返回不可用，promo/apply 拒绝已有活动宣传图追加。保留这些兼容地址不表示开放写入。
 
 本地正文 GET /api/tcdoc/body?doc_key=... 返回本次规范文档及最终页面／图片登记的 cache_stamp。POST /api/tcdoc/body/fetch 的成功任务结果也包含该标识。后续 GET /api/tcdoc/body/image 必须提供 doc_key、page_id、image_key 和 expected_stamp（原结果的64位小写十六进制标识）；缺失、非法或与当前所选内容不符时拒绝，不回落到其它存档。图片响应仅为受控规范PNG，不返回本地路径或原附件。缓存读取保持 credential-free／legacy-unbound，只读已配置文档，不据标识授予账户或路径权限；该逻辑内容标识不是文件句柄或数据库与Markdown原子同代证明。
 

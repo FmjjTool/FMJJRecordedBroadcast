@@ -19,13 +19,13 @@ import time
 import uuid
 
 from .contracts import ProofreadError, normalize_row_policy
-from . import service
+from . import matching, service
 
 VERSION = 1
 KIND = "business_upload"
 PLAN_TTL = 60 * 60
 OFFICIAL_DOC = "DRnd3bkhkQUR1aEJr"
-PROFILE_TABS = {"posts": "ss_h2uh2s", "lives": "ss_1xgstm"}
+PROFILE_TABS = matching.PROFILE_TABS
 NEW_OPTION_TITLES = frozenset({"发布账号", "发布平台", "动态类型", "发布位置"})
 _CST = timezone(timedelta(hours=8))
 _IMAGE_LIMIT = 20 * 1024 * 1024
@@ -55,7 +55,7 @@ def _fingerprint(value):
 def _target(target, profile):
     target = service._clean(deepcopy(target or {}))
     if profile not in PROFILE_TABS:
-        raise ProofreadError("此业务上传只支持官方动态或直播记录")
+        raise ProofreadError("此表不支持业务上传")
     if (target.get("doc_key"), target.get("tab_id")) != (OFFICIAL_DOC, PROFILE_TABS[profile]):
         raise ProofreadError("业务类型与允许写入的目标表不一致")
     return target
@@ -94,30 +94,26 @@ def _fields(raw_fields):
     return out
 
 
-def _image_origin(path, cancel=None):
+def _image_origin(path, cancel=None, *, root=None):
+    """经受管文件读取核对原图。转码成 PNG 的附件也必须绑定原图内容。"""
+    from ..import_local import _ImageOperation, _read_media, ImportErrorDetail
     path = Path(path)
-    if not path.is_absolute() or str(path).startswith(("\\", "//")):
-        raise ProofreadError("附件必须是已准备好的本地图片")
-    for part in (path, *path.parents):
-        if part.is_symlink() or getattr(part, "is_junction", lambda: False)():
-            raise ProofreadError("附件路径包含链接或 junction，请在来源功能重新准备")
-    if not path.is_file() or not 0 < path.stat().st_size <= _IMAGE_LIMIT:
-        raise ProofreadError("已准备的图片缺失、为空或超过 20 MiB")
-    size, hasher = 0, hashlib.sha256()
-    with path.open("rb") as handle:
-        while True:
-            _check(cancel)
-            part = handle.read(1024 * 1024)
-            if not part:
-                break
-            size += len(part)
-            if size > _IMAGE_LIMIT:
-                raise ProofreadError("图片在校对后发生变化")
-            hasher.update(part)
-    if path.stat().st_size != size:
-        raise ProofreadError("图片在读取期间发生变化")
-    return {"path": str(path.resolve()), "origin_size": size,
-            "origin_digest": hasher.hexdigest()}
+    if not path.is_absolute() or str(path).startswith(('\\', '//')):
+        raise ProofreadError('附件必须是已准备好的本地图片')
+    root = Path(root or path.parent)
+    try:
+        data = _read_media(path, root, _ImageOperation(lambda: _check(cancel)))
+    except (OSError, ImportErrorDetail) as exc:
+        _check(cancel)
+        raise ProofreadError('附件已变化或路径不安全，请重新准备') from exc
+    return {'path': str(path), 'media_root': str(root), 'origin_size': len(data),
+            'origin_digest': hashlib.sha256(data).hexdigest()}
+
+
+def check_image(snapshot, cancel=None):
+    origin = _image_origin(snapshot['path'], cancel, root=snapshot.get('media_root'))
+    if any(origin[key] != snapshot.get(key) for key in origin):
+        raise ProofreadError('校对后附件发生变化，请重新准备后校对')
 
 
 def _snapshot_image(image, cancel=None):
@@ -129,7 +125,7 @@ def _snapshot_image(image, cancel=None):
         digest = hashlib.sha256(data).hexdigest()
         if digest != str(image.digest) or len(data) != int(image.size):
             raise ProofreadError("附件摘要与已准备内容不一致")
-        result = _image_origin(image.path, cancel)
+        result = _image_origin(image.path, cancel, root=getattr(image, "media_root", None))
         result.update({"size": len(data), "digest": digest, "mime": str(image.mime),
                        "name": str(image.upload_name), "selected": True})
         if any(c in result["name"] for c in '\r\n"'):
@@ -145,14 +141,12 @@ def _restore_image(snapshot, cancel=None):
     from toolbox.tcdoc.import_local import LocalImage
     _check(cancel)
     try:
-        origin = _image_origin(snapshot["path"], cancel)
-        if any(origin[key] != snapshot.get(key) for key in origin):
-            raise ProofreadError("校对后图片内容发生变化，请重新准备并校对")
+        check_image(snapshot, cancel)
         data = (base64.b64decode(snapshot["data_b64"], validate=True)
                 if "data_b64" in snapshot else None)
         image = LocalImage(Path(snapshot["path"]), int(snapshot["size"]),
                            str(snapshot["digest"]), str(snapshot["mime"]),
-                           data=data, name=str(snapshot["name"]))
+                           data=data, name=str(snapshot["name"]), media_root=Path(snapshot["media_root"]))
         image.read_verified()
         return image
     except (OSError, KeyError, TypeError, ValueError, RuntimeError):
@@ -183,6 +177,8 @@ def create_request(target, records, *, profile="posts", source="批量上传",
     from toolbox.tcdoc import bridge
     _check(cancel)
     target = _target(target, profile)
+    if profile not in ('posts', 'lives'):
+        raise ProofreadError('请从该表的业务入口使用内置校对与已关联方案')
     target["columns"] = _fields(fields if fields is not None else target.get("columns"))
     if not isinstance(records, (list, tuple)) or not records:
         raise ProofreadError("请选择需要校对的业务记录")
@@ -444,11 +440,12 @@ def validate_handoff(payload, *, cancel=None):
         raise ProofreadError("校对目标与冻结业务请求不一致")
     if len(payload["rows"]) != len(request["records"]):
         raise ProofreadError("校对记录与来源数量不一致")
+    check_versions(request)
     for record in request["records"]:
         for role, images in record["attachments"].items():
             if business["attachment_targets"].get(role):
                 for image in images:
-                    _restore_image(image, cancel)
+                    check_image(image, cancel)
     return True
 
 
@@ -591,6 +588,19 @@ def review_fingerprint(action):
 def preview(payload, fields, remote_records, *, cancel=None):
     """Compare frozen values with fresh cloud fields/rows; never remap defaults."""
     validate_handoff(payload, cancel=cancel)
+    return _compare(payload, fields, remote_records, cancel=cancel)
+
+
+def recheck(payload, fields, remote_records, source_id, *, cancel=None):
+    """提交器在全批核验后只重查当前记录，避免逐条重新解码整批附件。"""
+    request = payload['business']['request']
+    if not request.get('origin') or time.time() >= request['expires_at']:
+        raise ProofreadError('业务校对结果已过期，请重新预览')
+    check_versions(request)
+    return _compare(payload, fields, remote_records, current=source_id, cancel=cancel)
+
+
+def _compare(payload, fields, remote_records, *, current=None, cancel=None):
     normalized = _fields(fields)
     by_id = {field["fieldID"]: field for field in normalized}
     original_by_id = {field["fieldID"]: field for field in payload["target"]["columns"]}
@@ -602,9 +612,19 @@ def preview(payload, fields, remote_records, *, cancel=None):
         old, fresh = original_by_id.get(fid), by_id.get(fid)
         if old is None or fresh is None or any(old[key] != fresh[key] for key in ("fieldID", "fieldTitle", "fieldType")):
             raise ProofreadError("云端目标字段已删除、改名或改类型，请重新校对")
+    compiled = bool(request.get('origin'))
+    if compiled:
+        used_ids.update(original_by_id)
+        if set(original_by_id) != set(by_id) or any(
+                any(old[key] != by_id[fid][key] for key in ('fieldTitle', 'fieldType'))
+                for fid, old in original_by_id.items()):
+            raise ProofreadError('表结构已变化，请重新校对')
+        names = request['names']
+        cloud = matching.index(request['profile'], names, remote_records, cancel, fields=normalized)
+        blocked = matching.conflicts(request['profile'], names, payload['rows']) if current is None else {}
     schema = {fid: by_id[fid] for fid in sorted(used_ids)}
     known, remote_ids = {}, set()
-    for record in remote_records or []:
+    for record in (() if compiled else remote_records or []):
         _check(cancel)
         rid = str(record.get("recordID") or "")
         if not rid or rid in remote_ids:
@@ -616,6 +636,8 @@ def preview(payload, fields, remote_records, *, cancel=None):
     actions, errors, new_options, local_keys = [], [], {}, set()
     for index, (row, record) in enumerate(zip(payload["rows"], request["records"]), 1):
         _check(cancel)
+        if current is not None and record['source_id'] != current:
+            continue
         detail = payload["details"][index - 1]
         action = {"source_id": record["source_id"], "row_no": index,
                   "key": "", "title": str(detail.get("row_name") or record["title"]),
@@ -625,6 +647,45 @@ def preview(payload, fields, remote_records, *, cancel=None):
                   "missing_slots": deepcopy(record["missing_slots"]),
                   "comment_note": record["comment_note"], "skipped_fields": {}}
         try:
+            if compiled:
+                if record.get('error'):
+                    raise ProofreadError(record['error'])
+                if index - 1 in blocked:
+                    raise ProofreadError(blocked[index - 1])
+                key, ids, operation, message = matching.compare(
+                    request['profile'], names, row, cloud, local_keys, same_day=record['same_day'])
+                action.update(key=key, record_ids=ids, needs_review=record['same_day'],
+                              display=display_values(row, record['kinds'], detail.get('changes')))
+                if operation == 'error':
+                    raise ProofreadError(message)
+                if operation == 'add' and record.get('existing_preview'):
+                    raise ProofreadError('本行来自已有直播的补空或覆盖预览，不能转为新增')
+                if operation == 'add' and record['same_day']:
+                    message = '疑似重复或同日多场，请核对后手工勾选。' + message
+                if operation == 'add' and policy['unmatched'] == 'skip':
+                    operation, message = 'skip', '已按未匹配行策略跳过'
+                action.update(key=key, operation=operation, op=operation, message=message,
+                              record_ids=ids, values=deepcopy(row), kinds=deepcopy(record['kinds']),
+                              skipped_fields=deepcopy(record['skipped_fields']))
+                for title, encoded in row.items():
+                    fid = payload['mapping'][title]
+                    action['values_by_id'][fid] = deepcopy(encoded)
+                    action['field_ids'][title] = fid
+                for role, images in record['attachments'].items():
+                    fid = business['attachment_targets'][role]
+                    title = by_id[fid]['fieldTitle']
+                    action['kinds'][title] = 5
+                    action['field_ids'][title] = fid
+                    action['image_groups_metadata'][title] = deepcopy(images)
+                if operation == 'add':
+                    action['created_options'] = deepcopy(record['created_options'])
+                    for title, missing in action['created_options'].items():
+                        bucket = new_options.setdefault(title, [])
+                        bucket.extend(value for value in missing if value not in bucket)
+                action['review_fingerprint'] = review_fingerprint(action)
+                action['fingerprint'] = _fingerprint(action)
+                actions.append(action)
+                continue
             key = _match_key(payload, row, by_id)
             if not key:
                 raise ProofreadError("最终唯一标识无法确定原帖身份；直播须已对应日期与标题")
@@ -665,12 +726,30 @@ def preview(payload, fields, remote_records, *, cancel=None):
         action["fingerprint"] = _fingerprint(action)
         actions.append(action)
     result = {"kind": KIND, "version": VERSION, "request_id": request["request_id"],
+              "plan_name": str(payload["plan"].get("name") or "内置规则"),
               "payload_fingerprint": payload["fingerprint"],
               "schema_fingerprint": _digest(schema), "schema": schema,
               "actions": actions, "errors": errors, "new_options": new_options,
               "rows_before": len(remote_records or [])}
     result["fingerprint"] = _fingerprint(result)
     return result
+
+
+def display_values(row, kinds, changes=None):
+    from .. import bridge
+    display = {}
+    for title, raw in row.items():
+        value = bridge._cell_text(raw)
+        if kinds.get(title) == 4 and value.isdigit() and len(value) == 13:
+            value = datetime.fromtimestamp(int(value) / 1000, _CST).strftime('%Y-%m-%d %H:%M:%S')
+        elif kinds.get(title) == 8:
+            link = bridge._live_link_value(raw)
+            if link and link != value:
+                value = f'{value} · {link}'
+        if title in (changes or {}):
+            value = f'{changes[title][0]} → {value}'
+        display[title] = value
+    return display
 
 
 def _options_for(actions):
@@ -686,11 +765,17 @@ def _options_for(actions):
 def validate_selected(payload, cloud_preview, fields, remote_records, selected_ids, *,
                       approved_options=None, cancel=None):
     """Recheck under the caller's lock and materialize only explicitly selected IDs."""
-    validate_handoff(payload, cancel=cancel)
     if not isinstance(cloud_preview, dict) or cloud_preview.get("fingerprint") != _fingerprint(cloud_preview):
         raise ProofreadError("云端比对结果已变化，请重新比对并确认")
     fresh = preview(payload, fields, remote_records, cancel=cancel)
-    if fresh["fingerprint"] != cloud_preview["fingerprint"]:
+    if fresh["fingerprint"] != cloud_preview["fingerprint"] and not (
+            payload['business']['request'].get('origin') == 'direct'
+            and fresh['schema'] == cloud_preview['schema']
+            and fresh['payload_fingerprint'] == cloud_preview.get('payload_fingerprint')
+            and len(fresh['actions']) == len(cloud_preview['actions'])
+            and all(a == b or (a['source_id'] == b['source_id'] and a['operation'] == 'skip'
+                    and b['operation'] == 'add' and a['record_ids'])
+                    for a, b in zip(fresh['actions'], cloud_preview['actions']))):
         raise ProofreadError("云端字段、选项或匹配记录已变化，请重新比对并确认")
     if not isinstance(selected_ids, (list, tuple, set)) or not selected_ids:
         raise ProofreadError("请勾选明确的业务记录后再提交")
@@ -703,16 +788,17 @@ def validate_selected(payload, cloud_preview, fields, remote_records, selected_i
     selected = [deepcopy(by_id[identifier]) for identifier in ids]
     if any(action["operation"] == "error" for action in selected):
         raise ProofreadError("勾选记录仍有校对错误，请修正后重新比对")
-    expected = _options_for(selected)
-    if approved_options is not None and (not isinstance(approved_options, dict)
-            or any(not isinstance(values, (list, tuple, set)) for values in approved_options.values())):
-        raise ProofreadError("新增下拉选项确认格式无效，请按本批明细重新确认")
-    approved = {str(title): sorted(set(str(value) for value in values))
-                for title, values in (approved_options or {}).items() if values}
-    if approved != expected:
-        raise ProofreadError("本批新增下拉选项尚未精确确认，或确认范围已变化")
+    # 核对的是用户实际确认的集合。直传并发命中只会减少写入，不得新增未确认的选项。
+    expected = _options_for([a for a in cloud_preview['actions'] if a['source_id'] in ids])
+    approved = {} if approved_options is None else approved_options
+    if (type(approved) is not dict or any(type(title) is not str or type(values) is not list
+            or any(type(value) is not str for value in values)
+            for title, values in approved.items()) or
+            {title: sorted(values) for title, values in approved.items()} != expected):
+        raise ProofreadError('本批新增下拉选项尚未精确确认，或确认范围已变化')
     records = {record["source_id"]: record for record in payload["business"]["request"]["records"]}
     attachment_targets = payload["business"]["attachment_targets"]
+    restored = {}
     for action in selected:
         _check(cancel)
         record = records[action["source_id"]]
@@ -720,12 +806,127 @@ def validate_selected(payload, cloud_preview, fields, remote_records, selected_i
         if action["operation"] == "skip":
             continue
         for role, fid in attachment_targets.items():
-            if not fid:
+            if not fid or role not in record["attachments"]:
                 continue
             title = fresh["schema"][fid]["fieldTitle"]
-            images = [_restore_image(image, cancel) for image in record["attachments"][role]]
+            images = []
+            for image in record['attachments'][role]:
+                key = _digest(image)
+                if key not in restored:
+                    restored[key] = _restore_image(image, cancel)
+                images.append(restored[key])
             action["image_groups"][title] = images
-            action["images" if role == "cover" else "comment_images"] = images
+            if role in ('comment', '评论区图片'):
+                action['comment_images'].extend(images)
+            else:
+                action['images'].extend(images)
         action["profile"] = payload["business"]["request"]["profile"]
         action["source"] = payload["business"]["request"]["source"]
     return selected
+
+
+def prepare(target, records, *, fields, profile, source, encode, merch_images,
+            origin='bridge', direct_review=None, cancel=None):
+    """日常入口的业务校对。内置编码器仅在这里运行，交接后只按冻结值提交。"""
+    from .. import bridge, field_maps, table_scope
+    from . import candidates
+
+    target = _target(target, profile)
+    doc, tab = target['doc_key'], target['tab_id']
+    table_scope.require_write(doc, tab)
+    if not records or origin not in ('bridge', 'direct', 'cli'):
+        raise ProofreadError('请先选择本次校对的来源与记录')
+    if origin == 'direct' and (profile != 'posts' or direct_review is None):
+        raise ProofreadError('作品直传缺少本批实时核验结果')
+    normalized = _fields(fields)
+    target = {k: str(target.get(k) or '') for k in ('doc_key', 'tab_id', 'doc_name', 'tab_name')}
+    target['columns'] = normalized
+    by_title = {f['fieldTitle']: f for f in normalized}
+    details, frozen, rows, mapping, attachments = [], [], [], {}, {}
+    created = time.time()
+    originals = [dict(r if profile == 'lives' else r['columns']) for r in records]
+    with field_maps.snapshot(doc, tab) as pairs:
+        names = matching.columns(profile, doc, tab, normalized, direct=origin == 'direct')
+        if origin == 'direct':
+            plan = direct_review.rule_plan()
+        else:
+            records, plan = candidates.apply(records, target, normalized, profile, origin, pairs, cancel=cancel)
+        for index, record in enumerate(records, 1):
+            _check(cancel)
+            if record.get('_existing') or record.get('blocked'):
+                raise ProofreadError('只能新增已通过预检的候选，不能追加已有活动宣传图')
+            columns = record if profile == 'lives' else record['columns']
+            try:
+                values, kinds, skipped = encode(record)
+            except (ValueError, RuntimeError) as exc:
+                from ..import_local import ImportErrorDetail
+                if not isinstance(exc, ImportErrorDetail) or origin != 'bridge':
+                    raise
+                # 单行字段缺失只阻止该行，保证同一批内其他记录仍可校对、勾选。
+                sid = _digest([profile, 'blocked', index])
+                title = str(columns.get(matching.NAMES[profile]) or f'第 {index} 行')
+                frozen.append({'source_id': sid, 'title': title, 'error': str(exc), 'attachments': {},
+                               'missing_slots': [], 'comment_note': ''})
+                rows.append({})
+                details.append({'row_no': index, 'source_id': sid, 'row_name': title, 'errors': [str(exc)]})
+                continue
+            groups = candidates.images(profile, record, names, by_title, kinds, skipped, merch_images)
+            if set(groups) & set(values):
+                raise ProofreadError('图片列与文本列冲突，请核对字段映射')
+            images = {}
+            for title, (role, files) in groups.items():
+                attachments[role] = by_title[title]['fieldID']
+                images[role] = [_snapshot_image(image, cancel) for image in files]
+            kinds = {k: v for k, v in kinds.items() if k in values}
+            if not values or set(kinds) != set(values):
+                raise ProofreadError('字段计划不完整，请检查上传方案')
+            for title in values:
+                mapping[title] = by_title[title]['fieldID']
+            ids = matching.identities(profile, names, values)
+            key = next(iter(ids), '')
+            if not key or (profile == 'posts' and (not record.get('key') or record['key'] not in ids)):
+                raise ProofreadError('来源身份与本次写入内容不一致，请重新核验')
+            if profile not in ('posts', 'lives') and record.get('key') != key:
+                raise ProofreadError('名称与来源身份不一致，请重新核对')
+            sid = _digest([profile, key, index])
+            title = str(columns.get(matching.NAMES[profile]) or key)
+            selected = candidates.choices(values, kinds, by_title, profile)
+            frozen.append({'source_id': sid, 'key': key, 'title': title, 'kinds': kinds,
+                           'created_options': selected, 'attachments': images,
+                           'comment_note': str(record.get('comment_note') or skipped.get('评论区图片') or ''),
+                           'missing_slots': list(record.get('missing_slots') or []),
+                           'skipped_fields': skipped, 'same_day': profile == 'lives' and bool(record.get('_needs_review')),
+                           'existing_preview': profile == 'lives' and record.get('_dup') in bridge.LIVE_DUP_MODES.values()})
+            rows.append(deepcopy(values))
+            details.append({'row_no': index, 'source_id': sid, 'row_name': title,
+                            'final': deepcopy(values), 'errors': [],
+                            'changes': {k: [str(originals[index - 1].get(k) or ''), str(v or '')]
+                                        for k, v in columns.items() if k in names and
+                                        v != originals[index - 1].get(k)}})
+    remark = next((mapping.get(names.get(name)) for name in bridge.REMARK_ALIASES
+                   if mapping.get(names.get(name))), '')
+    request = {'kind': KIND, 'version': VERSION, 'request_id': uuid.uuid4().hex,
+               'origin': origin, 'target': target, 'profile': profile, 'source': source,
+               'intent': 'add_only', 'created_at': created, 'expires_at': created + PLAN_TTL,
+               'records': frozen, 'attachment_targets': attachments, 'remark_field_id': remark,
+               'names': names, 'mapping_version': _digest(list(pairs.items())),
+               'plan_version': _digest(plan), 'selection': table_scope.selection_revision(doc)}
+    request['fingerprint'] = _fingerprint(request)
+    result = {'kind': KIND, 'target': target, 'rows': rows, 'mapping': mapping, 'details': details,
+              'plan': plan or {'name': '沿用原业务规则', 'row_policy': normalize_row_policy(add_only=True)},
+              'errors': [], 'business': {'version': VERSION, 'intent': 'add_only',
+                                        'request': request, 'attachment_targets': attachments}}
+    result['fingerprint'] = _fingerprint(result)
+    return result
+
+
+def check_versions(request):
+    from .. import field_maps, table_scope
+    from . import candidates
+    if not request.get('origin'):
+        return
+    doc, tab = request['target']['doc_key'], request['target']['tab_id']
+    if (table_scope.selection_revision(doc) != request['selection']
+            or _digest(list(field_maps.mapping(doc, tab).items())) != request['mapping_version']
+            or _digest(candidates.rules(doc, tab, request['origin'])) != request['plan_version']):
+        raise ProofreadError('子表授权、字段映射或上传方案已变化，请重新校对')

@@ -10,7 +10,7 @@
 直接实时读取目标表的字段与记录完成对比和去重，然后上传。
 
 上传成功或超过有效期后记录作废，下次上传必须重新刷新，不允许拿旧快照比对。
-例外：用户开启「免校对模式」（config.json 的 tcdoc_skip_sync_refresh）后，
+例外：用户开启「跳过同步前刷新」（config.json 的 tcdoc_skip_sync_refresh）后，
 上传门禁直接放行，用当前本地数据推送；写回仍只新增，不绕过白名单。
 
 状态落在 config/sync_refresh.json：
@@ -27,16 +27,16 @@ from pathlib import Path
 STALE_MINUTES = 60          # 刷新记录有效期：超过就得重刷
 STATE_FILE = "sync_refresh.json"
 STEP_LABELS = {"info": "信息获取", "tracker": "网媒账号追踪", "tcdoc": "拉取腾讯文档"}
-SKIP_CONFIG_KEY = "tcdoc_skip_sync_refresh"   # 免校对模式（config.json convert 段）
+SKIP_CONFIG_KEY = "tcdoc_skip_sync_refresh"   # 跳过同步前刷新（config.json convert 段）
 
 
-# ==================== 免校对模式 ====================
+# ==================== 跳过同步前刷新 ====================
 
 def bypass_enabled() -> bool:
-    """免校对模式是否开启：开启后上传不再要求先「同步前刷新」。"""
-    from toolbox.config_manager import load_convert_config
+    """跳过同步前刷新是否开启：开启后上传不再要求先「同步前刷新」。"""
+    from toolbox.config_manager import load_convert_config_readonly
     try:
-        return bool(load_convert_config().get(SKIP_CONFIG_KEY, False))
+        return bool(load_convert_config_readonly().get(SKIP_CONFIG_KEY, False))
     except Exception:  # noqa: BLE001 - 配置读不到按关闭处理，保持原有门禁
         return False
 
@@ -49,17 +49,17 @@ def set_bypass(enabled: bool) -> None:
 
 
 def upload_allowed(doc_key: str = "", tab_id: str = "") -> tuple[bool, str]:
-    """上传门禁：免校对模式直接放行，否则要求当前目标刚刷新过。"""
+    """上传门禁：跳过同步前刷新直接放行，否则要求当前目标刚刷新过。"""
     if bypass_enabled():
-        return True, "免校对模式：跳过同步前刷新"
+        return True, "已跳过同步前刷新，上传仍须实时校对"
     return is_fresh(doc_key, tab_id)
 
 
 # ==================== 状态文件 ====================
 
 def _state_path() -> Path:
-    from toolbox.config_manager import get_config_dir
-    return get_config_dir() / STATE_FILE
+    from toolbox.config_manager import get_config_dir_readonly
+    return get_config_dir_readonly() / STATE_FILE
 
 
 def load_state() -> dict:

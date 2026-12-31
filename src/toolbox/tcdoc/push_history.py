@@ -15,7 +15,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import config as tc_cfg
+from toolbox.config_manager import get_export_subdir_path
 
 HISTORY_NAME = "推送历史.jsonl"
 BEIJING = timezone(timedelta(hours=8))
@@ -24,7 +24,7 @@ _TEXT_LIMIT = 300
 
 
 def history_path() -> Path:
-    return tc_cfg.data_dir() / HISTORY_NAME
+    return get_export_subdir_path("tcdoc") / HISTORY_NAME
 
 
 def _now() -> str:
