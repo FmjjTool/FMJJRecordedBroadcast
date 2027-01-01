@@ -1238,6 +1238,7 @@ class AssetPage(BasePage):
         self._archive_reviews = {}
         self._archive_scope_filters = {}
         self._tcdoc_preparing = False
+        self._tcdoc_backfill_dialog = None
         self._reload_gen = 0            # 骨架加载代数守卫（中途刷新作废旧轮）
         self._index_run = None
         self._collected_loading = False
@@ -2614,6 +2615,10 @@ class AssetPage(BasePage):
         self.image_search_btn = _asset_action(
             "图识别", self._open_image_search, tip="在已获取数据中查找最接近的图片与作品")
         actions.addWidget(self.image_search_btn)
+        self.tcdoc_backfill_btn = _asset_action(
+            "腾讯文档比对", self._open_tcdoc_backfill,
+            tip="腾讯文档官方动态与本地已获取数据实时比对（只读云端最新记录）：默认本地匹云端（传图/上云比对），可逐条新增待上云条目或为云端已有行补缺少图片；可切换云端匹本地逐条回录")
+        actions.addWidget(self.tcdoc_backfill_btn)
         actions.addStretch(1)
         actions = batch_bar.actions
         actions.addStretch(1)
@@ -2706,6 +2711,39 @@ class AssetPage(BasePage):
         dialog = ImageSearchDialog(self, entries=entries, entries_provider=provider,
                                    open_detail=self._show_detail, owner=self)
         dialog.exec()
+
+    def _open_tcdoc_backfill(self):
+        """腾讯文档双向比对：默认本地匹云端只读；切换回录后逐条确认写入本地。"""
+        from gui_qt.tcdoc_backfill_dialog import TcdocBackfillDialog
+        from toolbox.tcdoc import backfill, upload_plan
+        existing = getattr(self, "_tcdoc_backfill_dialog", None)
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except RuntimeError:
+                self._tcdoc_backfill_dialog = None
+        dialog = TcdocBackfillDialog(
+            self,
+            plan_loader=backfill.load_plan,
+            reverse_plan_loader=upload_plan.load_plan,
+            default_direction="local_to_cloud",
+        )
+        self._tcdoc_backfill_dialog = dialog
+        dialog.backfilled.connect(self._on_tcdoc_backfilled)
+        dialog.finished.connect(lambda _result, d=dialog: self._clear_tcdoc_backfill_dialog(d))
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _on_tcdoc_backfilled(self, _result):
+        self._refresh_collected(keep_page=True)
+
+    def _clear_tcdoc_backfill_dialog(self, dialog):
+        if getattr(self, "_tcdoc_backfill_dialog", None) is dialog:
+            self._tcdoc_backfill_dialog = None
 
     _MEDIA_EXTS = asset_archive.MEDIA_EXTENSIONS
     _IMG_EXTS = asset_archive.IMAGE_EXTENSIONS

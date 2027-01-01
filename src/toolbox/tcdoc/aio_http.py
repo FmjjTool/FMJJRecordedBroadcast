@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 import httpx
 
 from . import http_api as api
+from . import pull_layers
 from .browser_identity import current_scope, validate_document
 
 _ID = re.compile(r'[A-Za-z0-9_-]{1,256}\Z')
@@ -43,8 +44,10 @@ MAX_TABLE_CHUNKS = 1000
 
 class AioClient:
     """One frozen task, document binding and HTTP pool; no automatic retry."""
+    pull_layer = pull_layers.HTTP
 
     def __init__(self, doc, check=None):
+        pull_layers.require("aio_body.collect", pull_layers.HTTP)
         self._scope = current_scope()
         self._callback = check
         self._base = None

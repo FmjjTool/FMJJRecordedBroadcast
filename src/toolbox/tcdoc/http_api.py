@@ -33,6 +33,7 @@ import httpx
 
 from . import session
 from . import principal
+from . import pull_layers
 from . import tables as t
 from .task_progress import Reporter
 
@@ -1031,6 +1032,7 @@ def doc_skeleton(client: _SessionClient, doc: dict, retries: int = 1) -> dict:
     大文档首次可能返回空 header，表格同步传 retries=4 多等几轮；
     指标采集只需要 padId，重试 1 次即可。
     """
+    pull_layers.require("document.skeleton", pull_layers.HTTP)
     key = doc.get("key") or t.doc_key_of(doc.get("url"))
     url = t.API_BASE.format(key=quote(str(key or ""), safe=""))
     last: dict = {}
@@ -1064,6 +1066,7 @@ def doc_skeleton(client: _SessionClient, doc: dict, retries: int = 1) -> dict:
 
 @_response_boundary
 def _members(client: _SessionClient, doc: dict, pad_id: str, xsrf: str) -> int:
+    pull_layers.require("members.collect", pull_layers.HTTP)
     if not xsrf:
         raise LoginIncomplete(_SESSION_FAILURES[LoginIncomplete][1])
     data = _post_json(client, f"{GET_COUNT_URL}?{urlencode({'u': '', 'xsrf': xsrf})}", doc,
@@ -1079,6 +1082,7 @@ def _members(client: _SessionClient, doc: dict, pad_id: str, xsrf: str) -> int:
 @_response_boundary
 def _browse_metrics(client: _SessionClient, doc: dict, domain_id: str,
                     pad_id: str, xsrf: str) -> tuple[int | None, int | None]:
+    pull_layers.require("browse.collect", pull_layers.HTTP)
     if not xsrf:
         raise LoginIncomplete(_SESSION_FAILURES[LoginIncomplete][1])
     url = f"{BROWSER_LIST_URL}?{urlencode({'u': '', 'domain_id': domain_id, 'pad_id': pad_id, 'start': 0, 'limit': 15, 'xsrf': xsrf, 't': int(time.time() * 1000)})}"
@@ -1095,6 +1099,7 @@ def _browse_metrics(client: _SessionClient, doc: dict, domain_id: str,
 @_response_boundary
 def collect_metrics(docs: list[dict], on_status=None) -> list[dict]:
     """纯 HTTP 采集浏览量 / 成员数 / 已查看人数。"""
+    pull_layers.require("metrics.collect", pull_layers.HTTP)
     if not docs:
         raise RuntimeError("尚未配置任何腾讯文档，请先在「文档维护」里添加")
     jar, xsrf = _login_fields()
@@ -1153,6 +1158,7 @@ def collect_metrics(docs: list[dict], on_status=None) -> list[dict]:
 def _fetch_grid_sheet(client: _SessionClient, doc: dict, tab: dict) -> dict:
     """普通表格独立走官方只读范围接口，不放宽固定指标写回接口。"""
     from .grid_reader import GridReadError, fetch_sheet
+    pull_layers.require("table.grid", pull_layers.API)
     key = doc.get("key") or t.doc_key_of(doc.get("url"))
     client.check()
     try:
@@ -1267,6 +1273,7 @@ def _source_order_rows(client: _SessionClient, merged: dict[str, dict],
 @t._render_limited
 def _fetch_sheet(client: _SessionClient, doc: dict, tab: dict) -> dict:
     """纯 HTTP 分段拉取一张表，结构与非 HTTP 版 tables._fetch_sheet 一致。"""
+    pull_layers.require("table.smartsheet", pull_layers.HTTP)
     key = doc.get("key") or t.doc_key_of(doc.get("url"))
     base = t.API_BASE.format(key=quote(str(key or ""), safe=""))
     columns = None
@@ -1450,10 +1457,11 @@ def collect_tables(docs: list[dict], on_status=None,
                 else:
                     _emit(on_status, f"读取表格 {tab.get('name')}（{index}/{total}）")
                 try:
-                    if kind == "grid":
-                        sheet = _fetch_grid_sheet(client, doc, tab)
-                    else:
-                        sheet = _fetch_sheet(client, doc, tab)
+                    sheet = pull_layers.run_pull(
+                        "table.collect",
+                        selector=lambda _operation: pull_layers.table_channel(kind),
+                        api=lambda: _fetch_grid_sheet(client, doc, tab),
+                        http=lambda: _fetch_sheet(client, doc, tab))
                     if (type(sheet) is not dict or sheet.get("tab_id") != tab["id"]
                             or sheet.get("kind") != kind):
                         raise HttpError("表格返回标识或类型与文档清单不一致，本次同步未保存")

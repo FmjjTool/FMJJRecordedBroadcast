@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlparse
 from toolbox.browser import launch as pw_launch
 
 from . import config as cfg_mod
-from . import body_images, http_api, job_runtime, resource_guard
+from . import body_images, http_api, job_runtime, pull_layers, resource_guard
 from .browser_identity import (BrowserIdentityGuard, SessionStopped, browser_step,
                                browser_task, check_active, current_scope,
                                require_browser_context, validate_document)
@@ -1255,6 +1255,7 @@ def _aio_image_layout(parsed, images, check):
 @browser_step
 def _read_aio_http(doc, on_status, is_cancelled, generation):
     """Read every selected-document page using bounded HTTP and block parsing."""
+    pull_layers.require("aio_body.collect", pull_layers.HTTP)
     from . import aio_blocks, aio_http, body_preview
     completed, all_records, top_ids, directory = [], {}, (), []
     text_bytes = html_bytes = image_count = 0

@@ -1,0 +1,1828 @@
+"""腾讯文档官方动态比对窗口：默认上云比对（单条核验写入），可切换逐条校验回录。"""
+
+from __future__ import annotations
+
+from threading import Event
+
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox, QFrame,
+    QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPlainTextEdit, QProgressBar,
+    QPushButton, QSizePolicy, QSplitter, QTableView, QTableWidget, QTableWidgetItem,
+    QVBoxLayout, QWidget,
+)
+
+from gui_qt.common import run_bg
+from toolbox.tcdoc import backfill, upload_action, upload_plan
+
+_KIND_LABELS = {"video": "视频", "dynamic": "动态", "image": "图文"}
+
+
+def _format_count(value: int) -> str:
+    return f"{int(value):,}"
+
+
+def _cell_text(value) -> str:
+    return backfill._cell_text(value)
+
+
+def _candidate_match_label(candidate) -> str:
+    if candidate.content_fingerprint:
+        return "内容指纹"
+    raw = candidate.raw_row
+    has_link = bool(_cell_text(raw.get("作品链接")).strip())
+    has_dynamic = bool(_cell_text(raw.get("动态链接(b站)")).strip())
+    has_id = bool(_cell_text(raw.get("作品ID")).strip())
+    if has_link and has_dynamic:
+        return "双链接+ID" if has_id else "双链接"
+    if has_link and has_id:
+        return "链接+ID"
+    if has_dynamic and has_id:
+        return "动态+ID"
+    if has_link:
+        return "作品链接"
+    if has_dynamic:
+        return "动态链接"
+    if has_id:
+        return "作品ID"
+    return "稳定身份"
+
+
+def _one_line(value, limit: int = 220) -> str:
+    if isinstance(value, (list, tuple)):
+        text = "、".join(_one_line(item, limit=limit) for item in value)
+    elif isinstance(value, dict):
+        import json
+        text = json.dumps(value, ensure_ascii=False)
+    else:
+        text = _cell_text(value)
+    text = " ".join(str(text).split())
+    if not text:
+        return "（空）"
+    if len(text) > limit:
+        return text[:limit - 1] + "…"
+    return text
+
+
+class _EntryTableModel(QAbstractTableModel):
+    """候选条目的状态/平台/日期/标题/依据模型（回录/上云两种方向）。"""
+
+    HEADERS = ("状态", "平台", "日期", "标题", "匹配方式")
+    HEADERS_UPLOAD = ("状态", "平台", "日期", "标题", "图片")
+
+    def __init__(self, dialog, parent=None):
+        super().__init__(parent)
+        self._dialog = dialog
+        self._candidates: list = []
+        self._headers = self.HEADERS
+        self._upload_mode = False
+
+    def reload(self, candidates, *, upload_mode=None):
+        self.beginResetModel()
+        if upload_mode is None:
+            upload_mode = bool(candidates) and isinstance(
+                candidates[0], upload_plan.LocalUploadCandidate)
+        self._upload_mode = bool(upload_mode)
+        self._headers = self.HEADERS_UPLOAD if self._upload_mode else self.HEADERS
+        self._candidates = list(candidates)
+        self.endResetModel()
+
+    def refresh(self):
+        if not self._candidates:
+            return
+        self.dataChanged.emit(self.index(0, 0),
+                              self.index(len(self._candidates) - 1, len(self._headers) - 1))
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._candidates)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._headers)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            if 0 <= section < len(self._headers):
+                return self._headers[section]
+        return None
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or not (0 <= index.row() < len(self._candidates)):
+            return None
+        candidate = self._candidates[index.row()]
+        column = index.column()
+        upload_mode = isinstance(candidate, upload_plan.LocalUploadCandidate)
+        if role == Qt.ItemDataRole.DisplayRole:
+            if column == 0:
+                return self._dialog._display_status(candidate)
+            if column == 1:
+                return backfill.PLATFORM_LABELS.get(candidate.platform, candidate.platform)
+            if column == 2:
+                return candidate.publish_date
+            if column == 3:
+                return candidate.title
+            if column == 4:
+                if upload_mode:
+                    return self._dialog._upload_image_cell(candidate)
+                return self._dialog._candidate_basis_label(candidate)
+        elif role == Qt.ItemDataRole.ToolTipRole:
+            if upload_mode:
+                images = "\n".join(candidate.local_image_files[:4]) or "（无本地图片文件）"
+                cloud_part = (f"云端第 {candidate.cloud_row_no} 行 · 记录 {candidate.cloud_record_id}\n"
+                              if candidate.cloud_row is not None else "云端：未找到对应记录\n")
+                return (f"{self._dialog._display_status(candidate)} · "
+                        f"{self._dialog._upload_image_cell(candidate)}\n"
+                        f"{candidate.title}\n{cloud_part}本地文件：{candidate.local_relative_path}\n"
+                        f"本地图片文件：{images}")
+            return (f"{self._dialog._display_status(candidate)} · "
+                    f"{self._dialog._candidate_basis_label(candidate)}\n"
+                    f"{candidate.title}\n"
+                    f"身份键：{'、'.join(candidate.identity_keys)}")
+        elif role == Qt.ItemDataRole.FontRole:
+            if candidate is self._dialog._current_candidate:
+                font = QFont()
+                font.setBold(True)
+                return font
+        elif role == Qt.ItemDataRole.TextAlignmentRole and column == 0:
+            return Qt.AlignmentFlag.AlignCenter
+        return None
+
+
+class TcdocBackfillDialog(QDialog):
+    """非模态窗口：双向比对；上云单条核验写入，回录逐条确认。"""
+
+    backfilled = Signal(object)
+
+    def __init__(self, parent=None, *, plan_loader=None, applier=None, notice=None,
+                 reverse_plan_loader=None, default_direction="local_to_cloud",
+                 upload_handler=None, cover_applier=None, confirm_cover=None):
+        super().__init__(parent, Qt.WindowType.Window)
+        self.setWindowTitle("腾讯文档比对")
+        self.setModal(False)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setProperty("windowSurface", True)
+        self.setMinimumSize(1080, 700)
+        screen = self.screen() or QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen else None
+        self.resize(min(1380, available.width() - 32) if available else 1380,
+                    min(860, available.height() - 64) if available else 860)
+        self._plan_loader = plan_loader or backfill.load_plan
+        self._reverse_plan_loader = reverse_plan_loader
+        self._direction = ("local_to_cloud"
+                           if reverse_plan_loader is not None
+                           and default_direction == "local_to_cloud"
+                           else "cloud_to_local")
+        self._applier = applier or backfill.apply_candidate
+        self._notice = notice or ""
+        self._upload_handler = upload_handler
+        self._cover_applier = cover_applier or upload_action.apply_cover_candidate
+        self._confirm_cover = confirm_cover
+        self._plan = None
+        self._mode = "idle"
+        self._cancel = Event()
+        self._closed = False
+        self._platform_filter = None
+        self._image_filter = "all"
+        self._queue: list[backfill.BackfillCandidate] = []
+        self._index = 0
+        self._current_candidate = None
+        self._view_candidate = None
+        self._entry_candidates: list = []
+        self._visible_index: dict[int, int] = {}
+        self._processed: set[tuple] = set()
+        self._result_status: dict[tuple, str] = {}
+        self._upload_results: dict[tuple, tuple[str, str]] = {}
+        self._upload_outcome = None
+        self._action_kind = ""
+        self._action_candidate = None
+        self._completed = 0
+        self._skipped_existing = 0
+        self._manual_skipped = 0
+        self._files_written = 0
+        self._emitted = False
+        self._base_note = ""
+        self._build_ui()
+        self._start_scan()
+
+    # -------------------- UI --------------------
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(8)
+
+        context = QFrame(self)
+        context.setProperty("variant", "toolbar")
+        context_layout = QHBoxLayout(context)
+        context_layout.setContentsMargins(12, 8, 12, 8)
+        context_layout.setSpacing(8)
+        context_label = QLabel("《封茗囧菌数据汇总库》· 官方动态", context)
+        context_layout.addWidget(context_label)
+        context_layout.addStretch(1)
+        self.read_only_label = QLabel("云端实时读取", context)
+        self.read_only_label.setProperty("role", "caption")
+        context_layout.addWidget(self.read_only_label)
+        root.addWidget(context)
+
+        self.summary_label = QLabel("正在比对本地与腾讯文档…", self)
+        self.summary_label.setWordWrap(True)
+        root.addWidget(self.summary_label)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+        self.direction_label = QLabel("方向", self)
+        self.direction_label.setProperty("role", "caption")
+        self.direction_combo = QComboBox(self)
+        self.direction_combo.addItem("本地匹云端（上云比对）", "local_to_cloud")
+        self.direction_combo.addItem("云端匹本地（回录）", "cloud_to_local")
+        self.direction_combo.setCurrentIndex(
+            0 if self._direction == "local_to_cloud" else 1)
+        self.direction_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.direction_combo.currentIndexChanged.connect(self._on_direction_changed)
+        show_direction = self._reverse_plan_loader is not None
+        self.direction_label.setVisible(show_direction)
+        self.direction_combo.setVisible(show_direction)
+        filter_row.addWidget(self.direction_label)
+        filter_row.addWidget(self.direction_combo)
+        self.platform_label = QLabel("回录平台", self)
+        self.platform_label.setProperty("role", "caption")
+        filter_row.addWidget(self.platform_label)
+        self.platform_combo = QComboBox(self)
+        self.platform_combo.setMinimumWidth(300)
+        self.platform_combo.setMaximumWidth(520)
+        self.platform_combo.setMinimumContentsLength(18)
+        self.platform_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.platform_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.platform_combo.currentIndexChanged.connect(self._on_filter_changed)
+        filter_row.addWidget(self.platform_combo)
+        self.filter_label = QLabel("图片筛选", self)
+        self.filter_label.setProperty("role", "caption")
+        filter_row.addWidget(self.filter_label)
+        self.filter_combo = QComboBox(self)
+        self.filter_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.filter_combo.currentIndexChanged.connect(self._on_filter_changed)
+        self._populate_filter_combo("cloud_to_local")
+        filter_row.addWidget(self.filter_combo)
+        self.filter_info_label = QLabel("", self)
+        self.filter_info_label.setProperty("role", "caption")
+        filter_row.addWidget(self.filter_info_label)
+        filter_row.addStretch(1)
+        root.addLayout(filter_row)
+
+        progress_row = QHBoxLayout()
+        progress_row.setSpacing(10)
+        self.progress_bar = QProgressBar(self)
+        self.progress_bar.setFixedHeight(20)
+        self.progress_bar.setMinimumWidth(230)
+        self.progress_bar.setMaximumWidth(340)
+        self.progress_bar.setTextVisible(True)
+        progress_row.addWidget(self.progress_bar)
+        self.progress_label = QLabel("正在读取腾讯文档云端最新记录与本地已获取数据，期间不写入任何文件。", self)
+        self.progress_label.setWordWrap(True)
+        progress_row.addWidget(self.progress_label, 1)
+        root.addLayout(progress_row)
+
+        main_splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        left = QWidget(main_splitter)
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(6)
+
+        compare_header = QHBoxLayout()
+        compare_header.setSpacing(8)
+        self.compare_title = QLabel("当前比对条目", left)
+        self.compare_title.setProperty("role", "caption")
+        compare_header.addWidget(self.compare_title, 1)
+        self.return_button = QPushButton("回到当前条目", left)
+        self.return_button.setProperty("variant", "secondary")
+        self.return_button.setAutoDefault(False)
+        self.return_button.setVisible(False)
+        self.return_button.clicked.connect(self._return_to_current)
+        compare_header.addWidget(self.return_button)
+        left_layout.addLayout(compare_header)
+
+        tables_splitter = QSplitter(Qt.Orientation.Horizontal, left)
+        cloud_box = QWidget(tables_splitter)
+        cloud_layout = QVBoxLayout(cloud_box)
+        cloud_layout.setContentsMargins(0, 0, 0, 0)
+        cloud_layout.setSpacing(4)
+        self.cloud_title = QLabel("腾讯文档云端行（含回录映射）", cloud_box)
+        self.cloud_title.setProperty("role", "caption")
+        cloud_layout.addWidget(self.cloud_title)
+        self.cloud_table = self._make_value_table(cloud_box)
+        cloud_layout.addWidget(self.cloud_table, 1)
+
+        local_box = QWidget(tables_splitter)
+        local_layout = QVBoxLayout(local_box)
+        local_layout.setContentsMargins(0, 0, 0, 0)
+        local_layout.setSpacing(4)
+        self.local_title = QLabel("本地已获取数据", local_box)
+        self.local_title.setProperty("role", "caption")
+        local_layout.addWidget(self.local_title)
+        self.local_table = self._make_value_table(local_box)
+        local_layout.addWidget(self.local_table, 1)
+        tables_splitter.addWidget(cloud_box)
+        tables_splitter.addWidget(local_box)
+        tables_splitter.setStretchFactor(0, 3)
+        tables_splitter.setStretchFactor(1, 2)
+        tables_splitter.setSizes([420, 300])
+        left_layout.addWidget(tables_splitter, 3)
+
+        self.diff_title = QLabel("差异与匹配写出", left)
+        self.diff_title.setProperty("role", "caption")
+        left_layout.addWidget(self.diff_title)
+        self.diff_box = QPlainTextEdit(left)
+        self.diff_box.setReadOnly(True)
+        self.diff_box.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.diff_box.setMinimumHeight(150)
+        left_layout.addWidget(self.diff_box, 2)
+
+        right = QWidget(main_splitter)
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(4)
+        self.entries_title = QLabel("待匹配条目（点击可查看比对）", right)
+        self.entries_title.setProperty("role", "caption")
+        right_layout.addWidget(self.entries_title)
+        self.entry_model = _EntryTableModel(self, right)
+        self.entries_table = QTableView(right)
+        self.entries_table.setModel(self.entry_model)
+        self.entries_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows)
+        self.entries_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection)
+        self.entries_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.entries_table.setAlternatingRowColors(True)
+        self.entries_table.verticalHeader().setVisible(False)
+        self.entries_table.verticalHeader().setDefaultSectionSize(24)
+        header = self.entries_table.horizontalHeader()
+        for column in (0, 1, 2, 4):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        header.setStretchLastSection(False)
+        self.entries_table.clicked.connect(self._on_entry_clicked)
+        right_layout.addWidget(self.entries_table, 1)
+
+        main_splitter.addWidget(left)
+        main_splitter.addWidget(right)
+        main_splitter.setStretchFactor(0, 3)
+        main_splitter.setStretchFactor(1, 2)
+        main_splitter.setSizes([820, 440])
+        root.addWidget(main_splitter, 1)
+
+        self.note_label = QLabel("正在读取腾讯文档云端最新记录与本地已获取数据，期间不写入任何文件。", self)
+        self.note_label.setProperty("role", "caption")
+        self.note_label.setWordWrap(True)
+        root.addWidget(self.note_label)
+
+        stop_row = QHBoxLayout()
+        stop_row.addStretch(1)
+        self.stop_button = QPushButton("停止", self)
+        self.stop_button.setProperty("variant", "secondary")
+        self.stop_button.clicked.connect(self._request_stop)
+        self.stop_button.hide()
+        stop_row.addWidget(self.stop_button)
+        root.addLayout(stop_row)
+
+        self.buttons = QDialogButtonBox(self)
+        self.close_button = self.buttons.addButton("关闭", QDialogButtonBox.ButtonRole.ActionRole)
+        self.close_button.setDefault(True)
+        self.close_button.clicked.connect(self.reject)
+        self.skip_button = self.buttons.addButton("跳过本条", QDialogButtonBox.ButtonRole.ActionRole)
+        self.skip_button.setProperty("variant", "secondary")
+        self.skip_button.setAutoDefault(False)
+        self.skip_button.clicked.connect(self._skip_current)
+        self.primary_button = self.buttons.addButton("确认回录本条", QDialogButtonBox.ButtonRole.ActionRole)
+        self.primary_button.setProperty("variant", "primary")
+        self.primary_button.setAutoDefault(False)
+        self.primary_button.clicked.connect(self._start_apply)
+        root.addWidget(self.buttons)
+
+    def _make_value_table(self, parent) -> QTableWidget:
+        table = QTableWidget(0, 2, parent)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setAlternatingRowColors(True)
+        table.setWordWrap(True)
+        table.verticalHeader().setVisible(False)
+        table.verticalHeader().setDefaultSectionSize(23)
+        table.setHorizontalHeaderLabels(["字段", "值"])
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        return table
+
+    @staticmethod
+    def _fill_value_table(table: QTableWidget, rows):
+        table.clearContents()
+        table.setRowCount(len(rows))
+        for row, (field, value) in enumerate(rows):
+            full = str(value)
+            display = _one_line(full, limit=260)
+            field_item = QTableWidgetItem(str(field))
+            value_item = QTableWidgetItem(display)
+            value_item.setToolTip(full)
+            table.setItem(row, 0, field_item)
+            table.setItem(row, 1, value_item)
+        table.resizeColumnToContents(0)
+
+    # -------------------- Scanning --------------------
+
+    @staticmethod
+    def _direction_items(direction: str):
+        if direction == "local_to_cloud":
+            return [
+                ("all", "全部"),
+                ("has_local_files", "有本地图片文件"),
+                ("cloud_missing_cover", "云端缺图"),
+                ("upload_pending", "待上云"),
+                ("image_kind", "图文 / 动态"),
+                ("no_local_files", "无本地图片文件"),
+            ]
+        return [
+            ("all", "全部"),
+            ("has_cloud_cover", "云端有封面图"),
+            ("missing_cloud_cover", "云端缺封面图"),
+            ("image_kind", "图文 / 动态"),
+        ]
+
+    def _populate_filter_combo(self, direction: str):
+        self.filter_combo.blockSignals(True)
+        self.filter_combo.clear()
+        for key, label in self._direction_items(direction):
+            self.filter_combo.addItem(label, key)
+        self._image_filter = "all"
+        self.filter_combo.setCurrentIndex(0)
+        self.filter_combo.blockSignals(False)
+
+    def _on_direction_changed(self):
+        if self._mode in ("scanning", "running"):
+            return
+        direction = self.direction_combo.currentData() or "cloud_to_local"
+        if direction == self._direction:
+            return
+        self._direction = direction
+        self._start_scan()
+
+    def _start_scan(self):
+        self._mode = "scanning"
+        self._plan = None
+        self._platform_filter = None
+        self._queue = []
+        self._index = 0
+        self._current_candidate = None
+        self._view_candidate = None
+        self._entry_candidates = []
+        self._visible_index.clear()
+        self._processed.clear()
+        self._result_status.clear()
+        self._upload_results.clear()
+        self._upload_outcome = None
+        self._action_kind = ""
+        self._action_candidate = None
+        self._completed = 0
+        self._skipped_existing = 0
+        self._manual_skipped = 0
+        self._files_written = 0
+        self._emitted = False
+        self._cancel = Event()
+        self.platform_combo.blockSignals(True)
+        self.platform_combo.clear()
+        self.platform_combo.blockSignals(False)
+        self.filter_info_label.clear()
+        self.entry_model.reload([])
+        self._populate_filter_combo(self._direction)
+        upload_mode = self._direction == "local_to_cloud"
+        self.setWindowTitle("腾讯文档比对（本地匹云端 · 单条核验写入）" if upload_mode
+                            else "腾讯文档回录（云端匹本地 · 逐条确认）")
+        self.read_only_label.setText(
+            "云端实时读取 · 实时核验后单条写入并读回" if upload_mode
+            else "云端实时读取 · 写入仅限本地导出目录 · 逐条读回校验")
+        self.platform_label.setText("比对平台" if upload_mode else "回录平台")
+        self.cloud_title.setText("腾讯文档云端行（已有记录）" if upload_mode
+                                 else "腾讯文档云端行（含回录映射）")
+        self.local_title.setText("本地已获取数据（上云来源）" if upload_mode
+                                 else "本地已获取数据")
+        self.diff_title.setText("差异与处理建议（逐条确认写入）" if upload_mode
+                                else "差异与匹配写出")
+        self.compare_title.setText("当前比对条目")
+        self.cloud_table.setRowCount(0)
+        self.local_table.setRowCount(0)
+        self.diff_box.clear()
+        self.return_button.setVisible(False)
+        self.summary_label.setText("正在比对本地与腾讯文档…")
+        self.note_label.setText("正在读取腾讯文档云端最新记录与本地已获取数据，期间不写入任何文件。")
+        self._sync_controls()
+        if upload_mode:
+            loader = self._reverse_plan_loader
+        else:
+            loader = self._plan_loader
+        if loader is None:
+            self._scan_done(None, "上云比对加载器不可用，请重试")
+            return
+        try:
+            task = run_bg(lambda: loader(cancel=self._cancel.is_set),
+                          self._scan_done, owner=self)
+        except Exception:
+            task = None
+        if task is None:
+            self._scan_done(None, "回录比对任务未启动，请重试")
+
+    def _scan_done(self, plan, err):
+        if self._closed:
+            return
+        if self._cancel.is_set():
+            self._plan = None
+            self._mode = "idle"
+            if self._direction == "local_to_cloud":
+                self.summary_label.setText("已取消比对，未进入上云候选。")
+                self.note_label.setText("需要比对时请重新选择方向或关闭窗口后重新打开。")
+            else:
+                self.summary_label.setText("已取消比对，未回录任何条目。")
+                self.note_label.setText("需要回录时请关闭窗口后重新打开。")
+            self._sync_controls()
+            return
+        if err or plan is None:
+            self._mode = "failed"
+            reason = self._error_text(err)
+            self.summary_label.setText("读取失败：" + reason + "。")
+            if "目录" in reason or "写入" in reason:
+                self.note_label.setText("请检查软件导出目录是否可写后重试。")
+            elif "已获取数据" in reason:
+                self.note_label.setText("请检查软件导出目录中的已获取数据后重试。")
+            else:
+                self.note_label.setText("请检查腾讯文档官方授权与网络连接后重试；仍失败可重新打开或切换方向。")
+            self.diff_box.setPlainText("未能读取可回录条目。")
+            self._sync_controls()
+            return
+        if self._direction == "local_to_cloud":
+            if not isinstance(plan, upload_plan.LocalUploadPlan):
+                self._mode = "failed"
+                self.summary_label.setText("读取失败：上云比对结果格式异常。")
+                self.note_label.setText("请重新打开窗口或切换方向后重试。")
+                self._sync_controls()
+                return
+            self._scan_done_upload(plan)
+            return
+        if not isinstance(plan, backfill.BackfillPlan):
+            self._mode = "failed"
+            self.summary_label.setText("读取失败：回录计划格式异常。")
+            self.note_label.setText("请重新打开窗口后重试。")
+            self._sync_controls()
+            return
+
+        self._plan = plan
+        self._mode = "ready"
+        snapshot = plan.snapshot_time or "时间未知"
+        self.summary_label.setText(
+            f"云端实时读取：{snapshot}；{backfill.format_summary(plan)}")
+        self.platform_combo.blockSignals(True)
+        self.platform_combo.clear()
+        self.platform_combo.addItem(self._all_platform_text(plan), None)
+        for summary in plan.summaries:
+            self.platform_combo.addItem(self._platform_text(summary), summary.platform)
+            if summary.fingerprint_importable > 0:
+                tooltip = (
+                    f"其中 {_format_count(summary.fingerprint_importable)} 条没有作品链接和作品 ID，"
+                    "按内容指纹逐条确认回录，标记无原始链接，不伪造平台 ID 或链接")
+                self.platform_combo.setItemData(
+                    self.platform_combo.count() - 1, tooltip, Qt.ItemDataRole.ToolTipRole)
+        self.platform_combo.setCurrentIndex(0)
+        self.platform_combo.setToolTip(self.platform_combo.currentText())
+        self.platform_combo.blockSignals(False)
+
+        base_note = ("逐条点击「确认回录本条」：每条先复核本地、单条写入并读回校验，"
+                     "通过后才能确认下一条；只写入软件导出目录下「已获取数据」对应平台文件夹，"
+                     "不覆盖已有文件，不修改腾讯文档。")
+        self._base_note = base_note
+        fingerprint_parts = [
+            f"{summary.label} {_format_count(summary.fingerprint_importable)} 条"
+            for summary in plan.summaries if summary.fingerprint_importable > 0
+        ]
+        if fingerprint_parts:
+            self.note_label.setText(
+                "无作品链接和作品 ID 的条目按内容指纹回录，标记无原始链接，"
+                "不伪造平台 ID 或链接（" + "、".join(fingerprint_parts) + "）。"
+                + base_note)
+        else:
+            self.note_label.setText(base_note)
+        if plan.total_importable == 0:
+            if plan.total_no_identity > 0:
+                self.note_label.setText(
+                    f"没有可回录条目：{_format_count(plan.total_no_identity)} 条缺少作品链接或作品 ID，"
+                    "且无法生成内容指纹。")
+            else:
+                self.note_label.setText("没有可回录条目：云端条目都已在本地或属于重复行。")
+        if self._notice:
+            self.note_label.setText(self._notice + " " + self.note_label.text())
+        self._platform_filter = None
+        self._image_filter = "all"
+        self._reset_queue()
+        self._sync_controls()
+
+    def _scan_done_upload(self, plan):
+        self._plan = plan
+        self._mode = "ready"
+        snapshot = plan.snapshot_time or "时间未知"
+        self.summary_label.setText(
+            f"云端实时读取：{snapshot}；{upload_plan.format_summary(plan)}")
+        self.platform_combo.blockSignals(True)
+        self.platform_combo.clear()
+        self.platform_combo.addItem(self._all_platform_text_upload(plan), None)
+        self.platform_combo.setItemData(
+            0, upload_plan.format_summary(plan), Qt.ItemDataRole.ToolTipRole)
+        for summary in plan.summaries:
+            self.platform_combo.addItem(self._platform_text_upload(summary), summary.platform)
+            tooltip = (
+                f"本地 {_format_count(summary.local_total)} 条；匹配云端 {_format_count(summary.matched_cloud)} 条"
+                f"（图片已齐 {_format_count(summary.completed)}，云端缺图可补 {_format_count(summary.missing_cover)}"
+                f"，缺图且本地无图 {_format_count(summary.missing_cover_no_local_image)}）；"
+                f"待上云 {_format_count(summary.uploadable)} 条。"
+                f"有本地图片文件：待上云 {_format_count(summary.uploadable_with_files)} 条、"
+                f"云端缺图 {_format_count(summary.missing_cover_with_files)} 条")
+            self.platform_combo.setItemData(
+                self.platform_combo.count() - 1, tooltip, Qt.ItemDataRole.ToolTipRole)
+        self.platform_combo.setCurrentIndex(0)
+        self.platform_combo.setToolTip(self.platform_combo.currentText())
+        self.platform_combo.blockSignals(False)
+
+        if plan.total_candidates == 0:
+            note = "没有待处理的上云候选：本地条目均已在云端且图片数量已齐，或没有可匹配的本地图片。"
+        else:
+            note = (
+                "本地匹云端：右侧只列「待上云（本地有、云端无）」与「云端缺图（已有云端行，"
+                "但云端图片张数少于本地）」。点击条目查看左右差异后，可用底部按钮单条操作：待上云新增整条（先实时核验并在确认窗可补改可写字段），"
+                "或云端缺图只追加缺少的图片并读回校验；不批量写入，不修改本地已获取数据。")
+        if self._notice:
+            note = self._notice + " " + note
+        self._base_note = note
+        self.note_label.setText(note)
+        self._platform_filter = None
+        self._image_filter = "all"
+        self._refresh_visible_entries()
+        if self._entry_candidates:
+            self._current_candidate = None
+            self._view_candidate = self._entry_candidates[0]
+            self.entries_table.selectRow(0)
+            self._render_candidate(self._view_candidate)
+        else:
+            self._view_candidate = None
+            self._render_candidate(None)
+            self.diff_box.setPlainText("当前筛选没有待处理条目。")
+        self._sync_controls()
+
+    def _candidate_basis_label(self, candidate) -> str:
+        return _candidate_match_label(candidate)
+
+    @staticmethod
+    def _upload_image_cell(candidate) -> str:
+        local = len(candidate.local_image_files)
+        if candidate.cloud_row is not None:
+            cloud = max(0, int(candidate.cloud_image_count or 0))
+            if candidate.local_image_files:
+                return f"本地 {local} 张 / 云端 {cloud} 张"
+            if candidate.local_cover_url:
+                return f"仅封面链接 / 云端 {cloud} 张"
+            if candidate.local_image_url_count:
+                return f"仅图片链接 {candidate.local_image_url_count} 个 / 云端 {cloud} 张"
+            return f"无本地图片 / 云端 {cloud} 张"
+        if candidate.local_image_files:
+            return f"本地 {local} 张 / 云端无对应行"
+        if candidate.local_cover_url:
+            return "仅封面链接"
+        if candidate.local_image_url_count:
+            return f"仅图片链接 {candidate.local_image_url_count} 个"
+        return "无本地图片"
+
+    def _all_platform_text(self, plan) -> str:
+        extra = (f"，内容指纹 {_format_count(plan.total_fingerprint_importable)}"
+                 if plan.total_fingerprint_importable else "")
+        return f"全部平台 — 可回录 {_format_count(plan.total_importable)} 条{extra}"
+
+    def _platform_text(self, summary) -> str:
+        extra = (f"，内容指纹 {_format_count(summary.fingerprint_importable)}"
+                 if summary.fingerprint_importable > 0 else "")
+        detail = (f"可回录 {_format_count(summary.importable)} 条 "
+                  f"（已有 {_format_count(summary.local_existing)}"
+                  f"{extra}，缺身份 {_format_count(summary.no_identity)}，"
+                  f"重复 {_format_count(summary.duplicate_rows)}）")
+        return f"{summary.label} — {detail}"
+
+    def _all_platform_text_upload(self, plan) -> str:
+        return (
+            f"全部平台 — 待处理 {_format_count(plan.total_candidates)} 条"
+            f"（待上云 {_format_count(plan.total_uploadable)}，"
+            f"云端缺图 {_format_count(plan.total_missing_cover)}；"
+            f"本地 {_format_count(plan.total_local)} 条）")
+
+    def _platform_text_upload(self, summary) -> str:
+        return (
+            f"{summary.label} — 待处理 {_format_count(summary.uploadable + summary.missing_cover)} 条"
+            f"（待上云 {_format_count(summary.uploadable)}，"
+            f"云端缺图 {_format_count(summary.missing_cover)}；"
+            f"本地 {_format_count(summary.local_total)} 条）")
+
+    # -------------------- Comparison rendering --------------------
+
+    def _cloud_rows(self, candidate, plan) -> list:
+        rows = []
+        for key, value in candidate.raw_row.items():
+            text = _one_line(value, limit=200)
+            if text != "（空）":
+                rows.append((str(key), text))
+        rows.extend([
+            ("本地ID（回录映射）", candidate.video_id),
+            ("类型（回录映射）", _KIND_LABELS.get(candidate.kind, candidate.kind)),
+            ("匹配方式", _candidate_match_label(candidate)),
+            ("身份键", "、".join(candidate.identity_keys)),
+            ("写入链接", candidate.page_url if not candidate.content_fingerprint
+             else "（留空，不伪造）"),
+            ("原始URL", candidate.page_url if not candidate.content_fingerprint
+             else "（留空）"),
+            ("云端实时读取", plan.snapshot_time or "未知"),
+        ])
+        return rows
+
+    def _local_rows(self, candidate) -> list:
+        folder = backfill.PLATFORM_FOLDERS.get(candidate.platform, candidate.platform)
+        rows = [
+            ("本地状态", "未找到对应记录（待回录整条新增）"),
+            ("匹配方式", _candidate_match_label(candidate)),
+        ]
+        if candidate.content_fingerprint:
+            rows.extend([
+                ("检索范围", "本地标题 / 正文 + 日期 ±1 天（已核对，未命中）"),
+                ("内容指纹", candidate.video_id),
+                ("身份键", "、".join(candidate.identity_keys)),
+            ])
+        else:
+            rows.extend([
+                ("未命中身份键", "、".join(candidate.identity_keys)),
+                ("检索范围", "本地平台身份键：作品链接 / 作品ID / 动态链接（已核对，未命中）"),
+            ])
+        rows.append(("预计写入", f"已获取数据/{folder}/ 新增 JSON + XLSX + Markdown"))
+        for field in ("平台", "类型", "视频ID", "标题", "正文", "作者",
+                      "发布时间", "链接", "原始URL"):
+            rows.append((field, "（本地无）"))
+        return rows
+
+    def _difference_text(self, candidate) -> str:
+        plan = self._plan
+        label = backfill.PLATFORM_LABELS.get(candidate.platform, candidate.platform)
+        raw = candidate.raw_row
+        lines = [
+            f"【条目】第 {candidate.row_no} 行 · 记录 {candidate.record_id} · "
+            f"{label} · {candidate.publish_date} · {_one_line(candidate.title, 60)}",
+            f"【结论】本地未找到对应记录 → 可逐条确认回录新增整条"
+            f"（匹配方式：{_candidate_match_label(candidate)}）",
+            "【差异】云端有值 / 本地无值（需新增）：",
+        ]
+        content = _one_line(raw.get("作品内容"), limit=160)
+        fields = [
+            ("平台", candidate.platform),
+            ("类型", _KIND_LABELS.get(candidate.kind, candidate.kind)),
+            ("视频ID", candidate.video_id),
+            ("标题", _one_line(candidate.title, 120)),
+            ("正文", content if content != "（空）" else _one_line(candidate.title, 120)),
+        ]
+        author = _cell_text(raw.get("发布账号")).strip()
+        if author:
+            fields.append(("作者", author))
+        duration = _cell_text(raw.get("作品时长")).strip()
+        if duration:
+            fields.append(("时长", duration))
+        cover = _cell_text(raw.get("封面图")).strip()
+        if cover:
+            fields.append(("封面图", cover))
+        if candidate.content_fingerprint:
+            fields.extend([("链接", "（留空，不伪造）"), ("原始URL", "（留空）")])
+        else:
+            fields.extend([("链接", candidate.page_url), ("原始URL", candidate.page_url)])
+        fields.append(("发布时间", candidate.publish_date))
+        for name, value in fields:
+            lines.append(f"  + {name}：云端「{value}」 / 本地「无」")
+        known = {"作品标题", "发布时间", "发布平台", "作品内容", "作品链接",
+                 "动态链接(b站)", "作品ID", "发布账号", "作品时长", "封面图"}
+        for key, value in raw.items():
+            if key in known:
+                continue
+            text = _one_line(value, limit=160)
+            if text != "（空）":
+                lines.append(f"  + 云端字段「{key}」：云端「{text}」 / 本地「无」")
+        identity_keys = "、".join(candidate.identity_keys)
+        if candidate.content_fingerprint:
+            lines.append(
+                "【身份】云端没有作品链接和作品 ID；按 平台+发布日期+账号+规范化文本 "
+                "生成内容指纹，不伪造平台 ID 或链接。")
+            lines.append(f"【身份键】{identity_keys}")
+            lines.append("【限制】回录后链接 / 原始URL留空；不能打开原帖，不能继续抓取媒体或评论。")
+        else:
+            lines.append(f"【身份】按稳定身份回录；本地未命中身份键：{identity_keys}")
+        lines.append(
+            f"【云端实时读取】{plan.snapshot_time or '时间未知'}；写入后按实际文件读回逐字段校验，"
+            "通过后才进入下一条。")
+        return "\n".join(lines)
+
+    def _filter_label(self) -> str:
+        return str(self.filter_combo.currentText() or "全部")
+
+    def _cloud_candidate_visible(self, candidate) -> bool:
+        key = self._image_filter
+        raw = candidate.raw_row
+        has_cover = bool(_cell_text(raw.get("封面图")).strip())
+        if key == "has_cloud_cover":
+            return has_cover
+        if key == "missing_cloud_cover":
+            return not has_cover
+        if key == "image_kind":
+            return candidate.kind in ("image", "dynamic")
+        return True
+
+    def _refresh_visible_entries(self):
+        """右侧只展示当前所选平台/筛选内的候选；全部平台时展示全部。"""
+        if isinstance(self._plan, upload_plan.LocalUploadPlan):
+            visible = upload_plan.filter_candidates(
+                self._plan.candidates, self._platform_filter, self._image_filter)
+        elif isinstance(self._plan, backfill.BackfillPlan):
+            visible = [candidate for candidate in self._plan.candidates
+                       if (self._platform_filter is None
+                           or candidate.platform == self._platform_filter)
+                       and self._cloud_candidate_visible(candidate)]
+        else:
+            visible = []
+        upload_mode = isinstance(self._plan, upload_plan.LocalUploadPlan)
+        self._entry_candidates = visible
+        self._visible_index = {id(candidate): index
+                               for index, candidate in enumerate(visible)}
+        self.entry_model.reload(visible, upload_mode=upload_mode)
+        if not isinstance(self._plan, (backfill.BackfillPlan, upload_plan.LocalUploadPlan)):
+            self.entries_title.setText("待匹配条目（点击可查看比对）")
+            return
+        if self._platform_filter is None:
+            scope = "全部平台"
+        else:
+            scope = backfill.PLATFORM_LABELS.get(self._platform_filter, self._platform_filter)
+        filter_note = (f" · 筛选：{self._filter_label()}"
+                       if self._image_filter != "all" else "")
+        title_prefix = "待处理条目" if upload_mode else "待匹配条目"
+        tail = f"{filter_note} — 点击可查看比对" if filter_note else "— 点击可查看比对"
+        self.entries_title.setText(
+            f"{title_prefix} · {scope}（{len(visible)} 条）{tail}")
+
+    def _render_candidate(self, candidate):
+        if isinstance(candidate, upload_plan.LocalUploadCandidate):
+            self._render_upload_candidate(candidate)
+            return
+        if candidate is None:
+            self.compare_title.setText("当前比对条目")
+            self.cloud_table.setRowCount(0)
+            self.local_table.setRowCount(0)
+            self.diff_box.setPlainText("没有可回录条目。")
+            self.return_button.setVisible(False)
+            return
+        plan = self._plan
+        order = self._visible_index.get(id(candidate), 0) + 1
+        total = len(self._entry_candidates)
+        label = backfill.PLATFORM_LABELS.get(candidate.platform, candidate.platform)
+        short_title = _one_line(candidate.title, 28)
+        status = self._display_status(candidate)
+        if self._platform_filter is None:
+            where = f"第 {order} / {total} 条 · {label} · {short_title}"
+        else:
+            where = f"{label} 第 {order} / {total} 条 · {short_title}"
+        if candidate is self._current_candidate:
+            heading = f"比对：{where}（当前待确认）"
+        else:
+            heading = f"查看：{where}（{status}；不对其操作）"
+        self.compare_title.setText(heading)
+        self._fill_value_table(self.cloud_table, self._cloud_rows(candidate, plan))
+        self._fill_value_table(self.local_table, self._local_rows(candidate))
+        self.diff_box.setPlainText(self._difference_text(candidate))
+        self.return_button.setVisible(
+            candidate is not self._current_candidate and self._current_candidate is not None)
+
+    def _render_upload_candidate(self, candidate):
+        if candidate is None:
+            self.compare_title.setText("当前比对条目")
+            self.cloud_table.setRowCount(0)
+            self.local_table.setRowCount(0)
+            self.diff_box.setPlainText("没有待处理的上云条目。")
+            self.return_button.setVisible(False)
+            return
+        plan = self._plan
+        order = self._visible_index.get(id(candidate), 0) + 1
+        total = len(self._entry_candidates)
+        label = backfill.PLATFORM_LABELS.get(candidate.platform, candidate.platform)
+        short_title = _one_line(candidate.title, 28)
+        status = self._display_status(candidate)
+        result = self._upload_results.get(self._upload_key(candidate))
+        if result is not None:
+            heading_tail = "已完成并读回"
+        elif self._mode == "running" and candidate is self._action_candidate:
+            heading_tail = "处理中"
+        else:
+            heading_tail = "逐条确认后写入腾讯文档"
+        if self._platform_filter is None:
+            where = f"第 {order} / {total} 条 · {label} · {short_title}"
+        else:
+            where = f"{label} 第 {order} / {total} 条 · {short_title}"
+        self.compare_title.setText(f"查看：{where}（{status}；{heading_tail}）")
+        self._fill_value_table(self.cloud_table, self._cloud_rows_upload(candidate, plan))
+        self._fill_value_table(self.local_table, self._local_rows_upload(candidate))
+        self.diff_box.setPlainText(self._difference_text_upload(candidate))
+        self.return_button.setVisible(False)
+
+    def _cloud_rows_upload(self, candidate, plan) -> list:
+        label = backfill.PLATFORM_LABELS.get(candidate.platform, candidate.platform)
+        result = self._upload_results.get(self._upload_key(candidate))
+        if candidate.cloud_row is None:
+            rows = [
+                ("云端状态", "未找到对应记录（待上云新增整条）"),
+                ("检索平台", label),
+                ("检索方式", "同平台稳定身份键精确匹配；无身份旧行按标题/正文 + 日期 ±1 天保守匹配"),
+                ("身份键", "、".join(candidate.identity_keys) or "（本地无稳定身份键）"),
+                ("云端实时读取", plan.snapshot_time or "未知"),
+            ]
+            if result is not None:
+                rows.append(("本次结果", f"{result[0]}：{result[1]}"))
+            return rows
+        rows = []
+        has_cover_row = False
+        for key, value in candidate.cloud_row.items():
+            text = _one_line(value, limit=200)
+            if key == "封面图":
+                has_cover_row = True
+                if text == "（空）":
+                    rows.append(("封面图", f"（空，云端 {candidate.cloud_image_count} 张）"))
+                else:
+                    rows.append((str(key), text))
+            elif text != "（空）":
+                rows.append((str(key), text))
+        if not has_cover_row:
+            rows.append((
+                "封面图",
+                f"（空，云端 {candidate.cloud_image_count} 张）"
+                if candidate.cloud_image_count == 0 else "（见云端图片数量）"))
+        local_n = len(candidate.local_image_files)
+        cloud_n = max(0, int(candidate.cloud_image_count or 0))
+        missing_n = max(0, local_n - cloud_n)
+        rows.extend([
+            ("本地图片数量", f"{local_n} 张"),
+            ("云端图片数量", f"{cloud_n} 张"),
+            ("图片数量比对", f"本地 {local_n} 张 / 云端 {cloud_n} 张"
+             + (f"（云端缺图 {missing_n} 张）" if missing_n > 0 else "（数量已齐）")),
+            ("云端行号", str(candidate.cloud_row_no)),
+            ("云端记录ID", candidate.cloud_record_id),
+            ("云端命中方式", candidate.cloud_match_method or "身份键匹配"),
+            ("匹配到的云端行数", str(candidate.cloud_match_count)),
+        ])
+        if result is not None:
+            rows.append(("本次结果", f"{result[0]}：{result[1]}"))
+        return rows
+
+    def _local_rows_upload(self, candidate) -> list:
+        item = candidate.local_item or {}
+        if candidate.status == upload_plan.STATUS_MISSING_COVER:
+            local_status = (f"云端已有行，本地 {len(candidate.local_image_files)} 张 / "
+                            f"云端 {candidate.cloud_image_count} 张"
+                            f"（缺 {candidate.missing_image_count} 张）")
+        else:
+            local_status = "云端未找到对应记录"
+        rows = [
+            ("本地状态", "本地已有；" + local_status),
+            ("本地文件", candidate.local_relative_path),
+            ("平台", backfill.PLATFORM_LABELS.get(candidate.platform, candidate.platform)),
+            ("类型", candidate.local_type or _KIND_LABELS.get(candidate.kind, candidate.kind)),
+            ("视频ID", candidate.video_id or "（空）"),
+            ("标题", candidate.title),
+            ("正文", _cell_text(item.get("正文")) or "（空）"),
+            ("作者", _cell_text(item.get("作者")) or "（空）"),
+            ("发布时间", candidate.publish_date or "（空）"),
+            ("链接", candidate.page_url or "（空）"),
+            ("原始URL", _cell_text(item.get("原始URL")) or "（空）"),
+            ("封面URL", candidate.local_cover_url or "（空）"),
+            ("本地图片文件", (f"{len(candidate.local_image_files)} 张：" +
+                              "、".join(candidate.local_image_files[:4]) +
+                              ("…" if len(candidate.local_image_files) > 4 else ""))
+             if candidate.local_image_files else "（无本地图片文件）"),
+            ("图片链接数", str(candidate.local_image_url_count)),
+            ("身份键", "、".join(candidate.identity_keys) or "（无）"),
+        ]
+        return rows
+
+    def _difference_text_upload(self, candidate) -> str:
+        plan = self._plan
+        label = backfill.PLATFORM_LABELS.get(candidate.platform, candidate.platform)
+        lines = [
+            f"【条目】本地第 {candidate.local_index} 条 · {label} · "
+            f"{candidate.publish_date or '日期未知'} · {_one_line(candidate.title, 60)}",
+            f"【本地文件】{candidate.local_relative_path}",
+        ]
+        result = self._upload_results.get(self._upload_key(candidate))
+        block_reason = upload_action.upload_block_reason(plan, candidate) if result is None else ""
+        if candidate.status == upload_plan.STATUS_MISSING_COVER:
+            local_n = len(candidate.local_image_files)
+            cloud_n = max(0, int(candidate.cloud_image_count or 0))
+            missing_n = max(0, local_n - cloud_n)
+            lines.append(
+                f"【结论】云端已有对应行（第 {candidate.cloud_row_no} 行 · "
+                f"记录 {candidate.cloud_record_id}；{candidate.cloud_match_method}），"
+                f"本地 {local_n} 张 / 云端 {cloud_n} 张，云端缺图 {missing_n} 张 → "
+                f"确认后仅追加缺少的 {missing_n} 张图片并读回校验（不覆盖已有图片与其它字段）")
+            lines.append("【差异】")
+            lines.append(f"  - 封面图数量：本地 {local_n} 张 / 云端 {cloud_n} 张")
+            if cloud_n == 0:
+                lines.append("  - 封面图：云端「空」（0 张）")
+            else:
+                lines.append(f"  - 封面图：云端已有 {cloud_n} 张，不覆盖、不删除")
+            lines.append(f"  - 待追加图片：{missing_n} 张"
+                         + ("（" + "、".join(candidate.local_image_files[-missing_n:]) + "）"
+                            if missing_n and candidate.local_image_files
+                            and len(candidate.local_image_files[-missing_n:]) <= 4
+                            else ""))
+            lines.append(f"  - 本地图片文件：{local_n} 张"
+                         + ("（" + "、".join(candidate.local_image_files[:3]) + "）"
+                            if candidate.local_image_files else ""))
+        else:
+            lines.append(
+                "【结论】本地有、云端无对应记录 → 待上云新增整条"
+                f"（匹配依据：{candidate.cloud_match_method or '未匹配到云端同身份/同内容行'}；"
+                "确认窗内可补改可写字段）")
+            lines.append("【差异】本地有值 / 云端无值（待新增）：")
+        fields = [
+            ("平台", label),
+            ("类型", candidate.local_type or _KIND_LABELS.get(candidate.kind, candidate.kind)),
+            ("视频ID", candidate.video_id or "（空）"),
+            ("标题", _one_line(candidate.title, 120)),
+            ("正文", _one_line(_cell_text((candidate.local_item or {}).get("正文")), 120)),
+            ("作者", _one_line(_cell_text((candidate.local_item or {}).get("作者")), 60)),
+            ("发布时间", candidate.publish_date or "（空）"),
+            ("链接", candidate.page_url or "（空）"),
+            ("原始URL", _one_line(_cell_text((candidate.local_item or {}).get("原始URL")), 120)),
+            ("封面URL", candidate.local_cover_url or "（空）"),
+        ]
+        for name, value in fields:
+            if candidate.status == upload_plan.STATUS_MISSING_COVER:
+                lines.append(f"  · {name}：本地「{value}」 / 云端已有行")
+            else:
+                lines.append(f"  + {name}：本地「{value}」 / 云端「无」")
+        if candidate.local_image_files:
+            lines.append(
+                f"【本地图片】{len(candidate.local_image_files)} 张可上传文件：")
+            for path in candidate.local_image_files[:8]:
+                lines.append(f"  · {path}")
+            if len(candidate.local_image_files) > 8:
+                lines.append(f"  · … 其余 {len(candidate.local_image_files) - 8} 张")
+        elif candidate.local_cover_url or candidate.local_image_url_count:
+            lines.append("【本地图片】本地没有已下载图片文件，仅有图片链接；上云时需要在线补图或先下载。")
+        else:
+            lines.append("【本地图片】本地没有图片文件，也没有封面链接。")
+        if candidate.identity_keys:
+            lines.append(f"【身份】同平台身份键：{'、'.join(candidate.identity_keys)}")
+        else:
+            lines.append("【身份】本地没有稳定身份键；只按标题/正文 + 日期 ±1 天读比对，不能新增整条。")
+        if result is not None:
+            lines.append(f"【本次结果】{result[0]}：{result[1]}")
+        elif block_reason:
+            lines.append(f"【不可执行】{block_reason}")
+        elif candidate.status == upload_plan.STATUS_MISSING_COVER:
+            lines.append(
+                "【操作】点击下方「补缺少图片到腾讯文档」：先实时核验云端并完成写前刷新，"
+                "确认后单条只追加缺少的图片并读回；不覆盖已有图片，不批量。")
+        else:
+            lines.append("【操作】点击下方「上传本条到腾讯文档」：先实时核验官方动态，确认窗可补改可写字段，提交后上传图片并读回；不批量。")
+        lines.append(
+            f"【云端实时读取】{plan.snapshot_time or '时间未知'}；点击操作按钮后会再次实时核验云端再写入。"
+            "写入后按实际结果读回校验；未知结果不会自动重试；不修改本地已获取数据。")
+        return "\n".join(lines)
+
+    def _show_current(self, empty_message: str | None = None):
+        candidate = self._current_candidate
+        if candidate is None:
+            self._view_candidate = None
+            self.entries_table.clearSelection()
+            self.compare_title.setText("当前比对条目")
+            self.cloud_table.setRowCount(0)
+            self.local_table.setRowCount(0)
+            self.diff_box.setPlainText(empty_message or "没有可回录条目。")
+            self.return_button.setVisible(False)
+            return
+        self._view_candidate = candidate
+        row = self._visible_index.get(id(candidate))
+        if row is not None:
+            self.entries_table.selectRow(row)
+            self.entries_table.scrollTo(self.entry_model.index(row, 0))
+        self._render_candidate(candidate)
+
+    def _select_current_row(self):
+        if self._current_candidate is None:
+            self.entries_table.clearSelection()
+            return
+        row = self._visible_index.get(id(self._current_candidate))
+        if row is not None:
+            self.entries_table.selectRow(row)
+            self.entries_table.scrollTo(self.entry_model.index(row, 0))
+
+    def _on_entry_clicked(self, index):
+        if self._mode not in ("ready", "done") or not isinstance(
+                self._plan, (backfill.BackfillPlan, upload_plan.LocalUploadPlan)):
+            return
+        if not index.isValid() or not (0 <= index.row() < len(self._entry_candidates)):
+            return
+        candidate = self._entry_candidates[index.row()]
+        self._view_candidate = candidate
+        self._render_candidate(candidate)
+        self._sync_controls()
+
+    def _return_to_current(self):
+        if self._current_candidate is None:
+            return
+        self._view_candidate = self._current_candidate
+        self._select_current_row()
+        self._render_candidate(self._current_candidate)
+        self._sync_controls()
+
+    # -------------------- Sequential queue --------------------
+
+    def _candidate_key(self, candidate) -> tuple:
+        return (candidate.platform, candidate.row_no, candidate.record_id,
+                candidate.video_id)
+
+    def _remaining_candidates(self, platform=None) -> list:
+        if not isinstance(self._plan, backfill.BackfillPlan):
+            return []
+        return [candidate for candidate in self._plan.candidates
+                if (platform is None or candidate.platform == platform)
+                and self._cloud_candidate_visible(candidate)
+                and self._candidate_key(candidate) not in self._processed]
+
+    def _upload_key(self, candidate) -> tuple:
+        return (candidate.platform, candidate.local_index, candidate.video_id,
+                candidate.local_relative_path, candidate.status, candidate.cloud_record_id)
+
+    def _display_status(self, candidate) -> str:
+        if isinstance(candidate, upload_plan.LocalUploadCandidate):
+            result = self._upload_results.get(self._upload_key(candidate))
+            if result is not None:
+                return result[0]
+            if (self._mode == "running" and self._action_kind
+                    and candidate is self._action_candidate):
+                return "处理中"
+            return upload_plan.STATUS_LABELS.get(candidate.status, "待处理")
+        if candidate is self._current_candidate:
+            if self._mode == "running":
+                return "处理中"
+            if self._mode == "ready":
+                return "当前"
+        return self._result_status.get(self._candidate_key(candidate), "待确认")
+
+    def _process_counts(self) -> tuple[int, int, int, int, int, int]:
+        if not isinstance(self._plan, backfill.BackfillPlan):
+            return 0, 0, 0, 0, 0, 0
+        total = len(self._plan.candidates)
+        processed = len(self._result_status)
+        return (processed, total, self._completed, self._skipped_existing,
+                self._manual_skipped, max(0, total - processed))
+
+    def _update_progress(self):
+        mode = self._mode
+        if mode == "scanning":
+            self.progress_bar.setRange(0, 0)
+            self.progress_label.setText("正在比对本地与腾讯文档：读取云端最新记录、本地数据并做匹配…")
+            self.filter_info_label.setText("")
+            return
+        if isinstance(self._plan, upload_plan.LocalUploadPlan):
+            total = self._plan.total_candidates
+            visible = len(self._entry_candidates)
+            self.progress_bar.setRange(0, max(1, total))
+            self.progress_bar.setValue(min(visible, max(1, total)))
+            self.progress_bar.setFormat("%v / %m")
+            parts = [
+                f"本地 {_format_count(self._plan.total_local)} 条",
+                f"已匹配云端 {_format_count(self._plan.total_matched)} 条",
+                f"待上云 {_format_count(self._plan.total_uploadable)} 条",
+                f"云端缺图 {_format_count(self._plan.total_missing_cover)} 条",
+            ]
+            if self._platform_filter is not None:
+                label = backfill.PLATFORM_LABELS.get(self._platform_filter, self._platform_filter)
+                parts.append(f"当前平台：{label}")
+            if self._image_filter != "all":
+                parts.append(f"当前图片筛选：{self._filter_label()}")
+            if self._upload_results:
+                parts.append(f"本次已处理 {_format_count(len(self._upload_results))} 条")
+            if mode == "running" and self._action_kind in ("upload", "cover"):
+                parts.append("正在处理当前条目（单条核验/写入并读回）")
+            parts.append(f"显示 {_format_count(visible)} 条（单条确认写入，不批量）")
+            self.progress_label.setText("；".join(parts))
+            self.filter_info_label.setText(
+                f"当前筛选 {_format_count(visible)} 条" if mode == "ready" else "")
+            return
+        if not isinstance(self._plan, backfill.BackfillPlan):
+            self.progress_bar.setRange(0, 1)
+            self.progress_bar.setValue(0)
+            return
+        processed, total, completed, existing, manual, remaining = self._process_counts()
+        if total > 0:
+            self.progress_bar.setRange(0, total)
+            self.progress_bar.setValue(processed)
+            self.progress_bar.setFormat("%v / %m")
+        else:
+            self.progress_bar.setRange(0, 1)
+            self.progress_bar.setValue(0)
+            self.progress_bar.setFormat("无可回录")
+        text = (f"总进度：已处理 {_format_count(processed)} / {_format_count(total)}"
+                f"（已回录 {_format_count(completed)}，本地已有 {_format_count(existing)}，"
+                f"手动跳过 {_format_count(manual)}），剩余 {_format_count(remaining)}")
+        if self._platform_filter is not None:
+            pending_filter = len(self._remaining_candidates(self._platform_filter))
+            text += f"；当前平台剩余 {_format_count(pending_filter)} 条"
+        self.progress_label.setText(text)
+        if mode == "running":
+            self.progress_label.setText("正在校验并回录当前条目…" + text)
+        pending_here = len(self._remaining_candidates(self._platform_filter)) if mode == "ready" else 0
+        self.filter_info_label.setText(
+            f"当前筛选待确认 {_format_count(pending_here)} 条" if mode == "ready" else "")
+
+    def _on_filter_changed(self):
+        if self._mode != "ready" or not isinstance(
+                self._plan, (backfill.BackfillPlan, upload_plan.LocalUploadPlan)):
+            return
+        self._platform_filter = self.platform_combo.currentData()
+        self._image_filter = self.filter_combo.currentData() or "all"
+        self.platform_combo.setToolTip(self.platform_combo.currentText())
+        if isinstance(self._plan, upload_plan.LocalUploadPlan):
+            self._refresh_visible_entries()
+            if self._entry_candidates:
+                self._view_candidate = self._entry_candidates[0]
+                self.entries_table.selectRow(0)
+                self._render_candidate(self._view_candidate)
+                self.note_label.setText(self._base_note)
+            else:
+                self._view_candidate = None
+                self.entries_table.clearSelection()
+                self._render_candidate(None)
+                self.diff_box.setPlainText("当前筛选没有待处理条目。")
+            self._sync_controls()
+            return
+        self._reset_queue()
+        if self._current_candidate is not None:
+            label = ("全部平台" if self._platform_filter is None
+                     else backfill.PLATFORM_LABELS.get(self._platform_filter, self._platform_filter))
+            filter_text = ("" if self._image_filter == "all"
+                           else f"，图片筛选：{self._filter_label()}")
+            self.note_label.setText(
+                f"已筛选：{label}{filter_text}，剩余 {_format_count(len(self._queue))} 条待逐条确认。"
+                "点击「确认回录本条」逐条校验写入。")
+        self._sync_controls()
+
+    def _reset_queue(self):
+        self._refresh_visible_entries()
+        self._queue = self._remaining_candidates(self._platform_filter)
+        self._index = 0
+        self._current_candidate = self._queue[0] if self._queue else None
+        if self._plan is not None and self._mode == "ready" and not self._queue:
+            if self._remaining_candidates(None):
+                message = "当前平台没有剩余候选，可切换其他平台继续逐条确认。"
+                self._show_current(message)
+                self.note_label.setText(message)
+            elif self._plan.total_importable == 0:
+                self._show_current("没有可回录条目。")
+            else:
+                self._show_current("全部候选已处理完成。")
+                self.note_label.setText("全部候选已处理完成。")
+        else:
+            self._show_current()
+        self.entry_model.refresh()
+        self._sync_controls()
+
+    # -------------------- Single-item cloud actions --------------------
+
+    def _action_error_text(self, err) -> str:
+        text = str(err or "").strip()
+        markers = (
+            "腾讯文档", "本地", "云端", "封面", "图片", "快照", "校验", "上云",
+            "记录", "刷新", "标题", "日期", "链接", "身份", "导出目录", "核对",
+            "人工", "停止", "未刷新", "目标", "阻止", "未写入", "授权",
+        )
+        if text and len(text) <= 240 and any(marker in text for marker in markers):
+            return text
+        return "操作未完成，请重新比对后再试"
+
+    def _finish_cloud_action(self, candidate):
+        self._mode = "ready" if self._plan is not None else "idle"
+        self._action_kind = ""
+        self._action_candidate = None
+        self._upload_outcome = None
+        if isinstance(self._view_candidate, upload_plan.LocalUploadCandidate):
+            self._render_candidate(self._view_candidate)
+        self.entry_model.refresh()
+        self._sync_controls()
+        if candidate is None:
+            return
+
+    def _start_upload_action(self):
+        if self._mode != "ready" or not isinstance(self._plan, upload_plan.LocalUploadPlan):
+            return
+        candidate = self._view_candidate
+        if not isinstance(candidate, upload_plan.LocalUploadCandidate):
+            return
+        if self._upload_key(candidate) in self._upload_results:
+            return
+        try:
+            reason = upload_action.upload_block_reason(self._plan, candidate)
+            if reason:
+                raise upload_action.UploadActionError(reason)
+            if candidate.status == upload_plan.STATUS_UPLOAD:
+                entry = upload_action.entry_from_candidate(self._plan, candidate)
+            elif candidate.status == upload_plan.STATUS_MISSING_COVER:
+                entry = None
+            else:
+                raise upload_action.UploadActionError("该条目状态不支持上云写操作")
+        except Exception as err:
+            self.note_label.setText("不能执行：" + self._action_error_text(err))
+            self._sync_controls()
+            return
+        if candidate.status == upload_plan.STATUS_MISSING_COVER:
+            if not self._ask_cover_confirm(candidate):
+                return
+            self._begin_cover_action(candidate)
+            return
+        self._begin_upload_action(candidate, entry)
+
+    def _ask_cover_confirm(self, candidate) -> bool:
+        if self._confirm_cover is not None:
+            try:
+                return bool(self._confirm_cover(candidate))
+            except Exception:
+                return False
+        local_n = len(candidate.local_image_files)
+        cloud_n = max(0, int(candidate.cloud_image_count or 0))
+        missing_n = max(1, candidate.missing_image_count)
+        missing_files = candidate.local_image_files[-missing_n:]
+        files_text = "\n".join(f"  {path}" for path in missing_files[:4])
+        if len(missing_files) > 4:
+            files_text += f"\n  … 其余 {len(missing_files) - 4} 张"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("补缺少图片到腾讯文档")
+        box.setText(f"确认向云端已有行追加缺少的 {missing_n} 张图片，并读回校验？")
+        box.setInformativeText(
+            f"《封茗囧菌数据汇总库》官方动态 · 第 {candidate.cloud_row_no} 行\n"
+            f"记录 {candidate.cloud_record_id} · {_one_line(candidate.title, 60)}\n"
+            f"本地 {local_n} 张 / 云端 {cloud_n} 张（缺 {missing_n} 张）\n"
+            f"待追加文件：\n{files_text}\n\n"
+            "确认后先实时核验该行并登记补图校验凭证，再只追加缺少的图片到「封面图」字段"
+            "（保留已有图片与其它字段），写入后读回核对；不批量、不修改本地已获取数据。")
+        cancel_button = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        confirm_button = box.addButton("补缺少图片", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(cancel_button)
+        box.exec()
+        return box.clickedButton() is confirm_button
+
+    def _begin_upload_action(self, candidate, entry):
+        self._mode = "running"
+        self._action_kind = "upload"
+        self._action_candidate = candidate
+        self._upload_outcome = None
+        self._cancel = Event()
+        self.note_label.setText(
+            "正在实时核验本条官方动态（只读云端最新记录）…"
+            "确认窗可补改可写字段，提交后单条上传图片并读回。")
+        self.entry_model.refresh()
+        self._sync_controls()
+
+        def on_result(receipt, error):
+            if not self._closed and self._action_candidate is candidate:
+                self._upload_outcome = (receipt, error)
+
+        def on_finished():
+            self._upload_action_finished(candidate)
+
+        try:
+            handler = self._upload_handler
+            if handler is None:
+                from gui_qt.tcdoc_upload_dialog import start_upload_review
+                parent = self.parent()
+                app = getattr(parent, "app", None)
+                if app is None:
+                    raise upload_action.UploadActionError("上传窗口未连接主程序，请从资产页重新打开")
+                started = start_upload_review(
+                    parent, app, [entry], single=True,
+                    on_finished=on_finished, on_result=on_result)
+            else:
+                started = handler([entry], on_result, on_finished)
+        except Exception as err:
+            if self._action_candidate is candidate:
+                self._finish_cloud_action(candidate)
+                self.note_label.setText("上传未启动：" + self._action_error_text(err))
+            return
+        if not started and self._action_candidate is candidate:
+            self._finish_cloud_action(candidate)
+            self.note_label.setText("上传未启动（可能已有上传任务正在进行），本条未写入。")
+
+    def _upload_action_finished(self, candidate):
+        if self._closed or self._action_candidate is not candidate:
+            return
+        outcome = self._upload_outcome
+        self._finish_cloud_action(candidate)
+        key = self._upload_key(candidate)
+        if outcome is None:
+            self.note_label.setText(
+                "未上传：已取消核验/确认，或云端已存在可核验条目；本条未标记完成，可重新选择后再试。")
+            return
+        receipt, error = outcome
+        if error or not receipt:
+            self.note_label.setText(
+                "上传失败：" + self._action_error_text(error)
+                + "。请先核对云端结果，再决定是否重新核验；不会自动重试。")
+            return
+        added = receipt.get("added") or []
+        skipped = receipt.get("skipped") or []
+        verified = (isinstance(added, list) and len(added) == 1
+                    and isinstance(added[0], dict) and bool(added[0].get("verified")))
+        if verified:
+            record_id = str(added[0].get("record_id") or "")
+            detail = "已新增并读回校验通过" + (f"（记录 {record_id}）" if record_id else "")
+            self._upload_results[key] = ("已上传", detail)
+            images = receipt.get("uploaded_images")
+            extra = f"，上传图片 {images} 张" if isinstance(images, int) and images else ""
+            self.note_label.setText(f"已上传本条并读回校验通过：新增 1 条{extra}。未修改本地已获取数据。")
+        elif not added and skipped:
+            self._upload_results[key] = ("云端已有", "云端已有同身份记录，未重复新增")
+            self.note_label.setText("云端已有同身份记录，本次未重复新增；未修改本地已获取数据。")
+        else:
+            self.note_label.setText(
+                "上传未通过读回核验：本条未标记完成，请先核对云端结果，再决定是否重新核验。")
+        self._render_candidate(self._view_candidate)
+        self.entry_model.refresh()
+        self._sync_controls()
+
+    def _begin_cover_action(self, candidate):
+        self._mode = "running"
+        self._action_kind = "cover"
+        self._action_candidate = candidate
+        self._cancel = Event()
+        self.note_label.setText(
+            "正在实时核验云端该行（匹配唯一记录）并准备追加缺少图片…"
+            "单条写入，完成后读回校验。")
+        self.entry_model.refresh()
+        self._sync_controls()
+        plan = self._plan
+
+        def run_cover():
+            try:
+                outcome = self._cover_applier(plan, candidate, cancel=self._cancel.is_set)
+            except Exception as exc:
+                receipt = getattr(exc, "receipt", None)
+                return {
+                    "__upload_action__": True, "ok": False,
+                    "error": str(exc) or "图片补写失败",
+                    "unknown": (upload_action.is_unknown_write_error(exc)
+                                or bool(isinstance(receipt, dict)
+                                        and receipt.get("unknown_record_outcome"))),
+                }
+            return {"__upload_action__": True, "ok": True, "result": outcome}
+
+        try:
+            task = run_bg(run_cover, self._cover_action_done, owner=self)
+        except Exception:
+            task = None
+        if task is None:
+            self._cover_action_done(None, "封面任务未启动，请重试")
+
+    def _cover_action_done(self, result, err):
+        if self._closed:
+            return
+        candidate = self._action_candidate
+        if not isinstance(candidate, upload_plan.LocalUploadCandidate):
+            self._finish_cloud_action(None)
+            return
+        envelope = result if isinstance(result, dict) and result.get("__upload_action__") else None
+        unknown_from_worker = False
+        if envelope is not None:
+            if envelope.get("ok"):
+                result = envelope.get("result")
+                err = None
+            else:
+                result = None
+                err = str(envelope.get("error") or "图片补写失败")
+                unknown_from_worker = bool(envelope.get("unknown"))
+        key = self._upload_key(candidate)
+        cancelled = bool(err) and self._cancel.is_set()
+        receipt = getattr(err, "receipt", None)
+        unknown = (unknown_from_worker or upload_action.is_unknown_write_error(err)
+                   or bool(isinstance(receipt, dict)
+                           and receipt.get("unknown_record_outcome")))
+        safe_error = self._action_error_text(err) if err else ""
+        self._finish_cloud_action(candidate)
+        if err:
+            if unknown:
+                self._upload_results[key] = ("需人工核对", "写入结果未知或回执异常；不会自动重试")
+                self.note_label.setText(
+                    "图片追加结果未知或回执异常：请立即人工核对腾讯文档；已停止，不会自动重试。")
+            elif cancelled:
+                self.note_label.setText("已停止：图片追加未完成，未进入下一条。")
+            else:
+                self.note_label.setText("补缺少图片失败：" + safe_error + "。未进入下一条，可核对后重试。")
+        elif not isinstance(result, dict):
+            self.note_label.setText("补缺少图片失败：未返回可核对结果，请先核对云端；本条未标记完成。")
+        else:
+            updated = int(result.get("updated") or 0)
+            record_ids = [str(value) for value in result.get("record_ids") or []]
+            skipped = int(result.get("skipped") or 0)
+            failed = int(result.get("failed") or 0)
+            if updated == 1 and record_ids == [str(candidate.cloud_record_id)]:
+                appended = int(result.get("appended_count") or 0)
+                total = int(result.get("total_images") or 0)
+                detail = (f"已追加 {appended} 张图片并读回校验"
+                          f"（云端第 {candidate.cloud_row_no} 行；云端共 {total} 张）")
+                self._upload_results[key] = ("已补图", detail)
+                self.note_label.setText(
+                    f"已追加缺少的 {appended} 张图片并读回校验通过；云端共 {total} 张，已有图片与其它字段保留。")
+            elif not updated and skipped:
+                self._upload_results[key] = ("云端已有", "云端图片数量已不少于本地，未重复追加")
+                self.note_label.setText("云端图片数量已不少于本地，本次未重复追加；未修改其它内容。")
+            elif updated:
+                self._upload_results[key] = ("需人工核对", "回执与目标记录不一致，已停止且不会自动重试")
+                self.note_label.setText(
+                    "图片追加回执与目标记录不一致：请立即人工核对腾讯文档；已停止，不会自动重试。")
+            else:
+                summary = str(result.get("summary") or "未返回更新结果")
+                self.note_label.setText("补缺少图片未通过校验：" + summary + "。本条未标记完成，请先核对云端。")
+        if self._view_candidate is candidate:
+            self._render_candidate(candidate)
+        self.entry_model.refresh()
+        self._sync_controls()
+
+    # -------------------- Applying one entry --------------------
+
+    def _start_apply(self):
+        if isinstance(self._plan, upload_plan.LocalUploadPlan):
+            self._start_upload_action()
+            return
+        if (self._mode != "ready" or not isinstance(self._plan, backfill.BackfillPlan)
+                or self._view_candidate is not self._current_candidate
+                or self._current_candidate is None):
+            return
+        candidate = self._current_candidate
+        self._mode = "running"
+        self._cancel = Event()
+        self.note_label.setText("正在校验并回录本条：复核本地 → 单条写入 → 读回逐字段校验…")
+        self.entry_model.refresh()
+        self._sync_controls()
+        plan = self._plan
+        try:
+            task = run_bg(
+                lambda: self._applier(plan, candidate, cancel=self._cancel.is_set),
+                self._apply_done, owner=self)
+        except Exception:
+            task = None
+        if task is None:
+            self._apply_done(None, "回录任务未启动，请重试")
+
+    def _skip_current(self):
+        if (self._mode != "ready" or self._current_candidate is None
+                or self._view_candidate is not self._current_candidate):
+            return
+        candidate = self._current_candidate
+        key = self._candidate_key(candidate)
+        self._processed.add(key)
+        self._result_status[key] = "已跳过"
+        self._manual_skipped += 1
+        self._advance("已跳过本条，未写入")
+
+    def _request_stop(self):
+        if self._mode not in ("scanning", "running"):
+            return
+        if self._action_kind == "upload":
+            self.note_label.setText("正在核验或上传本条，请等待当前操作完成。")
+            return
+        self._cancel.set()
+        self.stop_button.setEnabled(False)
+        if self._mode == "scanning":
+            self.note_label.setText("正在停止比对…")
+        elif self._action_kind == "cover":
+            self.note_label.setText("正在等待当前图片追加收尾；若已开始写入不会自动重试。")
+        else:
+            self.note_label.setText("正在等待本条收尾，尚未进入下一条。")
+
+    def _apply_done(self, result, err):
+        if self._closed:
+            return
+        candidate = self._current_candidate
+        if err and self._cancel.is_set():
+            result = backfill.BackfillResult(1, 0, 0, True, 0)
+            err = None
+        if err or result is None:
+            self._mode = "ready"
+            self.note_label.setText(
+                "回录失败：" + self._error_text(err) + "。本条未通过校验，未进入下一条；"
+                "可重试本条，或关闭后重新打开回录窗口核对。")
+            self._show_current()
+            self.entry_model.refresh()
+            self._sync_controls()
+            return
+        if result.cancelled:
+            self._mode = "ready"
+            self.note_label.setText("已停止：本条未回录，未进入下一条。")
+            self._show_current()
+            self.entry_model.refresh()
+            self._sync_controls()
+            return
+        if candidate is None:
+            self._mode = "failed"
+            self.note_label.setText("回录失败：当前条目状态异常。")
+            self._sync_controls()
+            return
+        key = self._candidate_key(candidate)
+        if result.completed:
+            self._processed.add(key)
+            self._result_status[key] = "已回录"
+            self._completed += 1
+            self._files_written += int(result.files_written or 0)
+            title = _one_line(candidate.title, 24)
+            self._advance(f"已回录并校验通过：{title}")
+            return
+        if result.skipped_existing:
+            self._processed.add(key)
+            self._result_status[key] = "本地已有"
+            self._skipped_existing += 1
+            self._advance("本地已有本条，已复核并跳过")
+            return
+        self._mode = "ready"
+        self.note_label.setText("回录失败：本条未返回校验通过结果，未进入下一条。")
+        self._show_current()
+        self.entry_model.refresh()
+        self._sync_controls()
+
+    def _advance(self, prefix: str):
+        self._index += 1
+        if self._index < len(self._queue):
+            self._current_candidate = self._queue[self._index]
+            self._mode = "ready"
+            self._show_current()
+            self.note_label.setText(prefix + "；请确认下一条。")
+            self.entry_model.refresh()
+            self._sync_controls()
+            return
+        self._current_candidate = None
+        if self._remaining_candidates(None):
+            self._queue = []
+            self._index = 0
+            self._mode = "ready"
+            self._show_current("当前平台已处理完，可切换其他平台继续逐条确认。")
+            self.note_label.setText(prefix + "；当前平台已处理完，可切换其他平台继续。")
+        else:
+            self._mode = "done"
+            self._show_current("全部候选已处理完成。")
+            parts = [f"回录 {_format_count(self._completed)} 条"]
+            if self._skipped_existing:
+                parts.append(f"本地已有 {_format_count(self._skipped_existing)} 条")
+            if self._manual_skipped:
+                parts.append(f"手动跳过 {_format_count(self._manual_skipped)} 条")
+            if self._files_written:
+                parts.append(f"写入 {_format_count(self._files_written)} 个文件")
+            self.note_label.setText("逐条校验完成：" + "，".join(parts) + "。")
+        self.entry_model.refresh()
+        self._sync_controls()
+
+    # -------------------- Controls / close --------------------
+
+    def _sync_controls(self):
+        mode = self._mode
+        busy = mode in ("scanning", "running")
+        upload_mode = isinstance(self._plan, upload_plan.LocalUploadPlan)
+        self.direction_combo.setEnabled((self._reverse_plan_loader is not None) and not busy)
+        self.platform_combo.setEnabled(mode == "ready")
+        self.filter_combo.setEnabled(mode == "ready")
+        self.close_button.setEnabled(not busy)
+        stop_visible = busy and not (upload_mode and self._action_kind == "upload")
+        self.stop_button.setVisible(stop_visible)
+        self.stop_button.setEnabled(
+            stop_visible and not self._cancel.is_set()
+            and not (upload_mode and self._action_kind == "upload"))
+        if upload_mode:
+            self.skip_button.setVisible(False)
+            self.skip_button.setEnabled(False)
+            self.primary_button.setToolTip("")
+            if mode == "running" and self._action_kind in ("upload", "cover"):
+                self.primary_button.setVisible(True)
+                self.primary_button.setEnabled(False)
+                self.primary_button.setText(
+                    "核验/上传本条中…" if self._action_kind == "upload" else "补缺少图片并读回中…")
+            elif mode in ("ready", "done") and self._plan is not None:
+                self.primary_button.setVisible(True)
+                candidate = self._view_candidate
+                if not isinstance(candidate, upload_plan.LocalUploadCandidate):
+                    self.primary_button.setEnabled(False)
+                    self.primary_button.setText("选择条目后操作")
+                    self.primary_button.setToolTip("请先在右侧选择一条待处理条目")
+                elif self._upload_key(candidate) in self._upload_results:
+                    status, detail = self._upload_results[self._upload_key(candidate)]
+                    labels = {
+                        "已上传": "已上传并读回",
+                        "已补图": "已补图并读回",
+                        "已补封面": "已补图并读回",
+                        "云端已有": "云端已有",
+                        "需人工核对": "需人工核对",
+                    }
+                    self.primary_button.setEnabled(False)
+                    self.primary_button.setText(labels.get(status, status or "已完成"))
+                    self.primary_button.setToolTip(detail)
+                elif mode != "ready":
+                    self.primary_button.setEnabled(False)
+                    self.primary_button.setText("已完成")
+                else:
+                    reason = upload_action.upload_block_reason(self._plan, candidate)
+                    if reason:
+                        self.primary_button.setEnabled(False)
+                        self.primary_button.setText(
+                            "不可上传（查看差异）"
+                            if candidate.status == upload_plan.STATUS_UPLOAD
+                            else "不可补图（查看差异）")
+                        self.primary_button.setToolTip(reason)
+                    else:
+                        self.primary_button.setEnabled(True)
+                        self.primary_button.setText(
+                            "上传本条到腾讯文档"
+                            if candidate.status == upload_plan.STATUS_UPLOAD
+                            else "补缺少图片到腾讯文档")
+                        self.primary_button.setToolTip(
+                            "先实时核验当前条目；确认后仅写入这一条并读回校验")
+            else:
+                self.primary_button.setVisible(False)
+                self.primary_button.setEnabled(False)
+                self.primary_button.setText("腾讯文档写入")
+            if not busy:
+                self.close_button.setDefault(True)
+                self.close_button.setFocus()
+            self._update_progress()
+            return
+        self.primary_button.setVisible(True)
+        self.skip_button.setVisible(True)
+        action_ready = (mode == "ready" and self._current_candidate is not None
+                        and self._view_candidate is self._current_candidate)
+        if mode == "ready":
+            self.primary_button.setEnabled(action_ready)
+            self.primary_button.setText("确认回录本条")
+            self.skip_button.setEnabled(action_ready)
+        elif mode == "running":
+            self.primary_button.setEnabled(False)
+            self.primary_button.setText("校验并回录中")
+            self.skip_button.setEnabled(False)
+        elif mode == "done":
+            self.primary_button.setEnabled(False)
+            self.primary_button.setText("已完成")
+            self.skip_button.setEnabled(False)
+        else:
+            self.primary_button.setEnabled(False)
+            self.primary_button.setText("确认回录本条")
+            self.skip_button.setEnabled(False)
+        if not busy:
+            self.close_button.setDefault(True)
+            self.close_button.setFocus()
+        self._update_progress()
+
+    def _error_text(self, err) -> str:
+        text = str(err or "").strip()
+        markers = ("腾讯文档", "本地", "快照", "回录写入", "回录条目", "校验", "上云",
+                   "导出目录", "回录计划", "所选平台", "批次", "未找到", "缺少")
+        if text and len(text) <= 160 and any(marker in text for marker in markers):
+            return text
+        return "回录任务未完成，请重试"
+
+    def _emit_backfilled(self):
+        if self._emitted or self._completed <= 0:
+            return
+        self._emitted = True
+        total = self._completed + self._skipped_existing + self._manual_skipped
+        result = backfill.BackfillResult(
+            requested=total, completed=self._completed,
+            skipped_existing=self._skipped_existing, cancelled=False,
+            files_written=self._files_written)
+        self.backfilled.emit(result)
+
+    def reject(self):
+        if self._mode in ("scanning", "running"):
+            if self._action_kind == "upload":
+                self.note_label.setText("正在核验或上传本条，请等待当前操作完成。")
+                return
+            self._request_stop()
+            return
+        self._emit_backfilled()
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._mode in ("scanning", "running"):
+            event.ignore()
+            if self._action_kind == "upload":
+                self.note_label.setText("正在核验或上传本条，请等待当前操作完成。")
+            else:
+                self.note_label.setText("正在处理，先点击停止再关闭。")
+            return
+        self._emit_backfilled()
+        self._closed = True
+        super().closeEvent(event)

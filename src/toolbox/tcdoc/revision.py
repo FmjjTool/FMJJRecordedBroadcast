@@ -42,6 +42,7 @@ from pathlib import Path
 
 from . import http_api
 from . import history_generations as history_store
+from . import pull_layers
 from . import storage_guard as guard
 from . import tables as t
 
@@ -708,6 +709,7 @@ def collect(doc: dict, on_status=None, max_pages: int | None = None,
       history.pages 页；智能文档从快照游标 0 开始，到第 1 版结束。
     max_pages 仅用于调试/冒烟；正式拉取传 None。
     """
+    pull_layers.require("revision.collect", pull_layers.HTTP)
     jar, xsrf = http_api._login_fields()
 
     name = doc.get("name") or doc.get("key")

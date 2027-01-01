@@ -13,7 +13,7 @@ import hmac
 import json
 import re
 
-from . import history, http_api, job_runtime
+from . import history, http_api, job_runtime, pull_layers
 from .browser_identity import browser_step, browser_task, current_scope
 
 REVISION_LIMIT = 2000
@@ -189,6 +189,7 @@ def _read_owned(source, doc, limit, offset=0, expected_generation="", on_status=
                                              expected_generation, result)
     # preflight may establish a principal only through the verified production
     # contract. A fixture, IPC field or local Cookie identifier is not a proof.
+    pull_layers.require("history.collect", pull_layers.HTTP)
     client = http_api._client()
     try:
         if client._scope is not scope:

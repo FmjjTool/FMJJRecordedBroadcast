@@ -19,6 +19,7 @@ from urllib.parse import urlencode
 from datetime import datetime, timedelta, timezone
 
 from . import http_api
+from . import pull_layers
 from . import tables as t
 
 CST = timezone(timedelta(hours=8))
@@ -70,6 +71,7 @@ def collect(doc: dict, on_status=None, max_pages: int | None = None) -> dict:
     返回 {doc_key, name, title, pad_id, views, readers, rows[], pages,
     complete, fetched_at}；rows 每项 uid/nick/avatar/uid_source/last_ts/last_time/source。
     """
+    pull_layers.require("browse.collect", pull_layers.HTTP)
     jar = http_api._cookie_jar()
     xsrf = http_api._xsrf(jar)
     if not xsrf:

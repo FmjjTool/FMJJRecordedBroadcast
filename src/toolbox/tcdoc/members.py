@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import http_api
 from . import history_generations as history_store
+from . import pull_layers
 from . import storage_guard as guard
 from . import tables as t
 from .revision import (
@@ -120,6 +121,7 @@ def _member_record(raw: dict, kind: str) -> dict:
 @http_api._response_boundary
 def collect(doc: dict, on_status=None) -> dict:
     """读取完整权限名单、交叉核对人数后按 uid 去重。"""
+    pull_layers.require("members.collect", pull_layers.HTTP)
     jar, xsrf = http_api._login_fields()
     name = doc.get("name") or doc.get("key")
     key = str(doc.get("key") or t.doc_key_of(doc.get("url")) or "")

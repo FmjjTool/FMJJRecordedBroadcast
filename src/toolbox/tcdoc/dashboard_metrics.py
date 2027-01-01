@@ -20,6 +20,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener
 
 from .import_local import ImportErrorDetail, ManagedAuth, NoRedirects
+from . import pull_layers
 from . import table_scope
 from .proofreading import dispatch
 
@@ -412,6 +413,7 @@ class DashboardMetricsClient:
     def _request(self, method: str, path: str, payload=None) -> dict:
         write = method == "POST"
         if method == "GET":
+            pull_layers.require("dashboard.sheet.access", pull_layers.API)
             self._get_path_allowed(path)
             if payload is not None:
                 raise DashboardWriteError("数据防护已阻止请求：读取操作不能携带写入正文")

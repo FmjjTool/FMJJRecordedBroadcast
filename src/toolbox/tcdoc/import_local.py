@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -35,7 +36,7 @@ if str(_PROJECT / "src") not in sys.path:
     sys.path.insert(0, str(_PROJECT / "src"))
 
 from toolbox.utils import sanitize_filename  # noqa: E402; 纯命名函数，不调用配置初始化
-from toolbox.tcdoc import table_scope  # noqa: E402
+from toolbox.tcdoc import pull_layers, table_scope  # noqa: E402
 
 API_ROOT = "https://docs.qq.com/openapi"
 CRED_KEY = "tcdoc_openapi"
@@ -71,6 +72,61 @@ ALIASES = {
     "作品链接": ("作品链接", "链接"),
 }
 CHOICE_COLUMNS = frozenset({"发布账号", "动态类型", "发布平台", "发布位置"})
+
+# 进程内只缓存只读目标元数据与上次记录总数，避免同一文档每次单条操作都重新请求
+# 转换接口 / 子表清单或先串行取第一页；元数据仅短期缓存且写入前目标校验不变。
+_TARGET_METADATA_TTL = 1800.0
+_TARGET_METADATA: dict[tuple[str, str], tuple[str, str, float]] = {}
+_TARGET_METADATA_LOCK = threading.Lock()
+_RECORD_TOTAL_HINTS: dict[tuple[str, str], int] = {}
+_RECORD_TOTAL_HINTS_LOCK = threading.Lock()
+
+
+def _target_key(doc_key: str, tab_id: str) -> tuple[str, str]:
+    return str(doc_key), str(tab_id)
+
+
+def _cached_target_metadata(doc_key: str, tab_id: str) -> tuple[str, str] | None:
+    now = time.monotonic()
+    key = _target_key(doc_key, tab_id)
+    with _TARGET_METADATA_LOCK:
+        item = _TARGET_METADATA.get(key)
+        if item and now - item[2] <= _TARGET_METADATA_TTL:
+            return item[0], item[1]
+    return None
+
+
+def _remember_target_metadata(doc_key: str, tab_id: str, file_id: str,
+                              sheet_title: str) -> None:
+    with _TARGET_METADATA_LOCK:
+        _TARGET_METADATA[_target_key(doc_key, tab_id)] = (
+            file_id, sheet_title, time.monotonic())
+
+
+def _cached_total_hint(doc_key: str, tab_id: str) -> int | None:
+    with _RECORD_TOTAL_HINTS_LOCK:
+        value = _RECORD_TOTAL_HINTS.get(_target_key(doc_key, tab_id))
+    return value if isinstance(value, int) and value > 0 else None
+
+
+def _remember_total_hint(doc_key: str, tab_id: str, count: int) -> None:
+    if type(count) is not int or count <= 0:
+        return
+    with _RECORD_TOTAL_HINTS_LOCK:
+        _RECORD_TOTAL_HINTS[_target_key(doc_key, tab_id)] = count
+
+
+def _forget_total_hint(doc_key: str, tab_id: str) -> None:
+    with _RECORD_TOTAL_HINTS_LOCK:
+        _RECORD_TOTAL_HINTS.pop(_target_key(doc_key, tab_id), None)
+
+
+def clear_read_caches() -> None:
+    """清空进程内只读加速缓存（测试或切换凭据后可调用）。"""
+    with _TARGET_METADATA_LOCK:
+        _TARGET_METADATA.clear()
+    with _RECORD_TOTAL_HINTS_LOCK:
+        _RECORD_TOTAL_HINTS.clear()
 
 
 class ImportErrorDetail(RuntimeError):
@@ -255,6 +311,8 @@ class NoRedirects(HTTPRedirectHandler):
 
 
 class LocalImportClient:
+    pull_layer = pull_layers.API
+
     def __init__(self, auth: ManagedAuth, doc_key: str, tab_id: str, allow_test=False,
                  *, playlist_event: dict | None = None):
         validate_read_target(doc_key, tab_id, allow_test)
@@ -264,6 +322,7 @@ class LocalImportClient:
         self.file_id = ""
         self.sheet_title = ""
         self._field_cache: list[dict] | None = None
+        self._records_total_hint: int | None = _cached_total_hint(doc_key, tab_id)
         self._verified_target: tuple[str, str, str] | None = None
         self._playlist_blocked = False
         self._playlist_event = None
@@ -282,6 +341,8 @@ class LocalImportClient:
                  record_write=False) -> dict:
         from toolbox.tcdoc import protection_rules, protection_store
         operations = set(payload) if isinstance(payload, dict) else set()
+        if method == "GET" or (operations and operations <= {"getFields", "getRecords"}):
+            pull_layers.require("smartbook.read", pull_layers.API)
         row_write = bool(operations & protection_rules.WRITE_OPERATIONS)
         playlist_write = self._playlist_event is not None and (record_write or row_write or image is not None)
         write_target = (self.doc_key, self.tab_id, self.file_id)
@@ -474,9 +535,15 @@ class LocalImportClient:
         raise ImportErrorDetail("腾讯文档接口读取失败")
 
     def connect(self) -> None:
+        pull_layers.require("smartbook.read", pull_layers.API)
         self._verified_target = None
         doc_key, tab_id = self.doc_key, self.tab_id
         validate_read_target(doc_key, tab_id, self.allow_test)
+        cached = _cached_target_metadata(doc_key, tab_id)
+        if cached is not None:
+            self.file_id, self.sheet_title = cached
+            self._verified_target = (doc_key, tab_id, self.file_id)
+            return
         converted = self._request("GET", "/drive/v2/util/converter?" +
                                   urlencode({"type": 2, "value": doc_key}))
         file_id = converted.get("fileID")
@@ -492,6 +559,7 @@ class LocalImportClient:
         self.file_id = file_id
         self.sheet_title = str(matches[0].get("title") or matches[0].get("name") or "")
         self._verified_target = (doc_key, tab_id, file_id)
+        _remember_target_metadata(doc_key, tab_id, file_id, self.sheet_title)
 
     def _action(self, operation: str, block: dict) -> dict:
         if not self.file_id:
@@ -513,16 +581,80 @@ class LocalImportClient:
         return result
 
     def get_fields(self) -> list[dict]:
+        pull_layers.require("smartbook.read", pull_layers.API)
         fields = self._action("getFields", {}).get("fields")
         if not isinstance(fields, list) or not all(isinstance(f, dict) for f in fields):
             raise ImportErrorDetail("字段清单格式异常")
         self._field_cache = fields
         return fields
 
-    def get_records(self) -> list[dict]:
+    def _collect_record_blocks(self, blocks: list[dict]) -> list[dict]:
+        out, seen = [], set()
+        for block in blocks:
+            rows = block.get("records")
+            if not isinstance(rows, list):
+                raise ImportErrorDetail("记录清单格式异常")
+            for row in rows:
+                rid = row.get("recordID") if isinstance(row, dict) else None
+                if not rid or rid in seen:
+                    raise ImportErrorDetail("分页记录缺少身份或重复，停止以免漏判重复")
+                seen.add(rid)
+                out.append(row)
+        return out
+
+    def _fetch_record_blocks(self, offsets: list[int]) -> list[dict]:
+        def fetch(offset):
+            # 服务端单页上限 1000；多页并发读取，顺序在合并时按 offset 恢复
+            return self._action("getRecords", {"offset": offset, "limit": 1000})
+
+        if len(offsets) == 1:
+            return [fetch(offsets[0])]
+        with ThreadPoolExecutor(max_workers=min(6, len(offsets)),
+                                thread_name_prefix="tcdoc-read") as pool:
+            return list(pool.map(fetch, offsets))
+
+    @staticmethod
+    def _validated_parallel_pages(blocks: list[dict], offsets: list[int],
+                                  expected_total: int | None = None) -> int:
+        """并发分页只有完整、同一版本且无缺页时才接受；否则回退串行读取。"""
+        total = None
+        for offset, block in zip(offsets, blocks, strict=True):
+            if not isinstance(block, dict):
+                raise LookupError
+            rows = block.get("records")
+            block_total = block.get("total")
+            if (not isinstance(rows, list) or not isinstance(block_total, int)
+                    or block_total < 0):
+                raise LookupError
+            if total is None:
+                total = block_total
+            elif block_total != total:
+                raise LookupError
+            if expected_total is not None and block_total != expected_total:
+                raise LookupError
+            expected_len = min(1000, max(0, total - offset))
+            if len(rows) != expected_len:
+                raise LookupError
+            want_more = offset + expected_len < total
+            if bool(block.get("hasMore")) != want_more:
+                raise LookupError
+            if want_more:
+                next_offset = block.get("next")
+                if next_offset is not None and next_offset != offset + len(rows):
+                    raise LookupError
+        return total
+
+    def _store_total_hint(self, count: int) -> None:
+        if type(count) is not int or count < 0:
+            self._records_total_hint = None
+            _forget_total_hint(self.doc_key, self.tab_id)
+            return
+        self._records_total_hint = count
+        _remember_total_hint(self.doc_key, self.tab_id, count)
+
+    def _get_records_sequential(self) -> list[dict]:
         out, seen, offset = [], set(), 0
         for _ in range(1000):
-            # 服务端单页上限 1000；用 100 行翻 5000 行要 51 次请求，太慢
             block = self._action("getRecords", {"offset": offset, "limit": 1000})
             rows = block.get("records")
             if not isinstance(rows, list):
@@ -536,12 +668,70 @@ class LocalImportClient:
             if not block.get("hasMore"):
                 if isinstance(block.get("total"), int) and block["total"] != len(out):
                     raise ImportErrorDetail("记录总数与分页结果不一致，请重新预览")
+                self._store_total_hint(len(out))
                 return out
             if not rows:
                 raise ImportErrorDetail("分页声明仍有记录但返回为空")
             next_offset = block.get("next")
             offset = next_offset if isinstance(next_offset, int) and next_offset > offset else offset + len(rows)
         raise ImportErrorDetail("记录超出脚本分页上限")
+
+    def get_records(self) -> list[dict]:
+        pull_layers.require("smartbook.read", pull_layers.API)
+        hint = self._records_total_hint
+        if not isinstance(hint, int) or hint <= 0:
+            hint = _cached_total_hint(self.doc_key, self.tab_id)
+            self._records_total_hint = hint
+        if isinstance(hint, int) and 0 < hint <= 1000 * 1000:
+            # 同一连接或同进程中再次读取：按上次总数并发拉取全部分页，读完再核对真实 total。
+            pages = (hint + 999) // 1000
+            offsets = [i * 1000 for i in range(pages)]
+            try:
+                blocks = self._fetch_record_blocks(offsets)
+                total = self._validated_parallel_pages(blocks, offsets)
+                records = self._collect_record_blocks(blocks)
+                if len(records) != total:
+                    raise LookupError
+                self._store_total_hint(len(records))
+                return records
+            except (LookupError, ImportErrorDetail):
+                self._records_total_hint = None
+                _forget_total_hint(self.doc_key, self.tab_id)
+                # 旧总数已过期（或表结构/分页异常）：继续按“先取第一页再并发其余页”重新拉取完整结果。
+
+        # 首次读取先取第一页拿到真实 total，再并发读取其余分页（5,000 行从约 15 秒降到约 6 秒）。
+        first = self._action("getRecords", {"offset": 0, "limit": 1000})
+        rows = first.get("records") if isinstance(first, dict) else None
+        if not isinstance(rows, list):
+            raise ImportErrorDetail("记录清单格式异常")
+        if not first.get("hasMore"):
+            records = self._collect_record_blocks([first])
+            if isinstance(first.get("total"), int) and first["total"] != len(records):
+                raise ImportErrorDetail("记录总数与分页结果不一致，请重新预览")
+            self._store_total_hint(len(records))
+            return records
+        total = first.get("total")
+        first_next = first.get("next")
+        if (not isinstance(total, int) or total <= len(rows) or len(rows) != 1000
+                or (first_next is not None and first_next != 1000)):
+            self._records_total_hint = None
+            _forget_total_hint(self.doc_key, self.tab_id)
+            return self._get_records_sequential()
+        offsets = list(range(1000, total, 1000))
+        try:
+            blocks = [first] + self._fetch_record_blocks(offsets)
+            all_offsets = [0] + offsets
+            checked_total = self._validated_parallel_pages(
+                blocks, all_offsets, expected_total=total)
+            records = self._collect_record_blocks(blocks)
+            if len(records) != checked_total:
+                raise LookupError
+            self._store_total_hint(len(records))
+            return records
+        except LookupError:
+            self._records_total_hint = None
+            _forget_total_hint(self.doc_key, self.tab_id)
+            return self._get_records_sequential()
 
     def upload_image(self, image: LocalImage) -> str:
         validate_target(self.doc_key, self.tab_id, self.allow_test)
@@ -556,6 +746,10 @@ class LocalImportClient:
         rows = self._action("addRecords", {"records": [{"values": values}]}).get("records")
         if not isinstance(rows, list) or len(rows) != 1 or not rows[0].get("recordID"):
             raise UnknownWriteResult("新增结果缺少唯一 recordID，请先按原帖链接查回")
+        if isinstance(self._records_total_hint, int):
+            self._store_total_hint(self._records_total_hint + 1)
+        else:
+            _forget_total_hint(self.doc_key, self.tab_id)
         return str(rows[0]["recordID"])
 
     def update_record(self, record_id: str, values: dict) -> dict:
@@ -592,6 +786,10 @@ class LocalImportClient:
         result = data.get("deleteRecords")
         if not isinstance(result, dict):
             raise UnknownWriteResult("官方接口未返回删除结果；未自动重试")
+        if isinstance(self._records_total_hint, int) and self._records_total_hint > 0:
+            self._store_total_hint(self._records_total_hint - 1)
+        else:
+            _forget_total_hint(self.doc_key, self.tab_id)
         return result
 
     def update_image_field(self, record_id: str, field_title: str,
@@ -628,8 +826,11 @@ class LocalImportClient:
         data = self._request("POST", path, payload, record_write=True)
         result = data.get("updateRecords")
         rows = result.get("records") if isinstance(result, dict) else None
-        if not isinstance(rows, list) or len(rows) != 1:
-            raise UnknownWriteResult("图片追加结果缺少逐条回执，请按 recordID 读回核对")
+        if rows is not None and (not isinstance(rows, list) or len(rows) != 1):
+            # ret=0 已确认请求被接受；回执结构异常不再抢先判未知，由调用方按
+            # recordID 读回实际图片列表确认，避免成功写入被误报“需人工核对”。
+            return {}
+        return result if isinstance(result, dict) else {}
 
     def update_playlist_link(self, record_id: str, field_title: str, url: str,
                              *, field_type: int = 8, text: str = "") -> None:

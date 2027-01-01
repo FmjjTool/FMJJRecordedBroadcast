@@ -48,11 +48,33 @@ def set_bypass(enabled: bool) -> None:
     save_convert_config(cfg)
 
 
-def upload_allowed(doc_key: str = "", tab_id: str = "") -> tuple[bool, str]:
-    """上传门禁：跳过同步前刷新直接放行，否则要求当前目标刚刷新过。"""
+def upload_allowed(doc_key: str = "", tab_id: str = "",
+                   *, allow_live: bool = False) -> tuple[bool, str]:
+    """上传门禁：跳过同步前刷新直接放行，否则要求当前目标刚刷新过。
+
+    allow_live 只供已通过官方 OpenAPI 实时读取目标行的专用回填使用，不接受
+    以实时校验记录代替整表同步刷新后放行其它上传入口。
+    """
     if bypass_enabled():
         return True, "已跳过同步前刷新，上传仍须实时校对"
-    return is_fresh(doc_key, tab_id)
+    return is_fresh(doc_key, tab_id, allow_live=allow_live)
+
+
+def mark_live_verified(doc_key: str, tab_id: str,
+                       message: str = "官方接口实时读取校验通过") -> None:
+    """登记一次官方接口实时读取校验，仅作为实时回填专用凭证。
+
+    不拉取也不更新本地表格快照；普通上传入口默认不接受这种凭证。
+    """
+    doc_key, tab_id = str(doc_key or "").strip(), str(tab_id or "").strip()
+    if not doc_key or not tab_id:
+        raise ValueError("实时校验目标为空")
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    _save_state({
+        "ts": ts, "ts_epoch": time.time(), "mode": "target",
+        "scope": {"doc_key": doc_key, "tab_id": tab_id},
+        "steps": {"tcdoc": {"ok": True, "live": True, "msg": str(message or "")[:160]}},
+    })
 
 
 # ==================== 状态文件 ====================
@@ -93,12 +115,13 @@ def _age_message(state: dict, prefix: str = "") -> tuple[bool, str]:
     return True, f"{prefix}数据已于 {state.get('ts')} 刷新（{age_min:.0f} 分钟前）"
 
 
-def is_fresh(doc_key: str = "", tab_id: str = "") -> tuple[bool, str]:
+def is_fresh(doc_key: str = "", tab_id: str = "",
+             *, allow_live: bool = False) -> tuple[bool, str]:
     """当前数据是否可以直接用于上传，返回 (是否新鲜, 给用户看的说明)。
 
     传入 doc_key + tab_id 时只接受覆盖该目标的刷新记录：定向刷新必须指向同一张表，
     历史全量刷新也可以覆盖任意表。不传目标时只接受历史全量刷新，避免一张表的定向
-    刷新顺带放行其它写入入口。
+    刷新顺带放行其它写入入口。普通入口不接受只做了实时读取校验的凭证。
     """
     state = load_state()
     if not state:
@@ -113,6 +136,9 @@ def is_fresh(doc_key: str = "", tab_id: str = "") -> tuple[bool, str]:
             return False, "上次只刷新了另一张表，请先对当前目标执行「同步前刷新」"
         if not _step_ok(state, "tcdoc"):
             return False, "上次刷新未完成（拉取腾讯文档失败），请重新刷新"
+        step = (state.get("steps") or {}).get("tcdoc") or {}
+        if isinstance(step, dict) and step.get("live") and not allow_live:
+            return False, "当前只有实时读取校验记录，未执行整表同步刷新"
         return _age_message(state, "当前表")
     missing = [label for key, label in STEP_LABELS.items() if not _step_ok(state, key)]
     if missing:

@@ -351,7 +351,8 @@ class UploadReviewDialog(QDialog):
             self._listing.setMaximumHeight(140 if narrow else 16777215)
 
 
-def start_upload_review(parent, app, entries, *, check_only=False, single=False, on_finished=None):
+def start_upload_review(parent, app, entries, *, check_only=False, single=False,
+                        on_finished=None, on_result=None):
     """固定点击时的数据，复用同一核验/写入用例；不依赖任何业务页面实例。"""
     from toolbox.tcdoc import single_upload
 
@@ -405,6 +406,11 @@ def start_upload_review(parent, app, entries, *, check_only=False, single=False,
             post_to_main(update, messages[phase])
 
     def done(receipt, error):
+        if on_result is not None:
+            try:
+                on_result(receipt, error)
+            except Exception:
+                pass
         finish()
         if not isValid(parent):
             return

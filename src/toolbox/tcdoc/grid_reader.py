@@ -11,6 +11,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener
 
+from . import pull_layers
+
 MAX_ROWS = 100_000
 MAX_COLS = 512
 MAX_CELLS = 1_000_000
@@ -392,6 +394,7 @@ def fetch_sheet(doc_key, tab, scope, *, auth=None, opener=None) -> dict:
     仅保留官方范围接口提供的值与坐标；公式源、图片二进制、合并和版式
     不属于此适配器的完整性承诺。调用方仍须核对整文档版本再提交快照。
     """
+    pull_layers.require("table.grid", pull_layers.API)
     try:
         return _Reader(doc_key, tab, scope, auth, opener).read()
     except (TypeError, KeyError, IndexError, AttributeError, OverflowError, UnicodeError):

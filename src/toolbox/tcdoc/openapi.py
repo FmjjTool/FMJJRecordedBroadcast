@@ -9,13 +9,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 import requests
-from toolbox.tcdoc import table_scope
+from toolbox.tcdoc import pull_layers, table_scope
 
 API_ROOT = "https://docs.qq.com/openapi"
 BATCH = 50
@@ -35,6 +37,34 @@ SUPPORTED_TYPES = {1, 2, 3, 4, 8, 9, 17}
 
 class ApiError(RuntimeError):
     pass
+
+
+# 记录总数进程内提示：同一表格后续读取直接按总数并发拉全部分页，避免每次先探测首页。
+_RECORD_TOTAL_HINTS: dict[tuple[str, str], int] = {}
+_RECORD_TOTAL_HINTS_LOCK = threading.Lock()
+
+
+def _cached_record_total(file_id: str, sheet_id: str) -> int | None:
+    with _RECORD_TOTAL_HINTS_LOCK:
+        value = _RECORD_TOTAL_HINTS.get((str(file_id), str(sheet_id)))
+    return value if isinstance(value, int) and value > 0 else None
+
+
+def _remember_record_total(file_id: str, sheet_id: str, count: Any) -> None:
+    if type(count) is not int or count <= 0:
+        return
+    with _RECORD_TOTAL_HINTS_LOCK:
+        _RECORD_TOTAL_HINTS[(str(file_id), str(sheet_id))] = count
+
+
+def _forget_record_total(file_id: str, sheet_id: str) -> None:
+    with _RECORD_TOTAL_HINTS_LOCK:
+        _RECORD_TOTAL_HINTS.pop((str(file_id), str(sheet_id)), None)
+
+
+def clear_record_total_hints() -> None:
+    with _RECORD_TOTAL_HINTS_LOCK:
+        _RECORD_TOTAL_HINTS.clear()
 
 
 def validate_write_scope(doc_key: str, tab_id: str) -> None:
@@ -93,6 +123,8 @@ def normalize_fields(raw_fields: list[dict]) -> list[dict]:
 
 
 class TdClient:
+    pull_layer = pull_layers.API
+
     def __init__(self, client_id: str, token: str, open_id: str):
         self.client_id = client_id.strip()
         self.token = token.strip()
@@ -113,6 +145,9 @@ class TdClient:
         kwargs.setdefault("timeout", 30)
         kwargs["allow_redirects"] = False
         payload = kwargs.get("json")
+        if method == "GET" or (isinstance(payload, dict) and payload
+                               and set(payload) <= {"getFields", "getRecords"}):
+            pull_layers.require("mapping.read", pull_layers.API)
         from toolbox.tcdoc import protection_rules
         writing = isinstance(payload, dict) and bool(set(payload) & protection_rules.WRITE_OPERATIONS)
         headers = self._headers()
@@ -195,6 +230,7 @@ class TdClient:
                                                payload, fields=fields, rules=rules)
 
     def convert_file_id(self, encoded_id: str) -> str:
+        pull_layers.require("mapping.read", pull_layers.API)
         data = self._request(
             "GET", f"{API_ROOT}/drive/v2/util/converter",
             params={"type": 2, "value": encoded_id})
@@ -209,6 +245,7 @@ class TdClient:
         validate_write_scope(self._doc_keys.get(file_id, ""), sheet_id)
 
     def list_sheets(self, file_id: str) -> list[dict]:
+        pull_layers.require("mapping.read", pull_layers.API)
         data = self._request(
             "GET", f"{API_ROOT}/smartbook/v2/files/{quote(file_id, safe='')}/sheets")
         return data.get("getSheet") or []
@@ -221,6 +258,7 @@ class TdClient:
         return self._request("POST", self._sheet_url(file_id, sheet_id), json=payload)
 
     def get_fields(self, file_id: str, sheet_id: str) -> list[dict]:
+        pull_layers.require("mapping.read", pull_layers.API)
         data = self._action(file_id, sheet_id, {"getFields": {}})
         fields = normalize_fields((data.get("getFields") or {}).get("fields") or [])
         self._field_cache[(file_id, sheet_id)] = fields
@@ -228,11 +266,57 @@ class TdClient:
 
     def get_records_page(self, file_id: str, sheet_id: str,
                          offset: int = 0, limit: int = 100) -> dict:
+        pull_layers.require("mapping.read", pull_layers.API)
         data = self._action(file_id, sheet_id,
                             {"getRecords": {"offset": offset, "limit": limit}})
         return data.get("getRecords") or {}
 
-    def get_records(self, file_id: str, sheet_id: str, log=None) -> list[dict]:
+    @staticmethod
+    def _validated_record_pages(blocks: list[dict], offsets: list[int],
+                                expected_total: int | None = None) -> int:
+        total = None
+        for offset, block in zip(offsets, blocks, strict=True):
+            if not isinstance(block, dict):
+                raise LookupError
+            rows = block.get("records")
+            block_total = block.get("total")
+            if (not isinstance(rows, list) or not isinstance(block_total, int)
+                    or block_total < 0):
+                raise LookupError
+            if total is None:
+                total = block_total
+            elif block_total != total:
+                raise LookupError
+            if expected_total is not None and block_total != expected_total:
+                raise LookupError
+            expected_len = min(1000, max(0, total - offset))
+            if len(rows) != expected_len:
+                raise LookupError
+            want_more = offset + expected_len < total
+            if bool(block.get("hasMore")) != want_more:
+                raise LookupError
+            if want_more:
+                next_offset = block.get("next")
+                if next_offset is not None and next_offset != offset + len(rows):
+                    raise LookupError
+        return total
+
+    def _fetch_record_pages(self, file_id: str, sheet_id: str,
+                            offsets: list[int]) -> list[dict]:
+        def fetch(offset):
+            # 官方 getRecords 单页上限 1000；并行读取并由调用方校验页边界。
+            page = self.get_records_page(file_id, sheet_id, offset, 1000)
+            if not isinstance(page, dict):
+                raise LookupError
+            return page
+
+        if len(offsets) == 1:
+            return [fetch(offsets[0])]
+        with ThreadPoolExecutor(max_workers=min(6, len(offsets)),
+                                thread_name_prefix="tcdoc-page") as pool:
+            return list(pool.map(fetch, offsets))
+
+    def _get_records_sequential(self, file_id: str, sheet_id: str, log=None) -> list[dict]:
         out: list[dict] = []
         offset = 0
         for _ in range(1000):
@@ -243,14 +327,80 @@ class TdClient:
             if log:
                 log(f"读取腾讯记录 {len(out)}/{total if total is not None else '?'}")
             if not block.get("hasMore") or not records:
+                if isinstance(total, int) and total == len(out):
+                    _remember_record_total(file_id, sheet_id, total)
                 break
             next_offset = block.get("next")
             offset = (int(next_offset) if isinstance(next_offset, int)
                       and next_offset > offset else offset + len(records))
         return out
 
+    def get_records(self, file_id: str, sheet_id: str, log=None) -> list[dict]:
+        pull_layers.require("mapping.read", pull_layers.API)
+        hint = _cached_record_total(file_id, sheet_id)
+        if isinstance(hint, int) and 0 < hint <= 1000 * 1000:
+            offsets = [i * 1000 for i in range((hint + 999) // 1000)]
+            try:
+                blocks = self._fetch_record_pages(file_id, sheet_id, offsets)
+                total = self._validated_record_pages(blocks, offsets)
+                records = []
+                for block in blocks:
+                    records.extend(block["records"])
+                if len(records) != total:
+                    raise LookupError
+                _remember_record_total(file_id, sheet_id, len(records))
+                if log:
+                    log(f"读取腾讯记录 {len(records)}/{total}")
+                return records
+            except (LookupError, ApiError):
+                _forget_record_total(file_id, sheet_id)
+                # 旧总数已过期（或分页异常）：继续按“先取第一页再并发其余页”重新拉取完整结果。
+
+        try:
+            first = self.get_records_page(file_id, sheet_id, 0, 1000)
+        except LookupError:
+            first = None
+        if not isinstance(first, dict) or not isinstance(first.get("records"), list):
+            return self._get_records_sequential(file_id, sheet_id, log)
+        rows = first["records"]
+        if not first.get("hasMore"):
+            if isinstance(first.get("total"), int) and first["total"] != len(rows):
+                return self._get_records_sequential(file_id, sheet_id, log)
+            _remember_record_total(file_id, sheet_id, len(rows))
+            if log:
+                log(f"读取腾讯记录 {len(rows)}/{first.get('total', len(rows))}")
+            return list(rows)
+        total = first.get("total")
+        first_next = first.get("next")
+        if (not isinstance(total, int) or total <= len(rows) or len(rows) != 1000
+                or (first_next is not None and first_next != 1000)):
+            return self._get_records_sequential(file_id, sheet_id, log)
+        offsets = list(range(1000, total, 1000))
+        all_offsets = [0] + offsets
+        try:
+            blocks = [first] + self._fetch_record_pages(file_id, sheet_id, offsets)
+            checked_total = self._validated_record_pages(
+                blocks, all_offsets, expected_total=total)
+            records = []
+            for block in blocks:
+                records.extend(block["records"])
+            if len(records) != checked_total:
+                raise LookupError
+            _remember_record_total(file_id, sheet_id, len(records))
+            if log:
+                log(f"读取腾讯记录 {len(records)}/{checked_total}")
+            return records
+        except LookupError:
+            return self._get_records_sequential(file_id, sheet_id, log)
+
     def add_records(self, file_id: str, sheet_id: str, records: list[dict]) -> dict:
-        return self._action(file_id, sheet_id, {"addRecords": {"records": records}})
+        result = self._action(file_id, sheet_id, {"addRecords": {"records": records}})
+        hint = _cached_record_total(file_id, sheet_id)
+        if isinstance(hint, int) and isinstance(records, list):
+            _remember_record_total(file_id, sheet_id, hint + len(records))
+        else:
+            _forget_record_total(file_id, sheet_id)
+        return result
 
     def update_records(self, file_id: str, sheet_id: str, records: list[dict]) -> dict:
         return self._action(file_id, sheet_id, {"updateRecords": {"records": records}})
