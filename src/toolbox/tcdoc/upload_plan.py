@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
 import json
@@ -388,6 +389,352 @@ def _cloud_row_complete(info: dict, local_image_count: int) -> bool:
     return cloud_count > 0
 
 
+_FIRST_FRAME = "第一帧"
+_MEDIA_ID_TOKEN = re.compile(r"id([0-9a-z]{12,})", re.I)
+_MEDIA_HEX_TOKEN = re.compile(r"(?<![0-9a-z])([0-9a-f]{24})(?![0-9a-z])", re.I)
+_MEDIA_DAY_PREFIX = re.compile(r"^(\d{8})_")
+
+
+def _identity_tokens(keys) -> set[str]:
+    """从身份键提取可用于文件名匹配的作品 ID（排除内容指纹）。"""
+    tokens: set[str] = set()
+    for key in keys or ():
+        if not isinstance(key, str) or ":tcdoc:" in key:
+            continue
+        suffix = key.rsplit(":", 1)[-1].strip().casefold()
+        if not suffix:
+            continue
+        tokens.add(suffix)
+        if suffix.startswith("dyn_"):
+            tokens.add(suffix[4:])
+        if key.startswith("bilibili:dynamic:"):
+            tokens.add("dyn_" + suffix)
+    return tokens
+
+
+def _media_index(export_root: Path, platform: str, media_cache: dict) -> dict:
+    """扫描平台媒体目录中独立存在的本地图片（无本地 JSON 也可识别）。
+
+    仅做只读目录/文件索引；跳过符号链接、隐藏文件与视频第一帧缩略图。
+    """
+    key = ("media-index", str(export_root), platform)
+    cached = media_cache.get(key)
+    if cached is not None:
+        return cached
+    empty = {"exists": False, "groups": {}, "by_token": {}, "by_day": {}}
+    folder = export_root / backfill.PLATFORM_FOLDERS[platform].replace("_文件", "_媒体")
+    try:
+        if not folder.is_dir() or folder.is_symlink():
+            media_cache[key] = empty
+            return empty
+        folder_abs = folder.resolve()
+        if not folder_abs.is_relative_to(export_root):
+            media_cache[key] = empty
+            return empty
+    except OSError:
+        media_cache[key] = empty
+        return empty
+
+    groups: dict[tuple[str, str], dict] = {}
+    by_token: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    by_day: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    try:
+        walker = os.walk(folder_abs, topdown=True, followlinks=False)
+        for dirpath, dirnames, _filenames in walker:
+            dirnames[:] = sorted(
+                name for name in dirnames
+                if not name.startswith(".")
+                and not os.path.islink(os.path.join(dirpath, name)))
+            directory = Path(dirpath)
+            try:
+                if not directory.resolve().is_relative_to(folder_abs):
+                    continue
+            except OSError:
+                continue
+            index = _dir_index(directory)
+            owners_data = _stem_owners(directory)
+            variants: dict[str, dict[str, list]] = defaultdict(
+                lambda: {"numbered": [], "plain": [], "cover": []})
+            for name_lower, path in index["files"].items():
+                if name_lower.startswith(".") or _FIRST_FRAME in name_lower:
+                    continue
+                stem = os.path.splitext(name_lower)[0]
+                match = _NUMBERED_IMAGE.fullmatch(stem) or _FIGURE_IMAGE.fullmatch(stem)
+                if match:
+                    variants[match.group("base")]["numbered"].append(
+                        (int(match.group("num")), name_lower, path))
+                    continue
+                cover = _COVER_IMAGE.fullmatch(stem)
+                if cover:
+                    variants[cover.group("base")]["cover"].append((name_lower, path))
+                else:
+                    variants[stem]["plain"].append((name_lower, path))
+            try:
+                rel_dir = directory.relative_to(folder_abs).as_posix()
+            except ValueError:
+                continue
+            for base_lower, variant in variants.items():
+                numbered = variant["numbered"]
+                plain = variant["plain"]
+                cover = variant["cover"]
+                if numbered:
+                    selected = [(name, path) for _num, name, path in sorted(
+                        numbered, key=lambda item: (item[0], item[1]))]
+                elif plain:
+                    selected = sorted(plain, key=lambda item: item[0])
+                elif cover:
+                    selected = sorted(cover, key=lambda item: item[0])
+                else:
+                    continue
+                files: list[str] = []
+                for name, path in selected:
+                    try:
+                        relative = path.relative_to(export_root).as_posix()
+                    except (OSError, ValueError):
+                        continue
+                    if relative not in files:
+                        files.append(relative)
+                if not files:
+                    continue
+                group_key = (rel_dir, base_lower)
+                tokens: set[str] = set()
+                for _name, path in selected:
+                    for match in _MEDIA_ID_TOKEN.finditer(path.name.lower()):
+                        tokens.add(match.group(1).casefold())
+                    for match in _MEDIA_HEX_TOKEN.finditer(path.name.lower()):
+                        tokens.add(match.group(1).casefold())
+                for _registered_name, owner in owners_data["registered"].get(base_lower, ()):
+                    if isinstance(owner, str) and owner.strip():
+                        tokens.add(owner.strip().casefold())
+                title_norm = ""
+                untitled = False
+                day_match = _MEDIA_DAY_PREFIX.match(base_lower)
+                day_digits = day_match.group(1) if day_match else ""
+                if day_match:
+                    rest = base_lower[day_match.end():]
+                    title_part = rest.split("_", 1)[1] if "_" in rest else ""
+                    folder_name = directory.name.casefold()
+                    for prefix in (folder_name, sanitize_filename(directory.name).casefold()):
+                        if prefix and title_part.startswith(prefix):
+                            title_part = title_part[len(prefix):]
+                            break
+                    # 旧版文件名为合法文件名会把空格改成下划线；比较前还原为空格，
+                    # 避免 yes_or_no / 哇呜_热情... 这类标题因下划线而漏匹配。
+                    title_part = title_part.replace("_", " ")
+                    title_norm = bridge._norm_title(title_part)[:backfill._FUZZY_MAX_CHARS]
+                    untitled = (not title_norm or title_part.casefold().startswith("untitled"))
+                author_parts = Path(rel_dir).parts if rel_dir not in ("", ".") else ()
+                author_folder = author_parts[0] if author_parts else directory.name
+                group = {
+                    "files": tuple(files),
+                    "rel_dir": rel_dir,
+                    "author_folder": author_folder,
+                    "base_stem": base_lower,
+                    "day": day_digits,
+                    "title_norm": title_norm,
+                    "untitled": untitled,
+                }
+                groups[group_key] = group
+                for token in tokens:
+                    by_token[token].add(group_key)
+                if day_digits:
+                    by_day[day_digits].append(group_key)
+    except OSError:
+        pass
+    data = {"exists": True, "groups": groups,
+            "by_token": {k: set(v) for k, v in by_token.items()},
+            "by_day": {k: list(v) for k, v in by_day.items()}}
+    media_cache[key] = data
+    return data
+
+
+def _media_title_matches(cloud_norm: str, local_norm: str) -> bool:
+    if not cloud_norm or not local_norm:
+        return False
+    if backfill._title_similar(cloud_norm, local_norm, ""):
+        return True
+    # 旧媒体文件常截去话题标签，短标题需允许直接前缀匹配。
+    return len(local_norm) >= 4 and cloud_norm.startswith(local_norm)
+
+
+def _media_author_matches(group: dict, cloud_author: str) -> bool:
+    if not cloud_author:
+        return True
+    author = sanitize_filename(cloud_author.strip()).casefold()
+    return bool(author) and group["author_folder"].casefold() == author
+
+
+def _media_candidates_for_platform(root_resolved: Path, platform: str,
+                                   cloud_infos: list[dict],
+                                   matched_rows: set[tuple[int, str]],
+                                   local_used_files: set[str],
+                                   local_tokens: set[str],
+                                   counts: dict, media_cache: dict,
+                                   cancel: Callable[[], bool] | None = None) -> list[LocalUploadCandidate]:
+    """为没有本地 JSON、但本地媒体目录已有图片的云端行补充缺图候选。"""
+    index = _media_index(root_resolved, platform, media_cache)
+    if not index["exists"]:
+        return []
+    groups = index["groups"]
+    eligible: list[tuple[int, dict, set[str]]] = []
+    for info in cloud_infos:
+        row_key = (int(info["row_no"]), str(info["record_id"]))
+        if row_key in matched_rows:
+            continue
+        row = info["row"]
+        tokens = _identity_tokens(backfill._row_identity_keys(platform, row))
+        if tokens & local_tokens:
+            continue
+        eligible.append((row_key, info, tokens))
+    if not eligible:
+        return []
+
+    assigned: dict[int, tuple[tuple[str, ...], str]] = {}
+    used = set(local_used_files)
+    token_rows: dict[str, list[int]] = defaultdict(list)
+    for index_no, (_row_key, _info, tokens) in enumerate(eligible):
+        for token in tokens:
+            token_rows[token].append(index_no)
+    for index_no, (_row_key, _info, tokens) in enumerate(eligible):
+        group_keys: list[tuple[str, str]] = []
+        for token in sorted(tokens):
+            if len(token_rows.get(token, ())) > 1:
+                continue
+            for group_key in sorted(index["by_token"].get(token, ())):
+                if group_key not in group_keys:
+                    group_keys.append(group_key)
+        files: list[str] = []
+        for group_key in group_keys:
+            for relative in groups[group_key]["files"]:
+                if relative not in used and relative not in files:
+                    files.append(relative)
+        if files:
+            for relative in files:
+                used.add(relative)
+            assigned[index_no] = (tuple(files), "本地媒体文件（作品ID匹配）")
+
+    day_author_counts: dict[tuple[str, str], int] = defaultdict(int)
+    for info in cloud_infos:
+        row = info["row"]
+        day = backfill._parse_date(row.get("发布时间"))
+        author = backfill._cell_text(row.get("发布账号") or row.get("作者")).strip()
+        if day is not None:
+            day_author_counts[(day.isoformat(), sanitize_filename(author).casefold())] += 1
+    for index_no, (_row_key, info, _tokens) in enumerate(eligible):
+        if index_no in assigned:
+            continue
+        row = info["row"]
+        day = backfill._parse_date(row.get("发布时间"))
+        if day is None:
+            continue
+        cloud_title = backfill._cell_text(row.get("作品标题")).strip()
+        cloud_norm = bridge._norm_title(cloud_title)[:backfill._FUZZY_MAX_CHARS]
+        cloud_author = backfill._cell_text(row.get("发布账号") or row.get("作者")).strip()
+        day_key = day.strftime("%Y%m%d")
+        matched_groups: list[tuple[str, str]] = []
+        exact_groups: list[tuple[str, str]] = []
+        untitled_groups: list[tuple[str, str]] = []
+        for group_key in index["by_day"].get(day_key, ()):
+            group = groups[group_key]
+            if not _media_author_matches(group, cloud_author):
+                continue
+            if all(relative in used for relative in group["files"]):
+                continue
+            if group["untitled"]:
+                untitled_groups.append(group_key)
+                continue
+            if cloud_norm and _media_title_matches(cloud_norm, group["title_norm"]):
+                matched_groups.append(group_key)
+                if group["title_norm"] == cloud_norm:
+                    exact_groups.append(group_key)
+        selected_key = None
+        method = ""
+        if len(exact_groups) == 1 and len(matched_groups) == 1:
+            selected_key = exact_groups[0]
+            method = "本地媒体文件（日期标题匹配）"
+        elif len(matched_groups) == 1:
+            selected_key = matched_groups[0]
+            method = "本地媒体文件（日期标题匹配）"
+        elif not matched_groups and len(untitled_groups) == 1:
+            author_key = sanitize_filename(cloud_author).casefold()
+            if day_author_counts.get((day.isoformat(), author_key), 0) == 1:
+                selected_key = untitled_groups[0]
+                method = "本地媒体文件（同日唯一图片组）"
+        if selected_key is None:
+            continue
+        files = tuple(relative for relative in groups[selected_key]["files"] if relative not in used)
+        if not files:
+            continue
+        for relative in files:
+            used.add(relative)
+        assigned[index_no] = (files, method)
+
+    produced: list[LocalUploadCandidate] = []
+    for index_no, (row_key, info, tokens) in enumerate(eligible):
+        if index_no not in assigned:
+            continue
+        if cancel and cancel():
+            raise InterruptedError("上云比对已取消")
+        files, method = assigned[index_no]
+        row = info["row"]
+        cloud_count = _info_cloud_image_count(info)
+        counts[platform]["local"] += 1
+        counts[platform]["matched"] += 1
+        if cloud_count >= len(files):
+            counts[platform]["completed"] += 1
+            continue
+        counts[platform]["missing_cover"] += 1
+        counts[platform]["missing_files"] += 1
+        parsed_day = backfill._parse_date(row.get("发布时间"))
+        publish_date = parsed_day.isoformat() if parsed_day else ""
+        title = (backfill._cell_text(row.get("作品标题")).strip()
+                 or backfill._cell_text(row.get("作品内容")).strip()[:50] or "（未命名条目）")
+        author = backfill._cell_text(row.get("发布账号") or row.get("作者")).strip()
+        page_url = backfill._cell_text(row.get("作品链接")).strip()
+        raw_type = backfill._cell_text(row.get("动态类型")).strip()
+        kind = _KIND_FROM_LOCAL.get(raw_type, "video")
+        keys = tuple(sorted(backfill._row_identity_keys(platform, row)))
+        video_id = (backfill._cell_text(row.get("作品ID")).strip()
+                    or (sorted(tokens)[0] if tokens else ""))
+        local_item = {
+            "平台": backfill.PLATFORM_LABELS.get(platform, platform),
+            "标题": title,
+            "正文": backfill._cell_text(row.get("作品内容")).strip(),
+            "作者": author,
+            "发布时间": publish_date,
+            "链接": page_url,
+            "原始URL": page_url,
+            "封面URL": "",
+            "类型": raw_type,
+            "视频ID": video_id,
+        }
+        produced.append(LocalUploadCandidate(
+            platform=platform,
+            local_index=counts[platform]["local"],
+            title=title,
+            publish_date=publish_date,
+            video_id=video_id,
+            kind=kind,
+            page_url=page_url,
+            identity_keys=keys,
+            status=STATUS_MISSING_IMAGES,
+            local_type=raw_type,
+            local_relative_path=files[0],
+            local_cover_url="",
+            local_image_files=files,
+            local_image_url_count=0,
+            local_item=local_item,
+            cloud_row_no=int(info["row_no"]),
+            cloud_record_id=str(info["record_id"]),
+            cloud_row=dict(row),
+            cloud_match_key=(sorted(tokens)[0] if tokens else ""),
+            cloud_match_method=method,
+            cloud_match_count=1,
+            cloud_image_count=cloud_count,
+        ))
+    return produced
+
+
 def load_plan(*, export_root=None, client=None,
               cancel: Callable[[], bool] | None = None) -> LocalUploadPlan:
     """只读比对本地已获取数据与腾讯文档云端实时记录，生成上云待处理候选。"""
@@ -497,6 +844,7 @@ def load_plan(*, export_root=None, client=None,
     cloud_keys: dict[str, dict[str, list[dict]]] = {p: {} for p in backfill.PLATFORMS}
     cloud_text: dict[str, dict[str, list[tuple[str, str, dict]]]] = {
         p: {} for p in backfill.PLATFORMS}
+    cloud_infos: dict[str, list[dict]] = {p: [] for p in backfill.PLATFORMS}
     for entry in rows:
         if len(entry) == 4:
             row_no, record_id, row, image_counts = entry
@@ -510,6 +858,7 @@ def load_plan(*, export_root=None, client=None,
             continue
         info = {"row_no": row_no, "record_id": record_id, "row": row,
                 "image_counts": image_counts if isinstance(image_counts, dict) else {}}
+        cloud_infos[platform].append(info)
         keys = backfill._row_identity_keys(platform, row)
         day = backfill._parse_date(row.get("发布时间"))
         for key in keys:
@@ -526,6 +875,9 @@ def load_plan(*, export_root=None, client=None,
                 cloud_text[platform].setdefault(day.isoformat(), []).append(
                     (cloud_title, cloud_body, info))
 
+    matched_cloud_rows: set[tuple[int, str]] = set()
+    local_used_files: set[str] = set()
+    local_tokens_by_platform: dict[str, set[str]] = {p: set() for p in backfill.PLATFORMS}
     for record in local_records:
         if cancel and cancel():
             raise InterruptedError("上云比对已取消")
@@ -541,6 +893,8 @@ def load_plan(*, export_root=None, client=None,
         norm_body = record["norm_body"]
         relative_path = record["relative_path"]
         item = record["item"]
+        local_used_files.update(image_files)
+        local_tokens_by_platform[platform].update(_identity_tokens(keys))
 
         matched: list[tuple[dict, str, str]] = []
         seen_rows: set[tuple[int, str]] = set()
@@ -565,6 +919,9 @@ def load_plan(*, export_root=None, client=None,
                         break
 
         if matched:
+            matched_cloud_rows.update(
+                (int(info["row_no"]), str(info["record_id"]))
+                for info, _k, _m in matched)
             counts[platform]["matched"] += 1
             if any(_cloud_row_complete(info, len(image_files))
                    for info, _k, _m in matched):
@@ -622,6 +979,16 @@ def load_plan(*, export_root=None, client=None,
                 local_image_url_count=image_url_count,
                 local_item=dict(item),
             ))
+
+    # 本地 JSON 缺失但媒体目录仍有封面图片时，按作品 ID / 日期标题 / 同日唯一图片组
+    # 与未被本地条目命中的云端行配对，避免旧媒体封面整批漏识别。
+    for platform in backfill.PLATFORMS:
+        if cancel and cancel():
+            raise InterruptedError("上云比对已取消")
+        candidates.extend(_media_candidates_for_platform(
+            root_resolved, platform, cloud_infos[platform], matched_cloud_rows,
+            local_used_files, local_tokens_by_platform[platform], counts,
+            media_cache, cancel))
 
     platform_order = {p: index for index, p in enumerate(backfill.PLATFORMS)}
     candidates.sort(key=lambda c: (
