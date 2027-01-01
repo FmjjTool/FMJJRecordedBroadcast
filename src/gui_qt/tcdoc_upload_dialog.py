@@ -74,7 +74,8 @@ class UploadReviewDialog(QDialog):
         target.setProperty("variant", "toolbar")
         target_layout = QVBoxLayout(target)
         target_layout.setContentsMargins(12, 10, 12, 10)
-        target_layout.addWidget(_label(f"封茗囧菌数据汇总库 · 官方动态 · {review.plan_name}", "sectionTitle"))
+        target_layout.addWidget(_label(
+            f"封茗囧菌数据汇总库 · 官方动态 · 采用方案：{review.plan_name}", "sectionTitle"))
         counts = Counter(row["status"] for row in review.rows)
         target_layout.addWidget(_label("    ".join(f"{name} {count} 条"
                                                      for name, count in counts.items())))
@@ -87,6 +88,8 @@ class UploadReviewDialog(QDialog):
         self._splitter.addWidget(self._listing)
         self._field_group = QGroupBox("本次上传字段")
         field_layout = QVBoxLayout(self._field_group)
+        self._plan_label = _label(f"采用方案：{review.plan_name}")
+        field_layout.addWidget(self._plan_label)
         self._identity = _label("选择左侧作品，查看并修改本次上传值。")
         field_layout.addWidget(self._identity)
         self._scroll = QScrollArea()

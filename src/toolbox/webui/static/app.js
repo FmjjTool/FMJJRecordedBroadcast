@@ -18140,8 +18140,8 @@ function renderMusicTag(root) {
             h('option', { value: 'all' }, '全部账号'));
           var dupSel = h('select', { class: 'select' },
             h('option', { value: 'skip' }, '重复：跳过'),
-            h('option', { value: 'fill' }, '重复：只填空'),
-            h('option', { value: 'overwrite' }, '重复：覆盖自动字段'));
+            h('option', { value: 'fill' }, '只读预览：只填空'),
+            h('option', { value: 'overwrite' }, '只读预览：覆盖自动字段'));
           var compareBtn = h('button', { class: 'btn', type: 'button' }, '重新比对');
           var refreshBtn = h('button', { class: 'btn', type: 'button' }, '同步前刷新');
           var tsvBtn = h('button', { class: 'btn', type: 'button', disabled: true }, '查看 TSV');
@@ -19892,11 +19892,13 @@ function renderMusicTag(root) {
         updateSel();
         render();
       }).catch(function (error) {
+        if (generation !== request) return;
         setError(tableHost, error, load);
       });
     }
 
     loadBtn.addEventListener('click', load);
+    tabSel.addEventListener('change', load);
     query.addEventListener('keydown', function (event) {
       if (event.key === 'Enter') load();
     });
@@ -19934,6 +19936,7 @@ function renderMusicTag(root) {
         '只允许「官方动态」「直播记录」的行级修改 / 删除，按记录 ID 操作；'
         + '修改仅限文本列，删除与修改都要先预览再确认，写后读回核对。'),
       note, tableHost));
+    load();
   }
 
   function renderTcdocWriteback(host, toolbar) {

@@ -592,12 +592,18 @@ def preview(payload, fields, remote_records, *, cancel=None):
 
 
 def recheck(payload, fields, remote_records, source_id, *, cancel=None):
-    """提交器在全批核验后只重查当前记录，避免逐条重新解码整批附件。"""
+    """提交前核对当前方案、期限及单条记录身份，变化时在发送前拒绝。"""
     request = payload['business']['request']
     if not request.get('origin') or time.time() >= request['expires_at']:
         raise ProofreadError('业务校对结果已过期，请重新预览')
     check_versions(request)
     return _compare(payload, fields, remote_records, current=source_id, cancel=cancel)
+
+
+def recheck_written(payload, remote_records, source_id, *, cancel=None):
+    """写入后只按冻结的写入上下文确认记录身份，不再受当前方案或预览期限影响。"""
+    return _compare(payload, payload['target']['columns'], remote_records,
+                    current=source_id, cancel=cancel)
 
 
 def _compare(payload, fields, remote_records, *, current=None, cancel=None):
@@ -849,8 +855,9 @@ def prepare(target, records, *, fields, profile, source, encode, merch_images,
         names = matching.columns(profile, doc, tab, normalized, direct=origin == 'direct')
         if origin == 'direct':
             plan = direct_review.rule_plan()
+            overrides = [dict(r.get('_proofread_overrides') or {}) for r in records]
         else:
-            records, plan = candidates.apply(records, target, normalized, profile, origin, pairs, cancel=cancel)
+            records, plan, overrides = candidates.apply(records, target, normalized, profile, origin, pairs, cancel=cancel)
         for index, record in enumerate(records, 1):
             _check(cancel)
             if record.get('_existing') or record.get('blocked'):
@@ -870,6 +877,8 @@ def prepare(target, records, *, fields, profile, source, encode, merch_images,
                 rows.append({})
                 details.append({'row_no': index, 'source_id': sid, 'row_name': title, 'errors': [str(exc)]})
                 continue
+            values, kinds, skipped = candidates.merge_values(
+                values, kinds, skipped, overrides[index - 1], normalized)
             groups = candidates.images(profile, record, names, by_title, kinds, skipped, merch_images)
             if set(groups) & set(values):
                 raise ProofreadError('图片列与文本列冲突，请核对字段映射')

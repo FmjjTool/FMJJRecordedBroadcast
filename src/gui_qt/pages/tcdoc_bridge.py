@@ -440,7 +440,7 @@ class _ProofreadWriteDialog(QDialog):
         tip = QLabel(
             f"{target.get('doc_name') or '封茗囧菌数据汇总库'} / {target.get('tab_name') or target.get('tab_id')}\n"
             f"文档 ID：{target.get('doc_key')} · 表 ID：{target.get('tab_id')}\n"
-            f"校对方案 · {preview.get('plan_name') or '内置规则'}。只新增勾选的记录，已有记录跳过。悬停可看详情。")
+            f"采用方案：{preview.get('plan_name') or '内置规则'}。只新增勾选的记录，已有记录跳过。悬停可看详情。")
         tip.setWordWrap(True)
         tip.setTextFormat(Qt.PlainText)
         layout.addWidget(tip)
@@ -833,11 +833,11 @@ class TcDocBridgePanel(QWidget):
         self._live_accounts_checked: set[str] = set()
 
         self.dup_combo = QComboBox()
-        for label, key in (("重复：跳过", "skip"), ("重复：只填空", "fill"),
-                           ("重复：覆盖自动字段", "overwrite")):
+        for label, key in (("重复：跳过", "skip"), ("只读预览：只填空", "fill"),
+                           ("只读预览：覆盖自动字段", "overwrite")):
             self.dup_combo.addItem(label, key)
         self.dup_combo.setToolTip(
-            "已有同一场直播时只影响自动字段；AI 摘要、截图、标签、备注等人工列不覆盖")
+            "填空与覆盖策略仅用于本地比对和 TSV；正式上传只新增，已有场次跳过")
         self.dup_combo.setVisible(False)
         self.dup_combo.currentIndexChanged.connect(self._on_dup_mode_changed)
         row1.addWidget(self.dup_combo)
@@ -2337,7 +2337,7 @@ class TcDocBridgePanel(QWidget):
             self._set_summary("正在比对抖音直播历史与直播记录表…")
             self.status.setText(
                 f"只读比对：重复场次按「{bridge.LIVE_DUP_MODES.get(mode, mode)}」处理，"
-                "人工列不会被覆盖。")
+                "填空与覆盖仅用于本地比对和 TSV；正式上传只新增。")
 
             def work():
                 return bridge.build_live_pending(days=days, accounts=accounts,
@@ -2519,11 +2519,11 @@ class TcDocBridgePanel(QWidget):
         self.copy_images_btn.setEnabled(False)
         self.status.setText(
             "可校对首条、右键选择单条或复制 TSV；直播链接1 填 B站回放（按录制日期 + 平台匹配）；"
-            "公式列不写，人工列不覆盖；新增行备注追加「自动推送程序上传+当前时间」。")
+            "填空与覆盖策略仅用于本地比对和 TSV；上传只新增，新增行备注追加「自动推送程序上传+当前时间」。")
         if stats.get("duplicates") and str(stats.get("mode")) == "skip":
             self.status.setText(
                 self.status.text()
-                + " 当前为「跳过重复」；如需合并请把上方切到「只填空」或「覆盖自动字段」。")
+                + " 当前为「跳过重复」，已有场次保持原记录。")
 
     def _finish_compare(self, req, result, err, used_accounts):
         if self._closed or self._songs_mode:

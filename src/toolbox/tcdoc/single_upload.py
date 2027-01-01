@@ -518,6 +518,9 @@ class UploadReview:
         values, _kinds, _skipped = pending.make_plan(
             candidate, self._fields, allow_new_options=True,
             doc_key=OFFICIAL_DOC, tab_id=OFFICIAL_POSTS_TAB)
+        if candidate.get("_proofread_overrides"):
+            values, _kinds, _skipped = candidates.merge_values(
+                values, _kinds, _skipped, candidate["_proofread_overrides"], self._fields)
         # 预览尚未上传图片，没有云端 imageID；只延后图片必填项，
         # 其余新增必填、类型、长度及敏感字段均使用当前防护规则校验。
         rules = dict(data_protection.describe()["rules"])
@@ -533,11 +536,36 @@ class UploadReview:
     def _options_for(self, records):
         options = pending.new_choice_options(records, self._fields,
                                              OFFICIAL_DOC, OFFICIAL_POSTS_TAB)
+        by_title = {f.get("fieldTitle"): f for f in self._fields if f.get("fieldTitle")}
+        raw_targets = {column for column, source in field_maps.mapping(
+            OFFICIAL_DOC, OFFICIAL_POSTS_TAB).items()
+            if isinstance(source, str) and source.startswith("@")}
+        override_options = {}
+        for record in records:
+            for title, encoded in (record.get("_proofread_overrides") or {}).items():
+                field = by_title.get(title)
+                if (field is None or field.get("fieldType") not in (9, 17)
+                        or not isinstance(encoded, list)):
+                    continue
+                for value in encoded:
+                    if (isinstance(value, dict) and not value.get("id")
+                            and isinstance(value.get("text"), str) and value["text"]):
+                        bucket = override_options.setdefault(title, [])
+                        if value["text"] not in bucket:
+                            bucket.append(value["text"])
         if (any(title not in pending.CHOICE_COLUMNS
                 or field_maps.target(OFFICIAL_DOC, OFFICIAL_POSTS_TAB, title) != title
                 for title in options)
-                or any(self._edit_value(name, "choice") != name or len(name.splitlines()) != 1
-                       for names in options.values() for name in names)):
+                or any(title not in pending.CHOICE_COLUMNS or title not in raw_targets
+                       for title in override_options)):
+            raise ImportErrorDetail("新增选项不在官方动态允许的四列中，请检查字段映射")
+        for title, values in override_options.items():
+            bucket = options.setdefault(title, [])
+            for value in values:
+                if value not in bucket:
+                    bucket.append(value)
+        if any(self._edit_value(name, "choice") != name or len(name.splitlines()) != 1
+               for names in options.values() for name in names):
             raise ImportErrorDetail("新增选项不在官方动态允许的四列中，请检查字段映射")
         return options
 
@@ -726,14 +754,16 @@ def review_entries(entries, *, check_only=False, single=False, cancel=None,
     if not planned:
         return review
     with field_maps.snapshot(*target) as pairs:
-        mapped, review._plan = candidates.apply([item[0] for item in planned], rule_target,
-                                                business._fields(fields), 'posts', 'direct', pairs,
-                                                cancel=cancel)
-    for record, (original, keys, result, row_index) in zip(mapped, planned):
+        mapped, review._plan, overrides = candidates.apply([item[0] for item in planned], rule_target,
+                                                           business._fields(fields), 'posts', 'direct', pairs,
+                                                           cancel=cancel)
+    for record, override, (original, keys, result, row_index) in zip(mapped, overrides, planned):
         review.check_cancelled()
         if review._plan and review._plan['row_policy']['unmatched'] == 'skip':
             result.update(status='已跳过', detail='关联方案已选择跳过未匹配的作品')
             continue
+        if override:
+            record['_proofread_overrides'] = override
         record['_remark_time'] = review._when
         result['title'] = clean_text(record['columns'].get('作品标题', ''))
         result['source'] = {k: clean_text(v) for k, v in original['columns'].items()}

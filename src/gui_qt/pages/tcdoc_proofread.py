@@ -30,6 +30,9 @@ def _text(value) -> str:
     return "" if value is None else str(value)
 
 
+_DEFAULT_PLAN_LABEL = "原有自动获取默认方案"
+
+
 class _ProofreadMatchFilterButton(QPushButton):
     """按当前主题与字体的最长筛选文案占位，切换时不推动页签。"""
 
@@ -433,6 +436,7 @@ class TcDocProofreadPanel(QWidget):
             auto_fit=True, allow_horizontal_scroll=False)
         self.binding_table.itemSelectionChanged.connect(self._binding_row_selected)
         self.binding_table.cellClicked.connect(self._mapping_row_clicked)
+        self.binding_table.cellDoubleClicked.connect(self._binding_double_clicked)
         self.trial_table = self._table(
             ("来源字段", "测试规则", "目标列"),
             lambda *_: self._sort_table("trial", self._render_trials))
@@ -442,6 +446,7 @@ class TcDocProofreadPanel(QWidget):
         self._trial_page = 1
         self.trial_table.itemSelectionChanged.connect(self._trial_row_selected)
         self.trial_table.cellClicked.connect(self._mapping_row_clicked)
+        self.trial_table.cellDoubleClicked.connect(self._trial_double_clicked)
         self.result_table = self._table(
             ("行号", "行名称", "A来源值", "最终字段数据", "校对结果"),
             lambda *_: self._sort_table("result", self._render_results))
@@ -641,7 +646,8 @@ class TcDocProofreadPanel(QWidget):
     def _build_history(self):
         widget = QWidget()
         box = QVBoxLayout(widget)
-        box.addWidget(QLabel("当前方案已绑定的对应"))
+        self.binding_heading = QLabel("当前方案已绑定的对应")
+        box.addWidget(self.binding_heading)
         box.addWidget(self.binding_table, 1)
         box.addLayout(self._pager("binding", self._render_bindings))
         row = QHBoxLayout()
@@ -692,8 +698,10 @@ class TcDocProofreadPanel(QWidget):
         fields = next((item.get("columns") or [] for item in self._targets
                        if all(item.get(k) == target.get(k) for k in ("doc_key", "tab_id"))), [])
         names = {f.get("fieldID"): f.get("fieldTitle") for f in fields}
+        history_source_id = plan.get("source_id") or ""
         def values(b):
-            return [b.get("source"), service.RULES.get(b.get("rule"), b.get("rule") or "保留原值")
+            return [service.automatic_source_label(b.get("source"), history_source_id),
+                    service.RULES.get(b.get("rule"), b.get("rule") or "保留原值")
                     + (f" · {b['argument']}" if b.get("argument") else "")
                     + (f" → {b['replacement']}" if b.get("replacement") else ""),
                     binding_caption(b) if target.get("kind") == "grid" else
@@ -726,8 +734,12 @@ class TcDocProofreadPanel(QWidget):
     def _render_trials(self):
         targets = {str(f.get("fieldID") or f.get("id")): f
                    for f in (self.target_combo.currentData() or {}).get("columns") or []}
+        source_id = (self.dataset_combo.currentData() or {}).get("source_id") or ""
         def values(b):
-            return [b["source"], service.RULES.get(b.get("rule"), b.get("rule") or "")
+            key = b["source"]
+            field = next((item for item in self._fields if item.get("key") == key), {})
+            return [field.get("label") or service.automatic_source_label(key, source_id),
+                    service.RULES.get(b.get("rule"), b.get("rule") or "")
                     + (f" · {b['argument']}" if b.get("argument") else "")
                     + (f" → {b['replacement']}" if b.get("replacement") else ""),
                     binding_caption(b) if self._grid_active else
@@ -747,6 +759,20 @@ class TcDocProofreadPanel(QWidget):
             item = self.trial_table.item(self.trial_table.currentRow(), 0)
             if item is not None:
                 self._select_source_field(item.data(Qt.UserRole), prefer_target=False)
+
+    def _focus_mapping_editor(self):
+        self.detail_tabs.setCurrentIndex(0)
+        self.mapping_scroll.verticalScrollBar().setValue(0)
+        self.workspace_scroll.ensureWidgetVisible(self.mapping_editor, 0, 12)
+        self.rule_combo.setFocus()
+
+    def _trial_double_clicked(self, row, _column=0):
+        if self._loading or self._busy:
+            return
+        item = self.trial_table.item(row, 0)
+        if item is not None:
+            self._select_source_field(item.data(Qt.UserRole), prefer_target=False)
+            self._focus_mapping_editor()
 
     def _mapping_row_clicked(self, *_args):
         # Selection changes already restore the pair. Clicking the same row
@@ -1313,8 +1339,12 @@ class TcDocProofreadPanel(QWidget):
         column = next((column for column in target.get("columns") or []
                        if str(column.get("fieldID") or column.get("id")) == self._target_field_id), {})
         self.mapping_source.setText(field.get("label") or key)
+        source_tip = field.get("label") or service.automatic_source_label(
+            key, (self.dataset_combo.currentData() or {}).get("source_id"))
+        if not str(key).startswith("/原自动获取/"):
+            source_tip += f" [{key}]"
         self.mapping_source.setToolTip(
-            f"{field.get('label') or key} [{key}]\n{self._field_type_caption(field)}"
+            f"{source_tip}\n{self._field_type_caption(field)}"
             + (f"\n{field['semantic_note']}" if field.get("semantic_note") else ""))
         title = column.get("fieldTitle") or column.get("name") or self._target_field_id
         self.mapping_target.setText(str(title))
@@ -1975,7 +2005,7 @@ class TcDocProofreadPanel(QWidget):
                            service.list_plans()),
                   done, "正在检查已保存数据、腾讯本地表快照与校对方案，可取消…")
 
-    def _fill_plans(self, selected=""):
+    def _fill_plans(self, selected="", *, default=False):
         doc_key = self._document_context.get("doc_key")
         if doc_key:
             self._plans = [plan for plan in self._plans
@@ -1983,10 +2013,15 @@ class TcDocProofreadPanel(QWidget):
         self.plan_combo.blockSignals(True)
         self.plan_combo.clear()
         self.plan_combo.addItem("新建校对方案", None)
+        self.plan_combo.addItem(
+            _DEFAULT_PLAN_LABEL,
+            {"id": "", "name": _DEFAULT_PLAN_LABEL, "__default__": True})
         for plan in self._plans:
             label = plan.get("name") or plan.get("id") or "未命名方案"
             self.plan_combo.addItem(label + (" · 未测试草稿" if plan.get("draft") else ""), plan)
-        index = next((i + 1 for i, p in enumerate(self._plans) if p.get("id") == selected), 0)
+        index = next((i + 2 for i, p in enumerate(self._plans) if p.get("id") == selected), 0)
+        if default and not selected:
+            index = 1
         self.plan_combo.setCurrentIndex(index)
         self.plan_combo.blockSignals(False)
         self._render_history()
@@ -2377,7 +2412,7 @@ class TcDocProofreadPanel(QWidget):
                 keep_address = self._grid_pending and not self.grid_editor.dynamic and not incompatible_plan
                 self._apply_rule_plan(defaults, is_default=True, filtered=filtered)
                 self._grid_pending = keep_address
-                self._fill_plans()
+                self._fill_plans(default=True)
                 self.plan_name.clear()
             else:
                 self._fill_plans()
@@ -2606,7 +2641,11 @@ class TcDocProofreadPanel(QWidget):
             self._fill_source_fields(fields)
             self._set_field_references(references, len(filtered.get("rows") or []))
             self._apply_rule_plan(plan, is_default=True, filtered=filtered)
+            self._fill_plans(default=True)
+            self.plan_name.clear()
             self._loading = False
+            self._binding_page = 1
+            self._mark_loaded_selection()
             self._render_bindings()
             self.status.setText(self._default_message(plan))
 
@@ -2766,19 +2805,90 @@ class TcDocProofreadPanel(QWidget):
         setattr(self, f"_{key}_page", 1)
         callback()
 
+    def _render_default_bindings(self, selected):
+        table = self.binding_table
+        dataset = self.dataset_combo.currentData() or {}
+        pending = list((self._bindings | self._trial_bindings).values())
+        if dataset and selected and pending:
+            self.binding_heading.setText(
+                "原有自动获取默认方案 · 待测试对应（测试并确认后才成为已绑定；双击行修改）")
+            targets = {str(field.get("fieldID") or field.get("id")): field
+                       for field in selected.get("columns") or []}
+            fields = {field["key"]: field for field in self._fields}
+
+            def values(binding):
+                key = binding.get("source") or ""
+                field = fields.get(key) or {}
+                target = targets.get(str(binding.get("target"))) or {}
+                return [field.get("label") or service.automatic_source_label(
+                    key, dataset.get("source_id")),
+                        service.RULES.get(binding.get("rule"), binding.get("rule") or "")
+                        + (f" · {binding['argument']}" if binding.get("argument") else "")
+                        + (f" → {binding['replacement']}" if binding.get("replacement") else ""),
+                        target.get("fieldTitle") or target.get("name")
+                        or f"目标列失效 [{binding.get('target') or '未选择'}]"]
+
+            records = self._slice(self._ordered(pending, table, lambda b, c: values(b)[c]), "binding")
+            self._loading = True
+            table.blockSignals(True)
+            table.setRowCount(0)
+            table.setRowCount(len(records))
+            for row, binding in enumerate(records):
+                self._fill_values(table, row, values(binding))
+                key = binding.get("source") or ""
+                table.item(row, 0).setData(Qt.UserRole, key)
+                table.item(row, 0).setToolTip(values(binding)[0])
+            table.blockSignals(False)
+            self._loading = False
+            table_columns.fit_table_columns(table)
+            return
+        if dataset and selected:
+            self.binding_heading.setText("原有自动获取默认方案 · 当前来源与目标表暂无可自动生成的对应")
+            self._slice([], "binding")
+            self._loading = True
+            table.blockSignals(True)
+            table.setRowCount(0)
+            table.blockSignals(False)
+            self._loading = False
+            return
+        self.binding_heading.setText(
+            "原有自动获取默认方案 · 内置自动写入字段预览（只读；先选择来源和目标表，"
+            "生成待测试对应后可双击行修改）")
+        records = self._slice(service.automatic_default_catalog(), "binding")
+        self._loading = True
+        table.blockSignals(True)
+        table.setRowCount(0)
+        table.setRowCount(len(records))
+        for row, item in enumerate(records):
+            target = f"{item['table']} · {item['name']}" + (
+                "（目标表无此列时跳过）" if item.get("optional") else "")
+            self._fill_values(table, row, [item["origin"], "保留原值", target])
+        table.blockSignals(False)
+        self._loading = False
+        table_columns.fit_table_columns(table)
+
     def _render_bindings(self):
         table = self.binding_table
         selected = self.target_combo.currentData() or {}
         self._sync_grid_mode(selected)
+        if (self.plan_combo.currentData() or {}).get("__default__"):
+            self._render_default_bindings(selected)
+            self._sync_mapping_editor()
+            self._render_navigation()
+            self._render_trials()
+            self._render_history_rows()
+            return
+        self.binding_heading.setText("当前方案已绑定的对应")
         targets = {str(field.get("fieldID") or field.get("id")): field
                    for field in selected.get("columns") or []}
+        source_id = (self.dataset_combo.currentData() or {}).get("source_id") or ""
         fields = {field["key"]: field for field in self._fields}
 
         def values(binding):
             key = binding.get("source") or ""
             field = fields.get(key) or {}
             target = targets.get(str(binding.get("target"))) or {}
-            return [field.get("label") or key,
+            return [field.get("label") or service.automatic_source_label(key, source_id),
                     service.RULES.get(binding.get("rule"), binding.get("rule") or "")
                     + (f" · {binding['argument']}" if binding.get("argument") else "")
                     + (f" → {binding['replacement']}" if binding.get("replacement") else ""),
@@ -2799,7 +2909,7 @@ class TcDocProofreadPanel(QWidget):
             self._fill_values(table, row, values(binding))
             key = binding.get("source") or ""
             table.item(row, 0).setData(Qt.UserRole, key)
-            table.item(row, 0).setToolTip(f"{values(binding)[0]} [{key}]")
+            table.item(row, 0).setToolTip(values(binding)[0])
             if key == self._source_field_key:
                 table.selectRow(row)
         table.blockSignals(False)
@@ -2816,6 +2926,19 @@ class TcDocProofreadPanel(QWidget):
         item = self.binding_table.item(self.binding_table.currentRow(), 0)
         if item is not None:
             self._select_source_field(item.data(Qt.UserRole), prefer_target=False)
+
+    def _binding_double_clicked(self, row, _column=0):
+        if self._loading or self._busy:
+            return
+        item = self.binding_table.item(row, 0)
+        key = item.data(Qt.UserRole) if item is not None else None
+        if not key:
+            self.status.setText(
+                "内置字段预览只读：请先在左侧选择来源数据集、右侧选择目标表，"
+                "再双击待测试或已绑定行进入临时测试组修改规则")
+            return
+        self._select_source_field(key, prefer_target=False)
+        self._focus_mapping_editor()
 
 
     @staticmethod
@@ -3244,7 +3367,8 @@ class TcDocProofreadPanel(QWidget):
             return
         self._remember_session()
         plan = self.plan_combo.currentData()
-        if plan and not any(
+        default_choice = bool(plan and plan.get("__default__"))
+        if plan and not default_choice and not any(
                 (target.get("doc_key"), target.get("tab_id")) ==
                 ((plan.get("target") or {}).get("doc_key"),
                  (plan.get("target") or {}).get("tab_id")) for target in self._targets):
@@ -3258,6 +3382,20 @@ class TcDocProofreadPanel(QWidget):
         if not plan:
             self.plan_name.clear()
             self._pending_plan = None
+            self._render_bindings()
+            return
+        if default_choice:
+            self.plan_name.clear()
+            self._pending_plan = None
+            self._sample_limit, self._sample_offset = 3, 0
+            self._sample_reload_state = None
+            if (self.dataset_combo.currentData() and self.target_combo.currentData()
+                    and self.source_combo.currentData() != "bridge-context"):
+                self._load_defaults()
+            else:
+                self.status.setText(
+                    "已显示内置自动写入字段预览；选择左侧来源数据集与右侧目标表后按当前表生成对应")
+                self._render_bindings()
             return
         self.plan_name.setText(plan.get("name") or "")
         self._sample_limit, self._sample_offset = 3, 0

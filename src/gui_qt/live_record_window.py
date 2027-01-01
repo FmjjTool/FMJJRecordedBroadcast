@@ -2467,8 +2467,10 @@ class RecordingRepairDialog(QDialog):
         self.btn_out.setEnabled(True)
         if result.get("ok"):
             if result.get("format") == "flv":
-                self._log("已完成：%d 个标签，丢弃 %d 个，时间戳修正 %d 处" % (
-                    result.get("tags", 0), result.get("dropped", 0), result.get("ts_fixed", 0)))
+                self._log("已完成：%d 个标签，丢弃 %d 个，时间戳修正 %d 处，重复段去重 %d 块（%d 个标签），接缝丢弃 %d 个，关键帧索引 %d 条" % (
+                    result.get("tags", 0), result.get("dropped", 0), result.get("ts_fixed", 0),
+                    result.get("dedup_chunks", 0), result.get("dedup_dropped", 0),
+                    result.get("seam_dropped", 0), result.get("keyframes", 0)))
             else:
                 self._log("已完成：TS 已重新封装，原文件保留")
             self._log("输出：" + str(result["out"]))

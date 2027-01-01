@@ -2109,12 +2109,14 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
                         values[title] = tickets
                 # Uploads may take time; another cloud editor is not bound by our lock.
                 recheck(entry)
+                sent_values = copy.deepcopy(values)
+                write_values = copy.deepcopy(sent_values)
                 check()
                 begin_attempt()
                 try:
-                    with dispatch.sending(client, permit, confirmation, dispatch.row_add(values)):
+                    with dispatch.sending(client, permit, confirmation, dispatch.row_add(write_values)):
                         receipt['sent'] += 1
-                        rid = client.add_record(values)
+                        rid = client.add_record(write_values)
                     if not isinstance(rid, str) or not rid:
                         raise UnknownWriteResult("新增回执缺少记录身份")
                     added = {"source_id": entry["source_id"], "key": entry["key"],
@@ -2131,9 +2133,10 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
                     if len(matches) != 1:
                         raise UnknownWriteResult("新增记录未能唯一读回")
                     saved = {'values': matching.cell_titles(matches[0].get('values'), baseline)}
-                    checks = _proofread_verify(saved, values, entry["kinds"], entry["images"], groups,
+                    checks = _proofread_verify(saved, sent_values, entry["kinds"],
+                                               entry["images"], groups,
                                                merch=request['profile'] == 'merch')
-                    saved_preview = business.recheck(payload, client.get_fields(), fresh, entry['source_id'])
+                    saved_preview = business.recheck_written(payload, fresh, entry['source_id'])
                     saved_action = next((action for action in saved_preview["actions"]
                                          if action["source_id"] == entry["source_id"]), {})
                     checks["唯一对应"] = (saved_action.get("operation") == "skip"

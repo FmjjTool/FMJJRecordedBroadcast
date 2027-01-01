@@ -19,6 +19,8 @@ _PLAYWRIGHT_SELF_PATH = "/aweme/v1/web/user/profile/self/"
 _PLAYWRIGHT_SELF_MAX_BYTES = 256 * 1024
 _PLAYWRIGHT_SLOTS = threading.BoundedSemaphore(4)
 _PLAYWRIGHT_OPERATION_SECONDS = 90
+# 当前抖音主页资料/身份响应常在导航后 17–26 秒才发出；旧 15 秒轮询会提前结束。
+_PLAYWRIGHT_PROFILE_WAIT_SECONDS = 50
 _HEADER_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}\Z")
 _PLAYWRIGHT_CDP_READ_SIZE = 64 * 1024
 _PLAYWRIGHT_CDP_MAX_READS = 4096
@@ -118,7 +120,8 @@ def _validate_playwright_profile_metadata(
 
 
 
-def _validated_profile_user(value: dict, expected_sec_uid: str | None = None) -> dict:
+def _validated_profile_user(value: dict, expected_sec_uid: str | None = None,
+                            *, require_sec_uid: bool = False) -> dict:
     if not isinstance(value, dict):
         raise ResponseValidationError("browser profile user structure is invalid")
     result = {}
@@ -169,8 +172,8 @@ def _validated_profile_user(value: dict, expected_sec_uid: str | None = None) ->
                 raise ResponseValidationError("browser profile avatar URL is invalid")
             clean_urls.append(item)
         result[field] = {"url_list": clean_urls}
-    if expected_sec_uid and "sec_uid" in value:
-        if not isinstance(value["sec_uid"], str) or value["sec_uid"] != expected_sec_uid:
+    if expected_sec_uid and (require_sec_uid or "sec_uid" in value):
+        if not isinstance(value.get("sec_uid"), str) or value["sec_uid"] != expected_sec_uid:
             raise ResponseValidationError("browser profile user does not match request")
     return result
 
@@ -252,15 +255,19 @@ def _parse_cdp_payload(event: dict, cdp, expected_sec_uid=None, *, identity=Fals
     return _json(content, budget)
 
 
-def _parse_cdp_profile_payload(event: dict, cdp, expected_sec_uid: str, *, deadline=None) -> dict:
-    data = _parse_cdp_payload(event, cdp, expected_sec_uid, deadline=deadline)
-    if type(data.get("status_code")) is not int or data.get("status_code") != 0:
+def _profile_user_from_payload(data, expected_sec_uid: str, *, require_sec_uid: bool = False) -> dict:
+    if not isinstance(data, dict) or type(data.get("status_code")) is not int or data.get("status_code") != 0:
         raise ResponseValidationError("browser profile API status is invalid")
-    user = _validated_profile_user(data.get("user"), expected_sec_uid)
+    user = _validated_profile_user(data.get("user"), expected_sec_uid, require_sec_uid=require_sec_uid)
     if not any(user.get(key) is not None for key in ("follower_count", "mplatform_followers_count",
                                                    "total_favorited", "aweme_count")):
         raise ResponseValidationError("browser profile statistics are missing")
     return user
+
+
+def _parse_cdp_profile_payload(event: dict, cdp, expected_sec_uid: str, *, deadline=None) -> dict:
+    data = _parse_cdp_payload(event, cdp, expected_sec_uid, deadline=deadline)
+    return _profile_user_from_payload(data, expected_sec_uid)
 
 
 def _to_int(value):
@@ -579,11 +586,18 @@ def _playwright_collect(sec_uid=None, cookie: str = "") -> dict:
                     if attempts[kind] > 4:
                         raise ResponseValidationError("browser response budget exceeded")
                     if kind == "self":
-                        current = _identity(_parse_cdp_payload(
-                            event, cdp, identity=True, deadline=deadline))
+                        payload = _parse_cdp_payload(event, cdp, identity=True, deadline=deadline)
+                        current = _identity(payload)
                         if viewer is not None and current != viewer:
                             raise ResponseValidationError("browser login identity changed")
                         viewer = current
+                        self_user = payload.get("user") if isinstance(payload, dict) else None
+                        if isinstance(self_user, dict) and self_user.get("sec_uid") == sec_uid:
+                            # 登录态打开本人主页时页面只发 self 资料；仅当 self 用户的
+                            # sec_uid 与采集目标严格一致时，才把该自然响应作为统计来源。
+                            user = _profile_user_from_payload(payload, sec_uid, require_sec_uid=True)
+                            user_data.clear()
+                            user_data.update(user)
                     else:
                         user = _parse_cdp_profile_payload(event, cdp, sec_uid, deadline=deadline)
                         user_data.clear()
@@ -620,10 +634,11 @@ def _playwright_collect(sec_uid=None, cookie: str = "") -> dict:
                 except Exception:
                     navigation_failed = True
             if not navigation_failed:
-                for _ in range(30):
-                    if time.monotonic() >= deadline:
-                        profile_error = True
+                wait_until = min(deadline, time.monotonic() + _PLAYWRIGHT_PROFILE_WAIT_SECONDS)
+                while True:
                     if profile_error or (user_data and (not cookie or viewer is not None)):
+                        break
+                    if time.monotonic() >= wait_until:
                         break
                     page.wait_for_timeout(500)
             if time.monotonic() >= deadline:

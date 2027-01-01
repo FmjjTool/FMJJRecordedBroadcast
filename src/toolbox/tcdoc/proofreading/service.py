@@ -470,6 +470,8 @@ def fields(dataset, *, target=None, roots=None, mappings=None, cancel=None):
         item["kind"] = " / ".join(sorted(kinds)) or declared
         item["missing"] = max(0, len(rows) - item["present"])
         item.setdefault("canonical_key", item["key"])
+        if item["key"].startswith("/原自动获取/"):
+            item["label"] = automatic_source_label(item["key"], dataset.get("source_id"))
         result.append(item)
     return result
 
@@ -1252,18 +1254,156 @@ def _configured_pairs(target, *, roots=None, mappings=None):
     return pairs
 
 
+_POST_AUTOMATIC_FIELDS = (
+    "作品标题", "发布时间", "发布平台", "发布账号", "作品时长", "作品内容",
+    "发布位置", "动态类型", "动态链接(b站)", "作品链接",
+)
+_AUTOMATIC_FIELDS = {
+    "collected": _POST_AUTOMATIC_FIELDS,
+    "increment": _POST_AUTOMATIC_FIELDS,
+    "tracker_lives": (
+        "直播账户", "直播标题", "开始时间", "结束时间", "直播平台", "直播链接1",
+    ),
+    "music_info": (
+        "歌曲名称", "演唱者", "歌曲简介", "完整歌词", "歌曲时长", "作词人",
+        "作曲人", "出品方", "首发日期", "语言", "合唱形式", "QQ音乐",
+        "网易云音乐", "酷狗音乐", "5sing", "酷我音乐", "汽水音乐", "所属专辑",
+    ),
+    "tickets": (
+        "活动名称", "活动日期", "年份", "城市", "场馆名称", "场馆地址（文本）",
+        "活动状态", "活动类型", "舞台环节", "签售环节", "票档价格", "购票链接 1",
+    ),
+    "shop_taobao": (
+        "周边名称", "首发日期", "周边价格", "获取方式", "来源渠道",
+    ),
+}
+_AUTOMATIC_TABLE_LABELS = {
+    "collected": "官方动态", "increment": "官方动态", "tracker_lives": "直播记录",
+    "music_info": "完整歌曲", "tickets": "线下活动", "shop_taobao": "周边图鉴",
+}
+# 界面展示的真实取值来源，与各业务转换使用的字段一致；不是可编辑的原始输入。
+# 按来源区分，避免「首发日期」等同名自动字段在完整歌曲与周边图鉴间显示错误来源。
+_POST_AUTOMATIC_ORIGINS = {
+    "作品标题": "本地作品 title（为空取 description 前 80 字）",
+    "发布时间": "本地作品 publish_time",
+    "发布平台": "本地作品 platform",
+    "发布账号": "本地作品 author",
+    "作品时长": "本地作品 duration",
+    "作品内容": "本地作品 description",
+    "发布位置": "云端已有平台/类型分布推断（无本地字段）",
+    "动态类型": "云端已有平台/类型分布推断（无本地字段）",
+    "动态链接(b站)": "本地作品 _dyn_url（bilibili 动态/opus）",
+    "作品链接": "本地作品 _page_url（平台 + 作品 ID 生成）",
+}
+_AUTOMATIC_ORIGINS = {
+    "collected": _POST_AUTOMATIC_ORIGINS,
+    "increment": _POST_AUTOMATIC_ORIGINS,
+    "tracker_lives": {
+        "直播账户": "账号追踪抖音账号 name（去平台后缀）",
+        "直播标题": "抖音直播历史场次 title",
+        "开始时间": "抖音直播历史场次 start",
+        "结束时间": "抖音直播历史场次 end",
+        "直播平台": "固定值「抖音」",
+        "直播链接1": "已发布投稿 jobs 的 bvid（按录制日期+平台+开播时间匹配）",
+    },
+    "music_info": {
+        "歌曲名称": "导出 歌曲名",
+        "演唱者": "导出 歌手",
+        "歌曲简介": "导出 歌曲简介（无则同平台 专辑简介）",
+        "完整歌词": "导出 歌词 / 完整歌词（清洗后取最长）",
+        "歌曲时长": "导出 时长(秒/毫秒)",
+        "作词人": "歌词正文/专辑简介署名 metadata.credits",
+        "作曲人": "歌词正文/专辑简介署名 metadata.credits",
+        "出品方": "导出 发行公司",
+        "首发日期": "导出 发行时间",
+        "语言": "导出 语种",
+        "合唱形式": "由演唱者人数推断",
+        "QQ音乐": "导出 URL链接（QQ音乐平台）",
+        "网易云音乐": "导出 URL链接（网易云平台）",
+        "酷狗音乐": "导出 URL链接（酷狗平台）",
+        "5sing": "导出 URL链接（5sing平台）",
+        "酷我音乐": "导出 URL链接（酷我平台）",
+        "汽水音乐": "导出 URL链接（汽水平台）",
+        "所属专辑": "导出 专辑名",
+    },
+    "tickets": {
+        "活动名称": "票务 标题（无票务解析时本地动态标题）",
+        "活动日期": "票务 时间 / 本地动态时间",
+        "年份": "活动日期前 4 位",
+        "城市": "票务 城市",
+        "场馆名称": "票务 场馆",
+        "场馆地址（文本）": "票务 地址",
+        "活动状态": "票务 状态 + 日期推断",
+        "活动类型": "标题 / 分类 / 介绍关键词推断",
+        "舞台环节": "票务命中舞台规则时固定「含舞台」",
+        "签售环节": "演出介绍 + 购票须知提取",
+        "票档价格": "场次明细票档名称/价格",
+        "购票链接 1": "票务 链接",
+    },
+    "shop_taobao": {
+        "周边名称": "淘宝商品 标题（清洗去前缀/日期）",
+        "首发日期": "shopping.taobao_release_date",
+        "周边价格": "淘宝商品 价格原文",
+        "获取方式": "固定值「整套购买、单独购买」",
+        "来源渠道": "淘宝商品 店铺",
+    },
+}
+
+
+def _automatic_origin(name, source_id=""):
+    origins = _AUTOMATIC_ORIGINS.get(str(source_id or "")) or {}
+    if name in origins:
+        return origins[name]
+    for table_origins in _AUTOMATIC_ORIGINS.values():
+        if name in table_origins:
+            return table_origins[name]
+    return f"{name}（程序自动计算）"
+
+
+def automatic_source_label(pointer, source_id=""):
+    """把自动取值内部指针翻译为真实来源；其它字段路径原样返回。"""
+    text = str(pointer or "")
+    prefix = "/原自动获取/"
+    if text.startswith(prefix):
+        name = _unescape(text[len(prefix):])
+        return _automatic_origin(name, source_id)
+    return text
+
+
+def automatic_default_catalog():
+    """列出内置自动写入字段预览；不读取配置、数据或目标表，不代表已绑定。"""
+    rows, seen = [], set()
+    for source_id, names in _AUTOMATIC_FIELDS.items():
+        table = _AUTOMATIC_TABLE_LABELS.get(source_id, source_id)
+        for name in names:
+            if (table, name) in seen:
+                continue
+            seen.add((table, name))
+            rows.append({
+                "source_id": source_id,
+                "table": table,
+                "name": name,
+                "origin": _automatic_origin(name, source_id),
+                "source": "/原自动获取/" + _escape(name),
+                "rule": "original",
+                "optional": source_id == "tickets" and name == "场馆地址（文本）",
+            })
+    return rows
+
+
 def _automatic_dataset(dataset, *, target=None, roots=None, mappings=None, cancel=None):
     """为已知业务成果提供原自动获取的计算字段；不改源记录或合并行。
 
     只复用旧中间层纯转换，不调用采集/数据库初始化或上传入口。字段目录
     和最终预览共用此函数，因此默认样例与实际交接采用同一套转换。
+    图片列、自动备注标记及专项回填不属于普通字段绑定，不进入该映射。
     """
     _check(cancel)
     result = deepcopy(dataset)
     if (target or {}).get("kind") == "grid":
         target = None  # 可复用来源计算字段，不将字母列解释成智能表的业务字段。
     sid = result.get("source_id")
-    if sid not in {"collected", "increment", "tracker_lives", "music_info"}:
+    if sid not in _AUTOMATIC_FIELDS:
         return result
     from toolbox.tcdoc import bridge
     pairs = _configured_pairs(target, roots=roots, mappings=mappings) if target else {}
@@ -1297,8 +1437,39 @@ def _automatic_dataset(dataset, *, target=None, roots=None, mappings=None, cance
         elif sid == "music_info" and row.get("歌曲名"):
             albums = (result.get("automatic_context") or {}).get("albums") or []
             values = bridge._row_from_song_group([row], albums, bridge.SONG_FALLBACK_COLUMNS)
+        elif sid == "tickets" and any(k in row for k in ("标题", "场馆", "演出介绍")):
+            candidate = bridge.ticket_candidate(row)
+            if candidate:
+                values = {
+                    "活动名称": candidate.get("name") or "",
+                    "活动日期": candidate.get("date") or "",
+                    "年份": candidate.get("year") or "",
+                    "城市": candidate.get("city") or "",
+                    "场馆名称": candidate.get("venue") or "",
+                    "场馆地址（文本）": candidate.get("address") or "",
+                    "活动状态": candidate.get("status") or "",
+                    "活动类型": candidate.get("type") or "",
+                    "舞台环节": candidate.get("stage") or "",
+                    "签售环节": candidate.get("signing") or "",
+                    "票档价格": candidate.get("ticket_price") or "",
+                    "购票链接 1": candidate.get("source") or "",
+                }
+        elif sid == "shop_taobao" and any(k in row for k in ("标题", "商品ID", "本地图片")):
+            context = row.get("_source_context") or {}
+            shop_name = str(row.get("店铺") or row.get("shop_name")
+                            or context.get("父记录标题") or "")
+            candidate = bridge.shopping_candidate(row, shop_name)
+            values = {
+                "周边名称": candidate.get("name") or "",
+                "首发日期": candidate.get("date") or "",
+                "周边价格": candidate.get("price") or "",
+                "获取方式": candidate.get("acquire") or "",
+                "来源渠道": candidate.get("author") or "",
+            }
         if values:
-            row["原自动获取"] = {k: _clean(v) for k, v in values.items() if not k.startswith("_")}
+            allowed = set(_AUTOMATIC_FIELDS[sid])
+            row["原自动获取"] = {k: _clean(v) for k, v in values.items()
+                                if k in allowed and not k.startswith("_")}
     return result
 
 

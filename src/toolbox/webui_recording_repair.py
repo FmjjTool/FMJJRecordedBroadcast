@@ -212,7 +212,9 @@ def repair_job(platform, rel, workspace, on_progress=None, cancel=None, *, outpu
                 "output": destination.name, "format": result.get("format") or source.suffix[1:],
                 "summary": "修复已完成，源文件保留，请下载修复结果",
                 "stats": {key: result[key] for key in
-                          ("tags", "dropped", "ts_fixed", "resync", "seam_dropped") if key in result}}
+                          ("tags", "dropped", "ts_fixed", "resync", "seam_dropped",
+                           "dedup_chunks", "dedup_dropped", "scripts_dropped",
+                           "keyframes") if key in result}}
     except OSError:
         if published:
             try:

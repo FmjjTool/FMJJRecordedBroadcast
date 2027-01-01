@@ -1,6 +1,8 @@
 """将五表原有业务取值和已关联的校对方案应用于本批真实候选，禁止重选来源。"""
 from __future__ import annotations
 
+from copy import deepcopy
+
 from .. import bridge
 from . import matching, service, store
 from .contracts import ProofreadError
@@ -24,7 +26,7 @@ def apply(records, target, fields, profile, origin, pairs, *, cancel=None):
     doc, tab = target['doc_key'], target['tab_id']
     plan = rules(doc, tab, origin)
     if not plan:
-        return records, None
+        return records, None, [{} for _ in records]
     rows = []
     for record in records:
         row = dict(record if profile == 'lives' else record['columns'])
@@ -35,6 +37,13 @@ def apply(records, target, fields, profile, origin, pairs, *, cancel=None):
     by_id = {f['fieldID']: f for f in fields}
     names = matching.columns(profile, doc, tab, fields, direct=origin == 'direct')
     internal = {name: k for k, name in names.items() if name}
+    raw_targets = {title for title, source in pairs.items()
+                   if isinstance(source, str) and source.startswith('@')}
+    protected = _PROTECTED[profile] | {names.get(key) for key in _PROTECTED[profile]}
+    # 专用回填与禁写列不能借 @ 原始字段映射取得普通字段写入能力。
+    protected |= {'活动歌单_网易云', '活动歌单_酷狗', '活动歌单_QQ'}
+    if profile == 'songs':
+        protected |= {bridge.SONG_BILI_COLUMN, names.get(bridge.SONG_BILI_COLUMN)}
     allowed_keys = {names.get(k) for k in _PROTECTED[profile]}
     if profile == 'posts':
         allowed_keys = {names[k] for k in bridge.LINK_COLUMNS}
@@ -46,19 +55,22 @@ def apply(records, target, fields, profile, origin, pairs, *, cancel=None):
     for binding in plan['bindings']:
         field = by_id.get(binding['target'])
         title = (field or {}).get('fieldTitle')
-        if title not in internal or title in used or field['fieldType'] not in (1, 2, 3, 4, 8, 9, 17):
+        is_raw = title in raw_targets
+        if ((title not in internal and not is_raw) or title in used
+                or field['fieldType'] not in (1, 2, 3, 4, 8, 9, 17)
+                or is_raw and title in protected):
             raise ProofreadError('关联的字段已失效、重复或不允许写入，请检查上传方案')
         used.add(title)
         bindings.append((binding, field, title))
     regex = service._regex_values(dataset, bindings, cancel=cancel)
-    result = []
+    result, overrides = [], []
     missing = object()
     for index, (record, original) in enumerate(zip(records, dataset['rows'])):
         if cancel and cancel():
             raise InterruptedError('校对已取消')
         output = dict(rows[index])
+        override = {}
         for binding, field, title in bindings:
-            key = internal[title]
             raw = service.value_at(original, binding['source'], missing=missing)
             if raw is missing:
                 raise ProofreadError(f'第 {index+1} 条缺少「{title}」对应的来源字段，请重测上传方案')
@@ -73,12 +85,38 @@ def apply(records, target, fields, profile, origin, pairs, *, cancel=None):
                 if field['fieldType'] != 1:
                     raise ProofreadError(f'「{title}」需要单个值，请调整规则')
                 value = service._json(value)
+            if title in raw_targets:
+                # 不改原始 JSON，也不让原编码器再用旧 raw 值覆盖已校对结果。
+                # None 明确表示本次新增不写该列，不能回退原始值。
+                from .business import _encode
+                override[title], _missing = _encode(field, value, profile)
+                continue
+            key = internal[title]
             value = '' if value is None else str(value)
             if key in _PROTECTED[profile] and str(output.get(key) or '') != value:
                 raise ProofreadError(f'上传方案不能改变「{title}」的业务身份或专用内容')
             output[key] = value
         result.append(output if profile == 'lives' else {**record, 'columns': output})
-    return result, plan
+        overrides.append(override)
+    return result, plan, overrides
+
+
+def merge_values(values, kinds, skipped, overrides, fields):
+    """在原编码完成后合入已校对的 raw 最终值，显式空值也移除旧编码。"""
+    by_title = {field['fieldTitle']: field for field in fields}
+    if (not isinstance(overrides, dict) or len(by_title) != len(fields)
+            or any(title not in by_title or by_title[title]['fieldType'] not in (1, 2, 3, 4, 8, 9, 17)
+                   for title in overrides)):
+        raise ProofreadError('已校对的原始字段目标已失效，请重新核对')
+    values, kinds, skipped = deepcopy(values), dict(kinds), dict(skipped)
+    for title, encoded in overrides.items():
+        values.pop(title, None)
+        kinds.pop(title, None)
+        skipped.pop(title, None)
+        if encoded is not None:
+            values[title] = deepcopy(encoded)
+            kinds[title] = by_title[title]['fieldType']
+    return values, kinds, skipped
 
 
 def images(profile, record, names, fields, kinds, skipped, merch_images):

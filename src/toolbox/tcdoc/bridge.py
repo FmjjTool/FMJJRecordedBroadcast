@@ -1105,6 +1105,42 @@ def _clean_shop_title(title) -> str:
     return text.strip(" ·-") or str(title or "").strip()
 
 
+def ticket_candidate(data: dict):
+    """单条票务记录 → 线下活动候选；列表与校对页默认方案共用。"""
+    if not isinstance(data, dict):
+        return None
+    title = str(data.get("标题") or "").strip()
+    if not title:
+        return None
+    day = _date_key(data.get("时间")) or _date_key(data.get("获取时间"))
+    city = _city_text(data.get("城市"))
+    text = " ".join(str(data.get(key) or "") for key in
+                    ("演出介绍", "购票须知"))
+    bits = [data.get("平台"), data.get("场馆"), data.get("票价"),
+            data.get("状态")]
+    return {
+        "name": title,
+        "date": day,
+        "year": day[:4] if day else "",
+        "city": city,
+        "venue": str(data.get("场馆") or ""),
+        "address": str(data.get("地址") or ""),
+        "status": _event_status(day, data.get("状态")),
+        "type": _infer_event_type(title, data.get("分类"), text),
+        "stage": "含舞台",
+        "signing": _signing_text(text),
+        "ticket_price": _ticket_price_text(data),
+        "text": "｜".join(str(b) for b in bits if b)[:300],
+        "images": _local_images(
+            data, ("本地海报", "本地封面", "本地宣传图", "本地座位图", "本地场馆图")),
+        # 「宣传图」列只收本地封面与宣传图两个目录，不含海报/座位/嘉宾/场馆
+        "promo_images": _local_images(data, ("本地封面", "本地宣传图")),
+        "source": str(data.get("链接") or ""),
+        "author": str(data.get("平台") or ""),
+        "_raw": dict(data),
+    }
+
+
 def _ticket_candidates(days) -> list:
     """票务解析 → 线下活动候选（详情旁车优先，其次最近一次解析快照）。"""
     records = {}
@@ -1116,36 +1152,9 @@ def _ticket_candidates(days) -> list:
         records[_event_record_key(data)] = data   # 明细旁车覆盖列表快照
     rows = []
     for data in records.values():
-        title = str(data.get("标题") or "").strip()
-        if not title:
-            continue
-        day = _date_key(data.get("时间")) or _date_key(data.get("获取时间"))
-        city = _city_text(data.get("城市"))
-        text = " ".join(str(data.get(key) or "") for key in
-                        ("演出介绍", "购票须知"))
-        bits = [data.get("平台"), data.get("场馆"), data.get("票价"),
-                data.get("状态")]
-        rows.append({
-            "name": title,
-            "date": day,
-            "year": day[:4] if day else "",
-            "city": city,
-            "venue": str(data.get("场馆") or ""),
-            "address": str(data.get("地址") or ""),
-            "status": _event_status(day, data.get("状态")),
-            "type": _infer_event_type(title, data.get("分类"), text),
-            "stage": "含舞台",
-            "signing": _signing_text(text),
-            "ticket_price": _ticket_price_text(data),
-            "text": "｜".join(str(b) for b in bits if b)[:300],
-            "images": _local_images(
-                data, ("本地海报", "本地封面", "本地宣传图", "本地座位图", "本地场馆图")),
-            # 「宣传图」列只收本地封面与宣传图两个目录，不含海报/座位/嘉宾/场馆
-            "promo_images": _local_images(data, ("本地封面", "本地宣传图")),
-            "source": str(data.get("链接") or ""),
-            "author": str(data.get("平台") or ""),
-            "_raw": dict(data),
-        })
+        candidate = ticket_candidate(data)
+        if candidate:
+            rows.append(candidate)
     return rows
 
 
