@@ -83,6 +83,7 @@ _MESSAGES = {
     "preflight": "腾讯文档登录验证请求失败，请检查网络或稍后重试",
     "principal": "采集任务服务器账号身份不可核实；已提交的本地结果可能保留",
     "session": "采集任务安全校验失败，已停止；已提交的本地结果可能保留",
+    "traffic": "采集流量达到限额，已停止；已提交的本地结果可能保留",
     "quota": "采集任务数据限额已达到；已提交的本地结果可能保留",
     "operation": "采集任务执行失败；已提交的本地结果可能保留",
     "cleanup": "采集任务进程回收尚未确认；已提交的本地结果可能保留",
@@ -215,7 +216,7 @@ def _sync_failure_detail(error):
              'RuntimeError', 'ImportError', 'ModuleNotFoundError', 'OSError',
              'PermissionError', 'TimeoutError', 'MemoryError', 'RecursionError',
              'StorageBusyError', 'StaleCaptureError', 'StorageSchemaError',
-             'JobRuntimeError', 'ResourceLimitError'}
+             'JobRuntimeError', 'ResourceLimitError', 'TrafficLimitExceeded'}
     modules = {'job', 'job_runtime', 'tables', 'storage_guard', 'durable_io',
                'http_api', 'grid_reader', 'images', 'table_image_batch',
                'versions', 'version_service', 'resource_guard', 'image_probe'}

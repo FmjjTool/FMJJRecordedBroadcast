@@ -3,21 +3,126 @@
 from __future__ import annotations
 
 import inspect
-from threading import Event
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+from threading import Event, Lock
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QBrush, QColor, QFont, QTextBlockFormat, QTextCursor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox, QFrame,
-    QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QSizePolicy, QSplitter, QTableView, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
+    QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QSplitter, QTableView,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from gui_qt import table_sort, theme
 from gui_qt.common import run_bg
-from toolbox.tcdoc import backfill, upload_action, upload_plan
+from toolbox.tcdoc import backfill, bridge, text_backfill, upload_action, upload_plan
 
 _KIND_LABELS = {"video": "视频", "dynamic": "动态", "image": "图文"}
+_MAX_PARALLEL_COVERS = 5
+_GREEN_STATUSES = frozenset({
+    "已上传", "已补图", "已补封面", "已覆盖", "已回填", "已补图并回填",
+    "已覆盖并回填", "云端已有", "已回录", "本地已有",
+})
+_YELLOW_STATUSES = frozenset({
+    "待上云", "云端缺图", "封面异常", "字段待回填", "处理中", "排队中",
+    "当前", "待确认", "已跳过",
+})
+_RED_STATUSES = frozenset({
+    "需人工核对", "上传失败", "封面覆盖失败", "补缺少图片失败", "回填失败",
+})
+
+
+def _status_tone(status: str) -> str:
+    text = str(status or "")
+    if text in _GREEN_STATUSES:
+        return "success"
+    if text in _RED_STATUSES or "失败" in text or "人工核对" in text:
+        return "danger"
+    if text in _YELLOW_STATUSES or "中" in text:
+        return "warning"
+    return ""
+
+
+@dataclass
+class _CoverQueueTask:
+    key: tuple
+    candidate: object
+    mode: str = "append"
+    progress: dict | None = None
+    cancel: Event = field(default_factory=Event)
+    action: str = "cover"
+    rule: object | None = None
+    manual_remark: str = ""
+
+
+def _compare_text(value, kind: str = "text") -> str:
+    if value is None:
+        return ""
+    text = _cell_text(value).strip()
+    if not text or text in {"（空）", "-", "—", "--"}:
+        return ""
+    text = unicodedata.normalize("NFKC", text).strip().casefold()
+    if kind == "title":
+        return bridge._norm_title(text)
+    if kind in ("url", "id", "platform"):
+        return re.sub(r"\s+", "", text).rstrip("/")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _compare_datetime_parts(value) -> tuple[str, str]:
+    text = unicodedata.normalize("NFKC", _cell_text(value).strip())
+    if not text:
+        return "", ""
+    day_match = re.search(r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})", text)
+    day = (f"{day_match.group(1)}-{int(day_match.group(2)):02d}-"
+           f"{int(day_match.group(3)):02d}" if day_match else "")
+    time_match = re.search(r"(?<!\d)(\d{1,2})[:：时](\d{1,2})(?:[:：分](\d{1,2}))?", text)
+    clock = (f"{int(time_match.group(1)):02d}:{int(time_match.group(2)):02d}"
+             + (f":{int(time_match.group(3)):02d}" if time_match.group(3) else "")
+             if time_match else "")
+    return day, clock
+
+
+def _compare_tone(left, right, kind: str = "text") -> str:
+    """对比两个展示值：相同 success、部分相同 warning、不同 danger。"""
+    if kind == "datetime":
+        left_day, left_clock = _compare_datetime_parts(left)
+        right_day, right_clock = _compare_datetime_parts(right)
+        if not left_day and not left_clock and not right_day and not right_clock:
+            return ""
+        if not left_day or not right_day:
+            return "danger"
+        if left_day != right_day:
+            return "danger"
+        if left_clock and right_clock and left_clock == right_clock:
+            return "success"
+        if not left_clock and not right_clock:
+            return "success"
+        return "warning"
+    a = _compare_text(left, kind)
+    b = _compare_text(right, kind)
+    if not a and not b:
+        return ""
+    if not a or not b:
+        return "danger"
+    if a == b:
+        return "success"
+    if kind in ("url", "id", "platform"):
+        if kind == "url" and (a in b or b in a):
+            return "warning"
+        return "danger"
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    if len(shorter) >= 2 and shorter in longer:
+        return "warning"
+    ratio = SequenceMatcher(None, a, b).ratio()
+    if ratio >= 0.62:
+        return "warning"
+    return "danger"
 
 
 def _format_count(value: int) -> str:
@@ -131,22 +236,55 @@ class _EntryTableModel(QAbstractTableModel):
                 images = "\n".join(candidate.local_image_files[:4]) or "（无本地图片文件）"
                 cloud_part = (f"云端第 {candidate.cloud_row_no} 行 · 记录 {candidate.cloud_record_id}\n"
                               if candidate.cloud_row is not None else "云端：未找到对应记录\n")
+                rule = self._dialog._effective_rule(candidate)
+                rule_source = ("单条单独调整（优先于固定上传规则）"
+                               if self._dialog._upload_key(candidate)
+                               in self._dialog._row_rules else "固定上传规则")
                 return (f"{self._dialog._display_status(candidate)} · "
                         f"{self._dialog._upload_image_cell(candidate)}\n"
                         f"{candidate.title}\n{cloud_part}本地文件：{candidate.local_relative_path}\n"
+                        f"生效规则：{rule_source}（{text_backfill.rule_label(rule)}）\n"
                         f"本地图片文件：{images}")
             return (f"{self._dialog._display_status(candidate)} · "
                     f"{self._dialog._candidate_basis_label(candidate)}\n"
                     f"{candidate.title}\n"
                     f"身份键：{'、'.join(candidate.identity_keys)}")
+        elif role == Qt.ItemDataRole.CheckStateRole:
+            if upload_mode and column == 0:
+                return (Qt.CheckState.Checked
+                        if self._dialog._upload_key(candidate) in self._dialog._checked_keys
+                        else Qt.CheckState.Unchecked)
+            return None
         elif role == Qt.ItemDataRole.FontRole:
             if candidate is self._dialog._current_candidate:
                 font = QFont()
                 font.setBold(True)
                 return font
+        elif role == Qt.ItemDataRole.ForegroundRole and column == 0:
+            tone = _status_tone(self._dialog._display_status(candidate))
+            if tone:
+                return QBrush(QColor(theme.color(tone)))
         elif role == Qt.ItemDataRole.TextAlignmentRole and column == 0:
             return Qt.AlignmentFlag.AlignCenter
         return None
+
+    def flags(self, index):
+        base = super().flags(index)
+        if (index.isValid() and self._upload_mode and index.column() == 0):
+            base |= Qt.ItemFlag.ItemIsUserCheckable
+        return base
+
+    def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
+        if (role == Qt.ItemDataRole.CheckStateRole and index.isValid()
+                and self._upload_mode and index.column() == 0
+                and 0 <= index.row() < len(self._candidates)):
+            candidate = self._candidates[index.row()]
+            checked = (Qt.CheckState(value) == Qt.CheckState.Checked
+                       if not isinstance(value, bool) else value)
+            self._dialog._set_candidate_checked(candidate, checked)
+            self.dataChanged.emit(index, index, [Qt.ItemDataRole.CheckStateRole])
+            return True
+        return False
 
 
 class TcdocBackfillDialog(QDialog):
@@ -180,8 +318,21 @@ class TcdocBackfillDialog(QDialog):
         self._applier = applier or backfill.apply_candidate
         self._notice = notice or ""
         self._upload_handler = upload_handler
-        self._cover_applier = cover_applier or upload_action.apply_cover_candidate
+        self._custom_cover_applier = cover_applier
+        self._cover_applier = cover_applier or upload_action.apply_existing_row_update
+        self._combined_actions = cover_applier is None
         self._confirm_cover = confirm_cover
+        self._default_rule = text_backfill.DEFAULT_RULE
+        self._row_rules: dict[tuple, text_backfill.FieldRule] = {}
+        self._checked_keys: set[tuple] = set()
+        self._manual_remarks: dict[tuple, str] = {}
+        self._rule_editor_candidate = None
+        self._rule_editor_time_mode = text_backfill.DEFAULT_RULE.time_mode
+        self._rule_editor_loading = False
+        self._confirm_action_kind = ""
+        self._confirm_rule_sig = ()
+        self._action_row_kind = "cover"
+        self._upload_stage = ""
         self._plan = None
         self._mode = "idle"
         self._cancel = Event()
@@ -206,6 +357,15 @@ class TcdocBackfillDialog(QDialog):
         self._action_candidate = None
         self._action_progress = None
         self._action_cover_mode = "append"
+        self._action_row_kind = "cover"
+        self._action_rule = None
+        self._action_manual_remark = ""
+        self._confirm_cover_key = None
+        self._confirm_cover_mode = ""
+        self._queue_mode = False
+        self._cover_active: dict[tuple, _CoverQueueTask] = {}
+        self._cover_pending: list[_CoverQueueTask] = []
+        self._cover_commit_lock = Lock()
         self._completed = 0
         self._skipped_existing = 0
         self._manual_skipped = 0
@@ -279,12 +439,13 @@ class TcdocBackfillDialog(QDialog):
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.platform_combo.currentIndexChanged.connect(self._on_filter_changed)
         filter_row.addWidget(self.platform_combo)
-        self.filter_label = QLabel("图片筛选", self)
+        self.filter_label = QLabel("筛选", self)
         self.filter_label.setProperty("role", "caption")
         filter_row.addWidget(self.filter_label)
         self.filter_combo = QComboBox(self)
         self.filter_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.filter_combo.currentIndexChanged.connect(self._on_filter_changed)
+        self.filter_combo.setToolTip("按修正类型或图片状态筛选当前候选列表")
         self._populate_filter_combo("cloud_to_local")
         filter_row.addWidget(self.filter_combo)
         self.cover_mode_label = QLabel("补图方式", self)
@@ -299,6 +460,14 @@ class TcdocBackfillDialog(QDialog):
         self.cover_mode_label.setVisible(False)
         self.cover_mode_button.setVisible(False)
         filter_row.addWidget(self.cover_mode_button)
+        self.queue_mode_button = QPushButton(self)
+        self.queue_mode_button.setProperty("variant", "secondary")
+        self.queue_mode_button.setAutoDefault(False)
+        self.queue_mode_button.setAccessibleName("排队模式")
+        self.queue_mode_button.clicked.connect(self._toggle_queue_mode)
+        self._update_queue_mode_button()
+        self.queue_mode_button.setVisible(False)
+        filter_row.addWidget(self.queue_mode_button)
         self.filter_info_label = QLabel("", self)
         self.filter_info_label.setProperty("role", "caption")
         filter_row.addWidget(self.filter_info_label)
@@ -317,6 +486,71 @@ class TcdocBackfillDialog(QDialog):
         self.progress_label.setWordWrap(True)
         progress_row.addWidget(self.progress_label, 1)
         root.addLayout(progress_row)
+
+        # 字段回填规则条：原生 QCheckBox/QLineEdit，紧凑排列，不额外弹窗。
+        self.rules_frame = QFrame(self)
+        self.rules_frame.setProperty("variant", "toolbar")
+        rules_layout = QVBoxLayout(self.rules_frame)
+        rules_layout.setContentsMargins(10, 5, 10, 5)
+        rules_layout.setSpacing(4)
+        rule_row = QHBoxLayout()
+        rule_row.setSpacing(8)
+        rule_label = QLabel("回填字段", self.rules_frame)
+        rule_label.setProperty("role", "caption")
+        rule_row.addWidget(rule_label)
+        self.rule_checks: dict[str, QCheckBox] = {}
+        for canonical in text_backfill.CANONICAL_FIELDS:
+            check = QCheckBox(text_backfill.FIELD_LABELS[canonical], self.rules_frame)
+            check.setChecked(True)
+            check.toggled.connect(self._on_rule_control_changed)
+            self.rule_checks[canonical] = check
+            rule_row.addWidget(check)
+        self.time_mode_button = QPushButton(self.rules_frame)
+        self.time_mode_button.setProperty("variant", "secondary")
+        self.time_mode_button.setAutoDefault(False)
+        self.time_mode_button.clicked.connect(self._toggle_time_mode)
+        rule_row.addWidget(self.time_mode_button)
+        self.rule_source_label = QLabel("固定上传规则", self.rules_frame)
+        self.rule_source_label.setProperty("role", "caption")
+        rule_row.addWidget(self.rule_source_label)
+        self.restore_rule_button = QPushButton("恢复固定规则", self.rules_frame)
+        self.restore_rule_button.setToolTip("清除当前条或已勾选条目的单独调整，按顶部固定上传规则执行")
+        self.restore_rule_button.setProperty("variant", "secondary")
+        self.restore_rule_button.setAutoDefault(False)
+        self.restore_rule_button.clicked.connect(self._restore_default_rule)
+        rule_row.addWidget(self.restore_rule_button)
+        self.check_all_button = QPushButton("全选当前筛选", self.rules_frame)
+        self.check_all_button.setProperty("variant", "secondary")
+        self.check_all_button.setAutoDefault(False)
+        self.check_all_button.clicked.connect(lambda: self._set_all_visible_checked(True))
+        rule_row.addWidget(self.check_all_button)
+        self.clear_checked_button = QPushButton("清空勾选", self.rules_frame)
+        self.clear_checked_button.setProperty("variant", "secondary")
+        self.clear_checked_button.setAutoDefault(False)
+        self.clear_checked_button.clicked.connect(lambda: self._set_all_visible_checked(False))
+        rule_row.addWidget(self.clear_checked_button)
+        self.checked_label = QLabel("", self.rules_frame)
+        self.checked_label.setProperty("role", "caption")
+        rule_row.addWidget(self.checked_label)
+        rule_row.addStretch(1)
+        rules_layout.addLayout(rule_row)
+
+        remark_row = QHBoxLayout()
+        remark_row.setSpacing(8)
+        self.manual_remark_label = QLabel("备注（仅手工输入）", self.rules_frame)
+        self.manual_remark_label.setProperty("role", "caption")
+        remark_row.addWidget(self.manual_remark_label)
+        self.manual_remark_edit = QLineEdit(self.rules_frame)
+        self.manual_remark_edit.setPlaceholderText("手工输入备注（选填，不读取本地 JSON 备注）")
+        self.manual_remark_edit.setMaxLength(text_backfill.MAX_MANUAL_REMARK)
+        self.manual_remark_edit.textChanged.connect(self._on_manual_remark_changed)
+        remark_row.addWidget(self.manual_remark_edit, 1)
+        self.auto_remark_label = QLabel(
+            "写入时自动追加：自动推送程序更改YYYY-MM-DD HH:mm:ss", self.rules_frame)
+        self.auto_remark_label.setProperty("role", "caption")
+        remark_row.addWidget(self.auto_remark_label)
+        rules_layout.addLayout(remark_row)
+        root.addWidget(self.rules_frame)
 
         main_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         left = QWidget(main_splitter)
@@ -355,7 +589,8 @@ class TcdocBackfillDialog(QDialog):
         self.local_title = QLabel("本地已获取数据", local_box)
         self.local_title.setProperty("role", "caption")
         local_layout.addWidget(self.local_title)
-        self.local_table = self._make_value_table(local_box)
+        self.local_table = self._make_value_table(local_box, with_checkbox=True)
+        self.local_table.itemChanged.connect(self._on_local_field_item_changed)
         local_layout.addWidget(self.local_table, 1)
         tables_splitter.addWidget(cloud_box)
         tables_splitter.addWidget(local_box)
@@ -371,6 +606,14 @@ class TcdocBackfillDialog(QDialog):
         self.diff_box.setReadOnly(True)
         self.diff_box.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.diff_box.setMinimumHeight(150)
+        diff_font = QFont("Microsoft YaHei")
+        diff_font.setPixelSize(14)
+        self.diff_box.setFont(diff_font)
+        self.diff_box.setStyleSheet(
+            "QPlainTextEdit { font-family: \"Microsoft YaHei\"; font-size: 14px; "
+            "color: palette(text); background: palette(base); "
+            "border: 1px solid palette(mid); padding: 7px; selection-background-color: palette(highlight); "
+            "selection-color: palette(highlighted-text); }")
         left_layout.addWidget(self.diff_box, 2)
 
         right = QWidget(main_splitter)
@@ -397,6 +640,8 @@ class TcdocBackfillDialog(QDialog):
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         header.setStretchLastSection(False)
         self.entries_table.clicked.connect(self._on_entry_clicked)
+        self._entry_sorter = table_sort.install_callback(
+            self.entries_table, self._on_entry_sort, skip_columns=(), tri_state=True)
         right_layout.addWidget(self.entries_table, 1)
 
         main_splitter.addWidget(left)
@@ -410,15 +655,6 @@ class TcdocBackfillDialog(QDialog):
         self.note_label.setProperty("role", "caption")
         self.note_label.setWordWrap(True)
         root.addWidget(self.note_label)
-
-        stop_row = QHBoxLayout()
-        stop_row.addStretch(1)
-        self.stop_button = QPushButton("停止", self)
-        self.stop_button.setProperty("variant", "secondary")
-        self.stop_button.clicked.connect(self._request_stop)
-        self.stop_button.hide()
-        stop_row.addWidget(self.stop_button)
-        root.addLayout(stop_row)
 
         self.buttons = QDialogButtonBox(self)
         self.close_button = self.buttons.addButton("关闭", QDialogButtonBox.ButtonRole.ActionRole)
@@ -434,40 +670,116 @@ class TcdocBackfillDialog(QDialog):
         self.clear_cover_button.setAutoDefault(False)
         self.clear_cover_button.setVisible(False)
         self.clear_cover_button.clicked.connect(self._clear_completed_covers)
+        self.stop_button = QPushButton("停止", self)
+        self.stop_button.setProperty("variant", "secondary")
+        self.stop_button.setAutoDefault(False)
+        self.stop_button.clicked.connect(self._request_stop)
+        self.stop_button.hide()
+        self.buttons.addButton(self.stop_button, QDialogButtonBox.ButtonRole.ActionRole)
         self.primary_button = self.buttons.addButton("确认回录本条", QDialogButtonBox.ButtonRole.ActionRole)
         self.primary_button.setProperty("variant", "primary")
         self.primary_button.setAutoDefault(False)
         self.primary_button.clicked.connect(self._start_apply)
         root.addWidget(self.buttons)
 
-    def _make_value_table(self, parent) -> QTableWidget:
-        table = QTableWidget(0, 2, parent)
+    def _make_value_table(self, parent, *, with_checkbox: bool = False) -> QTableWidget:
+        columns = 3 if with_checkbox else 2
+        table = QTableWidget(0, columns, parent)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setAlternatingRowColors(True)
-        table.setWordWrap(True)
+        table.setWordWrap(False)
+        table.setTextElideMode(Qt.TextElideMode.ElideRight)
         table.verticalHeader().setVisible(False)
+        table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         table.verticalHeader().setDefaultSectionSize(23)
-        table.setHorizontalHeaderLabels(["字段", "值"])
         header = table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        if with_checkbox:
+            table.setHorizontalHeaderLabels(["", "字段", "值"])
+            header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+            header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+            table.setColumnWidth(0, 30)
+        else:
+            table.setHorizontalHeaderLabels(["字段", "值"])
+            header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         return table
 
+    _LOCAL_FIELD_RULE_KEYS = {
+        "标题": "title",
+        "正文": "content",
+        "作者": "author",
+        "平台": "platform",
+        "类型": "kind",
+        "发布位置": "position",
+        "发布时间": "published_at",
+        "作品时长": "duration",
+        "链接": "link",
+        "动态链接(b站)": "dyn_link",
+    }
+
+    def _set_diff_text(self, text):
+        self.diff_box.setPlainText(str(text or ""))
+        try:
+            cursor = QTextCursor(self.diff_box.document())
+            cursor.select(QTextCursor.SelectionType.Document)
+            block_format = QTextBlockFormat()
+            block_format.setLineHeight(
+                148, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+            cursor.mergeBlockFormat(block_format)
+            cursor.clearSelection()
+            self.diff_box.setTextCursor(cursor)
+        except Exception:
+            pass
+
     @staticmethod
-    def _fill_value_table(table: QTableWidget, rows):
-        table.clearContents()
-        table.setRowCount(len(rows))
-        for row, (field, value) in enumerate(rows):
-            full = str(value)
-            display = _one_line(full, limit=260)
-            field_item = QTableWidgetItem(str(field))
-            value_item = QTableWidgetItem(display)
-            value_item.setToolTip(full)
-            table.setItem(row, 0, field_item)
-            table.setItem(row, 1, value_item)
-        table.resizeColumnToContents(0)
+    def _fill_value_table(table: QTableWidget, rows, tones=None,
+                          rule: text_backfill.FieldRule | None = None):
+        table.blockSignals(True)
+        try:
+            table.clearContents()
+            table.setRowCount(len(rows))
+            with_checkbox = table.columnCount() == 3
+            for row, (field, value) in enumerate(rows):
+                full = str(value)
+                display = _one_line(full, limit=260)
+                field_text = str(field)
+                field_item = QTableWidgetItem(field_text)
+                value_item = QTableWidgetItem(display)
+                value_item.setToolTip(full)
+                tone = tones.get(field_text) if tones else None
+                if tone:
+                    value_item.setForeground(QBrush(QColor(theme.color(tone))))
+                if not with_checkbox:
+                    table.setItem(row, 0, field_item)
+                    table.setItem(row, 1, value_item)
+                    continue
+                check_item = QTableWidgetItem()
+                canonical = TcdocBackfillDialog._LOCAL_FIELD_RULE_KEYS.get(field_text)
+                if canonical is not None and rule is not None:
+                    check_item.setFlags(
+                        Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                        | Qt.ItemFlag.ItemIsUserCheckable)
+                    check_item.setCheckState(
+                        Qt.CheckState.Checked if rule.has(canonical)
+                        else Qt.CheckState.Unchecked)
+                    check_item.setToolTip(
+                        f"单独调整当前条是否回填「{field_text}」，优先于顶部固定上传规则；"
+                        "未勾选不写入该字段")
+                else:
+                    check_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                table.setItem(row, 0, check_item)
+                table.setItem(row, 1, field_item)
+                table.setItem(row, 2, value_item)
+            if with_checkbox:
+                table.setColumnWidth(0, 30)
+                table.resizeColumnToContents(1)
+            else:
+                table.resizeColumnToContents(0)
+        finally:
+            table.blockSignals(False)
 
     # -------------------- Scanning --------------------
 
@@ -476,6 +788,17 @@ class TcdocBackfillDialog(QDialog):
         if direction == "local_to_cloud":
             return [
                 ("all", "全部"),
+                ("time_fix", "时间修正"),
+                ("title_fix", "标题修正"),
+                ("content_fix", "正文修正"),
+                ("author_fix", "作者修正"),
+                ("platform_fix", "平台修正"),
+                ("kind_fix", "类型修正"),
+                ("position_fix", "位置修正"),
+                ("duration_fix", "时长修正"),
+                ("link_fix", "链接修正"),
+                ("dyn_link_fix", "动态链接修正"),
+                ("text_pending", "字段待回填"),
                 ("has_local_files", "有本地图片文件"),
                 ("cloud_missing_cover", "云端缺图"),
                 ("cover_mismatch", "封面异常"),
@@ -509,7 +832,15 @@ class TcdocBackfillDialog(QDialog):
         self._start_scan()
 
     def _start_scan(self):
+        if self._cover_active or self._cover_pending:
+            self.note_label.setText("仍有并行任务执行中，请等待读回完成或先停止后再重新比对。")
+            return
         self._mode = "scanning"
+        sorter = getattr(self, "_entry_sorter", None)
+        if sorter is not None:
+            sorter.col = -1
+            sorter.ascending = True
+            self.entries_table.horizontalHeader().setSortIndicatorShown(False)
         self._plan = None
         self._platform_filter = None
         self._queue = []
@@ -529,8 +860,33 @@ class TcdocBackfillDialog(QDialog):
         self._action_candidate = None
         self._action_progress = None
         self._action_cover_mode = "append"
+        self._action_row_kind = "cover"
+        self._action_rule = None
+        self._action_manual_remark = ""
+        self._confirm_cover_key = None
+        self._confirm_cover_mode = ""
+        self._confirm_action_kind = ""
+        self._confirm_rule_sig = ()
+        self._default_rule = text_backfill.DEFAULT_RULE
+        self._row_rules.clear()
+        self._checked_keys.clear()
+        self._manual_remarks.clear()
+        self._rule_editor_candidate = None
+        self._rule_editor_time_mode = text_backfill.DEFAULT_RULE.time_mode
+        self._rule_editor_loading = True
+        try:
+            for canonical, check in self.rule_checks.items():
+                check.setChecked(True)
+            self.manual_remark_edit.clear()
+        finally:
+            self._rule_editor_loading = False
+        self._update_rule_controls()
+        self._queue_mode = False
+        self._cover_active.clear()
+        self._cover_pending.clear()
         self._cover_mode_value = "append"
         self._update_cover_mode_button()
+        self._update_queue_mode_button()
         self._completed = 0
         self._skipped_existing = 0
         self._manual_skipped = 0
@@ -546,6 +902,9 @@ class TcdocBackfillDialog(QDialog):
         upload_mode = self._direction == "local_to_cloud"
         self.cover_mode_label.setVisible(upload_mode)
         self.cover_mode_button.setVisible(upload_mode)
+        self.queue_mode_button.setVisible(upload_mode)
+        self.local_table.setColumnHidden(0, not upload_mode)
+        self.rules_frame.setVisible(upload_mode)
         self.setWindowTitle("腾讯文档比对（本地匹云端 · 单条核验写入）" if upload_mode
                             else "腾讯文档回录（云端匹本地 · 逐条确认）")
         self.read_only_label.setText(
@@ -605,7 +964,7 @@ class TcdocBackfillDialog(QDialog):
                 self.note_label.setText("请检查软件导出目录中的已获取数据后重试。")
             else:
                 self.note_label.setText("请检查腾讯文档官方授权与网络连接后重试；仍失败可重新打开或切换方向。")
-            self.diff_box.setPlainText("未能读取可回录条目。")
+            self._set_diff_text("未能读取可回录条目。")
             self._sync_controls()
             return
         if self._direction == "local_to_cloud":
@@ -690,7 +1049,8 @@ class TcdocBackfillDialog(QDialog):
                 f"本地 {_format_count(summary.local_total)} 条；匹配云端 {_format_count(summary.matched_cloud)} 条"
                 f"（图片已齐 {_format_count(summary.completed)}，云端缺图可补 {_format_count(summary.missing_cover)}"
                 f"，缺图且本地无图 {_format_count(summary.missing_cover_no_local_image)}"
-                f"，封面异常 {_format_count(getattr(summary, 'cover_mismatch', 0))}）；"
+                f"封面异常 {_format_count(getattr(summary, 'cover_mismatch', 0))}"
+                f"，字段待回填 {_format_count(getattr(summary, 'text_backfill', 0))}）；"
                 f"待上云 {_format_count(summary.uploadable)} 条。"
                 f"有本地图片文件：待上云 {_format_count(summary.uploadable_with_files)} 条、"
                 f"云端缺图 {_format_count(summary.missing_cover_with_files)} 条")
@@ -701,7 +1061,8 @@ class TcdocBackfillDialog(QDialog):
         self.platform_combo.blockSignals(False)
 
         mismatch_total = int(getattr(plan, "total_cover_mismatch", 0) or 0)
-        if plan.total_candidates == 0:
+        text_total = int(getattr(plan, "total_text_backfill", 0) or 0)
+        if plan.total_candidates == 0 and not text_total:
             note = "没有待处理的上云候选：本地条目均已在云端且图片数量与标题日期正常，或没有可匹配的本地图片。"
         else:
             mismatch_note = (
@@ -709,13 +1070,22 @@ class TcdocBackfillDialog(QDialog):
                 f"（共 {_format_count(mismatch_total)} 条），默认按追加方式会被拦下，"
                 "需将「补图方式」切换为覆盖修复；单条覆盖会替换该行「封面图」为本地全部图片并读回。"
                 if mismatch_total else "")
+            text_note = (
+                f"「字段待回填」为云端已有唯一行、按上传动态/校对层统一归一的字段与本地存在选中规则差异的记录"
+                f"（共 {_format_count(text_total)} 条，可按上方勾选字段与「发布时间」模式动态筛选）。"
+                if text_total else "")
             note = (
                 "本地匹云端：右侧只列「待上云（本地有、云端无）」「云端缺图（已有云端行，"
                 "但云端图片张数少于本地）」"
-                + ("与「封面异常（云端混入旧图）」" if mismatch_total else "") + "。"
-                "点击条目查看左右差异后，可用底部按钮单条操作：待上云新增整条（先实时核验并在确认窗可补改可写字段），"
-                "云端缺图/封面异常可按「补图方式」追加缺少图片（保留云端已有）或覆盖为本地全部图片，并逐条确认与读回；"
-                "不批量写入，不修改本地已获取数据。" + mismatch_note)
+                + ("与「封面异常（云端混入旧图）」" if mismatch_total else "")
+                + ("与「字段待回填」" if text_total else "") + "。"
+                "点击条目查看左右一一对应差异后，可用底部按钮单条操作：待上云新增整条（先实时核验并在确认窗可补改可写字段），"
+                "已有行按勾选字段回填标题、正文、作者、平台、类型、发布位置、发布时间、作品时长、作品链接、动态链接(b站)"
+                "（统一按上传动态/校对层归一值；顶部复选框为固定上传规则，"
+                "本地表字段前复选框为当前条单独调整，单独调整优先），"
+                "图片可按「补图方式」追加缺少图片（保留云端已有）或覆盖为本地全部图片；"
+                "改写已有行会保留云端原备注并自动追加「自动推送程序更改YYYY-MM-DD HH:mm:ss」（北京时间）；"
+                "不批量写入，不修改本地已获取数据。" + text_note + mismatch_note)
         if self._notice:
             note = self._notice + " " + note
         self._base_note = note
@@ -731,7 +1101,7 @@ class TcdocBackfillDialog(QDialog):
         else:
             self._view_candidate = None
             self._render_candidate(None)
-            self.diff_box.setPlainText("当前筛选没有待处理条目。")
+            self._set_diff_text("当前筛选没有待处理条目。")
         self._sync_controls()
 
     def _candidate_basis_label(self, candidate) -> str:
@@ -778,20 +1148,26 @@ class TcdocBackfillDialog(QDialog):
 
     def _all_platform_text_upload(self, plan) -> str:
         mismatch = int(getattr(plan, "total_cover_mismatch", 0) or 0)
+        text_total = int(getattr(plan, "total_text_backfill", 0) or 0)
+        pending_total = int(plan.total_candidates) + text_total
         return (
-            f"全部平台 — 待处理 {_format_count(plan.total_candidates)} 条"
+            f"全部平台 — 待处理 {_format_count(pending_total)} 条"
             f"（待上云 {_format_count(plan.total_uploadable)}，"
             f"云端缺图 {_format_count(plan.total_missing_cover)}"
             + (f"，封面异常 {_format_count(mismatch)}" if mismatch else "")
+            + (f"，字段待回填 {_format_count(text_total)}" if text_total else "")
             + f"；本地 {_format_count(plan.total_local)} 条）")
 
     def _platform_text_upload(self, summary) -> str:
         mismatch = int(getattr(summary, "cover_mismatch", 0) or 0)
+        text_total = int(getattr(summary, "text_backfill", 0) or 0)
+        pending_total = summary.uploadable + summary.missing_cover + mismatch + text_total
         return (
-            f"{summary.label} — 待处理 {_format_count(summary.uploadable + summary.missing_cover + mismatch)} 条"
+            f"{summary.label} — 待处理 {_format_count(pending_total)} 条"
             f"（待上云 {_format_count(summary.uploadable)}，"
             f"云端缺图 {_format_count(summary.missing_cover)}"
             + (f"，封面异常 {_format_count(mismatch)}" if mismatch else "")
+            + (f"，字段待回填 {_format_count(text_total)}" if text_total else "")
             + f"；本地 {_format_count(summary.local_total)} 条）")
 
     # -------------------- Comparison rendering --------------------
@@ -910,11 +1286,98 @@ class TcdocBackfillDialog(QDialog):
             return candidate.kind in ("image", "dynamic")
         return True
 
+    def _effective_rule(self, candidate) -> text_backfill.FieldRule:
+        key = self._upload_key(candidate)
+        return self._row_rules.get(key, self._default_rule)
+
+    def _effective_text_changes(self, candidate, rule=None) -> list[dict]:
+        rule = rule or self._effective_rule(candidate)
+        try:
+            return text_backfill.actionable_changes(candidate, rule)
+        except Exception:
+            return []
+
+    def _field_fix_visible(self, candidate, canonical: str) -> bool:
+        """按校对层统一归一值与当前时间模式判断是否属于该类修正（只读筛选）。"""
+        if candidate.cloud_row is None or not isinstance(candidate.cloud_row, dict):
+            return False
+        rule = self._effective_rule(candidate)
+        time_mode = rule.time_mode if canonical == "published_at" else "exact"
+        local_text = text_backfill.local_field_value(candidate, canonical)
+        cloud_text = text_backfill.cloud_field_value(candidate, canonical)
+        try:
+            result = text_backfill.compare_field(
+                canonical, local_text, cloud_text, time_mode)
+        except Exception:
+            return False
+        return result.get("tone") in ("warning", "danger")
+
+    def _candidate_filter_visible(self, candidate, filter_key: str,
+                                  platform: str | None) -> bool:
+        if platform is not None and candidate.platform != platform:
+            return False
+        key = self._upload_key(candidate)
+        if key in self._cleared_cover_keys:
+            return False
+        fix_fields = {
+            "time_fix": "published_at",
+            "title_fix": "title",
+            "content_fix": "content",
+            "author_fix": "author",
+            "platform_fix": "platform",
+            "kind_fix": "kind",
+            "position_fix": "position",
+            "duration_fix": "duration",
+            "link_fix": "link",
+            "dyn_link_fix": "dyn_link",
+        }
+        if filter_key in fix_fields:
+            return self._field_fix_visible(candidate, fix_fields[filter_key])
+        is_text_only = candidate.status == upload_plan.STATUS_TEXT_BACKFILL
+        has_result = key in self._upload_results
+        manual = str(self._manual_remarks.get(key) or "").strip()
+        if filter_key == "text_pending":
+            return (bool(self._effective_text_changes(candidate)) or bool(manual)) and not has_result
+        if is_text_only:
+            if filter_key == "all":
+                return True
+            if filter_key == "has_local_files":
+                return candidate.has_local_image_files
+            if filter_key == "no_local_files":
+                return not candidate.has_local_image_files
+            if filter_key == "image_kind":
+                return candidate.kind in ("image", "dynamic")
+            return False
+        if filter_key == "all":
+            return True
+        if filter_key == "has_local_files":
+            return candidate.has_local_image_files
+        if filter_key == "no_local_files":
+            return not candidate.has_local_image_files
+        if filter_key == "cloud_missing_cover":
+            return candidate.status == upload_plan.STATUS_MISSING_COVER
+        if filter_key == "cover_mismatch":
+            return candidate.status == upload_plan.STATUS_COVER_MISMATCH
+        if filter_key == "upload_pending":
+            return candidate.status == upload_plan.STATUS_UPLOAD
+        if filter_key == "image_kind":
+            return candidate.kind in ("image", "dynamic")
+        return True
+
+    def _all_upload_candidates(self) -> list:
+        if not isinstance(self._plan, upload_plan.LocalUploadPlan):
+            return []
+        return list(self._plan.candidates) + list(self._plan.text_candidates)
+
     def _refresh_visible_entries(self):
         """右侧只展示当前所选平台/筛选内的候选；全部平台时展示全部。"""
         if isinstance(self._plan, upload_plan.LocalUploadPlan):
-            visible = upload_plan.filter_candidates(
-                self._plan.candidates, self._platform_filter, self._image_filter)
+            visible = [
+                candidate
+                for candidate in self._all_upload_candidates()
+                if self._candidate_filter_visible(
+                    candidate, self._image_filter, self._platform_filter)
+            ]
             if self._cleared_cover_keys:
                 visible = [candidate for candidate in visible
                            if self._upload_key(candidate) not in self._cleared_cover_keys]
@@ -925,6 +1388,11 @@ class TcdocBackfillDialog(QDialog):
                        and self._cloud_candidate_visible(candidate)]
         else:
             visible = []
+        sorter = getattr(self, "_entry_sorter", None)
+        if sorter is not None and sorter.col >= 0:
+            visible = table_sort.sort_records(
+                visible, lambda item: self._entry_sort_key(item, sorter.col),
+                sorter.ascending)
         upload_mode = isinstance(self._plan, upload_plan.LocalUploadPlan)
         self._entry_candidates = visible
         self._visible_index = {id(candidate): index
@@ -952,7 +1420,7 @@ class TcdocBackfillDialog(QDialog):
             self.compare_title.setText("当前比对条目")
             self.cloud_table.setRowCount(0)
             self.local_table.setRowCount(0)
-            self.diff_box.setPlainText("没有可回录条目。")
+            self._set_diff_text("没有可回录条目。")
             self.return_button.setVisible(False)
             return
         plan = self._plan
@@ -972,7 +1440,7 @@ class TcdocBackfillDialog(QDialog):
         self.compare_title.setText(heading)
         self._fill_value_table(self.cloud_table, self._cloud_rows(candidate, plan))
         self._fill_value_table(self.local_table, self._local_rows(candidate))
-        self.diff_box.setPlainText(self._difference_text(candidate))
+        self._set_diff_text(self._difference_text(candidate))
         self.return_button.setVisible(
             candidate is not self._current_candidate and self._current_candidate is not None)
 
@@ -981,9 +1449,12 @@ class TcdocBackfillDialog(QDialog):
             self.compare_title.setText("当前比对条目")
             self.cloud_table.setRowCount(0)
             self.local_table.setRowCount(0)
-            self.diff_box.setPlainText("没有待处理的上云条目。")
+            self._set_diff_text("没有待处理的上云条目。")
             self.return_button.setVisible(False)
+            self._rule_editor_candidate = None
+            self._update_rule_controls()
             return
+        self._load_rule_editor_for(candidate)
         plan = self._plan
         order = self._visible_index.get(id(candidate), 0) + 1
         total = len(self._entry_candidates)
@@ -996,18 +1467,166 @@ class TcdocBackfillDialog(QDialog):
         elif self._mode == "running" and candidate is self._action_candidate:
             heading_tail = "处理中"
         else:
-            heading_tail = "逐条确认后写入腾讯文档"
+            queue_task = self._cover_task_for_key(self._upload_key(candidate))
+            if queue_task is not None:
+                heading_tail = ("处理中（并行）" if queue_task.key in self._cover_active
+                                else "排队中（等待并行空位）")
+            else:
+                heading_tail = "逐条确认后写入腾讯文档"
         if self._platform_filter is None:
             where = f"第 {order} / {total} 条 · {label} · {short_title}"
         else:
             where = f"{label} 第 {order} / {total} 条 · {short_title}"
         self.compare_title.setText(f"查看：{where}（{status}；{heading_tail}）")
-        self._fill_value_table(self.cloud_table, self._cloud_rows_upload(candidate, plan))
-        self._fill_value_table(self.local_table, self._local_rows_upload(candidate))
-        self.diff_box.setPlainText(self._difference_text_upload(candidate))
+        tones = self._comparison_tones_upload(candidate)
+        cloud_rows, local_rows = self._aligned_upload_rows(candidate, plan)
+        self._fill_value_table(self.cloud_table, cloud_rows, tones)
+        self._fill_value_table(
+            self.local_table, local_rows, tones,
+            rule=self._effective_rule(candidate))
+        self._set_diff_text(self._difference_text_upload(candidate))
         self.return_button.setVisible(False)
 
+    _UPLOAD_ROW_SLOTS = (
+        (("云端状态", "本地状态"), "state", ("云端状态", "本地状态")),
+        (("检索平台", "发布平台", "平台"), "platform", ("发布平台", "平台")),
+        (("检索方式",), "search", ("检索平台", "检索方式")),
+        (("云端命中方式", "匹配方式"), "match", ("匹配方式", "匹配方式")),
+        (("匹配到的云端行数",), "match_count", ("匹配到的云端行数", "匹配到的云端行数")),
+        (("云端行号",), "cloud_row", ("云端行号", "云端行号")),
+        (("云端记录ID",), "record_id", ("云端记录ID", "云端记录ID")),
+        (("作品标题", "标题"), "title", ("作品标题", "标题")),
+        (("作品内容", "正文"), "content", ("作品内容", "正文")),
+        (("发布账号", "作者"), "author", ("发布账号", "作者")),
+        (("发布时间",), "pubtime", ("发布时间", "发布时间")),
+        (("动态类型", "类型"), "kind", ("动态类型", "类型")),
+        (("发布位置", "位置"), "position", ("发布位置", "发布位置")),
+        (("作品时长", "时长"), "duration", ("作品时长", "作品时长")),
+        (("作品ID", "视频ID"), "id", ("作品ID", "视频ID")),
+        (("作品链接", "链接"), "link", ("作品链接", "链接")),
+        (("动态链接(b站)", "动态链接"), "dyn_link", ("动态链接(b站)", "动态链接(b站)")),
+        (("原始URL",), "orig_url", ("原始URL", "原始URL")),
+        (("封面图", "本地图片文件"), "cover", ("封面图", "本地图片文件")),
+        (("本地图片数量", "图片链接数"), "local_count", ("本地图片数量", "本地图片数量")),
+        (("云端图片数量", "封面URL"), "cloud_count", ("云端图片数量", "云端图片数量")),
+        (("图片数量比对",), "image_compare", ("图片数量比对", "图片数量比对")),
+        (("图片链接数",), "image_url_count", ("图片链接数", "图片链接数")),
+        (("本地封面URL", "封面URL"), "cover_url", ("本地封面URL", "本地封面URL")),
+        (("封面异常图片",), "image_mismatch", ("封面异常图片", "封面异常图片")),
+        (("本地文件",), "local_file", ("本地文件", "本地文件")),
+        (("身份键",), "identity", ("身份键", "身份键")),
+        (("本次结果",), "result", ("本次结果", "本次结果")),
+        (("云端实时读取",), "snapshot", ("云端实时读取", "云端实时读取")),
+    )
+
+    def _align_upload_rows(self, cloud_rows: list, local_rows: list) -> tuple[list, list]:
+        """把左右两表按统一字段槽位重排，缺侧补占位，保证行号一一对应。"""
+        cloud_rest = list(cloud_rows)
+        local_rest = list(local_rows)
+
+        def take(rows, names):
+            for index, (name, value) in enumerate(rows):
+                if str(name) in names:
+                    return rows.pop(index)
+            return None
+
+        aligned_cloud, aligned_local = [], []
+        for cloud_names, _slot, _fallback in self._UPLOAD_ROW_SLOTS:
+            # 同一槽位在两侧分别取各自原始行，保留左右各自字段名。
+            c_names = {
+                "state": ("云端状态",), "platform": ("检索平台", "发布平台", "平台"),
+                "search": ("检索方式",), "match": ("云端命中方式",),
+                "match_count": ("匹配到的云端行数",), "cloud_row": ("云端行号",),
+                "record_id": ("云端记录ID",), "title": ("作品标题",),
+                "content": ("作品内容",), "author": ("发布账号",),
+                "pubtime": ("发布时间",), "kind": ("动态类型", "类型"),
+                "position": ("发布位置",), "duration": ("作品时长",),
+                "id": ("作品ID",), "link": ("作品链接",),
+                "dyn_link": ("动态链接(b站)",),
+                "orig_url": ("原始URL",), "cover": ("封面图",),
+                "local_count": ("本地图片数量",), "cloud_count": ("云端图片数量",),
+                "image_compare": ("图片数量比对",), "image_url_count": (),
+                "cover_url": (),
+                "image_mismatch": ("封面异常图片",), "local_file": ("本地文件",),
+                "identity": ("身份键",), "result": ("本次结果",),
+                "snapshot": ("云端实时读取",),
+            }[_slot]
+            l_names = {
+                "state": ("本地状态",), "platform": ("平台",),
+                "search": (), "match": ("匹配方式",), "match_count": (),
+                "cloud_row": (), "record_id": (), "title": ("标题",),
+                "content": ("正文",), "author": ("作者",), "pubtime": ("发布时间",),
+                "kind": ("类型",), "position": ("发布位置",),
+                "duration": ("作品时长",), "id": ("视频ID",), "link": ("链接",),
+                "dyn_link": ("动态链接(b站)",),
+                "orig_url": ("原始URL",), "cover": ("本地图片文件",),
+                "local_count": ("本地图片数量",), "cloud_count": (),
+                "image_compare": (), "image_url_count": ("图片链接数",),
+                "cover_url": ("封面URL",), "image_mismatch": (),
+                "local_file": ("本地文件",),
+                "identity": ("身份键",), "result": (), "snapshot": (),
+            }[_slot]
+            cloud_item = take(cloud_rest, c_names)
+            local_item = take(local_rest, l_names)
+            fallback_cloud, fallback_local = {
+                "state": ("云端状态", "本地状态"),
+                "platform": ("发布平台", "平台"),
+                "search": ("检索方式", "检索方式"),
+                "match": ("匹配方式", "匹配方式"),
+                "match_count": ("匹配到的云端行数", "匹配到的云端行数"),
+                "cloud_row": ("云端行号", "云端行号"),
+                "record_id": ("云端记录ID", "云端记录ID"),
+                "title": ("作品标题", "标题"),
+                "content": ("作品内容", "正文"),
+                "author": ("发布账号", "作者"),
+                "pubtime": ("发布时间", "发布时间"),
+                "kind": ("动态类型", "类型"),
+                "position": ("发布位置", "发布位置"),
+                "duration": ("作品时长", "作品时长"),
+                "id": ("作品ID", "视频ID"),
+                "link": ("作品链接", "链接"),
+                "dyn_link": ("动态链接(b站)", "动态链接(b站)"),
+                "orig_url": ("原始URL", "原始URL"),
+                "cover": ("封面图", "本地图片文件"),
+                "local_count": ("本地图片数量", "本地图片数量"),
+                "cloud_count": ("云端图片数量", "云端图片数量"),
+                "image_compare": ("图片数量比对", "图片数量比对"),
+                "image_url_count": ("图片链接数", "图片链接数"),
+                "cover_url": ("本地封面URL", "本地封面URL"),
+                "image_mismatch": ("封面异常图片", "封面异常图片"),
+                "local_file": ("本地文件", "本地文件"),
+                "identity": ("身份键", "身份键"),
+                "result": ("本次结果", "本次结果"),
+                "snapshot": ("云端实时读取", "云端实时读取"),
+            }[_slot]
+            if cloud_item is not None:
+                aligned_cloud.append(cloud_item)
+            elif local_item is not None:
+                aligned_cloud.append((fallback_cloud, "—（云端无此字段）"))
+            if local_item is not None:
+                aligned_local.append(local_item)
+            elif cloud_item is not None:
+                aligned_local.append((fallback_local, "—（本地无此字段）"))
+        # 未归入主槽位的额外字段继续按位置左右配对，保证总行数相同。
+        while cloud_rest or local_rest:
+            cloud_item = cloud_rest.pop(0) if cloud_rest else ("—", "—（云端无此字段）")
+            local_item = local_rest.pop(0) if local_rest else ("—", "—（本地无此字段）")
+            aligned_cloud.append(cloud_item)
+            aligned_local.append(local_item)
+        return aligned_cloud, aligned_local
+
+    def _aligned_upload_rows(self, candidate, plan) -> tuple[list, list]:
+        return self._align_upload_rows(
+            self._cloud_rows_upload_raw(candidate, plan),
+            self._local_rows_upload_raw(candidate))
+
     def _cloud_rows_upload(self, candidate, plan) -> list:
+        return self._aligned_upload_rows(candidate, plan)[0]
+
+    def _local_rows_upload(self, candidate) -> list:
+        return self._aligned_upload_rows(candidate, self._plan)[1]
+
+    def _cloud_rows_upload_raw(self, candidate, plan) -> list:
         label = backfill.PLATFORM_LABELS.get(candidate.platform, candidate.platform)
         result = self._upload_results.get(self._upload_key(candidate))
         if candidate.cloud_row is None:
@@ -1071,10 +1690,11 @@ class TcdocBackfillDialog(QDialog):
             rows.append(("本次结果", f"{result[0]}：{result[1]}"))
         return rows
 
-    def _local_rows_upload(self, candidate) -> list:
+    def _local_rows_upload_raw(self, candidate) -> list:
         item = candidate.local_item or {}
         existing_row = candidate.status in (
-            upload_plan.STATUS_MISSING_COVER, upload_plan.STATUS_COVER_MISMATCH)
+            upload_plan.STATUS_MISSING_COVER, upload_plan.STATUS_COVER_MISMATCH,
+            upload_plan.STATUS_TEXT_BACKFILL)
         if existing_row:
             cloud_n = self._effective_cloud_count(candidate)
             missing_n = max(0, len(candidate.local_image_files) - cloud_n)
@@ -1090,27 +1710,120 @@ class TcdocBackfillDialog(QDialog):
                                 f"云端 {cloud_n} 张（数量已齐）")
         else:
             local_status = "云端未找到对应记录"
+        try:
+            normalized = text_backfill.local_values(candidate)
+        except Exception:
+            normalized = {}
         rows = [
             ("本地状态", "本地已有；" + local_status),
             ("本地文件", candidate.local_relative_path),
-            ("平台", backfill.PLATFORM_LABELS.get(candidate.platform, candidate.platform)),
-            ("类型", candidate.local_type or _KIND_LABELS.get(candidate.kind, candidate.kind)),
+            ("平台", normalized.get("platform")
+             or backfill.PLATFORM_LABELS.get(candidate.platform, candidate.platform)),
+            ("类型", normalized.get("kind")
+             or _KIND_LABELS.get(candidate.kind, candidate.kind)),
             ("视频ID", candidate.video_id or "（空）"),
-            ("标题", candidate.title),
-            ("正文", _cell_text(item.get("正文")) or "（空）"),
-            ("作者", _cell_text(item.get("作者")) or "（空）"),
-            ("发布时间", candidate.publish_date or "（空）"),
-            ("链接", candidate.page_url or "（空）"),
+            ("标题", normalized.get("title") or candidate.title or "（空）"),
+            ("正文", normalized.get("content") or "（空）"),
+            ("作者", normalized.get("author") or "（空）"),
+            ("发布时间", normalized.get("published_at") or candidate.publish_date or "（空）"),
+            ("发布位置", normalized.get("position") or "（空）"),
+            ("作品时长", normalized.get("duration") or "（空）"),
+            ("链接", normalized.get("link") or "（空）"),
+            ("动态链接(b站)", normalized.get("dyn_link") or "（空）"),
             ("原始URL", _cell_text(item.get("原始URL")) or "（空）"),
             ("封面URL", candidate.local_cover_url or "（空）"),
             ("本地图片文件", (f"{len(candidate.local_image_files)} 张：" +
                               "、".join(candidate.local_image_files[:4]) +
                               ("…" if len(candidate.local_image_files) > 4 else ""))
              if candidate.local_image_files else "（无本地图片文件）"),
+            ("本地图片数量", f"{len(candidate.local_image_files)} 张"),
             ("图片链接数", str(candidate.local_image_url_count)),
             ("身份键", "、".join(candidate.identity_keys) or "（无）"),
         ]
         return rows
+
+    def _count_compare_tone(self, candidate) -> str:
+        local_n = len(candidate.local_image_files)
+        cloud_n = self._effective_cloud_count(candidate) if candidate.cloud_row is not None else 0
+        if candidate.cloud_row is None:
+            return "danger" if local_n else ""
+        result = self._upload_results.get(self._upload_key(candidate))
+        mismatch_n = int(getattr(candidate, "cloud_mismatch_count", 0) or 0)
+        if result is not None and result[0].startswith("已覆盖"):
+            mismatch_n = 0
+        if local_n == cloud_n:
+            return "warning" if mismatch_n > 0 else "success"
+        return "danger"
+
+    def _comparison_tones_upload(self, candidate) -> dict[str, str]:
+        """左侧两表的值列按校对层归一比较结果着色：相同绿/部分黄/不同红。"""
+        cloud = candidate.cloud_row if isinstance(candidate.cloud_row, dict) else None
+        raw = cloud or {}
+        tones: dict[str, str] = {}
+        rank = {"": 0, "danger": 1, "warning": 2, "success": 3}
+
+        def put(fields, tone):
+            if not tone:
+                return
+            for field in fields:
+                if rank.get(tone, 0) > rank.get(tones.get(field, ""), 0):
+                    tones[field] = tone
+
+        cloud_value = lambda *names: next(
+            (raw.get(name) for name in names if name in raw), None)
+        labels = {
+            "title": ("作品标题", "标题"),
+            "content": ("作品内容", "正文"),
+            "author": ("发布账号", "作者"),
+            "platform": ("发布平台", "平台"),
+            "kind": ("动态类型", "类型"),
+            "position": ("发布位置", "发布位置"),
+            "published_at": ("发布时间", "发布时间"),
+            "duration": ("作品时长", "作品时长"),
+            "link": ("作品链接", "链接"),
+            "dyn_link": ("动态链接(b站)", "动态链接(b站)"),
+        }
+        try:
+            changes = text_backfill.field_changes(
+                candidate, self._effective_rule(candidate))
+        except Exception:
+            changes = {}
+        for canonical, change in changes.items():
+            put(labels.get(canonical, ()), change.get("tone") or "")
+
+        # 作品 ID / 视频 ID 必须精确一致（作品ID不自动回填，仅提示差异）。
+        put(["作品ID", "视频ID"],
+            _compare_tone(cloud_value("作品ID"), candidate.video_id, "id"))
+
+        # 图片数量 / 封面异常
+        count_tone = self._count_compare_tone(candidate)
+        put(["本地图片数量", "云端图片数量", "图片数量比对",
+             "封面图", "封面异常图片", "本地图片文件"], count_tone)
+        return tones
+
+    @staticmethod
+    def _datetime_tone_with_mode(cloud_value, local_value, time_mode: str) -> str:
+        cloud_day, cloud_clock = _compare_datetime_parts(cloud_value)
+        local_day, local_clock = _compare_datetime_parts(local_value)
+        if not cloud_day and not cloud_clock and not local_day and not local_clock:
+            return ""
+        if not cloud_day or not local_day:
+            return "danger"
+        if cloud_day != local_day:
+            return "danger"
+        if time_mode == "date":
+            return "success"
+        if not local_clock or not cloud_clock:
+            return "success" if (not local_clock and not cloud_clock) else "warning"
+        if time_mode == "tolerance":
+            def seconds(clock):
+                parts = [int(part) for part in clock.split(":")]
+                while len(parts) < 3:
+                    parts.append(0)
+                return parts[0] * 3600 + parts[1] * 60 + parts[2]
+            if abs(seconds(local_clock) - seconds(cloud_clock)) <= 60:
+                return "success"
+        return "success" if local_clock == cloud_clock else "warning"
 
     def _difference_text_upload(self, candidate) -> str:
         plan = self._plan
@@ -1124,9 +1837,26 @@ class TcdocBackfillDialog(QDialog):
         ]
         result = self._upload_results.get(self._upload_key(candidate))
         existing_row = candidate.status in (
-            upload_plan.STATUS_MISSING_COVER, upload_plan.STATUS_COVER_MISMATCH)
-        block_reason = (upload_action.upload_block_reason(plan, candidate, mode=mode)
-                        if result is None else "")
+            upload_plan.STATUS_MISSING_COVER, upload_plan.STATUS_COVER_MISMATCH,
+            upload_plan.STATUS_TEXT_BACKFILL)
+        rule = self._effective_rule(candidate) if existing_row else None
+        manual_remark = self._manual_remarks.get(self._upload_key(candidate), "")
+        normalized = {}
+        if existing_row:
+            try:
+                normalized = text_backfill.local_values(candidate)
+            except Exception:
+                normalized = {}
+        if result is not None:
+            block_reason = ""
+        elif existing_row and self._combined_actions:
+            block_reason = upload_action.row_update_block_reason(
+                plan, candidate, mode=mode, field_rule=rule,
+                manual_remark=manual_remark)
+        elif existing_row:
+            block_reason = upload_action.upload_block_reason(plan, candidate, mode=mode)
+        else:
+            block_reason = upload_action.upload_block_reason(plan, candidate, mode=mode)
         if existing_row:
             local_n = len(candidate.local_image_files)
             cloud_n = self._effective_cloud_count(candidate)
@@ -1135,29 +1865,58 @@ class TcdocBackfillDialog(QDialog):
             mismatch_titles = getattr(candidate, "cloud_mismatch_titles", ()) or ()
             examples = "、".join(mismatch_titles[:2])
             if candidate.status == upload_plan.STATUS_COVER_MISMATCH:
-                if result is not None and result[0] == "已覆盖":
+                if result is not None and result[0].startswith("已覆盖"):
                     conclusion_tail = (f"本地 {local_n} 张 / 云端原 {candidate.cloud_image_count} 张，"
                                        f"封面异常 → 本次已覆盖为本地全部图片并读回校验")
                 elif result is not None:
                     conclusion_tail = (f"本地 {local_n} 张 / 云端 {cloud_n} 张，"
                                        f"封面异常 → 本次结果：{result[0]}")
                 elif replace:
+                    changes_now = self._effective_text_changes(candidate, rule)
+                    field_suffix = (
+                        "；并按生效规则先回填选中字段、追加更改备注"
+                        if changes_now or manual_remark.strip() else "（不改其它字段）")
                     conclusion_tail = (
                         f"云端 {cloud_n} 张中 {mismatch_n} 张日期/标题不符 → "
-                        f"确认后用本地全部 {local_n} 张覆盖替换并读回校验（不改其它字段）")
+                        f"确认后用本地全部 {local_n} 张覆盖替换并读回校验{field_suffix}")
                 else:
                     conclusion_tail = (
                         f"云端 {cloud_n} 张中 {mismatch_n} 张日期/标题不符；"
                         "追加方式不会清除已有旧图 → 请将「补图方式」切换为覆盖后修复")
-            elif missing_n:
-                if replace:
+            elif candidate.status == upload_plan.STATUS_TEXT_BACKFILL:
+                changes_now = self._effective_text_changes(candidate, rule)
+                field_names = "、".join(change["label"] for change in changes_now) or "无"
+                if result is not None:
                     conclusion_tail = (
-                        f"本地 {local_n} 张 / 云端 {cloud_n} 张，云端缺图 {missing_n} 张 → "
-                        f"确认后用本地全部 {local_n} 张覆盖替换并读回校验（不改其它字段）")
+                        f"本地 {local_n} 张 / 云端 {cloud_n} 张，图片数量已齐 → "
+                        f"本次结果：{result[0]}")
+                elif changes_now or manual_remark.strip():
+                    conclusion_tail = (
+                        f"本地 {local_n} 张 / 云端 {cloud_n} 张，图片数量已齐；"
+                        f"选中字段待回填 {len(changes_now)} 项（{field_names}）"
+                        + ("，另有手动备注" if manual_remark.strip() else "")
+                        + " → 确认后回填选中字段、自动追加更改备注并读回校验")
                 else:
                     conclusion_tail = (
+                        f"本地 {local_n} 张 / 云端 {cloud_n} 张，图片数量已齐；"
+                        "当前生效规则下无需回填")
+            elif missing_n:
+                changes_now = self._effective_text_changes(candidate, rule)
+                if replace:
+                    field_suffix = (
+                        "；并按生效规则先回填选中字段、追加更改备注"
+                        if changes_now or manual_remark.strip() else "（不改其它字段）")
+                    conclusion_tail = (
                         f"本地 {local_n} 张 / 云端 {cloud_n} 张，云端缺图 {missing_n} 张 → "
-                        f"确认后仅追加缺少的 {missing_n} 张图片并读回校验（不覆盖已有图片与其它字段）")
+                        f"确认后用本地全部 {local_n} 张覆盖替换并读回校验{field_suffix}")
+                else:
+                    field_suffix = (
+                        "；并按生效规则先回填选中字段、追加更改备注"
+                        if changes_now or manual_remark.strip() else "（不修改其它字段）")
+                    conclusion_tail = (
+                        f"本地 {local_n} 张 / 云端 {cloud_n} 张，云端缺图 {missing_n} 张 → "
+                        f"确认后仅追加缺少的 {missing_n} 张图片并读回校验（不覆盖已有图片）"
+                        f"{field_suffix}")
             else:
                 conclusion_tail = (
                     f"本地 {local_n} 张 / 云端 {cloud_n} 张，图片数量已齐"
@@ -1177,14 +1936,14 @@ class TcdocBackfillDialog(QDialog):
             elif replace:
                 lines.append(
                     f"  - 封面图：云端已有 {cloud_n} 张，确认后整列替换为本地全部 {local_n} 张"
-                    "（不保留云端旧图，其它字段不变）")
+                    "（不保留云端旧图；选中字段按回填规则单独写入）")
             elif missing_n:
                 lines.append(f"  - 封面图：云端已有 {cloud_n} 张，不覆盖、不删除")
             else:
                 lines.append(
                     f"  - 封面图：云端已有 {cloud_n} 张，数量已齐，无需再追加"
                     + ("（封面异常需切换覆盖修复）" if mismatch_n and result is None else ""))
-            if result is not None and result[0] == "已覆盖":
+            if result is not None and result[0].startswith("已覆盖") and replace:
                 lines.append("  - 待覆盖图片：0 张（本次已覆盖并读回）")
             elif replace:
                 lines.append(
@@ -1209,14 +1968,21 @@ class TcdocBackfillDialog(QDialog):
                 "确认窗内可补改可写字段）")
             lines.append("【差异】本地有值 / 云端无值（待新增）：")
         fields = [
-            ("平台", label),
-            ("类型", candidate.local_type or _KIND_LABELS.get(candidate.kind, candidate.kind)),
+            ("平台", normalized.get("platform") or label),
+            ("类型", normalized.get("kind")
+             or candidate.local_type or _KIND_LABELS.get(candidate.kind, candidate.kind)),
             ("视频ID", candidate.video_id or "（空）"),
-            ("标题", _one_line(candidate.title, 120)),
-            ("正文", _one_line(_cell_text((candidate.local_item or {}).get("正文")), 120)),
-            ("作者", _one_line(_cell_text((candidate.local_item or {}).get("作者")), 60)),
-            ("发布时间", candidate.publish_date or "（空）"),
-            ("链接", candidate.page_url or "（空）"),
+            ("标题", _one_line(normalized.get("title") or candidate.title, 120)),
+            ("正文", _one_line(normalized.get("content")
+                              or _cell_text((candidate.local_item or {}).get("正文")), 120)),
+            ("作者", _one_line(normalized.get("author")
+                              or _cell_text((candidate.local_item or {}).get("作者")), 60)),
+            ("发布时间", normalized.get("published_at")
+             or candidate.publish_date or "（空）"),
+            ("发布位置", normalized.get("position") or "（空）"),
+            ("作品时长", normalized.get("duration") or "（空）"),
+            ("链接", normalized.get("link") or candidate.page_url or "（空）"),
+            ("动态链接(b站)", normalized.get("dyn_link") or "（空）"),
             ("原始URL", _one_line(_cell_text((candidate.local_item or {}).get("原始URL")), 120)),
             ("封面URL", candidate.local_cover_url or "（空）"),
         ]
@@ -1240,12 +2006,45 @@ class TcdocBackfillDialog(QDialog):
             lines.append(f"【身份】同平台身份键：{'、'.join(candidate.identity_keys)}")
         else:
             lines.append("【身份】本地没有稳定身份键；只按标题/正文 + 日期 ±1 天读比对，不能新增整条。")
+        if existing_row and rule is not None:
+            lines.append("")
+            rule_source = ("单条单独调整（优先于固定上传规则）"
+                           if self._upload_key(candidate) in self._row_rules
+                           else "固定上传规则")
+            lines.append(
+                f"【字段回填规则】{rule_source} · {text_backfill.rule_label(rule)}")
+            lines.append("【字段差异】")
+            change_map = text_backfill.field_changes(candidate, rule)
+            for change in change_map.values():
+                tone = change["tone"]
+                tone_text = {"success": "相同", "warning": "部分相同/同日期",
+                             "danger": "不同"}.get(tone, "本地无值")
+                if change["actionable"]:
+                    state = "已勾选，可回填"
+                elif not change["selected"]:
+                    state = "未勾选，不写入"
+                else:
+                    state = "无需回填：" + change["note"]
+                local_short = _one_line(change["local"] or "（空）", 70)
+                cloud_short = _one_line(change["cloud"] or "（空）", 70)
+                lines.append(
+                    f"  · {change['label']} → 云端「{change['target']}」："
+                    f"本地「{local_short}」 / 云端「{cloud_short}」 · {tone_text}（{state}）")
+            lines.append(
+                "【备注】仅手工输入："
+                + (_one_line(manual_remark, 80) if manual_remark.strip() else "（未填写）")
+                + "；写入时保留云端原备注并另起一行追加"
+                "「自动推送程序更改YYYY-MM-DD HH:mm:ss」（北京时间，秒级）")
         if result is not None:
             lines.append(f"【本次结果】{result[0]}：{result[1]}")
         elif block_reason:
             lines.append(f"【不可执行】{block_reason}")
         elif existing_row:
-            if replace:
+            if self._combined_actions:
+                lines.append(
+                    "【操作】点击下方主按钮后，在同一位置再次点击确认：实时核验云端该行，"
+                    "按当前生效规则执行所选图片/字段/备注更新并读回；单条写入，不批量。")
+            elif replace:
                 lines.append(
                     "【操作】点击下方「覆盖封面为本地图片」：先实时核验云端并完成写前刷新，"
                     "确认后单条用本地全部图片替换云端该行「封面图」并读回；不修改其它字段，不批量。")
@@ -1268,7 +2067,7 @@ class TcdocBackfillDialog(QDialog):
             self.compare_title.setText("当前比对条目")
             self.cloud_table.setRowCount(0)
             self.local_table.setRowCount(0)
-            self.diff_box.setPlainText(empty_message or "没有可回录条目。")
+            self._set_diff_text(empty_message or "没有可回录条目。")
             self.return_button.setVisible(False)
             return
         self._view_candidate = candidate
@@ -1294,8 +2093,213 @@ class TcdocBackfillDialog(QDialog):
         if not index.isValid() or not (0 <= index.row() < len(self._entry_candidates)):
             return
         candidate = self._entry_candidates[index.row()]
+        self._clear_cover_confirm()
         self._view_candidate = candidate
         self._render_candidate(candidate)
+        self._sync_controls()
+
+    # -------------------- Field rules / checked scope / manual remark --------------------
+
+    def _load_rule_editor_for(self, candidate):
+        if not isinstance(candidate, upload_plan.LocalUploadCandidate):
+            return
+        key = self._upload_key(candidate)
+        if self._rule_editor_candidate is not candidate:
+            self._rule_editor_loading = True
+            try:
+                self.manual_remark_edit.setText(self._manual_remarks.get(key, ""))
+            finally:
+                self._rule_editor_loading = False
+        self._rule_editor_candidate = candidate
+        # 顶部回填字段固定为全局上传规则，不随所选条目的单独调整而改变。
+        self._rule_editor_time_mode = self._default_rule.time_mode
+        self._rule_editor_loading = True
+        try:
+            for canonical, check in self.rule_checks.items():
+                check.setChecked(self._default_rule.has(canonical))
+        finally:
+            self._rule_editor_loading = False
+        self._update_rule_controls()
+
+    def _editor_rule(self) -> text_backfill.FieldRule:
+        fields = tuple(
+            canonical for canonical in text_backfill.CANONICAL_FIELDS
+            if self.rule_checks[canonical].isChecked())
+        return text_backfill.FieldRule(fields, self._rule_editor_time_mode)
+
+    def _on_local_field_item_changed(self, item):
+        """本地对比表「字段」前的复选框：只单独调整当前条，不改顶部固定规则。"""
+        if self._rule_editor_loading or item is None or item.column() != 0:
+            return
+        field_item = self.local_table.item(item.row(), 1)
+        if field_item is None:
+            return
+        field_text = field_item.text()
+        canonical = self._LOCAL_FIELD_RULE_KEYS.get(field_text)
+        candidate = self._view_candidate
+        if canonical is None or not isinstance(candidate, upload_plan.LocalUploadCandidate):
+            return
+        checked = item.checkState() == Qt.CheckState.Checked
+        effective = self._effective_rule(candidate)
+        if effective.has(canonical) == checked:
+            return
+        self._apply_single_candidate_rule(candidate, effective.toggle(canonical))
+
+    def _on_rule_control_changed(self, *_args):
+        if self._rule_editor_loading:
+            return
+        self._apply_rule_editor_change(self._editor_rule())
+
+    def _toggle_time_mode(self):
+        if self._rule_editor_loading:
+            return
+        current = self._editor_rule().next_time_mode()
+        self._apply_rule_editor_change(current)
+
+    def _refresh_after_rule_change(self, selected):
+        self._clear_cover_confirm()
+        self._refresh_visible_entries()
+        row = self._visible_index.get(id(selected)) if selected is not None else None
+        if row is None and self._entry_candidates:
+            selected = self._entry_candidates[0]
+            row = 0
+        if row is None:
+            selected = None
+            self.entries_table.clearSelection()
+        else:
+            self.entries_table.selectRow(row)
+            self.entries_table.scrollTo(self.entry_model.index(row, 0))
+        self._view_candidate = selected
+        self._render_candidate(selected)
+        self._sync_controls()
+
+    def _apply_rule_editor_change(self, new_rule: text_backfill.FieldRule):
+        """顶部回填字段：修改固定上传规则，单条单独调整保留并优先。"""
+        current = self._view_candidate if isinstance(
+            self._view_candidate, upload_plan.LocalUploadCandidate) else None
+        self._default_rule = new_rule
+        self._rule_editor_time_mode = new_rule.time_mode
+        for key, row_rule in list(self._row_rules.items()):
+            if row_rule == new_rule:
+                self._row_rules.pop(key, None)
+        self._refresh_after_rule_change(current)
+
+    def _apply_single_candidate_rule(self, candidate, new_rule: text_backfill.FieldRule):
+        """本地表行前复选框：只改当前条，等于固定规则时清除单条调整。"""
+        key = self._upload_key(candidate)
+        if new_rule == self._default_rule:
+            self._row_rules.pop(key, None)
+        else:
+            self._row_rules[key] = new_rule
+        self._refresh_after_rule_change(candidate)
+
+    def _restore_default_rule(self):
+        keys = set(self._checked_keys)
+        if not keys and isinstance(self._view_candidate, upload_plan.LocalUploadCandidate):
+            keys.add(self._upload_key(self._view_candidate))
+        for key in keys:
+            self._row_rules.pop(key, None)
+        self._clear_cover_confirm()
+        if isinstance(self._view_candidate, upload_plan.LocalUploadCandidate):
+            self._load_rule_editor_for(self._view_candidate)
+        self._refresh_visible_entries()
+        self._render_candidate(self._view_candidate)
+        self._sync_controls()
+
+    def _set_candidate_checked(self, candidate, checked: bool):
+        key = self._upload_key(candidate)
+        if checked:
+            self._checked_keys.add(key)
+        else:
+            self._checked_keys.discard(key)
+        self._clear_cover_confirm()
+        self._update_rule_controls()
+        self.entry_model.refresh()
+
+    def _set_all_visible_checked(self, checked: bool):
+        if not isinstance(self._plan, upload_plan.LocalUploadPlan):
+            return
+        if checked:
+            for candidate in self._entry_candidates:
+                self._checked_keys.add(self._upload_key(candidate))
+        else:
+            self._checked_keys.clear()
+        self._clear_cover_confirm()
+        self._update_rule_controls()
+        self.entry_model.refresh()
+
+    def _on_manual_remark_changed(self, text: str):
+        if self._rule_editor_loading:
+            return
+        candidate = self._view_candidate
+        if not isinstance(candidate, upload_plan.LocalUploadCandidate):
+            return
+        key = self._upload_key(candidate)
+        if text:
+            self._manual_remarks[key] = text
+        else:
+            self._manual_remarks.pop(key, None)
+        self._clear_cover_confirm()
+        if self._plan is not None:
+            self._set_diff_text(self._difference_text_upload(candidate))
+        self._sync_controls()
+
+    def _update_rule_controls(self):
+        time_label = text_backfill.TIME_MODE_LABELS.get(
+            self._rule_editor_time_mode, self._rule_editor_time_mode)
+        next_label = text_backfill.TIME_MODE_LABELS.get(
+            self._editor_rule().next_time_mode().time_mode, "")
+        self.time_mode_button.setText(f"发布时间：{time_label}")
+        self.time_mode_button.setToolTip(f"点击切换发布时间比对模式（下一档：{next_label}）")
+        current = self._view_candidate if isinstance(
+            self._view_candidate, upload_plan.LocalUploadCandidate) else None
+        self.rule_source_label.setText(
+            f"固定上传规则：{text_backfill.rule_label(self._default_rule)}")
+        if self._checked_keys:
+            self.checked_label.setText(f"已勾选 {len(self._checked_keys)} 条")
+        else:
+            self.checked_label.setText("")
+        self.restore_rule_button.setEnabled(
+            bool(self._checked_keys)
+            or (current is not None and self._upload_key(current) in self._row_rules))
+
+    def _entry_sort_key(self, candidate, column: int):
+        if column == 0:
+            status = self._display_status(candidate)
+            priority = {"danger": 0, "warning": 1, "success": 2}.get(_status_tone(status), 3)
+            return table_sort.sort_key(f"{priority}{status}")
+        if column == 1:
+            return table_sort.sort_key(
+                backfill.PLATFORM_LABELS.get(candidate.platform, candidate.platform))
+        if column == 2:
+            return table_sort.sort_key(candidate.publish_date or "")
+        if column == 3:
+            return table_sort.sort_key(candidate.title or "")
+        if column == 4:
+            if isinstance(candidate, upload_plan.LocalUploadCandidate):
+                local_n = len(candidate.local_image_files)
+                if local_n:
+                    cloud_n = self._effective_cloud_count(candidate)
+                    return (0, float(local_n * 100000 + min(99999, cloud_n)))
+                return table_sort.sort_key(self._upload_image_cell(candidate))
+            return table_sort.sort_key(self._candidate_basis_label(candidate))
+        return table_sort.sort_key("")
+
+    def _on_entry_sort(self, column: int, ascending: bool):
+        selected = self._view_candidate
+        self._refresh_visible_entries()
+        row = self._visible_index.get(id(selected)) if selected is not None else None
+        if row is None and self._entry_candidates:
+            selected = self._entry_candidates[0]
+            row = 0
+        if row is None:
+            selected = None
+            self.entries_table.clearSelection()
+        else:
+            self.entries_table.selectRow(row)
+            self.entries_table.scrollTo(self.entry_model.index(row, 0))
+        self._view_candidate = selected
+        self._render_candidate(selected)
         self._sync_controls()
 
     def _return_to_current(self):
@@ -1326,12 +2330,23 @@ class TcdocBackfillDialog(QDialog):
 
     def _display_status(self, candidate) -> str:
         if isinstance(candidate, upload_plan.LocalUploadCandidate):
-            result = self._upload_results.get(self._upload_key(candidate))
+            key = self._upload_key(candidate)
+            result = self._upload_results.get(key)
             if result is not None:
                 return result[0]
+            if key in self._cover_active:
+                return "处理中"
+            if any(task.key == key for task in self._cover_pending):
+                return "排队中"
             if (self._mode == "running" and self._action_kind
                     and candidate is self._action_candidate):
                 return "处理中"
+            manual = str(self._manual_remarks.get(key) or "").strip()
+            if (candidate.status == upload_plan.STATUS_TEXT_BACKFILL
+                    and self._combined_actions
+                    and not self._effective_text_changes(candidate)
+                    and not manual):
+                return "云端已有"
             return upload_plan.STATUS_LABELS.get(candidate.status, "待处理")
         if candidate is self._current_candidate:
             if self._mode == "running":
@@ -1356,6 +2371,32 @@ class TcdocBackfillDialog(QDialog):
             self.filter_info_label.setText("")
             return
         if isinstance(self._plan, upload_plan.LocalUploadPlan):
+            active_n = len(self._cover_active)
+            pending_n = len(self._cover_pending)
+            if active_n or pending_n:
+                view_key = None
+                if isinstance(self._view_candidate, upload_plan.LocalUploadCandidate):
+                    view_key = self._upload_key(self._view_candidate)
+                task = self._cover_active.get(view_key) if view_key else None
+                if task is None and self._cover_active:
+                    task = next(iter(self._cover_active.values()))
+                progress = task.progress if task is not None and isinstance(task.progress, dict) else {}
+                done, total = progress.get("done"), progress.get("total")
+                if isinstance(total, int) and total > 0 and isinstance(done, int):
+                    self.progress_bar.setRange(0, total)
+                    self.progress_bar.setValue(max(0, min(done, total)))
+                    self.progress_bar.setFormat("%v / %m 张")
+                else:
+                    self.progress_bar.setRange(0, 0)
+                    self.progress_bar.setFormat("并行处理中")
+                message = str(progress.get("message") or "正在实时核验/写入并读回")
+                tail = f"，等待 {pending_n} 条" if pending_n else ""
+                self.progress_label.setText(
+                    f"排队模式：处理中 {active_n}/{_MAX_PARALLEL_COVERS} 条{tail}；{message}")
+                self.filter_info_label.setText(
+                    f"当前筛选 {_format_count(len(self._entry_candidates))} 条 · "
+                    f"并行 {active_n} 条" + (f"，等待 {pending_n} 条" if pending_n else ""))
+                return
             if (mode == "running" and self._action_kind in ("upload", "cover")
                     and isinstance(self._action_progress, dict)):
                 progress = self._action_progress
@@ -1368,7 +2409,10 @@ class TcdocBackfillDialog(QDialog):
                     self.progress_bar.setRange(0, 0)
                     self.progress_bar.setFormat("处理中")
                 message = str(progress.get("message") or "正在处理当前条目（单条核验/写入并读回）")
-                if self._action_kind == "cover":
+                if (self._action_kind == "cover" and self._combined_actions
+                        and self._action_row_kind == "text"):
+                    prefix = "字段回填整体进度"
+                elif self._action_kind == "cover":
                     prefix = ("封面覆盖整体进度" if self._action_cover_mode == "replace"
                               else "补图整体进度")
                 else:
@@ -1376,7 +2420,8 @@ class TcdocBackfillDialog(QDialog):
                 self.progress_label.setText(f"{prefix}：{message}")
                 self.filter_info_label.setText("")
                 return
-            total = self._plan.total_candidates
+            total = (int(self._plan.total_candidates)
+                     + int(getattr(self._plan, "total_text_backfill", 0) or 0))
             visible = len(self._entry_candidates)
             self.progress_bar.setRange(0, max(1, total))
             self.progress_bar.setValue(min(visible, max(1, total)))
@@ -1390,17 +2435,22 @@ class TcdocBackfillDialog(QDialog):
             mismatch_total = int(getattr(self._plan, "total_cover_mismatch", 0) or 0)
             if mismatch_total:
                 parts.append(f"封面异常 {_format_count(mismatch_total)} 条")
+            text_total = int(getattr(self._plan, "total_text_backfill", 0) or 0)
+            if text_total:
+                parts.append(f"字段待回填 {_format_count(text_total)} 条（按当前规则动态筛选）")
             if self._platform_filter is not None:
                 label = backfill.PLATFORM_LABELS.get(self._platform_filter, self._platform_filter)
                 parts.append(f"当前平台：{label}")
             if self._image_filter != "all":
-                parts.append(f"当前图片筛选：{self._filter_label()}")
+                parts.append(f"当前筛选：{self._filter_label()}")
             if self._upload_results:
                 parts.append(f"本次已处理 {_format_count(len(self._upload_results))} 条")
             if self._completed_cover_keys:
                 parts.append(f"本次已补图 {_format_count(len(self._completed_cover_keys))} 条")
             if self._cleared_cover_keys:
                 parts.append(f"已清除 {_format_count(len(self._cleared_cover_keys))} 条")
+            if self._queue_mode:
+                parts.append(f"排队模式已开启（最多 {_MAX_PARALLEL_COVERS} 条并行）")
             if mode == "running" and self._action_kind in ("upload", "cover"):
                 parts.append("正在处理当前条目（单条核验/写入并读回）")
             parts.append(f"显示 {_format_count(visible)} 条（单条确认写入，不批量）")
@@ -1447,9 +2497,73 @@ class TcdocBackfillDialog(QDialog):
             "追加：保留云端已有图片，只补缺少的图片；\n"
             "覆盖：用本地全部图片替换该行云端封面图，不修改其它字段")
 
+    def _clear_cover_confirm(self):
+        self._confirm_cover_key = None
+        self._confirm_cover_mode = ""
+        self._confirm_action_kind = ""
+        self._confirm_rule_sig = ()
+
+    def _primary_action_kind(self, candidate) -> str:
+        if candidate.status == upload_plan.STATUS_UPLOAD:
+            return "upload"
+        if candidate.status in (upload_plan.STATUS_MISSING_COVER,
+                                upload_plan.STATUS_COVER_MISMATCH):
+            return "cover"
+        if candidate.status == upload_plan.STATUS_TEXT_BACKFILL:
+            return "text"
+        if self._combined_actions and self._effective_text_changes(candidate):
+            return "text"
+        return "cover"
+
+    def _cover_confirm_pending(self, candidate, mode: str) -> bool:
+        if (self._confirm_cover_key != self._upload_key(candidate)
+                or self._confirm_cover_mode != mode):
+            return False
+        if not self._combined_actions:
+            return True
+        key = self._upload_key(candidate)
+        rule = self._effective_rule(candidate)
+        manual = self._manual_remarks.get(key, "")
+        signature = (self._primary_action_kind(candidate), rule.signature(manual))
+        return (self._confirm_action_kind == signature[0]
+                and self._confirm_rule_sig == signature[1])
+
+    def _update_queue_mode_button(self):
+        if not hasattr(self, "queue_mode_button"):
+            return
+        if self._queue_mode:
+            self.queue_mode_button.setText(
+                f"排队模式：开（最多 {_MAX_PARALLEL_COVERS} 条并行）")
+            self.queue_mode_button.setToolTip(
+                f"当前已开启：补图/覆盖最多 {_MAX_PARALLEL_COVERS} 条任务并行排队，"
+                "上传时仍可筛选下一条并继续排队；实时预览可并行，实际写云端按既有上传互斥逐条提交。"
+                "点击关闭排队模式。\n待上云新增整条仍在独立确认窗口单条执行。")
+        else:
+            self.queue_mode_button.setText("排队模式：关")
+            self.queue_mode_button.setToolTip(
+                f"点击开启排队模式：补图/覆盖写回在后台最多 {_MAX_PARALLEL_COVERS} 条并行，"
+                "期间可继续筛选下一条并点击确认；当前仍为单条串行，完成后才可操作下一条。")
+
+    def _toggle_queue_mode(self):
+        if self._mode != "ready" or not isinstance(self._plan, upload_plan.LocalUploadPlan):
+            return
+        if self._cover_active or self._cover_pending:
+            return
+        self._queue_mode = not self._queue_mode
+        self._clear_cover_confirm()
+        self._update_queue_mode_button()
+        if self._queue_mode:
+            self.note_label.setText(
+                f"已开启排队模式：补图/覆盖最多 {_MAX_PARALLEL_COVERS} 条并行，"
+                "上传时仍可筛选下一条；每条写入前实时核验、写后读回，未知结果不自动重试。")
+        else:
+            self.note_label.setText("已关闭排队模式：补图/覆盖恢复单条串行。")
+        self._sync_controls()
+
     def _toggle_cover_mode(self):
         if self._mode != "ready" or not isinstance(self._plan, upload_plan.LocalUploadPlan):
             return
+        self._clear_cover_confirm()
         self._cover_mode_value = "replace" if self._cover_mode_value == "append" else "append"
         self._update_cover_mode_button()
         self._on_cover_mode_changed()
@@ -1467,6 +2581,7 @@ class TcdocBackfillDialog(QDialog):
             return
         self._platform_filter = self.platform_combo.currentData()
         self._image_filter = self.filter_combo.currentData() or "all"
+        self._clear_cover_confirm()
         self.platform_combo.setToolTip(self.platform_combo.currentText())
         if isinstance(self._plan, upload_plan.LocalUploadPlan):
             self._refresh_visible_entries()
@@ -1479,7 +2594,7 @@ class TcdocBackfillDialog(QDialog):
                 self._view_candidate = None
                 self.entries_table.clearSelection()
                 self._render_candidate(None)
-                self.diff_box.setPlainText("当前筛选没有待处理条目。")
+                self._set_diff_text("当前筛选没有待处理条目。")
             self._sync_controls()
             return
         self._reset_queue()
@@ -1487,7 +2602,7 @@ class TcdocBackfillDialog(QDialog):
             label = ("全部平台" if self._platform_filter is None
                      else backfill.PLATFORM_LABELS.get(self._platform_filter, self._platform_filter))
             filter_text = ("" if self._image_filter == "all"
-                           else f"，图片筛选：{self._filter_label()}")
+                           else f"，筛选：{self._filter_label()}")
             self.note_label.setText(
                 f"已筛选：{label}{filter_text}，剩余 {_format_count(len(self._queue))} 条待逐条确认。"
                 "点击「确认回录本条」逐条校验写入。")
@@ -1518,9 +2633,10 @@ class TcdocBackfillDialog(QDialog):
     def _action_error_text(self, err) -> str:
         text = str(err or "").strip()
         markers = (
-            "腾讯文档", "本地", "云端", "封面", "图片", "快照", "校验", "上云",
-            "记录", "刷新", "标题", "日期", "链接", "身份", "导出目录", "核对",
-            "人工", "停止", "未刷新", "目标", "阻止", "未写入", "授权",
+            "腾讯文档", "本地", "云端", "封面", "图片", "字段", "备注", "正文", "作者",
+            "快照", "校验", "上云", "记录", "刷新", "标题", "日期", "链接", "身份",
+            "导出目录", "核对", "人工", "停止", "未刷新", "目标", "阻止", "未写入", "授权",
+            "官方接口", "ret=", "另一个上传任务", "未确认", "未完成",
         )
         if text and any(marker in text for marker in markers):
             if len(text) <= 240:
@@ -1530,6 +2646,17 @@ class TcdocBackfillDialog(QDialog):
 
     def _on_action_progress(self, event):
         if self._closed or not isinstance(event, dict):
+            return
+        if "__queue_key__" in event:
+            payload = dict(event)
+            key = payload.pop("__queue_key__", None)
+            task = self._cover_active.get(key)
+            if task is not None:
+                task.progress = payload
+                message = str(payload.get("message") or "").strip()
+                if message and self._view_candidate is task.candidate:
+                    self.note_label.setText(message)
+                self._update_progress()
             return
         if self._mode != "running" or self._action_kind != "cover":
             return
@@ -1545,6 +2672,12 @@ class TcdocBackfillDialog(QDialog):
         self._action_candidate = None
         self._action_progress = None
         self._action_cover_mode = "append"
+        self._action_row_kind = "cover"
+        self._action_rule = None
+        self._action_manual_remark = ""
+        self._action_row_kind = "cover"
+        self._action_rule = None
+        self._action_manual_remark = ""
         self._upload_outcome = None
         if isinstance(self._view_candidate, upload_plan.LocalUploadCandidate):
             self._render_candidate(self._view_candidate)
@@ -1553,36 +2686,182 @@ class TcdocBackfillDialog(QDialog):
         if candidate is None:
             return
 
+    def _next_actionable_upload_candidate(self, current):
+        """按当前筛选/排序顺序找下一条未完成且未在排队中的条目，末尾回到开头。"""
+        if not isinstance(self._plan, upload_plan.LocalUploadPlan):
+            return None
+        entries = list(self._entry_candidates)
+        if not entries:
+            return None
+        current_key = self._upload_key(current) if isinstance(
+            current, upload_plan.LocalUploadCandidate) else None
+        start = None
+        for index, item in enumerate(entries):
+            if item is current or (current_key is not None
+                                   and isinstance(item, upload_plan.LocalUploadCandidate)
+                                   and self._upload_key(item) == current_key):
+                start = index
+                break
+        if start is None:
+            ordered = entries
+        else:
+            ordered = entries[start + 1:] + entries[:start]
+        for item in ordered:
+            if not isinstance(item, upload_plan.LocalUploadCandidate):
+                continue
+            key = self._upload_key(item)
+            if key in self._upload_results:
+                continue
+            if self._cover_task_for_key(key) is not None:
+                continue
+            return item
+        return None
+
+    def _select_next_upload_candidate(self) -> bool:
+        if self._mode != "ready" or not isinstance(self._plan, upload_plan.LocalUploadPlan):
+            return False
+        target = self._next_actionable_upload_candidate(self._view_candidate)
+        if target is None:
+            return False
+        self._clear_cover_confirm()
+        self._view_candidate = target
+        row = self._visible_index.get(id(target))
+        if row is not None:
+            self.entries_table.selectRow(row)
+            self.entries_table.scrollTo(self.entry_model.index(row, 0))
+        self._render_candidate(target)
+        label = backfill.PLATFORM_LABELS.get(target.platform, target.platform)
+        self.note_label.setText(
+            f"已切换到下一条：{label} · {target.publish_date or '日期未知'} · "
+            f"{_one_line(target.title, 24)}（{self._display_status(target)}）；请确认后写入。")
+        self._sync_controls()
+        return True
+
     def _start_upload_action(self):
         if self._mode != "ready" or not isinstance(self._plan, upload_plan.LocalUploadPlan):
             return
         candidate = self._view_candidate
         if not isinstance(candidate, upload_plan.LocalUploadCandidate):
             return
-        if self._upload_key(candidate) in self._upload_results:
+        key = self._upload_key(candidate)
+        if key in self._upload_results or self._cover_task_for_key(key) is not None:
+            if not self._select_next_upload_candidate() and key in self._upload_results:
+                self.note_label.setText("当前筛选下没有待处理的下一条。")
+                self._sync_controls()
             return
         mode = self._cover_mode()
+        rule = self._effective_rule(candidate) if self._combined_actions else None
+        manual = self._manual_remarks.get(key, "") if self._combined_actions else ""
         try:
-            reason = upload_action.upload_block_reason(self._plan, candidate, mode=mode)
-            if reason:
-                raise upload_action.UploadActionError(reason)
-            if candidate.status == upload_plan.STATUS_UPLOAD:
-                entry = upload_action.entry_from_candidate(self._plan, candidate)
-            elif candidate.status in (upload_plan.STATUS_MISSING_COVER,
-                                      upload_plan.STATUS_COVER_MISMATCH):
+            if self._combined_actions and candidate.status != upload_plan.STATUS_UPLOAD:
+                reason = upload_action.row_update_block_reason(
+                    self._plan, candidate, mode=mode,
+                    field_rule=rule, manual_remark=manual)
+                if reason:
+                    raise upload_action.UploadActionError(reason)
                 entry = None
             else:
-                raise upload_action.UploadActionError("该条目状态不支持上云写操作")
+                reason = upload_action.upload_block_reason(
+                    self._plan, candidate, mode=mode)
+                if reason:
+                    raise upload_action.UploadActionError(reason)
+                if candidate.status == upload_plan.STATUS_UPLOAD:
+                    entry = upload_action.entry_from_candidate(self._plan, candidate)
+                elif candidate.status in (upload_plan.STATUS_MISSING_COVER,
+                                          upload_plan.STATUS_COVER_MISMATCH):
+                    entry = None
+                else:
+                    raise upload_action.UploadActionError("该条目状态不支持上云写操作")
         except Exception as err:
+            self._clear_cover_confirm()
             self.note_label.setText("不能执行：" + self._action_error_text(err))
             self._sync_controls()
             return
+        if candidate.status == upload_plan.STATUS_UPLOAD:
+            self._clear_cover_confirm()
+            self._begin_upload_action(candidate, entry)
+            return
+        action_kind = self._primary_action_kind(candidate) if self._combined_actions else "cover"
+        if self._combined_actions:
+            rule_sig = rule.signature(manual)
+            if not self._cover_confirm_pending(candidate, mode):
+                self._confirm_cover_key = key
+                self._confirm_cover_mode = mode
+                self._confirm_action_kind = action_kind
+                self._confirm_rule_sig = rule_sig
+                changes = self._effective_text_changes(candidate, rule)
+                field_text = "、".join(change["label"] for change in changes)
+                if action_kind == "text":
+                    if changes:
+                        prompt = (
+                            f"请再次点击同一按钮确认：回填云端第 {candidate.cloud_row_no} 行"
+                            f"选中的 {len(changes)} 个字段（{field_text}），并追加"
+                            "「自动推送程序更改YYYY-MM-DD HH:mm:ss」备注后读回校验；本次尚未写入。")
+                    else:
+                        prompt = (
+                            f"请再次点击同一按钮确认：向云端第 {candidate.cloud_row_no} 行"
+                            "写入手工备注并追加「自动推送程序更改YYYY-MM-DD HH:mm:ss」"
+                            "备注后读回校验；本次尚未写入。")
+                else:
+                    parts = []
+                    if candidate.status == upload_plan.STATUS_COVER_MISMATCH:
+                        parts.append(
+                            f"用本地全部 {len(candidate.local_image_files)} 张图片覆盖云端封面")
+                    else:
+                        parts.append(
+                            f"追加缺少的 {max(1, candidate.missing_image_count)} 张图片")
+                    if changes:
+                        parts.append(f"回填 {len(changes)} 个选中字段（{field_text}）")
+                    if manual.strip():
+                        parts.append("写入手工备注")
+                    parts.append("追加「自动推送程序更改YYYY-MM-DD HH:mm:ss」备注")
+                    prompt = (
+                        "请再次点击同一按钮确认：向云端第 "
+                        f"{candidate.cloud_row_no} 行" + "、".join(parts)
+                        + "并读回校验；本次尚未写入。")
+                self.note_label.setText(prompt)
+                self._render_candidate(candidate)
+                self._sync_controls()
+                return
+            self._clear_cover_confirm()
+            if self._queue_mode:
+                self._enqueue_cover_action(
+                    candidate, mode, rule=rule, manual_remark=manual,
+                    action=action_kind)
+            else:
+                self._begin_cover_action(
+                    candidate, mode, rule=rule, manual_remark=manual,
+                    action=action_kind)
+            return
         if candidate.status in (upload_plan.STATUS_MISSING_COVER,
                                 upload_plan.STATUS_COVER_MISMATCH):
-            if not self._ask_cover_confirm(candidate, mode):
+            if not self._cover_confirm_pending(candidate, mode):
+                self._confirm_cover_key = key
+                self._confirm_cover_mode = mode
+                replace = mode == "replace"
+                local_n = len(candidate.local_image_files)
+                cloud_n = max(0, int(candidate.cloud_image_count or 0))
+                if replace:
+                    prompt = (
+                        f"请再次点击同一按钮确认：用本地全部 {local_n} 张图片覆盖云端第 "
+                        f"{candidate.cloud_row_no} 行已有 {cloud_n} 张封面图并读回校验；"
+                        "会替换云端旧图，其它字段不变，本次尚未写入。")
+                else:
+                    prompt = (
+                        f"请再次点击同一按钮确认：向云端第 {candidate.cloud_row_no} 行追加缺少的 "
+                        f"{max(1, candidate.missing_image_count)} 张图片并读回校验；"
+                        "保留云端已有图片，本次尚未写入。")
+                self.note_label.setText(prompt)
+                self._render_candidate(candidate)
+                self._sync_controls()
                 return
-            self._begin_cover_action(candidate, mode)
+            self._clear_cover_confirm()
+            if self._queue_mode:
+                self._enqueue_cover_action(candidate, mode)
+            else:
+                self._begin_cover_action(candidate, mode)
             return
+        self._clear_cover_confirm()
         self._begin_upload_action(candidate, entry)
 
     def _ask_cover_confirm(self, candidate, mode: str = "append") -> bool:
@@ -1740,27 +3019,42 @@ class TcdocBackfillDialog(QDialog):
         self.entry_model.refresh()
         self._sync_controls()
 
-    def _begin_cover_action(self, candidate, mode: str = "append"):
+    def _begin_cover_action(self, candidate, mode: str = "append", *, rule=None,
+                            manual_remark: str = "", action: str = "cover"):
         replace = mode == "replace"
         self._mode = "running"
         self._action_kind = "cover"
+        self._action_row_kind = action or "cover"
         self._action_cover_mode = mode
         self._action_candidate = candidate
+        self._action_rule = rule
+        self._action_manual_remark = manual_remark
         self._cancel = Event()
         local_total = len(getattr(candidate, "local_image_files", ()) or ())
-        self._action_progress = {
-            "phase": "checking", "done": 0, "total": local_total or None,
-            "message": (
-                "步骤 1/5 · 正在实时核验云端该行并准备覆盖为本地全部图片…"
+        if self._combined_actions and action == "text":
+            self._action_progress = {
+                "phase": "checking", "done": 0, "total": None,
+                "message": "正在实时核验云端该行并准备回填选中字段…",
+            }
+        else:
+            self._action_progress = {
+                "phase": "checking", "done": 0, "total": local_total or None,
+                "message": (
+                    "步骤 1/5 · 正在实时核验云端该行并准备覆盖为本地全部图片…"
+                    if replace else
+                    "步骤 1/5 · 正在实时核验云端该行并读取云端已有图片…"),
+            }
+        if self._combined_actions and action == "text":
+            self.note_label.setText(
+                "正在实时核验云端该行并准备回填勾选字段，写入备注更改记录…"
+                "单条写入，完成后读回校验。")
+        else:
+            self.note_label.setText(
+                "正在实时核验云端该行（匹配唯一记录）并准备用本地全部图片覆盖封面…"
+                "单条写入，完成后读回校验。"
                 if replace else
-                "步骤 1/5 · 正在实时核验云端该行并读取云端已有图片…"),
-        }
-        self.note_label.setText(
-            "正在实时核验云端该行（匹配唯一记录）并准备用本地全部图片覆盖封面…"
-            "单条写入，完成后读回校验。"
-            if replace else
-            "正在实时核验云端该行（匹配唯一记录）并准备追加缺少图片…"
-            "单条写入，完成后读回校验。")
+                "正在实时核验云端该行（匹配唯一记录）并准备追加缺少图片…"
+                "单条写入，完成后读回校验。")
         self.entry_model.refresh()
         self._sync_controls()
         plan = self._plan
@@ -1787,6 +3081,15 @@ class TcdocBackfillDialog(QDialog):
                            or parameter.kind is inspect.Parameter.VAR_KEYWORD
                            for parameter in parameters):
                         kwargs["mode"] = mode
+                    if any(parameter.name == "field_rule"
+                           or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                           for parameter in parameters):
+                        kwargs["field_rule"] = getattr(self, "_action_rule", None)
+                    if any(parameter.name == "manual_remark"
+                           or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                           for parameter in parameters):
+                        kwargs["manual_remark"] = getattr(
+                            self, "_action_manual_remark", "")
                 except (TypeError, ValueError):
                     pass
                 outcome = self._cover_applier(plan, candidate, **kwargs)
@@ -1808,13 +3111,151 @@ class TcdocBackfillDialog(QDialog):
         if task is None:
             self._cover_action_done(None, "封面任务未启动，请重试")
 
+    def _cover_outcome(self, candidate, mode, result, err, cancelled, unknown_from_worker):
+        replace = mode == "replace"
+        is_text_action = (getattr(self, "_combined_actions", False)
+                          and candidate.status == upload_plan.STATUS_TEXT_BACKFILL)
+        action_label = ("字段回填" if is_text_action
+                        else ("封面覆盖" if replace else "图片追加"))
+        failure_base = "字段回填" if is_text_action else (
+            "封面覆盖" if replace else "补缺少图片")
+        key = self._upload_key(candidate)
+        receipt = getattr(err, "receipt", None)
+        unknown = (unknown_from_worker or upload_action.is_unknown_write_error(err)
+                   or bool(isinstance(receipt, dict)
+                           and receipt.get("unknown_record_outcome")))
+        safe_error = self._action_error_text(err) if err else ""
+        if err:
+            if unknown:
+                detail = safe_error or "写入结果未知或回执异常"
+                self._upload_results[key] = ("需人工核对", detail + "；不会自动重试")
+                return (f"{action_label}结果未知或回执异常：" + detail
+                        + "。请立即人工核对腾讯文档；已停止，不会自动重试。")
+            if cancelled:
+                return f"已停止：{action_label}未完成，未进入下一条。"
+            failure_label = f"{failure_base}失败："
+            return f"{failure_label}{safe_error}。未进入下一条，可核对后重试。"
+        if not isinstance(result, dict):
+            failure_label = f"{failure_base}失败："
+            return failure_label + "未返回可核对结果，请先核对云端；本条未标记完成。"
+        updated = int(result.get("updated") or 0)
+        record_ids = [str(value) for value in result.get("record_ids") or []]
+        skipped = int(result.get("skipped") or 0)
+        action = str(result.get("action") or "")
+        if result.get("partial"):
+            detail = str(result.get("partial_error") or "后续字段/备注未完成")
+            if str(result.get("partial_stage") or "") == "cover_after_text":
+                fields = [str(name) for name in result.get("fields_written") or []]
+                prefix = "、".join(fields) + "已回填并读回" if fields else "字段已回填并读回"
+                if result.get("unknown_record_outcome"):
+                    self._upload_results[key] = (
+                        "需人工核对", f"{prefix}，但封面/图片未确认：{detail}；不会自动重试")
+                    return (f"{prefix}，但封面/图片未确认：{detail}。"
+                            "请立即人工核对腾讯文档；已停止，不会自动重试。")
+                self._upload_results[key] = (
+                    "字段已回填，封面待处理",
+                    f"{prefix}，但封面/图片未写入：{detail}；请刷新后重新比对再补图")
+                return (f"{prefix}，但封面/图片未写入：{detail}。"
+                        "请重新读取云端比对后再处理图片。")
+            self._upload_results[key] = (
+                "需人工核对",
+                f"图片已写入并读回，但后续字段/备注未完成：{detail}；已停止，不会自动重试")
+            total = int(result.get("total_images") or 0)
+            if total >= 0 and candidate.cloud_row is not None:
+                self._upload_cloud_counts[key] = total
+            return (
+                f"图片已写入并读回，但后续字段/备注未完成：{detail}。"
+                "请立即人工核对腾讯文档；已停止，不会自动重试。")
+        text_only = (action in ("text", "remark")
+                     or (candidate.status == upload_plan.STATUS_TEXT_BACKFILL
+                         and "fields_written" in result))
+        if text_only:
+            if updated == 1 and record_ids == [str(candidate.cloud_record_id)]:
+                fields = [str(name) for name in result.get("fields_written") or []]
+                summary = str(result.get("summary") or "").strip()
+                remark_suffix = ("并追加更改备注" if result.get("remark_updated") else "")
+                if fields:
+                    detail = (f"已回填 {'、'.join(fields)}{remark_suffix}、读回校验"
+                              f"（云端第 {candidate.cloud_row_no} 行）")
+                else:
+                    detail = (summary or "已写入手工/更改备注并读回校验"
+                              f"（云端第 {candidate.cloud_row_no} 行）")
+                self._upload_results[key] = ("已回填", detail)
+                self._completed_cover_keys.add(key)
+                self._cleared_cover_keys.discard(key)
+                note = summary or (
+                    ("已回填选中字段：" + "、".join(fields) if fields else "已写入备注")
+                    + "并追加更改备注，读回校验通过")
+                return note + "。未修改本地已获取数据。"
+            if not updated and skipped:
+                summary = str(result.get("summary") or "云端字段与本地一致，无需回填")
+                self._upload_results[key] = ("云端已有", summary)
+                return summary + "；未修改其它内容。"
+            if updated:
+                self._upload_results[key] = (
+                    "需人工核对", "回执与目标记录不一致，已停止且不会自动重试")
+                return ("字段回填回执与目标记录不一致：请立即人工核对腾讯文档；"
+                        "已停止，不会自动重试。")
+            summary = str(result.get("summary") or "未返回更新结果")
+            return "字段回填未通过校验：" + summary + "。本条未标记完成，请先核对云端。"
+        if updated == 1 and record_ids == [str(candidate.cloud_record_id)]:
+            total = int(result.get("total_images") or 0)
+            fields = [str(name) for name in result.get("fields_written") or []]
+            remark_updated = bool(result.get("remark_updated"))
+            remark_text = "；已追加更改备注" if remark_updated else ""
+            if replace:
+                replaced = int(result.get("replaced_count") or 0)
+                if fields:
+                    status_label = "已覆盖并回填"
+                    detail = (f"已覆盖为本地 {total} 张图片并回填 {'、'.join(fields)}、读回校验"
+                              f"（云端第 {candidate.cloud_row_no} 行；原 {replaced} 张已替换）")
+                else:
+                    status_label = "已覆盖"
+                    detail = (f"已覆盖为本地 {total} 张图片并读回校验"
+                              f"（云端第 {candidate.cloud_row_no} 行；原 {replaced} 张已替换）"
+                              + ("；已追加更改备注" if remark_updated else ""))
+                self._upload_results[key] = (status_label, detail)
+                if total >= 0:
+                    self._upload_cloud_counts[key] = total
+                    self._completed_cover_keys.add(key)
+                    self._cleared_cover_keys.discard(key)
+                extra_text = (f"；并回填 {'、'.join(fields)}" if fields else "")
+                return (f"已用本地 {total} 张图片覆盖云端封面并读回校验通过；"
+                        f"原 {replaced} 张已替换{extra_text}{remark_text}，其它字段未超出勾选范围。")
+            appended = int(result.get("appended_count") or 0)
+            if fields:
+                status_label = "已补图并回填"
+                detail = (f"已追加 {appended} 张图片并回填 {'、'.join(fields)}、读回校验"
+                          f"（云端第 {candidate.cloud_row_no} 行；云端共 {total} 张）")
+            else:
+                status_label = "已补图"
+                detail = (f"已追加 {appended} 张图片并读回校验"
+                          f"（云端第 {candidate.cloud_row_no} 行；云端共 {total} 张）"
+                          + ("；已追加更改备注" if remark_updated else ""))
+            self._upload_results[key] = (status_label, detail)
+            if total >= 0:
+                self._upload_cloud_counts[key] = total
+                self._completed_cover_keys.add(key)
+                self._cleared_cover_keys.discard(key)
+            extra_text = (f"；并回填 {'、'.join(fields)}" if fields else "")
+            return (f"已追加缺少的 {appended} 张图片并读回校验通过；"
+                    f"云端共 {total} 张{extra_text}{remark_text}，已有图片与其它字段保留。")
+        if not updated and skipped:
+            self._upload_results[key] = ("云端已有", "云端图片数量已不少于本地，未重复追加")
+            return "云端图片数量已不少于本地，本次未重复追加；未修改其它内容。"
+        if updated:
+            self._upload_results[key] = ("需人工核对", "回执与目标记录不一致，已停止且不会自动重试")
+            return (f"{action_label}回执与目标记录不一致：请立即人工核对腾讯文档；"
+                    "已停止，不会自动重试。")
+        summary = str(result.get("summary") or "未返回更新结果")
+        failure_label = "封面覆盖" if replace else "补缺少图片"
+        return failure_label + "未通过校验：" + summary + "。本条未标记完成，请先核对云端。"
+
     def _cover_action_done(self, result, err):
         if self._closed:
             return
         candidate = self._action_candidate
         mode = getattr(self, "_action_cover_mode", "append")
-        replace = mode == "replace"
-        action_label = "封面覆盖" if replace else "图片追加"
         if not isinstance(candidate, upload_plan.LocalUploadCandidate):
             self._finish_cloud_action(None)
             return
@@ -1828,79 +3269,166 @@ class TcdocBackfillDialog(QDialog):
                 result = None
                 err = str(envelope.get("error") or "图片补写失败")
                 unknown_from_worker = bool(envelope.get("unknown"))
-        key = self._upload_key(candidate)
         cancelled = bool(err) and self._cancel.is_set()
-        receipt = getattr(err, "receipt", None)
-        unknown = (unknown_from_worker or upload_action.is_unknown_write_error(err)
-                   or bool(isinstance(receipt, dict)
-                           and receipt.get("unknown_record_outcome")))
-        safe_error = self._action_error_text(err) if err else ""
         self._finish_cloud_action(candidate)
-        if err:
-            if unknown:
-                detail = safe_error or "写入结果未知或回执异常"
-                self._upload_results[key] = ("需人工核对", detail + "；不会自动重试")
-                self.note_label.setText(
-                    f"{action_label}结果未知或回执异常：" + detail
-                    + "。请立即人工核对腾讯文档；已停止，不会自动重试。")
-            elif cancelled:
-                self.note_label.setText(f"已停止：{action_label}未完成，未进入下一条。")
-            else:
-                failure_label = "封面覆盖失败：" if replace else "补缺少图片失败："
-                self.note_label.setText(failure_label + safe_error + "。未进入下一条，可核对后重试。")
-        elif not isinstance(result, dict):
-            failure_label = "封面覆盖失败：" if replace else "补缺少图片失败："
-            self.note_label.setText(
-                failure_label + "未返回可核对结果，请先核对云端；本条未标记完成。")
-        else:
-            updated = int(result.get("updated") or 0)
-            record_ids = [str(value) for value in result.get("record_ids") or []]
-            skipped = int(result.get("skipped") or 0)
-            if updated == 1 and record_ids == [str(candidate.cloud_record_id)]:
-                total = int(result.get("total_images") or 0)
-                if replace:
-                    replaced = int(result.get("replaced_count") or 0)
-                    detail = (f"已覆盖为本地 {total} 张图片并读回校验"
-                              f"（云端第 {candidate.cloud_row_no} 行；原 {replaced} 张已替换）")
-                    self._upload_results[key] = ("已覆盖", detail)
-                    if total >= 0:
-                        self._upload_cloud_counts[key] = total
-                        self._completed_cover_keys.add(key)
-                        self._cleared_cover_keys.discard(key)
-                    self.note_label.setText(
-                        f"已用本地 {total} 张图片覆盖云端封面并读回校验通过；"
-                        f"原 {replaced} 张已替换，其它字段未改动。")
-                else:
-                    appended = int(result.get("appended_count") or 0)
-                    detail = (f"已追加 {appended} 张图片并读回校验"
-                              f"（云端第 {candidate.cloud_row_no} 行；云端共 {total} 张）")
-                    self._upload_results[key] = ("已补图", detail)
-                    if total >= 0:
-                        self._upload_cloud_counts[key] = total
-                        self._completed_cover_keys.add(key)
-                        self._cleared_cover_keys.discard(key)
-                    self.note_label.setText(
-                        f"已追加缺少的 {appended} 张图片并读回校验通过；云端共 {total} 张，已有图片与其它字段保留。")
-            elif not updated and skipped:
-                self._upload_results[key] = ("云端已有", "云端图片数量已不少于本地，未重复追加")
-                self.note_label.setText("云端图片数量已不少于本地，本次未重复追加；未修改其它内容。")
-            elif updated:
-                self._upload_results[key] = ("需人工核对", "回执与目标记录不一致，已停止且不会自动重试")
-                self.note_label.setText(
-                    f"{action_label}回执与目标记录不一致：请立即人工核对腾讯文档；已停止，不会自动重试。")
-            else:
-                summary = str(result.get("summary") or "未返回更新结果")
-                failure_label = "封面覆盖" if replace else "补缺少图片"
-                self.note_label.setText(
-                    failure_label + "未通过校验：" + summary + "。本条未标记完成，请先核对云端。")
+        self.note_label.setText(
+            self._cover_outcome(candidate, mode, result, err, cancelled, unknown_from_worker))
         if self._view_candidate is candidate:
             self._render_candidate(candidate)
         self.entry_model.refresh()
         self._sync_controls()
 
+    # -------------------- Queue mode (parallel covers) --------------------
+
+    def _cover_task_for_key(self, key):
+        task = self._cover_active.get(key)
+        if task is not None:
+            return task
+        for pending in self._cover_pending:
+            if pending.key == key:
+                return pending
+        return None
+
+    def _cover_has_record_task(self, candidate) -> bool:
+        if not candidate.cloud_record_id:
+            return False
+        target = (str(candidate.platform), str(candidate.cloud_record_id))
+        for task in self._cover_active.values():
+            if (str(task.candidate.platform),
+                    str(task.candidate.cloud_record_id)) == target:
+                return True
+        return any((str(task.candidate.platform),
+                    str(task.candidate.cloud_record_id)) == target
+                   for task in self._cover_pending)
+
+    def _enqueue_cover_action(self, candidate, mode: str = "append", *, rule=None,
+                              manual_remark: str = "", action: str = "cover"):
+        key = self._upload_key(candidate)
+        if key in self._upload_results or self._cover_task_for_key(key) is not None:
+            return
+        if self._cover_has_record_task(candidate):
+            self.note_label.setText(
+                "该云端记录已有排队或执行中的任务，未重复加入；请等待这一条读回完成。")
+            self._sync_controls()
+            return
+        task = _CoverQueueTask(
+            key=key, candidate=candidate, mode=mode, action=action or "cover",
+            rule=rule, manual_remark=manual_remark)
+        self._cover_pending.append(task)
+        self.note_label.setText(
+            f"已加入排队：{_one_line(candidate.title, 24)}（当前处理 "
+            f"{len(self._cover_active)} 条、等待 {len(self._cover_pending)} 条，"
+            f"最多 {_MAX_PARALLEL_COVERS} 条并行）；可继续筛选下一条。")
+        self._pump_cover_queue()
+        self.entry_model.refresh()
+        if self._view_candidate is candidate:
+            self._render_candidate(candidate)
+        self._sync_controls()
+
+    def _pump_cover_queue(self):
+        if self._closed:
+            return
+        while len(self._cover_active) < _MAX_PARALLEL_COVERS and self._cover_pending:
+            task = self._cover_pending.pop(0)
+            self._cover_active[task.key] = task
+            self._launch_cover_task(task)
+
+    def _launch_cover_task(self, task: _CoverQueueTask):
+        plan = self._plan
+        candidate = task.candidate
+        mode = task.mode
+        key = task.key
+
+        def on_progress(event):
+            if self._closed:
+                return
+            payload = dict(event) if isinstance(event, dict) else {"message": str(event)}
+            payload["__queue_key__"] = key
+            try:
+                self.action_progress.emit(payload)
+            except RuntimeError:
+                pass
+
+        def run_cover():
+            try:
+                kwargs = {"cancel": task.cancel.is_set}
+                try:
+                    parameters = inspect.signature(self._cover_applier).parameters.values()
+                    if any(parameter.name == "progress"
+                           or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                           for parameter in parameters):
+                        kwargs["progress"] = on_progress
+                    if any(parameter.name == "mode"
+                           or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                           for parameter in parameters):
+                        kwargs["mode"] = mode
+                    if any(parameter.name == "queue_lock"
+                           or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                           for parameter in parameters):
+                        kwargs["queue_lock"] = self._cover_commit_lock
+                    if any(parameter.name == "field_rule"
+                           or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                           for parameter in parameters):
+                        kwargs["field_rule"] = task.rule
+                    if any(parameter.name == "manual_remark"
+                           or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                           for parameter in parameters):
+                        kwargs["manual_remark"] = task.manual_remark
+                except (TypeError, ValueError):
+                    pass
+                outcome = self._cover_applier(plan, candidate, **kwargs)
+            except Exception as exc:
+                receipt = getattr(exc, "receipt", None)
+                return {
+                    "__upload_action__": True, "ok": False,
+                    "error": str(exc) or "图片补写失败",
+                    "unknown": (upload_action.is_unknown_write_error(exc)
+                                or bool(isinstance(receipt, dict)
+                                        and receipt.get("unknown_record_outcome"))),
+                }
+            return {"__upload_action__": True, "ok": True, "result": outcome}
+
+        try:
+            task_handle = run_bg(
+                run_cover,
+                lambda result, err, t=task: self._cover_queue_task_done(t, result, err),
+                owner=self)
+        except Exception:
+            task_handle = None
+        if task_handle is None:
+            self._cover_queue_task_done(
+                task, None, "封面任务未启动，请重试")
+
+    def _cover_queue_task_done(self, task: _CoverQueueTask, result, err):
+        if self._closed:
+            return
+        if self._cover_active.pop(task.key, None) is None:
+            return
+        candidate = task.candidate
+        mode = task.mode
+        envelope = result if isinstance(result, dict) and result.get("__upload_action__") else None
+        unknown_from_worker = False
+        if envelope is not None:
+            if envelope.get("ok"):
+                result = envelope.get("result")
+                err = None
+            else:
+                result = None
+                err = str(envelope.get("error") or "图片补写失败")
+                unknown_from_worker = bool(envelope.get("unknown"))
+        cancelled = bool(err) and task.cancel.is_set()
+        message = self._cover_outcome(candidate, mode, result, err, cancelled, unknown_from_worker)
+        self.note_label.setText("排队任务：" + message)
+        self._pump_cover_queue()
+        self.entry_model.refresh()
+        if self._view_candidate is candidate:
+            self._render_candidate(candidate)
+        self._sync_controls()
+
     def _clearable_cover_keys(self) -> set[tuple]:
         return {key for key, (status, _detail) in self._upload_results.items()
-                if status in ("已补图", "已补封面", "已覆盖")
+                if status in ("已补图", "已补封面", "已覆盖", "已回填",
+                              "已补图并回填", "已覆盖并回填")
                 and key not in self._cleared_cover_keys}
 
     def _clear_completed_covers(self):
@@ -1911,22 +3439,26 @@ class TcdocBackfillDialog(QDialog):
         if not keys:
             return
         self._cleared_cover_keys.update(keys)
+        has_text_result = any(
+            self._upload_results.get(key, ("", ""))[0] in (
+                "已回填", "已补图并回填", "已覆盖并回填") for key in keys)
+        kind_label = "已处理" if has_text_result else "已补图"
         self._refresh_visible_entries()
         if self._entry_candidates:
             self._view_candidate = self._entry_candidates[0]
             self.entries_table.selectRow(0)
             self._render_candidate(self._view_candidate)
             self.note_label.setText(
-                f"已清除 {len(keys)} 条已补图条目（仅从当前列表移除，未改动云端或本地数据）；"
+                f"已清除 {len(keys)} 条{kind_label}条目（仅从当前列表移除，未改动云端或本地数据）；"
                 "请继续确认下一条。")
         else:
             self._view_candidate = None
             self.entries_table.clearSelection()
             self._render_candidate(None)
-            self.diff_box.setPlainText(
-                "已清除所有已补图条目；当前筛选下没有剩余的待处理条目。")
+            self._set_diff_text(
+                f"已清除所有{kind_label}条目；当前筛选下没有剩余的待处理条目。")
             self.note_label.setText(
-                f"已清除 {len(keys)} 条已补图条目（仅从当前列表移除，未改动云端或本地数据）。")
+                f"已清除 {len(keys)} 条{kind_label}条目（仅从当前列表移除，未改动云端或本地数据）。")
         self.entry_model.refresh()
         self._sync_controls()
 
@@ -1968,6 +3500,18 @@ class TcdocBackfillDialog(QDialog):
         self._advance("已跳过本条，未写入")
 
     def _request_stop(self):
+        if self._cover_active or self._cover_pending:
+            pending_n = len(self._cover_pending)
+            self._cover_pending.clear()
+            for task in self._cover_active.values():
+                task.cancel.set()
+            self.stop_button.setEnabled(False)
+            self.note_label.setText(
+                f"正在停止并行任务：已取消等待 {pending_n} 条，等待正在写入的 "
+                f"{len(self._cover_active)} 条收尾；若已开始写入不会自动重试。")
+            self.entry_model.refresh()
+            self._update_progress()
+            return
         if self._mode not in ("scanning", "running"):
             return
         if self._action_kind == "upload":
@@ -1978,8 +3522,11 @@ class TcdocBackfillDialog(QDialog):
         if self._mode == "scanning":
             self.note_label.setText("正在停止比对…")
         elif self._action_kind == "cover":
-            cover_mode = getattr(self, "_action_cover_mode", "append") or "append"
-            waiting = "封面覆盖" if cover_mode == "replace" else "图片追加"
+            if self._combined_actions and getattr(self, "_action_row_kind", "cover") == "text":
+                waiting = "字段回填"
+            else:
+                cover_mode = getattr(self, "_action_cover_mode", "append") or "append"
+                waiting = "封面覆盖" if cover_mode == "replace" else "图片追加"
             self.note_label.setText(f"正在等待当前{waiting}收尾；若已开始写入不会自动重试。")
         else:
             self.note_label.setText("正在等待本条收尾，尚未进入下一条。")
@@ -2069,35 +3616,71 @@ class TcdocBackfillDialog(QDialog):
     def _sync_controls(self):
         mode = self._mode
         busy = mode in ("scanning", "running")
+        queue_busy = bool(self._cover_active or self._cover_pending)
         upload_mode = isinstance(self._plan, upload_plan.LocalUploadPlan)
+        self.rules_frame.setVisible(upload_mode)
+        rule_editable = upload_mode and mode in ("ready", "done")
+        for check in self.rule_checks.values():
+            check.setEnabled(rule_editable)
+        self.time_mode_button.setEnabled(rule_editable)
+        self.restore_rule_button.setEnabled(
+            rule_editable and (
+                bool(self._checked_keys)
+                or (isinstance(self._view_candidate, upload_plan.LocalUploadCandidate)
+                    and self._upload_key(self._view_candidate) in self._row_rules)))
+        self.check_all_button.setEnabled(rule_editable)
+        self.clear_checked_button.setEnabled(rule_editable and bool(self._checked_keys))
+        self.manual_remark_edit.setEnabled(rule_editable)
         self.cover_mode_label.setVisible(upload_mode)
         self.cover_mode_button.setVisible(upload_mode)
         self.cover_mode_button.setEnabled(mode == "ready")
-        self.direction_combo.setEnabled((self._reverse_plan_loader is not None) and not busy)
+        self.queue_mode_button.setVisible(upload_mode)
+        self.queue_mode_button.setEnabled(mode == "ready" and not queue_busy)
+        self._update_queue_mode_button()
+        self.direction_combo.setEnabled(
+            (self._reverse_plan_loader is not None) and not busy and not queue_busy)
         self.platform_combo.setEnabled(mode == "ready")
         self.filter_combo.setEnabled(mode == "ready")
-        self.close_button.setEnabled(not busy)
-        stop_visible = busy and not (upload_mode and self._action_kind == "upload")
+        self.close_button.setEnabled(not busy and not queue_busy)
+        stop_visible = (mode == "scanning" or
+                        (mode == "running" and upload_mode
+                         and self._action_kind == "cover") or
+                        (mode == "running" and not upload_mode) or queue_busy)
         self.stop_button.setVisible(stop_visible)
-        self.stop_button.setEnabled(
-            stop_visible and not self._cancel.is_set()
-            and not (upload_mode and self._action_kind == "upload"))
+        if queue_busy:
+            self.stop_button.setText("停止排队任务")
+            all_cancelled = (
+                not self._cover_pending
+                and bool(self._cover_active)
+                and all(task.cancel.is_set() for task in self._cover_active.values()))
+            self.stop_button.setEnabled(not all_cancelled)
+        else:
+            self.stop_button.setText("停止")
+            self.stop_button.setEnabled(
+                stop_visible and not self._cancel.is_set()
+                and not (upload_mode and self._action_kind == "upload"))
         if upload_mode:
             self.skip_button.setVisible(False)
             self.skip_button.setEnabled(False)
             clearable = self._clearable_cover_keys()
             self.clear_cover_button.setVisible(True)
             self.clear_cover_button.setEnabled(mode in ("ready", "done") and bool(clearable))
+            has_text_result = any(
+                self._upload_results.get(key, ("", ""))[0] in (
+                    "已回填", "已补图并回填", "已覆盖并回填") for key in clearable)
+            kind_label = "已处理" if has_text_result else "已补图"
             self.clear_cover_button.setText(
-                f"清除已补图（{len(clearable)}）" if clearable else "清除已补图")
+                f"清除{kind_label}（{len(clearable)}）" if clearable else f"清除{kind_label}")
             self.clear_cover_button.setToolTip(
-                "仅从当前比对列表移除已补图条目，不改动腾讯文档云端数据或本地文件")
+                "仅从当前比对列表移除已处理条目，不改动腾讯文档云端数据或本地文件")
             self.primary_button.setToolTip("")
             if mode == "running" and self._action_kind in ("upload", "cover"):
                 self.primary_button.setVisible(True)
                 self.primary_button.setEnabled(False)
                 if self._action_kind == "upload":
                     running_text = "核验/上传本条中…"
+                elif self._combined_actions and self._action_row_kind == "text":
+                    running_text = "回填字段并读回中…"
                 elif self._action_cover_mode == "replace":
                     running_text = "覆盖封面并读回中…"
                 else:
@@ -2117,24 +3700,88 @@ class TcdocBackfillDialog(QDialog):
                         "已补图": "已补图并读回",
                         "已补封面": "已补图并读回",
                         "已覆盖": "已覆盖并读回",
+                        "已回填": "已回填并读回",
+                        "已补图并回填": "已补图并回填并读回",
+                        "已覆盖并回填": "已覆盖并回填并读回",
                         "云端已有": "云端已有",
                         "需人工核对": "需人工核对",
                     }
-                    self.primary_button.setEnabled(False)
-                    self.primary_button.setText(labels.get(status, status or "已完成"))
-                    self.primary_button.setToolTip(detail)
+                    next_candidate = self._next_actionable_upload_candidate(candidate)
+                    if next_candidate is not None:
+                        self.primary_button.setEnabled(True)
+                        self.primary_button.setText("下一条")
+                        next_platform = backfill.PLATFORM_LABELS.get(
+                            next_candidate.platform, next_candidate.platform)
+                        self.primary_button.setToolTip(
+                            f"本条结果：{labels.get(status, status or '已完成')}"
+                            + (f"（{detail}）" if detail else "")
+                            + f"\n点击选择下一条待处理条目：{next_platform} · "
+                              f"{next_candidate.publish_date or '日期未知'} · "
+                              f"{_one_line(next_candidate.title, 28)}")
+                    else:
+                        self.primary_button.setEnabled(False)
+                        self.primary_button.setText(
+                            "等待并行任务完成" if queue_busy else "已完成（无下一条）")
+                        self.primary_button.setToolTip(detail)
+                elif self._cover_task_for_key(self._upload_key(candidate)) is not None:
+                    task = self._cover_task_for_key(self._upload_key(candidate))
+                    if task.key in self._cover_active:
+                        if self._combined_actions and task.action == "text":
+                            task_text = "并行字段回填处理中…"
+                        elif self._combined_actions and task.action == "cover":
+                            task_text = ("并行覆盖回填处理中…" if task.mode == "replace"
+                                         else "并行补图回填处理中…")
+                        else:
+                            task_text = ("并行覆盖处理中…" if task.mode == "replace"
+                                         else "并行补图处理中…")
+                        progress_text = str((task.progress or {}).get("message") or "").strip()
+                        task_tip = progress_text or "并行任务正在实时核验、写入并读回校验"
+                    else:
+                        task_text = "排队中（等待并行空位）"
+                        task_tip = (f"已加入排队，最多 {_MAX_PARALLEL_COVERS} 条并行；"
+                                    "空出位置后自动开始，期间可继续筛选下一条。")
+                    next_candidate = self._next_actionable_upload_candidate(candidate)
+                    if next_candidate is not None:
+                        self.primary_button.setEnabled(True)
+                        self.primary_button.setText("下一条")
+                        next_platform = backfill.PLATFORM_LABELS.get(
+                            next_candidate.platform, next_candidate.platform)
+                        self.primary_button.setToolTip(
+                            f"当前条目：{task_text.rstrip('…')}（{task_tip}）"
+                            f"\n点击选择下一条待处理条目：{next_platform} · "
+                            f"{next_candidate.publish_date or '日期未知'} · "
+                            f"{_one_line(next_candidate.title, 28)}")
+                    else:
+                        self.primary_button.setEnabled(False)
+                        self.primary_button.setText(task_text)
+                        self.primary_button.setToolTip(task_tip)
                 elif mode != "ready":
                     self.primary_button.setEnabled(False)
                     self.primary_button.setText("已完成")
                 else:
                     cover_mode = self._cover_mode()
-                    reason = upload_action.upload_block_reason(
-                        self._plan, candidate, mode=cover_mode)
+                    candidate_key = self._upload_key(candidate)
+                    rule = self._effective_rule(candidate) if self._combined_actions else None
+                    manual = (self._manual_remarks.get(candidate_key, "")
+                              if self._combined_actions else "")
+                    if self._combined_actions and candidate.status != upload_plan.STATUS_UPLOAD:
+                        reason = upload_action.row_update_block_reason(
+                            self._plan, candidate, mode=cover_mode,
+                            field_rule=rule, manual_remark=manual)
+                    else:
+                        reason = upload_action.upload_block_reason(
+                            self._plan, candidate, mode=cover_mode)
+                    action_kind = (self._primary_action_kind(candidate)
+                                   if self._combined_actions else (
+                                       "upload" if candidate.status == upload_plan.STATUS_UPLOAD
+                                       else "cover"))
                     if reason:
                         self.primary_button.setEnabled(False)
                         if (candidate.status == upload_plan.STATUS_COVER_MISMATCH
                                 and cover_mode == "append"):
                             self.primary_button.setText("需切换为覆盖（查看差异）")
+                        elif action_kind == "text" or candidate.status == upload_plan.STATUS_TEXT_BACKFILL:
+                            self.primary_button.setText("不可回填（查看差异）")
                         else:
                             self.primary_button.setText(
                                 "不可上传（查看差异）"
@@ -2143,23 +3790,77 @@ class TcdocBackfillDialog(QDialog):
                         self.primary_button.setToolTip(reason)
                     else:
                         self.primary_button.setEnabled(True)
+                        changes = (self._effective_text_changes(candidate, rule)
+                                   if self._combined_actions and action_kind != "upload" else [])
+                        field_text = "、".join(change["label"] for change in changes)
                         if candidate.status == upload_plan.STATUS_UPLOAD:
                             self.primary_button.setText("上传本条到腾讯文档")
                             tip = "先实时核验当前条目；确认后仅写入这一条并读回校验"
+                        elif action_kind == "text":
+                            if changes:
+                                self.primary_button.setText("回填选中字段到腾讯文档")
+                                tip = (f"先实时核验云端当前条目；确认后回填选中的 {len(changes)} 个字段"
+                                       f"（{field_text}），并追加「自动推送程序更改YYYY-MM-DD HH:mm:ss」"
+                                       "备注后读回校验；不改其它未勾选字段")
+                            else:
+                                self.primary_button.setText("写入备注到腾讯文档")
+                                tip = ("先实时核验云端当前条目；确认后写入手工备注并追加"
+                                       "「自动推送程序更改YYYY-MM-DD HH:mm:ss」备注，读回校验；"
+                                       "不改任何未勾选字段")
                         elif cover_mode == "replace":
-                            self.primary_button.setText("覆盖封面为本地图片")
-                            tip = ("先实时核验当前条目；确认后用本地全部图片替换该行「封面图」，"
-                                   "不修改其它字段，并读回校验")
+                            if changes:
+                                self.primary_button.setText("覆盖封面并回填选中字段")
+                                tip = (f"先实时核验云端；确认后用本地全部图片替换该行封面图，"
+                                       f"并回填 {len(changes)} 个选中字段（{field_text}），"
+                                       "追加更改备注后读回校验")
+                            else:
+                                self.primary_button.setText("覆盖封面为本地图片")
+                                tip = ("先实时核验当前条目；确认后用本地全部图片替换该行「封面图」，"
+                                       "不修改其它未勾选字段，并读回校验"
+                                       + ("；同时追加更改备注" if self._combined_actions else ""))
                         else:
-                            self.primary_button.setText("补缺少图片到腾讯文档")
-                            tip = ("先实时核验当前条目；确认后仅追加缺少图片并读回校验，"
-                                   "保留云端已有图片")
+                            if changes:
+                                self.primary_button.setText("补缺少图片并回填选中字段")
+                                tip = (f"先实时核验云端；确认后仅追加缺少图片，"
+                                       f"并回填 {len(changes)} 个选中字段（{field_text}），"
+                                       "追加更改备注后读回校验")
+                            else:
+                                self.primary_button.setText("补缺少图片到腾讯文档")
+                                tip = ("先实时核验当前条目；确认后仅追加缺少图片并读回校验，"
+                                       "保留云端已有图片"
+                                       + ("；同时追加更改备注" if self._combined_actions else ""))
+                        if (self._combined_actions
+                                and action_kind == "text"
+                                and self._cover_confirm_pending(candidate, cover_mode)):
+                            suffix = "（并行）" if self._queue_mode else ""
+                            if changes:
+                                self.primary_button.setText(
+                                    f"再次点击确认回填 {len(changes)} 个字段" + suffix)
+                            else:
+                                self.primary_button.setText(
+                                    "再次点击确认写入备注" + suffix)
+                            tip = ("已进入确认状态：请在同一位置再次点击即可开始写入"
+                                   "（不再弹出二级确认框）；本次尚未写入。")
+                        elif (candidate.status in (upload_plan.STATUS_MISSING_COVER,
+                                                   upload_plan.STATUS_COVER_MISMATCH)
+                                and self._cover_confirm_pending(candidate, cover_mode)):
+                            suffix = "（并行）" if self._queue_mode else ""
+                            if cover_mode == "replace":
+                                more = "并回填" if changes else ""
+                                self.primary_button.setText(
+                                    f"再次点击确认覆盖封面{more}" + suffix)
+                            else:
+                                more = "并回填" if changes else ""
+                                self.primary_button.setText(
+                                    f"再次点击确认补缺少图片{more}" + suffix)
+                            tip = ("已进入确认状态：请在同一位置再次点击即可开始写入"
+                                   "（不再弹出二级确认框）；本次尚未写入。")
                         self.primary_button.setToolTip(tip)
             else:
                 self.primary_button.setVisible(False)
                 self.primary_button.setEnabled(False)
                 self.primary_button.setText("腾讯文档写入")
-            if not busy:
+            if not busy and not queue_busy:
                 self.close_button.setDefault(True)
                 self.close_button.setFocus()
             self._update_progress()
@@ -2211,6 +3912,11 @@ class TcdocBackfillDialog(QDialog):
         self.backfilled.emit(result)
 
     def reject(self):
+        if self._cover_active or self._cover_pending:
+            self._request_stop()
+            self.note_label.setText(
+                "并行任务仍在执行，请等待当前写入读回收尾后再关闭；不会自动重试。")
+            return
         if self._mode in ("scanning", "running"):
             if self._action_kind == "upload":
                 self.note_label.setText("正在核验或上传本条，请等待当前操作完成。")
@@ -2221,6 +3927,11 @@ class TcdocBackfillDialog(QDialog):
         super().reject()
 
     def closeEvent(self, event):
+        if self._cover_active or self._cover_pending:
+            event.ignore()
+            self.note_label.setText(
+                "并行任务仍在执行，请等待当前写入读回收尾后再关闭；可先点击停止排队任务。")
+            return
         if self._mode in ("scanning", "running"):
             event.ignore()
             if self._action_kind == "upload":

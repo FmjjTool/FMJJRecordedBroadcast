@@ -537,8 +537,10 @@ def _live_date_text(value) -> str:
     if text.isdigit() and len(text) in (10, 13):
         try:
             seconds = int(text) / (1000 if len(text) == 13 else 1)
-            return datetime.fromtimestamp(
-                seconds, tz=timezone(timedelta(hours=8))).date().isoformat()
+            dt = datetime.fromtimestamp(seconds, tz=timezone(timedelta(hours=8)))
+            # 保留具体时分，供上云比对展示与时间模式比较；整分钟不补秒。
+            return dt.strftime("%Y-%m-%d %H:%M") if dt.second == 0 else dt.strftime(
+                "%Y-%m-%d %H:%M:%S")
         except (OverflowError, OSError, ValueError):
             return text
     return text

@@ -11,10 +11,13 @@
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 
 from toolbox import sync_refresh
-from toolbox.tcdoc import backfill, cover_backfill, field_maps, single_upload, upload_plan
+from toolbox.tcdoc import (
+    backfill, cover_backfill, field_maps, single_upload, text_backfill, upload_plan,
+)
 from toolbox.tcdoc.import_local import ImportErrorDetail, UnknownWriteResult
 
 
@@ -42,6 +45,20 @@ def _validate_candidate(plan, candidate) -> None:
         raise UploadActionError("当前条目不是上云候选，已停止操作")
     key = _candidate_key(candidate)
     if not any(_candidate_key(item) == key for item in plan.candidates):
+        raise UploadActionError("该条目不在当前上云比对计划中，请重新比对")
+
+
+def _validate_any_candidate(plan, candidate) -> None:
+    """允许 plan.candidates 与仅字段回填的 plan.text_candidates。"""
+    if not isinstance(plan, upload_plan.LocalUploadPlan):
+        raise UploadActionError("当前不是本地匹云端的上云比对计划，已停止操作")
+    if getattr(plan, "direction", "local_to_cloud") != "local_to_cloud":
+        raise UploadActionError("当前不是本地匹云端的上云比对计划，已停止操作")
+    if not isinstance(candidate, upload_plan.LocalUploadCandidate):
+        raise UploadActionError("当前条目不是上云候选，已停止操作")
+    key = _candidate_key(candidate)
+    pools = (plan.candidates, getattr(plan, "text_candidates", ()))
+    if not any(_candidate_key(item) == key for pool in pools for item in pool):
         raise UploadActionError("该条目不在当前上云比对计划中，请重新比对")
 
 
@@ -130,7 +147,9 @@ def _reason_upload(candidate, root: Path) -> str:
     return ""
 
 
-def _reason_cover(candidate, root: Path, mode: str = "append") -> str:
+def _reason_cover(candidate, root: Path, mode: str = "append",
+                  *, allow_missing_title: bool = False,
+                  allow_missing_date: bool = False) -> str:
     if candidate.cloud_match_count > 1:
         return f"云端匹配到 {candidate.cloud_match_count} 条同身份记录，不能自动确定唯一行"
     if candidate.cloud_row is None or not str(candidate.cloud_record_id or "").strip():
@@ -148,13 +167,14 @@ def _reason_cover(candidate, root: Path, mode: str = "append") -> str:
             return str(exc)
         if not path.is_file():
             return f"本地图片文件不存在：{relative}"
-    if not _cloud_value(candidate, "作品标题", "作品标题"):
+    if not _cloud_value(candidate, "作品标题", "作品标题") and not allow_missing_title:
         return "云端对应行缺少标题，不能按标题与日期唯一匹配写封面图"
     raw_date = (candidate.cloud_row or {}).get(
         field_maps.target(cover_backfill.DOC_KEY, cover_backfill.TAB_ID, "发布时间") or "发布时间")
     if raw_date is None or raw_date == "":
         raw_date = (candidate.cloud_row or {}).get("发布时间")
-    if not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", cover_backfill._day(raw_date)):
+    if (not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", cover_backfill._day(raw_date))
+            and not allow_missing_date):
         return "云端对应行缺少有效发布日期，不能写封面图"
     return ""
 
@@ -224,8 +244,10 @@ def entry_from_candidate(plan, candidate) -> dict:
     }
 
 
-def cover_row_from_candidate(plan, candidate, *, mode: str = "append") -> dict:
-    """构造单条封面写入行；标题与日期取云端已有行用于唯一匹配。"""
+def cover_row_from_candidate(plan, candidate, *, mode: str = "append",
+                             title_override: str = "",
+                             date_override: str = "") -> dict:
+    """构造单条封面写入行；默认取云端已有行，刚回填标题/日期时可传覆盖值。"""
     _validate_candidate(plan, candidate)
     if mode not in ("append", "replace"):
         raise UploadActionError("封面写入方式无效，请重新比对")
@@ -235,21 +257,26 @@ def cover_row_from_candidate(plan, candidate, *, mode: str = "append") -> dict:
             "只有「云端缺图」条目可以补缺少图片" if mode == "append"
             else "只有「云端缺图」或「封面异常」条目可以覆盖云端封面")
     root = _action_root(plan)
-    reason = _reason_cover(candidate, root, mode)
+    reason = _reason_cover(
+        candidate, root, mode,
+        allow_missing_title=bool(title_override),
+        allow_missing_date=bool(date_override))
     if reason:
         raise UploadActionError(reason)
-    title = _cloud_value(candidate, "作品标题", "作品标题")
+    title = (_text(title_override).strip()
+             or _cloud_value(candidate, "作品标题", "作品标题"))
     raw_date = (candidate.cloud_row or {}).get(
         field_maps.target(cover_backfill.DOC_KEY, cover_backfill.TAB_ID, "发布时间") or "发布时间")
     if raw_date is None or raw_date == "":
         raw_date = (candidate.cloud_row or {}).get("发布时间")
-    date = cover_backfill._day(raw_date)
+    date = cover_backfill._day(date_override) if date_override else cover_backfill._day(raw_date)
     if not title or not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", date):
         raise UploadActionError("云端对应行缺少可匹配的标题或日期")
     return {
         "video": candidate.local_relative_path or f"{candidate.platform}-{candidate.local_index}",
         "title": title,
         "date": date,
+        "platform": candidate.platform,
         "cover": candidate.local_image_files[0],
         "record_id": str(candidate.cloud_record_id),
         "expected_cloud_images": int(candidate.cloud_image_count or 0),
@@ -281,8 +308,14 @@ def _preview_failure_reason(preview: dict, mode: str = "append") -> str:
 
 
 def apply_cover_candidate(plan, candidate, *, mode: str = "append", cancel=None,
-                          client_factory=None, progress=None) -> dict:
-    """单条封面写入：实时核验 → 刷新凭证 → 追加或覆盖 → 写后读回。"""
+                          client_factory=None, progress=None, queue_lock=None,
+                          _queue_lock_acquired: bool = False,
+                          title_override: str = "", date_override: str = "") -> dict:
+    """单条封面写入：实时核验 → 刷新凭证 → 追加或覆盖 → 写后读回。
+
+    queue_lock 仅供窗口排队模式共享：实时预览仍可并发，但凭证刷新、上传与写入
+    在同一提交锁内依次进入既有上传互斥门禁，避免前一条作废凭证导致后一条误失败。
+    """
     _validate_candidate(plan, candidate)
     if mode not in ("append", "replace"):
         raise UploadActionError("封面写入方式无效，请重新比对")
@@ -294,7 +327,9 @@ def apply_cover_candidate(plan, candidate, *, mode: str = "append", cancel=None,
     replace = mode == "replace"
     action_label = "封面覆盖" if replace else "图片追加"
     root = _action_root(plan)
-    row = cover_row_from_candidate(plan, candidate, mode=mode)
+    row = cover_row_from_candidate(
+        plan, candidate, mode=mode,
+        title_override=title_override, date_override=date_override)
 
     def check():
         if cancel is not None and cancel():
@@ -335,43 +370,323 @@ def apply_cover_candidate(plan, candidate, *, mode: str = "append", cancel=None,
     if not preview.get("preview_id"):
         raise UploadActionError("图片核验未生成确认凭证，未写入腾讯文档")
 
+    acquired = False
+    if queue_lock is not None and not _queue_lock_acquired:
+        while not acquired:
+            check()
+            acquired = queue_lock.acquire(timeout=0.05)
     try:
-        # 预览已通过官方接口实时读取云端最新并核对唯一记录；登记仅限封面写入的
-        # 实时凭证即可，不再拉取整表网页快照拖慢单条写入链路。
-        sync_refresh.mark_live_verified(
-            cover_backfill.DOC_KEY, cover_backfill.TAB_ID,
-            "官方动态单条封面覆盖实时校验通过" if replace else "官方动态单条补图实时校验通过")
-    except ValueError as exc:
-        raise UploadActionError(f"刷新云端校验凭证失败，未写入腾讯文档：{exc}") from None
-    check()
+        try:
+            # 预览已通过官方接口实时读取云端最新并核对唯一记录；登记仅限封面写入的
+            # 实时凭证即可，不再拉取整表网页快照拖慢单条写入链路。
+            sync_refresh.mark_live_verified(
+                cover_backfill.DOC_KEY, cover_backfill.TAB_ID,
+                "官方动态单条封面覆盖实时校验通过" if replace else "官方动态单条补图实时校验通过")
+        except ValueError as exc:
+            raise UploadActionError(f"刷新云端校验凭证失败，未写入腾讯文档：{exc}") from None
+        check()
+        try:
+            result = cover_backfill.apply_missing_images(
+                root, row, doc_key=cover_backfill.DOC_KEY, tab_id=cover_backfill.TAB_ID,
+                confirmed=True, preview_id=preview["preview_id"], cancel=cancel,
+                client_factory=shared_client_factory, reuse_preview_state=True,
+                progress=progress)
+        except InterruptedError:
+            raise
+        except UnknownWriteResult:
+            raise
+        except (ValueError, ImportErrorDetail) as exc:
+            raise UploadActionError(
+                str(exc) or ("封面覆盖未完成，请核对腾讯文档" if replace
+                             else "图片补写未完成，请核对腾讯文档")) from None
+        if isinstance(result, dict):
+            record_ids = [str(value) for value in result.get("record_ids") or []]
+            if (result.get("updated") == 1
+                    and record_ids == [str(candidate.cloud_record_id)]):
+                return result
+            if result.get("updated") and record_ids != [str(candidate.cloud_record_id)]:
+                error = UploadActionError(
+                    "图片写入回执与目标记录不一致，请立即人工核对腾讯文档；不会自动重试")
+                error.receipt = result  # type: ignore[attr-defined]
+                raise error
+            if result.get("updated") or result.get("record_ids"):
+                return result
+            return result
+        raise UploadActionError("图片补写未返回可核对的结果，请人工核对腾讯文档；不会自动重试")
+    finally:
+        if acquired:
+            queue_lock.release()
+
+
+def _cloud_title_and_date(candidate) -> tuple[str, str]:
+    title = _cloud_value(candidate, "作品标题", "作品标题")
+    raw_date = (candidate.cloud_row or {}).get(
+        field_maps.target(cover_backfill.DOC_KEY, cover_backfill.TAB_ID, "发布时间") or "发布时间")
+    if raw_date is None or raw_date == "":
+        raw_date = (candidate.cloud_row or {}).get("发布时间")
+    date = cover_backfill._day(raw_date)
+    return title, date
+
+
+def row_update_block_reason(plan, candidate, *, mode: str = "append",
+                            field_rule=None, manual_remark: str = "") -> str:
+    """已有云端行更新（图片/选中文本字段/更改备注）的只读预检。"""
     try:
-        result = cover_backfill.apply_missing_images(
-            root, row, doc_key=cover_backfill.DOC_KEY, tab_id=cover_backfill.TAB_ID,
-            confirmed=True, preview_id=preview["preview_id"], cancel=cancel,
-            client_factory=shared_client_factory, reuse_preview_state=True,
-            progress=progress)
-    except InterruptedError:
-        raise
-    except UnknownWriteResult:
-        raise
-    except (ValueError, ImportErrorDetail) as exc:
-        raise UploadActionError(
-            str(exc) or ("封面覆盖未完成，请核对腾讯文档" if replace
-                         else "图片补写未完成，请核对腾讯文档")) from None
-    if isinstance(result, dict):
-        record_ids = [str(value) for value in result.get("record_ids") or []]
-        if (result.get("updated") == 1
-                and record_ids == [str(candidate.cloud_record_id)]):
+        _validate_any_candidate(plan, candidate)
+        root = _action_root(plan)
+        rule = field_rule or text_backfill.DEFAULT_RULE
+        if not isinstance(rule, text_backfill.FieldRule):
+            return "字段回填规则无效，请重新选择"
+        try:
+            manual = text_backfill.normalize_manual_remark(manual_remark)
+        except text_backfill.BackfillError as exc:
+            return str(exc)
+        need_image = candidate.status in (
+            upload_plan.STATUS_MISSING_COVER, upload_plan.STATUS_COVER_MISMATCH)
+        if need_image:
+            if mode not in ("append", "replace"):
+                return "封面写入方式无效，请重新比对"
+        elif candidate.status != upload_plan.STATUS_TEXT_BACKFILL:
+            return "该条目状态不支持已有行字段回填"
+        if candidate.cloud_row is None or not str(candidate.cloud_record_id or "").strip():
+            return "缺少云端对应记录，不能回填字段"
+        if int(candidate.cloud_match_count or 0) != 1:
+            return (f"云端匹配到 {candidate.cloud_match_count} 条同身份记录，"
+                    "不能自动确定唯一行")
+        title, date = _cloud_title_and_date(candidate)
+        local_values = text_backfill.local_values(candidate)
+        local_title = text_backfill.normalize_text(local_values.get("title"))
+        local_day = text_backfill.parse_datetime_parts(
+            local_values.get("published_at"))[0]
+        supplied_title = bool(rule.has("title") and local_title)
+        supplied_date = bool(rule.has("published_at") and local_day)
+        missing_title = bool(not title and supplied_title)
+        missing_date = bool(
+            not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", date) and supplied_date)
+        if need_image:
+            reason = _reason_cover(
+                candidate, root, mode,
+                allow_missing_title=missing_title,
+                allow_missing_date=missing_date)
+            if reason:
+                return reason
+        if not title and not missing_title:
+            return "云端对应行缺少可匹配的标题，且未勾选回填标题"
+        if not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", date) and not missing_date:
+            return "云端对应行缺少有效发布日期，且未勾选回填发布时间"
+        changes = text_backfill.actionable_changes(candidate, rule)
+        if not need_image and not changes and not manual:
+            if not rule.fields:
+                return "未勾选任何回填字段，请至少勾选一项"
+            return "所选字段与云端当前值一致，无需回填"
+        return ""
+    except UploadActionError as exc:
+        return str(exc)
+    except Exception:
+        return "当前条目无法执行已有行更新，请重新比对"
+
+
+def apply_existing_row_update(plan, candidate, *, mode: str = "append",
+                              field_rule=None, manual_remark: str = "",
+                              cancel=None, client_factory=None, progress=None,
+                              queue_lock=None, now=None) -> dict:
+    """单条已有行更新：按需补图/覆盖 + 勾选文本字段回填 + 更改备注，逐项读回。"""
+    reason = row_update_block_reason(
+        plan, candidate, mode=mode, field_rule=field_rule, manual_remark=manual_remark)
+    if reason:
+        raise UploadActionError(reason)
+    rule = field_rule or text_backfill.DEFAULT_RULE
+    try:
+        manual = text_backfill.normalize_manual_remark(manual_remark)
+    except text_backfill.BackfillError as exc:
+        raise UploadActionError(str(exc)) from None
+    need_image = candidate.status in (
+        upload_plan.STATUS_MISSING_COVER, upload_plan.STATUS_COVER_MISMATCH)
+    snapshot_changes = text_backfill.actionable_changes(candidate, rule)
+
+    base_factory = client_factory or (
+        lambda: cover_backfill._client_from_cookie(
+            cover_backfill.DOC_KEY, cover_backfill.TAB_ID))
+    shared = {}
+
+    def shared_factory():
+        if "client" not in shared:
+            shared["client"] = base_factory()
+        return shared["client"]
+
+    def check():
+        if cancel is not None and cancel():
+            raise InterruptedError("已有行更新已取消")
+
+    def settle_between_writes(seconds: float = 0.8) -> None:
+        """连续写同一行时留出云端生效间隔，避免后一次写入因前一次刚提交而失败。"""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            check()
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+    acquired = False
+    if queue_lock is not None:
+        while not acquired:
+            check()
+            acquired = queue_lock.acquire(timeout=0.05)
+    try:
+        check()
+        cover_result = None
+        cover_updated = 0
+        cover_skipped = 0
+        text_result = None
+        rid = str(candidate.cloud_record_id)
+
+        if need_image and snapshot_changes:
+            # 先提交字段回填（含更改备注），再处理图片：字段写入不依赖封面结果；
+            # 若字段这一步失败，不会出现「封面已改、字段没写」的半完成状态。
+            check()
+            text_result = text_backfill.apply_text_backfill(
+                plan, candidate, rule=rule, manual_remark=manual,
+                cancel=cancel, client_factory=shared_factory, progress=progress,
+                now=now, queue_locked=True, force_change_remark=False)
+            text_updated_before_cover = int((text_result or {}).get("updated") or 0)
+            if text_updated_before_cover == 1:
+                settle_between_writes()
+            check()
+            override_title = ""
+            override_date = ""
+            if text_updated_before_cover == 1:
+                written = set((text_result or {}).get("fields_written") or [])
+                local_values = text_backfill.local_values(candidate)
+                if "标题" in written:
+                    override_title = text_backfill.normalize_text(
+                        local_values.get("title"))
+                if "发布时间" in written:
+                    override_date = text_backfill.parse_datetime_parts(
+                        local_values.get("published_at"))[0]
+            try:
+                cover_result = apply_cover_candidate(
+                    plan, candidate, mode=mode, cancel=cancel,
+                    client_factory=shared_factory, progress=progress,
+                    queue_lock=queue_lock, _queue_lock_acquired=True,
+                    title_override=override_title, date_override=override_date)
+            except Exception as exc:
+                if text_updated_before_cover == 1:
+                    partial = dict(text_result or {})
+                    partial.update({
+                        "action": "cover+text",
+                        "updated": 1,
+                        "record_ids": [rid],
+                        "partial": True,
+                        "partial_stage": "cover_after_text",
+                        "partial_error": str(exc).strip() or "封面写入未完成",
+                        "unknown_record_outcome": bool(
+                            is_unknown_write_error(exc)
+                            or isinstance(exc, InterruptedError)),
+                    })
+                    return partial
+                raise
+            if not isinstance(cover_result, dict):
+                raise UploadActionError("图片补写未返回可核对的结果，请先核对云端")
+            cover_updated = int(cover_result.get("updated") or 0)
+            cover_skipped = int(cover_result.get("skipped") or 0)
+            if cover_updated == 1:
+                ids = [str(value) for value in cover_result.get("record_ids") or []]
+                if ids != [rid]:
+                    raise UploadActionError(
+                        "图片写入回执与目标记录不一致，请立即人工核对腾讯文档；不会自动重试")
+            elif not cover_skipped:
+                raise UploadActionError(
+                    str(cover_result.get("summary") or "图片补写未通过校验，未写入字段"))
+        elif need_image:
+            check()
+            cover_result = apply_cover_candidate(
+                plan, candidate, mode=mode, cancel=cancel,
+                client_factory=shared_factory, progress=progress,
+                queue_lock=queue_lock, _queue_lock_acquired=True)
+            if not isinstance(cover_result, dict):
+                raise UploadActionError("图片补写未返回可核对的结果，请先核对云端")
+            cover_updated = int(cover_result.get("updated") or 0)
+            cover_skipped = int(cover_result.get("skipped") or 0)
+            if cover_updated == 1:
+                ids = [str(value) for value in cover_result.get("record_ids") or []]
+                if ids != [rid]:
+                    raise UploadActionError(
+                        "图片写入回执与目标记录不一致，请立即人工核对腾讯文档；不会自动重试")
+            elif not cover_skipped:
+                raise UploadActionError(
+                    str(cover_result.get("summary") or "图片补写未通过校验，未写入字段"))
+
+        stage = "text"
+        text_result_after_cover = None
+        if not need_image or not snapshot_changes:
+            try:
+                check()
+                if not need_image:
+                    text_result = text_backfill.apply_text_backfill(
+                        plan, candidate, rule=rule, manual_remark=manual,
+                        cancel=cancel, client_factory=shared_factory, progress=progress,
+                        now=now, queue_locked=True, force_change_remark=False)
+                elif cover_updated == 1:
+                    text_result_after_cover = text_backfill.apply_change_remark(
+                        plan, candidate, manual_remark=manual, cancel=cancel,
+                        client_factory=shared_factory, progress=progress, now=now,
+                        queue_locked=True)
+                    stage = "remark"
+                else:
+                    result = dict(cover_result)
+                    result["action"] = "cover"
+                    return result
+            except Exception as exc:
+                if need_image and cover_updated == 1:
+                    partial = dict(cover_result or {})
+                    partial.pop("summary", None)
+                    partial.update({
+                        "action": "cover+text",
+                        "updated": 1,
+                        "record_ids": [rid],
+                        "fields_written": [],
+                        "remark_updated": False,
+                        "partial": True,
+                        "partial_stage": "text_after_cover",
+                        "partial_error": str(exc).strip() or (
+                            "字段/备注写入未完成" if stage == "text" else "更改备注未写入"),
+                        "unknown_record_outcome": bool(
+                            is_unknown_write_error(exc)
+                            or isinstance(exc, InterruptedError)),
+                    })
+                    return partial
+                raise
+
+        if not need_image:
+            result = dict(text_result or {})
+            if result.get("updated") and result.get("action") not in ("text", "remark"):
+                result["action"] = "text"
             return result
-        if result.get("updated") and record_ids != [str(candidate.cloud_record_id)]:
-            error = UploadActionError(
-                "图片写入回执与目标记录不一致，请立即人工核对腾讯文档；不会自动重试")
-            error.receipt = result  # type: ignore[attr-defined]
-            raise error
-        if result.get("updated") or result.get("record_ids"):
+
+        result = dict(cover_result or {})
+        if text_result_after_cover is not None and int((text_result_after_cover or {}).get("updated") or 0) == 1 and not snapshot_changes:
+            text_result = text_result_after_cover
+        text_updated = int((text_result or {}).get("updated") or 0)
+        if text_updated == 1:
+            result["action"] = ("cover+text" if (text_result or {}).get("fields_written")
+                                else "cover")
+            result["fields_written"] = list((text_result or {}).get("fields_written") or [])
+            result["remark_updated"] = bool((text_result or {}).get("remark_updated"))
+            result["remark_text"] = str((text_result or {}).get("remark_text") or "")
+            result["text_summary"] = str((text_result or {}).get("summary") or "")
+            result["updated"] = 1
+            result["record_ids"] = [rid]
+            prev_summary = str(cover_result.get("summary") or "").strip()
+            result["summary"] = ("；".join(
+                part for part in (prev_summary, result["text_summary"]) if part))
             return result
+        if text_result is not None and text_result.get("skipped"):
+            result["remark_updated"] = False
+            result["action"] = "cover"
+            return result
+        result["action"] = "cover"
         return result
-    raise UploadActionError("图片补写未返回可核对的结果，请人工核对腾讯文档；不会自动重试")
+    finally:
+        if acquired:
+            queue_lock.release()
 
 
 def is_unknown_write_error(err) -> bool:

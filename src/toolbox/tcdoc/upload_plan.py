@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
+import functools
 import json
 import os
 from pathlib import Path
@@ -22,19 +23,23 @@ import re
 import stat as stat_module
 from typing import Callable
 
-from toolbox.tcdoc import backfill, bridge, field_maps
+from toolbox.tcdoc import backfill, bridge, field_maps, text_backfill
+from toolbox.tcdoc.proofreading import post_fields
 from toolbox.utils import sanitize_filename
 
 STATUS_UPLOAD = "upload"
 STATUS_MISSING_IMAGES = "missing_images"
 # 云端图片张数与本地相同或更多，但云端图片标题显示属于其它日期/作品；只读标出，需人工选择覆盖修复。
 STATUS_COVER_MISMATCH = "cover_mismatch"
+# 云端已有唯一对应行、图片无需处理，但已匹配到的正文/作者/发布时间/链接与本地存在差异。
+STATUS_TEXT_BACKFILL = "text_backfill"
 # 兼容既有调用与筛选键：缺封面（云端 0 张）同为云端缺图的一种。
 STATUS_MISSING_COVER = STATUS_MISSING_IMAGES
 STATUS_LABELS = {
     STATUS_UPLOAD: "待上云",
     STATUS_MISSING_IMAGES: "云端缺图",
     STATUS_COVER_MISMATCH: "封面异常",
+    STATUS_TEXT_BACKFILL: "字段待回填",
 }
 _KIND_FROM_LOCAL = {"视频": "video", "图文": "image", "动态": "dynamic"}
 _IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
@@ -62,6 +67,7 @@ class LocalUploadCandidate:
     local_image_files: tuple[str, ...]
     local_image_url_count: int
     local_item: dict | None = None
+    upload_values: tuple[tuple[str, str], ...] = ()
     cloud_row_no: int = 0
     cloud_record_id: str = ""
     cloud_row: dict | None = None
@@ -115,6 +121,7 @@ class LocalUploadSummary:
     missing_cover_with_files: int
     missing_images: int = 0
     cover_mismatch: int = 0
+    text_backfill: int = 0
 
 
 @dataclass(frozen=True)
@@ -134,10 +141,17 @@ class LocalUploadPlan:
     total_missing_cover_with_files: int
     direction: str = "local_to_cloud"
     total_cover_mismatch: int = 0
+    # 云端已有唯一行、图片无需处理，但勾选字段存在可回填差异的条目（动态按规则筛选）。
+    text_candidates: tuple[LocalUploadCandidate, ...] = ()
+    total_text_backfill: int = 0
 
     @property
     def total_candidates(self) -> int:
         return len(self.candidates)
+
+    @property
+    def total_text_candidates(self) -> int:
+        return len(self.text_candidates)
 
     @property
     def total_missing_images(self) -> int:
@@ -448,6 +462,85 @@ def _image_title_matches_record(title: str, record_norm: str) -> bool:
         if norm and backfill._title_similar(norm, record_norm, ""):
             return True
     return False
+
+
+def _upload_text_match_score(cloud_title: str, local_title: str,
+                             local_body: str, author_norm: str = "") -> float:
+    """无身份旧行的文本匹配分；禁止仅用账号名或短标题包含关系误绑。
+
+    返回 0 表示不匹配；分数越高越可信，用于同日多候选时唯一归属。
+    """
+    if not cloud_title:
+        return 0.0
+    best = 0.0
+    for local_text, is_title in ((local_title, True), (local_body, False)):
+        if not local_text:
+            continue
+        if (is_title and author_norm and local_title == author_norm
+                and cloud_title != local_title):
+            # 标题只有账号名时，不能因为云端长标题里包含账号名就当成同一作品。
+            continue
+        score = 0.0
+        if cloud_title == local_text and len(local_text) >= 4:
+            score = 1.0 if is_title else 0.97
+        elif len(local_text) >= 8 and (
+                cloud_title.startswith(local_text[:20]) or local_text[:20] in cloud_title):
+            shorter = min(len(local_text), len(cloud_title))
+            longer = max(len(local_text), len(cloud_title))
+            if shorter >= 8:
+                score = 0.55 + 0.4 * (shorter / max(1, longer))
+        elif len(cloud_title) >= 12 and len(local_text) >= 8 and (
+                cloud_title[:20] in local_text or local_text[:20] in cloud_title):
+            shorter = min(len(local_text), len(cloud_title))
+            longer = max(len(local_text), len(cloud_title))
+            if shorter >= 8:
+                score = 0.5 + 0.35 * (shorter / max(1, longer))
+        elif backfill._fuzzy_text_similar(cloud_title, local_text):
+            score = 0.65
+        if score > best:
+            best = score
+    return best
+
+
+def _assign_text_claims(local_records: list[dict], cloud_keys: dict,
+                         cloud_text: dict) -> dict[int, tuple[dict, str, str]]:
+    """给无身份旧行建立一对一文本匹配，返回 {local_records 下标: (info, method, '')}。"""
+    identity_claimed: set[tuple[str, int, str]] = set()
+    for record in local_records:
+        platform = record["platform"]
+        for key in record.get("keys") or ():
+            for info in cloud_keys.get(platform, {}).get(key, ()):
+                identity_claimed.add(
+                    (platform, int(info["row_no"]), str(info["record_id"])))
+    pairs: list[tuple] = []
+    for order, record in enumerate(local_records):
+        platform = record["platform"]
+        norm_title = record.get("norm_title") or ""
+        parsed_day = record.get("parsed_day")
+        if not norm_title or parsed_day is None:
+            continue
+        for delta in (-1, 0, 1):
+            bucket = cloud_text.get(platform, {}).get(
+                (parsed_day + timedelta(days=delta)).isoformat(), ())
+            for cloud_title, _cloud_body, info in bucket:
+                row_key = (platform, int(info["row_no"]), str(info["record_id"]))
+                if row_key in identity_claimed:
+                    continue
+                score = _upload_text_match_score(
+                    cloud_title, norm_title, record.get("norm_body") or "",
+                    record.get("norm_author") or "")
+                if score <= 0:
+                    continue
+                pairs.append((score, -abs(delta), -order, row_key, order, info))
+    pairs.sort(key=lambda item: item[:4], reverse=True)
+    claims: dict[int, tuple[dict, str, str]] = {}
+    used_rows: set[tuple[str, int, str]] = set()
+    for _score, _delta, _neg_order, row_key, order, info in pairs:
+        if order in claims or row_key in used_rows:
+            continue
+        claims[order] = (info, "", "文本相似（无身份旧行）")
+        used_rows.add(row_key)
+    return claims
 
 
 def _cover_mismatch_titles(image_titles, publish_date: str,
@@ -844,6 +937,16 @@ def _media_candidates_for_platform(root_resolved: Path, platform: str,
     return produced
 
 
+def _with_frozen_field_maps(func):
+    """整次比对固定使用同一份字段映射，避免每个候选逐字段反复探测 config 路径。"""
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        with field_maps.snapshot(text_backfill.DOC_KEY, text_backfill.TAB_ID):
+            return func(*args, **kwargs)
+    return wrapper
+
+
+@_with_frozen_field_maps
 def load_plan(*, export_root=None, client=None,
               cancel: Callable[[], bool] | None = None) -> LocalUploadPlan:
     """只读比对本地已获取数据与腾讯文档云端实时记录，生成上云待处理候选。"""
@@ -851,9 +954,11 @@ def load_plan(*, export_root=None, client=None,
     root_resolved = root.resolve()
     counts = {p: {"local": 0, "matched": 0, "completed": 0, "upload": 0,
                   "missing_cover": 0, "missing_no_image": 0,
-                  "upload_files": 0, "missing_files": 0, "mismatch": 0}
+                  "upload_files": 0, "missing_files": 0, "mismatch": 0,
+                  "text": 0}
               for p in backfill.PLATFORMS}
     candidates: list[LocalUploadCandidate] = []
+    text_candidates: list[LocalUploadCandidate] = []
     media_cache: dict[str, dict] = {}
     local_records: list[dict] = []
 
@@ -925,6 +1030,8 @@ def load_plan(*, export_root=None, client=None,
                     norm_title = bridge._norm_title(title)[:backfill._FUZZY_MAX_CHARS]
                     norm_body = bridge._norm_title(
                         backfill._cell_text(item.get("正文")))[:backfill._FUZZY_MAX_CHARS]
+                    norm_author = bridge._norm_title(
+                        backfill._cell_text(item.get("作者")))[:backfill._FUZZY_MAX_CHARS]
                     try:
                         relative_path = path.relative_to(root_resolved).as_posix()
                     except (OSError, ValueError):
@@ -945,6 +1052,7 @@ def load_plan(*, export_root=None, client=None,
                         "image_url_count": image_url_count,
                         "norm_title": norm_title,
                         "norm_body": norm_body,
+                        "norm_author": norm_author,
                         "relative_path": relative_path,
                         "item": item,
                     })
@@ -990,10 +1098,19 @@ def load_plan(*, export_root=None, client=None,
                 cloud_text[platform].setdefault(day.isoformat(), []).append(
                     (cloud_title, cloud_body, info))
 
+    # 上传动态与已有行回填共用校对层 post_fields：按同一份云端索引与上传口径
+    # 预计算本地归一字段，后续筛选、差异展示、写入都只使用这一份结果。
+    remote_index = bridge._remote_index(
+        [{"values": entry[2]} for entry in rows if len(entry) >= 3],
+        text_backfill.DOC_KEY, text_backfill.TAB_ID)
+    for record in local_records:
+        record["upload_values"] = ()
+
     matched_cloud_rows: set[tuple[int, str]] = set()
     local_used_files: set[str] = set()
     local_tokens_by_platform: dict[str, set[str]] = {p: set() for p in backfill.PLATFORMS}
-    for record in local_records:
+    text_claims = _assign_text_claims(local_records, cloud_keys, cloud_text)
+    for record_order, record in enumerate(local_records):
         if cancel and cancel():
             raise InterruptedError("上云比对已取消")
         platform = record["platform"]
@@ -1020,24 +1137,26 @@ def load_plan(*, export_root=None, client=None,
                     continue
                 seen_rows.add(row_key)
                 matched.append((info, key, _match_method(key)))
-        if not matched and norm_title and parsed_day is not None:
-            for delta in (-1, 0, 1):
-                bucket = cloud_text[platform].get(
-                    (parsed_day + timedelta(days=delta)).isoformat(), ())
-                for cloud_title, cloud_body, info in bucket:
-                    row_key = (int(info["row_no"]), str(info["record_id"]))
-                    if row_key in seen_rows:
-                        continue
-                    if backfill._title_similar(cloud_title, norm_title, norm_body):
-                        seen_rows.add(row_key)
-                        matched.append((info, "", "文本相似（无身份旧行）"))
-                        break
+        if not matched and text_claims:
+            claim = text_claims.get(record_order)
+            if claim is not None:
+                info, match_key_item, match_method_item = claim
+                row_key = (int(info["row_no"]), str(info["record_id"]))
+                if row_key not in seen_rows:
+                    seen_rows.add(row_key)
+                    matched.append((info, match_key_item, match_method_item))
 
         if matched:
             matched_cloud_rows.update(
                 (int(info["row_no"]), str(info["record_id"]))
                 for info, _k, _m in matched)
             counts[platform]["matched"] += 1
+            upload_values = post_fields.stored_upload_values(
+                post_fields.upload_values_for_local(
+                    record["item"], platform, record["kind"],
+                    index=remote_index, cover_url=cover_url,
+                    has_images=bool(image_files)))
+            record["upload_values"] = upload_values
             publish_date = record["publish_date"]
             complete_mismatch = []
             completed = False
@@ -1051,49 +1170,112 @@ def load_plan(*, export_root=None, client=None,
                 else:
                     completed = True
                     break
+            image_candidate_added = False
             if completed:
                 counts[platform]["completed"] += 1
-                continue
-            if complete_mismatch:
+            elif complete_mismatch:
                 info, match_key, match_method, mismatch = complete_mismatch[0]
                 status = STATUS_COVER_MISMATCH
                 counts[platform]["mismatch"] += 1
+                candidates.append(LocalUploadCandidate(
+                    platform=platform,
+                    local_index=local_index,
+                    title=title,
+                    publish_date=publish_date,
+                    video_id=record["video_id"],
+                    kind=record["kind"],
+                    page_url=record["page_url"],
+                    identity_keys=keys,
+                    status=status,
+                    local_type=record["raw_type"],
+                    local_relative_path=relative_path,
+                    local_cover_url=cover_url,
+                    local_image_files=image_files,
+                    local_image_url_count=image_url_count,
+                    local_item=dict(item),
+                    upload_values=record["upload_values"],
+                    cloud_row_no=int(info["row_no"]),
+                    cloud_record_id=str(info["record_id"]),
+                    cloud_row=dict(info["row"]),
+                    cloud_match_key=match_key,
+                    cloud_match_method=match_method,
+                    cloud_match_count=len(matched),
+                    cloud_image_count=_info_cloud_image_count(info),
+                    cloud_mismatch_count=len(mismatch),
+                    cloud_mismatch_titles=tuple(mismatch[:3]),
+                ))
+                image_candidate_added = True
             else:
                 info, match_key, match_method = matched[0]
                 mismatch = _info_cover_mismatch(info, publish_date, title)
                 if not (image_files or cover_url or image_url_count):
                     counts[platform]["missing_no_image"] += 1
-                    continue
-                counts[platform]["missing_cover"] += 1
-                if image_files:
-                    counts[platform]["missing_files"] += 1
-                status = STATUS_MISSING_IMAGES
-            candidates.append(LocalUploadCandidate(
-                platform=platform,
-                local_index=local_index,
-                title=title,
-                publish_date=publish_date,
-                video_id=record["video_id"],
-                kind=record["kind"],
-                page_url=record["page_url"],
-                identity_keys=keys,
-                status=status,
-                local_type=record["raw_type"],
-                local_relative_path=relative_path,
-                local_cover_url=cover_url,
-                local_image_files=image_files,
-                local_image_url_count=image_url_count,
-                local_item=dict(item),
-                cloud_row_no=int(info["row_no"]),
-                cloud_record_id=str(info["record_id"]),
-                cloud_row=dict(info["row"]),
-                cloud_match_key=match_key,
-                cloud_match_method=match_method,
-                cloud_match_count=len(matched),
-                cloud_image_count=_info_cloud_image_count(info),
-                cloud_mismatch_count=len(mismatch),
-                cloud_mismatch_titles=tuple(mismatch[:3]),
-            ))
+                else:
+                    counts[platform]["missing_cover"] += 1
+                    if image_files:
+                        counts[platform]["missing_files"] += 1
+                    status = STATUS_MISSING_IMAGES
+                    candidates.append(LocalUploadCandidate(
+                        platform=platform,
+                        local_index=local_index,
+                        title=title,
+                        publish_date=publish_date,
+                        video_id=record["video_id"],
+                        kind=record["kind"],
+                        page_url=record["page_url"],
+                        identity_keys=keys,
+                        status=status,
+                        local_type=record["raw_type"],
+                        local_relative_path=relative_path,
+                        local_cover_url=cover_url,
+                        local_image_files=image_files,
+                        local_image_url_count=image_url_count,
+                        local_item=dict(item),
+                        upload_values=record["upload_values"],
+                        cloud_row_no=int(info["row_no"]),
+                        cloud_record_id=str(info["record_id"]),
+                        cloud_row=dict(info["row"]),
+                        cloud_match_key=match_key,
+                        cloud_match_method=match_method,
+                        cloud_match_count=len(matched),
+                        cloud_image_count=_info_cloud_image_count(info),
+                        cloud_mismatch_count=len(mismatch),
+                        cloud_mismatch_titles=tuple(mismatch[:3]),
+                    ))
+                    image_candidate_added = True
+            if not image_candidate_added and len(matched) == 1:
+                info, match_key, match_method = matched[0]
+                mismatch = _info_cover_mismatch(info, publish_date, title)
+                text_candidate = LocalUploadCandidate(
+                    platform=platform,
+                    local_index=local_index,
+                    title=title,
+                    publish_date=publish_date,
+                    video_id=record["video_id"],
+                    kind=record["kind"],
+                    page_url=record["page_url"],
+                    identity_keys=keys,
+                    status=STATUS_TEXT_BACKFILL,
+                    local_type=record["raw_type"],
+                    local_relative_path=relative_path,
+                    local_cover_url=cover_url,
+                    local_image_files=image_files,
+                    local_image_url_count=image_url_count,
+                    local_item=dict(item),
+                    upload_values=record["upload_values"],
+                    cloud_row_no=int(info["row_no"]),
+                    cloud_record_id=str(info["record_id"]),
+                    cloud_row=dict(info["row"]),
+                    cloud_match_key=match_key,
+                    cloud_match_method=match_method,
+                    cloud_match_count=len(matched),
+                    cloud_image_count=_info_cloud_image_count(info),
+                    cloud_mismatch_count=len(mismatch),
+                    cloud_mismatch_titles=tuple(mismatch[:3]),
+                )
+                if text_backfill.has_any_backfill_diff(text_candidate):
+                    text_candidates.append(text_candidate)
+                    counts[platform]["text"] += 1
         else:
             counts[platform]["upload"] += 1
             if image_files:
@@ -1114,6 +1296,7 @@ def load_plan(*, export_root=None, client=None,
                 local_image_files=image_files,
                 local_image_url_count=image_url_count,
                 local_item=dict(item),
+                upload_values=record["upload_values"],
             ))
 
     # 本地 JSON 缺失但媒体目录仍有封面图片时，按作品 ID / 日期标题 / 同日唯一图片组
@@ -1127,10 +1310,16 @@ def load_plan(*, export_root=None, client=None,
             media_cache, cancel))
 
     platform_order = {p: index for index, p in enumerate(backfill.PLATFORMS)}
-    status_order = {STATUS_MISSING_IMAGES: 0, STATUS_COVER_MISMATCH: 1, STATUS_UPLOAD: 2}
+    status_order = {STATUS_MISSING_IMAGES: 0, STATUS_COVER_MISMATCH: 1, STATUS_UPLOAD: 2,
+                    STATUS_TEXT_BACKFILL: 3}
     candidates.sort(key=lambda c: (
         platform_order.get(c.platform, 99),
         status_order.get(c.status, 9),
+        -int(c.publish_date.replace("-", "")) if c.publish_date else 0,
+        c.local_index,
+    ))
+    text_candidates.sort(key=lambda c: (
+        platform_order.get(c.platform, 99),
         -int(c.publish_date.replace("-", "")) if c.publish_date else 0,
         c.local_index,
     ))
@@ -1148,6 +1337,7 @@ def load_plan(*, export_root=None, client=None,
         missing_cover_with_files=counts[p]["missing_files"],
         missing_images=counts[p]["missing_cover"],
         cover_mismatch=counts[p]["mismatch"],
+        text_backfill=counts[p]["text"],
     ) for p in backfill.PLATFORMS)
     return LocalUploadPlan(
         snapshot_time=cloud_read_time,
@@ -1163,6 +1353,8 @@ def load_plan(*, export_root=None, client=None,
         total_uploadable_with_files=sum(c.uploadable_with_files for c in summaries),
         total_missing_cover_with_files=sum(c.missing_cover_with_files for c in summaries),
         total_cover_mismatch=sum(c.cover_mismatch for c in summaries),
+        text_candidates=tuple(text_candidates),
+        total_text_backfill=sum(c.text_backfill for c in summaries),
     )
 
 
@@ -1175,6 +1367,8 @@ def format_summary(plan: LocalUploadPlan) -> str:
     if getattr(plan, "total_cover_mismatch", 0):
         parts.append(f"封面异常 {plan.total_cover_mismatch:,} 条")
     parts.append(f"待上云 {plan.total_uploadable:,} 条")
+    if getattr(plan, "total_text_backfill", 0):
+        parts.append(f"字段待回填 {plan.total_text_backfill:,} 条")
     if plan.total_uploadable_with_files or plan.total_missing_cover_with_files:
         parts.append(
             f"有本地图片文件：待上云 {plan.total_uploadable_with_files:,}、"

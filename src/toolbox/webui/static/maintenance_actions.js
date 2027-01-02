@@ -69,6 +69,9 @@
       + ' · ' + (result.name || result.doc_key || '当前文档');
     if (kind === 'members') text += ' · ' + (result.records || 0) + ' 条记录 / '
       + (result.unique || 0) + ' 位成员 · 新增 ' + (result.added || 0);
+    else if (kind === 'operation_log') text += ' · 操作记录 ' + (result.record_count || 0) + ' 条'
+      + (result.time_min || result.time_max
+        ? ' · ' + (result.time_min || '-') + ' ~ ' + (result.time_max || '-') : '');
     else text += ' · 修订 ' + (result.total || 0) + ' 条 · 新增 ' + (result.added || 0)
       + ' · 更新 ' + (result.updated || 0);
     if (result.complete === false || result.complete === 0) text += ' · 本次未完整抓取';
@@ -81,7 +84,7 @@
     host.replaceChildren(h('div', { class: 'small', role: 'status' }, resultText(result, kind)));
     rows.forEach(function (row) {
       var artifacts = row.artifacts || (row.report ? { report: row.report } : {});
-      var labels = { database: '数据库', json: 'JSON', excel: 'Excel', report: '指标报表' };
+      var labels = { database: '数据库', json: 'JSON', excel: 'Excel', txt: '文本列表', report: '指标报表' };
       Object.keys(artifacts).forEach(function (key) {
         var item = artifacts[key] || {};
         host.appendChild(h('div', { class: 'muted small', style: 'overflow-wrap:anywhere' },
@@ -97,7 +100,8 @@
     var jobs = h('div'), receipt = h('div');
     var kind = options.kind;
     var normal = h('button', { class: 'btn', type: 'button' },
-      kind === 'members' ? '抓取全部成员' : '抓取修订记录');
+      kind === 'members' ? '抓取全部成员'
+        : kind === 'operation_log' ? '抓取操作记录' : '抓取修订记录');
     var full = kind === 'revisions' ? h('button', { class: 'btn', type: 'button' }, '全量重拉') : null;
     var notice = h('span', { class: 'muted small', role: 'status' });
     var refresh = h('button', { class: 'btn', type: 'button', hidden: true }, '重新读取本地记录');
@@ -116,9 +120,14 @@
     function begin(all) {
       if (busy || blocked || !options.docKey) return;
       busy = true; sync();
-      confirmTargets(h, kind === 'members' ? '抓取全部成员' : all ? '全量重拉修订' : '抓取修订记录', [
+      confirmTargets(h, kind === 'members' ? '抓取全部成员'
+        : kind === 'operation_log' ? '抓取操作记录'
+          : all ? '全量重拉修订' : '抓取修订记录', [
         (options.docName || options.docKey) + '（' + options.docKey + '）',
-        '读取该文档的云端数据并更新本地' + (kind === 'members' ? '成员名单、JSON 和 Excel。' : '修订记录、JSON 和 Excel。'),
+        kind === 'members' ? '读取该文档的云端数据并更新本地成员名单、JSON 和 Excel。'
+          : kind === 'operation_log'
+            ? '读取该文档的云端操作记录（只读）并更新本地 JSON 和文本列表。'
+            : '读取该文档的云端数据并更新本地修订记录、JSON 和 Excel。',
         '取消在开始或落盘前检查，已保存的结果会保留；不会即时中止当前翻页请求。'
       ], '确认抓取').then(function (confirmed) {
         if (!confirmed || !host.isConnected) { busy = false; sync(); return; }

@@ -404,22 +404,26 @@ def _register_heif(data, require=False):
 
 
 def _decode_jpeg(data, policy):
-    from PIL import Image
+    import warnings
+    from PIL import Image, ImageFile
     _register_heif(data)
     formats = _allowed_formats(policy, _GENERAL_FORMATS)
-    source = _decode_info(data, policy, formats)
+    preserve_size = policy.get("jpeg_preserve_size", False)
+
     class BoundedOutput(io.BytesIO):
         def write(self, block):
             if len(block) > policy["jpeg_bytes"] - self.tell():
                 raise ImageProbeError("size")
             return super().write(block)
-    with Image.open(io.BytesIO(data), formats=tuple(formats)) as image:
+
+    def encode(image, source_width, source_height):
         image.seek(0)
-        converted = image.convert("RGB")
-        preserve_size = policy.get("jpeg_preserve_size", False)
-        source_width, source_height = converted.size
+        # 已经是 RGB 的 JPEG（常见于 15000×10000 原图）直接编码，避免
+        # convert("RGB") 再复制一份数百 MB 的像素而触发 worker 内存上限。
+        converted = image if image.mode == "RGB" else image.convert("RGB")
+        width, height = converted.size
         if preserve_size:
-            if source_width > policy["jpeg_width"] or source_height > policy["jpeg_height"]:
+            if width > policy["jpeg_width"] or height > policy["jpeg_height"]:
                 raise ImageProbeError("dimensions")
         else:
             converted.thumbnail((policy["jpeg_width"], policy["jpeg_height"]), Image.Resampling.LANCZOS)
@@ -427,12 +431,53 @@ def _decode_jpeg(data, policy):
         output = BoundedOutput()
         converted.save(output, "JPEG", quality=policy["jpeg_quality"])
         encoded = output.getvalue()
-        width, height = converted.size
-    row = {"width": width, "height": height, "length": len(encoded)}
-    if policy.get("jpeg_preserve_size", False):
-        row.update(source_width=source["width"], source_height=source["height"])
-    header = json.dumps({"ok": True, "jpeg": row}, separators=(",", ":")).encode("ascii")
-    return struct.pack(">I", len(header)) + header + encoded
+        out_width, out_height = converted.size
+        row = {"width": out_width, "height": out_height, "length": len(encoded)}
+        if preserve_size:
+            row.update(source_width=source_width, source_height=source_height)
+        header = json.dumps({"ok": True, "jpeg": row}, separators=(",", ":")).encode("ascii")
+        return struct.pack(">I", len(header)) + header + encoded
+
+    # 单帧 JPEG 只完整解码一次并直接从已解码图像编码。原先 _decode_info 先完整
+    # 解码一次，随后再次打开并解码，150MP 原图会因两份像素超过 worker 内存上限。
+    ImageFile.LOAD_TRUNCATED_IMAGES = False
+    Image.MAX_IMAGE_PIXELS = policy["max_pixels"]
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data), formats=tuple(formats)) as header:
+                single_jpeg = (str(header.format or "").upper() == "JPEG"
+                               and getattr(header, "n_frames", 1) == 1)
+    except Exception:
+        single_jpeg = False
+    if single_jpeg:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                with Image.open(io.BytesIO(data), formats=tuple(formats)) as image:
+                    image.verify()
+                with Image.open(io.BytesIO(data), formats=tuple(formats)) as image:
+                    if (str(image.format or "").upper() != "JPEG"
+                            or getattr(image, "n_frames", 1) != 1):
+                        raise ImageProbeError("format")
+                    width, height = image.size
+                    if (min(width, height) <= 0
+                            or max(width, height) > policy["max_side"]
+                            or width * height > policy["max_pixels"]):
+                        raise ImageProbeError("dimensions")
+                    if width * height > policy["max_total_pixels"]:
+                        raise ImageProbeError("pixels")
+                    image.load()  # 整帧解码校验，保留与 _decode_info 相同的截断/炸弹检查。
+                    return encode(image, width, height)
+        except ImageProbeError:
+            raise
+        except (Image.DecompressionBombWarning, Image.DecompressionBombError):
+            raise ImageProbeError("dimensions") from None
+        except Exception:
+            raise ImageProbeError("decode") from None
+    source = _decode_info(data, policy, formats)
+    with Image.open(io.BytesIO(data), formats=tuple(formats)) as image:
+        return encode(image, source["width"], source["height"])
 
 
 def _decode_png(data, policy):

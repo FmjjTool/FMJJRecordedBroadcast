@@ -394,7 +394,11 @@ class _ImageFetchError(RuntimeError):
 
 
 class _ImageBudget:
-    """所有图片线程共享累计传输量和本轮截止，不因重试恢复配额。"""
+    """所有图片线程共享累计传输量和本轮截止，不因重试恢复配额。
+
+    这里的响应字节只在图片文档级预算（MAX_TOTAL_BYTES）内累计，不再计入
+    整轮通用 HTTP 的 MAX_TOTAL_RESPONSE_BYTES；超限仍停止整轮任务。
+    """
 
     def __init__(self, scope, batch):
         self.scope = scope
@@ -420,7 +424,8 @@ class _ImageBudget:
             exceeded = self._bytes > MAX_TOTAL_BYTES
             self._failed = self._failed or exceeded
         if exceeded:
-            self.scope.stop()
+            from . import http_api
+            self.scope.stop(http_api.TrafficLimitExceeded)
         self.check()
 
 
@@ -648,8 +653,9 @@ def _download(url: str, target: Path, cookies: dict | None = None,
                                 # part file to outgrow the disk space reserved for it.
                                 if done > MAX_BYTES or (length is not None and done > int(length)):
                                     raise _ImageFetchError("图片下载失败：图床响应超过大小限制")
+                                # 图片字节只计入本文档的 _ImageBudget（512MiB），
+                                # 不占用整轮通用接口的响应字节预算。
                                 budget.consume(len(chunk))
-                                scope.consume_bytes(len(chunk))
                                 fh.write(chunk)
                                 check()
                             fh.flush()

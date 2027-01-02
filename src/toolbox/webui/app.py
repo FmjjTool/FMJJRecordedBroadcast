@@ -1299,6 +1299,8 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
                 lambda req: tcdoc.remove_document(req.json))
     server.post("/api/tcdoc/revisions/fetch",
                 lambda req: tcdoc.start_revisions_fetch(req.json))
+    server.post("/api/tcdoc/operation_log/fetch",
+                lambda req: tcdoc.start_operation_log_fetch(req.json))
     server.post("/api/tcdoc/members/fetch",
                 lambda req: tcdoc.start_members_fetch(req.json))
     server.post("/api/tcdoc/reports/rebuild",
@@ -1330,6 +1332,8 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
         req.q("doc_key"), req.q_int("limit", 500, 1, 5000)))
     server.get("/api/tcdoc/revisions", lambda req: tcdoc.revisions(
         req.q("doc_key"), req.q_int("limit", 200, 1, 2000)))
+    server.get("/api/tcdoc/operation_logs", lambda req: tcdoc.operation_logs(
+        req.q("doc_key"), req.q_int("limit", 5000, 1, 20000)))
     server.get("/api/tcdoc/members", lambda req: tcdoc.members(
         req.q("doc_key"), req.q_int("limit", 500, 1, 5000)))
 

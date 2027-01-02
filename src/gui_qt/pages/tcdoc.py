@@ -6,7 +6,7 @@
 功能：
 - 文档下拉切换（每个文档独立记录），登录态统一由管理层持有（平台：腾讯文档）
 - 立即采集（纯 HTTP 接口），每次采集追加一行并算增量，各自出 Excel
-- 校对由顶部按钮打开独立窗口。子页签依次为中间层同步、表格同步、指标历史、修订记录、成员名单。
+- 校对由顶部按钮打开独立窗口。子页签依次为中间层同步、表格同步、指标历史、修订记录、操作记录、成员名单。
   表格同步内切换本地快照与云端回写，指标历史按需查看采集异常。
 - 中间层同步：比对本地已获取与当前表格，列出未上传条目，一键复制 TSV（不自动写入）；
   OpenAPI 凭证由统一管理入口维护（Client-Id / Access-Token / Open-Id）
@@ -16,6 +16,7 @@
   （AI 文档自动抓取全部子页面，支持原文排版预览及 HTML/Markdown/TXT 导出）
 - 表格图片字段同步时登记 URL 并增量下载到 图片/，也可手动「采集图片」补采
 - 修订记录：纯 HTTP 增量翻页（按上次拉取位置停止，可全量重拉），导出 JSON + Excel
+- 操作记录：只读 HTTP 拉取文档的创建 / 保存版本 / 副本 / 导出等记录，导出 JSON + 文本列表
 - 成员名单：纯 HTTP 游标翻页，导出 JSON + Excel
 - 定时采集：统一在「任务」页面配置计划任务（本页不再内嵌定时设置）
 """
@@ -53,6 +54,7 @@ DAILY_COLS = [("采集时间", 170), ("浏览量", 110), ("浏览增量", 110),
 ISSUE_COLS = [("采集时间", 170), ("状态", 90), ("说明", 420)]
 
 REV_COLS = [("时间", 165), ("版本", 90), ("编辑人", 140), ("修订号", 100), ("类型", 90)]
+OPLOG_COLS = [("时间", 165), ("操作人", 140), ("操作", 360), ("链接", 220)]
 MEMBER_COLS = [("昵称", 220), ("权限等级", 110), ("账号来源", 100), ("UID", 210),
                ("企业", 160)]
 
@@ -1290,6 +1292,7 @@ class TcDocPage(BasePage):
         sections = (
             ("中间层同步", self._build_bridge_panel), ("表格同步", self._build_content_panel),
             ("指标历史", self._build_daily_panel), ("修订记录", self._build_revision_tab),
+            ("操作记录", self._build_operation_log_tab),
             ("成员名单", self._build_members_tab),
         )
         self._panel_builders = tuple(builder for _, builder in sections)
@@ -1300,7 +1303,8 @@ class TcDocPage(BasePage):
             self._skeletons[self.tabs.count()] = skeleton
             self.tabs.addTab(stack, title)
         (self.bridge_tab_index, self.content_tab_index, self.daily_tab_index,
-         self.revision_tab_index, self.members_tab_index) = range(len(sections))
+         self.revision_tab_index, self.operation_log_tab_index,
+         self.members_tab_index) = range(len(sections))
         self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs, 1)
 
@@ -1472,6 +1476,10 @@ class TcDocPage(BasePage):
         if index == self.daily_tab_index:
             self.metric_notes[self.metric_views.currentIndex()].setText("读取未完成，请重试。")
             self.metric_retries[self.metric_views.currentIndex()].show()
+        if index == self.operation_log_tab_index and hasattr(self, "oplog_stack"):
+            self.oplog_info.setText("")
+            self.oplog_stack.setCurrentWidget(self.oplog_empty)
+            self.oplog_empty.setText("读取未完成，请点「抓取操作记录」或切换页签重试。")
         if index == self.content_tab_index and hasattr(self, "_sheet_page_loading"):
             self._sheet_page_loading = False
             self._sheet_view_request = None
@@ -1960,6 +1968,64 @@ class TcDocPage(BasePage):
         self.rev_hint.setStyleSheet("color: #888;")
         self.rev_hint.setWordWrap(True)
         v.addWidget(self.rev_hint)
+        return box
+
+    def _build_operation_log_tab(self) -> QWidget:
+        """操作记录：只读 HTTP 拉取文档的创建 / 保存版本 / 副本 / 导出等记录。"""
+        box = QWidget()
+        v = QVBoxLayout(box)
+        v.setContentsMargins(6, 8, 6, 6)
+        v.setSpacing(6)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.oplog_fetch_btn = QPushButton("抓取操作记录")
+        self.oplog_fetch_btn.setProperty("variant", "primary")
+        self.oplog_fetch_btn.setToolTip(
+            "只读读取该文档的全部操作记录（创建、保存版本、生成副本、导出等），"
+            "保存为本地 JSON 与文本列表")
+        self.oplog_fetch_btn.clicked.connect(self._fetch_operation_logs)
+        bar.addWidget(self.oplog_fetch_btn)
+        self.oplog_dir_btn = QPushButton("打开操作记录目录")
+        self.oplog_dir_btn.clicked.connect(
+            lambda: self._open_dir(tc_cfg.operation_logs_dir()))
+        bar.addWidget(self.oplog_dir_btn)
+        bar.addStretch(1)
+        v.addLayout(bar)
+        self.oplog_info = _AutoHideLabel(self)
+        self.oplog_info.setProperty("role", "caption")
+        self.oplog_info.setWordWrap(True)
+        v.addWidget(self.oplog_info)
+
+        self.oplog_stack = QStackedWidget()
+        self.oplog_empty = QLabel("还没有本地操作记录，点「抓取操作记录」从腾讯文档只读读取。")
+        self.oplog_empty.setProperty("role", "caption")
+        self.oplog_empty.setAlignment(Qt.AlignCenter)
+        self.oplog_empty.setWordWrap(True)
+        self.oplog_empty.setContentsMargins(16, 16, 16, 16)
+        self.oplog_table = QTableWidget(0, len(OPLOG_COLS))
+        self.oplog_table.setHorizontalHeaderLabels([c[0] for c in OPLOG_COLS])
+        self.oplog_table.verticalHeader().setVisible(False)
+        self.oplog_table.verticalHeader().setDefaultSectionSize(24)
+        self.oplog_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.oplog_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.oplog_table.setAlternatingRowColors(True)
+        for idx, (_name, width) in enumerate(OPLOG_COLS):
+            self.oplog_table.setColumnWidth(idx, width)
+        table_columns.configure_table_columns(
+            self.oplog_table, minimums={0: 150, 1: 90, 3: 120}, stretch=(2,))
+        self._oplog_sorter = table_sort.install(self.oplog_table, skip_columns=())
+        self.oplog_stack.addWidget(self.oplog_empty)
+        self.oplog_stack.addWidget(self.oplog_table)
+        self.oplog_stack.setCurrentWidget(self.oplog_empty)
+        v.addWidget(self.oplog_stack, 1)
+
+        self.oplog_hint = QLabel(
+            "只读拉取，不会修改云端文档；结果保存为 JSON 与文本列表（操作记录/），"
+            "表格按时间从新到旧排列。")
+        self.oplog_hint.setProperty("role", "caption")
+        self.oplog_hint.setWordWrap(True)
+        v.addWidget(self.oplog_hint)
         return box
 
     def _build_members_tab(self) -> QWidget:
@@ -2821,6 +2887,8 @@ class TcDocPage(BasePage):
             self._loaded_tabs.add(index)
         elif index == self.revision_tab_index:
             self._refresh_revisions()
+        elif index == self.operation_log_tab_index:
+            self._refresh_operation_logs()
         elif index == self.members_tab_index:
             self._refresh_members()
 
@@ -3589,6 +3657,137 @@ class TcDocPage(BasePage):
 
         run_bg(work, done)
 
+    def _refresh_operation_logs(self):
+        doc = dict(self.current_doc() or {})
+
+        def work():
+            if not doc:
+                return None
+            from toolbox.tcdoc import operation_log_service
+            return operation_log_service.read_local(doc)
+
+        def items(row):
+            url = str(row.get("url") or "")
+            text = str(row.get("text") or "")
+            creator = str(row.get("creator_name") or "")
+            tips = [text]
+            if row.get("alias"):
+                tips.append(f"版本：{row['alias']}")
+            if row.get("file_type"):
+                tips.append(f"文件类型：{row['file_type']}")
+            if row.get("record_type"):
+                tips.append(f"记录类型：{row['record_type']}")
+            tip = "\n".join(tips)
+            return (_cell(row.get("time_text", "")),
+                    _cell(creator or "（未知）", center=False, tip=creator),
+                    _cell(text, center=False, tip=tip),
+                    _cell(url, center=False, tip=url))
+
+        def apply(result, done, valid):
+            if not valid():
+                done()
+                return
+            if not doc:
+                self.oplog_table.setRowCount(0)
+                self._update_operation_log_info(None, [], 0)
+                self.oplog_empty.setText("还没有本地操作记录，点「抓取操作记录」从腾讯文档只读读取。")
+                self.oplog_stack.setCurrentWidget(self.oplog_empty)
+                done()
+                return
+            if not result:
+                self.oplog_table.setRowCount(0)
+                self._update_operation_log_info(None, [], 0)
+                self.oplog_empty.setText("还没有本地操作记录，点「抓取操作记录」从腾讯文档只读读取。")
+                self.oplog_stack.setCurrentWidget(self.oplog_empty)
+                self._render_table(self.oplog_table, [], items, lambda error=None: done(error), valid)
+                return
+            records = list(result.get("records") or [])
+            total = int(result.get("total", len(records)))
+            meta_info = result.get("meta")
+            self.oplog_table.setRowCount(0)
+            self._update_operation_log_info(meta_info, records, total)
+
+            def rendered(error=None):
+                if error is None and valid():
+                    if records:
+                        self.oplog_stack.setCurrentWidget(self.oplog_table)
+                    else:
+                        self.oplog_empty.setText(
+                            "这个文档没有返回操作记录（上次抓取成功）。"
+                            if meta_info else
+                            "还没有本地操作记录，点「抓取操作记录」从腾讯文档只读读取。")
+                        self.oplog_stack.setCurrentWidget(self.oplog_empty)
+                done(error)
+
+            if records:
+                self.oplog_stack.setCurrentWidget(self.oplog_table)
+            self._render_table(self.oplog_table, records, items, rendered, valid)
+
+        self._load_local(self.operation_log_tab_index, work, apply)
+
+    def _update_operation_log_info(self, meta_info, rows, total):
+        if not self.current_doc():
+            self.oplog_info.setText("")
+            return
+        if not meta_info:
+            self.oplog_info.setText("")
+            return
+        count = meta_info.get("record_count", total)
+        note = f"共 {count} 条操作记录"
+        if meta_info.get("time_min") or meta_info.get("time_max"):
+            note += (f" · {meta_info.get('time_min') or '-'} ~ "
+                     f"{meta_info.get('time_max') or '-'}")
+        if meta_info.get("fetched_at"):
+            note += f" · 拉取于 {meta_info.get('fetched_at')}"
+        if len(rows) < total:
+            note += f" · 已显示最近 {len(rows)}/{total} 条"
+        if not meta_info.get("complete", True):
+            note += " · 上次未拉全"
+        self.oplog_info.setText(note)
+
+    def _fetch_operation_logs(self):
+        if self._busy:
+            return
+        doc = self.current_doc()
+        if not doc:
+            self.app.toast("请先添加腾讯文档", "warning")
+            return
+        self._set_busy(True, "正在抓取操作记录……")
+
+        def work():
+            from toolbox.tcdoc import operation_log_service
+            return operation_log_service.fetch_operation_log(
+                doc, on_status=lambda s: post_to_main(self.status_label.setText, f"{s}"))
+
+        def done(saved, err):
+            if err is None:
+                from toolbox.tcdoc import operation_log_service
+                try:
+                    operation_log_service.check_result(saved)
+                except Exception as exc:
+                    err = exc
+            self._set_busy(False)
+            if err:
+                QMessageBox.warning(self, "操作记录抓取失败", str(err))
+                self.app.toast(f"抓取失败：{err}"[:120], "error")
+                return
+            self._refresh_operation_logs()
+            count = saved.get("record_count", 0)
+            if not count:
+                message = "该文档没有返回操作记录"
+                self.status_label.setText(message)
+                self.app.toast(message, "info")
+                return
+            message = (f"操作记录：共 {count} 条（{saved.get('time_min') or '-'} ~ "
+                       f"{saved.get('time_max') or '-'}）")
+            complete = bool(saved.get("complete", True))
+            if not complete:
+                message += "；已达单次读取上限，只保留最新部分"
+            self.status_label.setText(message + "　（操作记录/）")
+            self.app.toast(message, "warning" if not complete else "success")
+
+        run_bg(work, done)
+
     def _open_dir(self, path):
         path = Path(path)
         try:
@@ -3613,7 +3812,8 @@ class TcDocPage(BasePage):
         for name in ("collect_btn",
                      "add_btn", "edit_btn", "del_btn", "probe_btn",
                      "rebuild_btn", "sync_btn", "images_btn",
-                     "rev_fetch_btn", "rev_more_btn", "rev_all_btn", "mem_fetch_btn"):
+                     "rev_fetch_btn", "rev_more_btn", "rev_all_btn", "mem_fetch_btn",
+                     "oplog_fetch_btn"):
             btn = getattr(self, name, None)
             if btn is not None:
                 btn.setEnabled(not busy)

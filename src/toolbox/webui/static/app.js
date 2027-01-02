@@ -18043,7 +18043,8 @@ function renderMusicTag(root) {
         var stopSheetResize = null;
         var TABS = [
           ['bridge', '中间层同步'], ['sync', isTableDoc ? '表格同步' : '正文预览'],
-          ['daily', '指标历史'], ['revision', '修订记录'], ['members', '成员名单'],
+          ['daily', '指标历史'], ['revision', '修订记录'],
+          ['operation_log', '操作记录'], ['members', '成员名单'],
           ['docs', '文档管理'],
           ['edit', '修改 / 删除']
         ];
@@ -18099,6 +18100,7 @@ function renderMusicTag(root) {
           }
           else if (state.tcdoc.tab === 'daily') renderDailyTab();
           else if (state.tcdoc.tab === 'revision') renderMaintenanceTab('revisions', renderRevisionTab);
+          else if (state.tcdoc.tab === 'operation_log') renderMaintenanceTab('operation_log', renderOperationLogTab);
           else if (state.tcdoc.tab === 'members') renderMaintenanceTab('members', renderMembersTab);
           else if (state.tcdoc.tab === 'docs') renderDocsTab();
           else if (state.tcdoc.tab === 'edit') renderTcdocEdit(tabHost);
@@ -19564,6 +19566,63 @@ function renderMusicTag(root) {
             }).catch(function (error) {
               if (target.isConnected && key === state.tcdoc.docKey) {
                 setError(target, error, function () { renderRevisionTab(target); });
+              }
+            }).then(function () {
+              return target.isConnected && !target.querySelector('.error');
+            });
+        }
+
+        function renderOperationLogTab(target) {
+          target = target || tabHost;
+          var key = state.tcdoc.docKey;
+          setLoading(target, '正在读取操作记录…');
+          return api('/api/tcdoc/operation_logs?doc_key='
+            + encodeURIComponent(key) + '&limit=5000')
+            .then(function (result) {
+              if (!target.isConnected || key !== state.tcdoc.docKey) return;
+              var meta = result.meta || null;
+              var records = result.records || [];
+              if (!meta) {
+                target.replaceChildren(empty('还没有本地操作记录，可先抓取操作记录。'));
+                return;
+              }
+              var info = '共 ' + fmtNumber(meta.record_count != null
+                  ? meta.record_count : result.total) + ' 条操作记录'
+                + (meta.time_min || meta.time_max
+                  ? ' · ' + (meta.time_min || '-') + ' ~ ' + (meta.time_max || '-') : '')
+                + (meta.fetched_at ? ' · 拉取于 ' + fmtTime(meta.fetched_at) : '')
+                + (meta.complete === false ? ' · 上次未拉全' : '');
+              if (records.length < Number(result.total || 0)) {
+                info += ' · 本次显示最近 ' + fmtNumber(records.length) + ' / '
+                  + fmtNumber(result.total) + ' 条';
+              }
+              if (!records.length) {
+                target.replaceChildren(
+                  h('div', { class: 'muted small', style: 'margin-bottom:8px' }, info),
+                  empty('这个文档没有返回操作记录（上次抓取成功）。'));
+                return;
+              }
+              var body = h('tbody');
+              records.forEach(function (row) {
+                var url = String(row.url || '');
+                var safeUrl = /^https?:\/\//i.test(url) ? url : '';
+                body.appendChild(h('tr', null,
+                  h('td', null, row.time_text || '-'),
+                  h('td', null, row.creator_name || '（未知）'),
+                  h('td', { class: 'ellipsis', title: row.text || '' }, row.text || '-'),
+                  h('td', { class: 'ellipsis', title: url }, safeUrl
+                    ? h('a', { href: safeUrl, target: '_blank', rel: 'noopener noreferrer' },
+                      safeUrl) : (url || '-'))));
+              });
+              target.replaceChildren(
+                h('div', { class: 'muted small', style: 'margin-bottom:8px' }, info),
+                h('div', { class: 'table-wrap' },
+                  h('table', null, h('thead', null, h('tr', null,
+                    h('th', null, '时间'), h('th', null, '操作人'),
+                    h('th', null, '操作'), h('th', null, '链接'))), body)));
+            }).catch(function (error) {
+              if (target.isConnected && key === state.tcdoc.docKey) {
+                setError(target, error, function () { renderOperationLogTab(target); });
               }
             }).then(function () {
               return target.isConnected && !target.querySelector('.error');

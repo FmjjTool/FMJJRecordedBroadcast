@@ -18,7 +18,7 @@ from pathlib import Path
 import re
 import time
 
-from . import grid
+from . import grid, post_fields
 from .contracts import ProofreadError, RULES, SCHEMA_VERSION, normalize_row_policy
 _SECRET_KEYS = frozenset({
     "cookie", "cookies", "authorization", "access_token", "refresh_token",
@@ -1254,10 +1254,7 @@ def _configured_pairs(target, *, roots=None, mappings=None):
     return pairs
 
 
-_POST_AUTOMATIC_FIELDS = (
-    "作品标题", "发布时间", "发布平台", "发布账号", "作品时长", "作品内容",
-    "发布位置", "动态类型", "动态链接(b站)", "作品链接",
-)
+_POST_AUTOMATIC_FIELDS = post_fields.UPLOAD_COLUMNS
 _AUTOMATIC_FIELDS = {
     "collected": _POST_AUTOMATIC_FIELDS,
     "increment": _POST_AUTOMATIC_FIELDS,

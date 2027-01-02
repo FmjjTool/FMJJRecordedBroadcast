@@ -41,7 +41,9 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36")
 TIMEOUT = 60
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
-MAX_TOTAL_RESPONSE_BYTES = 256 * 1024 * 1024
+# 整轮通用 HTTP 响应字节预算（接口 / 表格 JSON 等）。表格图片下载字节由
+# images._ImageBudget 按文档单独累计（512MiB），不占用本预算。
+MAX_TOTAL_RESPONSE_BYTES = 512 * 1024 * 1024
 MAX_REQUESTS = 4096
 MAX_SESSION_SECONDS = 900
 MAX_REQUEST_BODY_BYTES = 1024 * 1024
@@ -106,12 +108,18 @@ class PrincipalUnavailable(SessionStopped):
     """无可信服务器主体；不能选择账号持久化分区。"""
 
 
+class TrafficLimitExceeded(SessionStopped):
+    """整轮通用响应流量或图片文档流量超过限额；已提交的本地结果可能保留。"""
+
+
 _IDENTITY_UNAVAILABLE = "登录状态已变化，采集已停止"
 _JOB_STOPPED = "采集任务安全校验失败，已停止"
+_TRAFFIC_LIMITED = "采集流量达到限额，已停止"
 _PRINCIPAL_UNAVAILABLE = "服务器账号身份暂不可核实，账户数据保存已停止"
 # 只跨进程传固定原因码。嵌套任务、父子进程均锁存首次停止的类型。
 _SESSION_FAILURES = {
     SessionStopped: ("session", _JOB_STOPPED),
+    TrafficLimitExceeded: ("traffic", _TRAFFIC_LIMITED),
     IdentityChanged: ("identity", _IDENTITY_UNAVAILABLE),
     PrincipalUnavailable: ("principal", _PRINCIPAL_UNAVAILABLE),
     LoginRequired: ("login_required", "采集需要登录腾讯文档"),
@@ -145,6 +153,7 @@ _READ_ENDPOINTS = frozenset({
     ("GET", "/dop-api/get/history"),
     ("POST", "/api/smartdoc/get/snapshots"),
     ("GET", "/cgi-bin/online_docs/user_info"),
+    ("GET", "/cgi-go/padinfo/get_version_record"),
 })
 _JSON_TYPES = frozenset({
     "application/json", "text/json", "text/plain",
@@ -337,9 +346,13 @@ class JobIdentityScope:
             self.stop()
         with self._lock:
             if self._failure is None:
-                if (self._worker_budget_claimed
-                        or amount > self._limits[name] - self._counts[name]):
+                if self._worker_budget_claimed:
                     self._failure = (SessionStopped, _JOB_STOPPED)
+                elif amount > self._limits[name] - self._counts[name]:
+                    # 响应字节耗尽给出明确的流量限额原因；解码 / 表格结构
+                    # 预算仍沿用通用安全停止提示。
+                    error = TrafficLimitExceeded if name == "bytes" else SessionStopped
+                    self._failure = (error, _SESSION_FAILURES[error][1])
                 else:
                     self._counts[name] += amount
         self._check_local()
@@ -644,6 +657,28 @@ def _validate_member_target(target, payload, xsrf: str) -> None:
         raise SessionStopped("成员名单请求参数不可用") from None
 
 
+def _validate_version_record_target(target, xsrf: str) -> None:
+    """操作记录只读分页：固定 globalPadId + page + xsrf，不接入删除类操作。"""
+    try:
+        pairs = parse_qsl(target.query, keep_blank_values=True, strict_parsing=True,
+                          max_num_fields=3, encoding="utf-8", errors="strict")
+        values = dict(pairs)
+        page = values.get("page", "")
+        if (len(values) != len(pairs)
+                or set(values) != {"globalPadId", "page", "xsrf"}
+                or type(xsrf) is not str or not 0 < len(xsrf) <= 4096
+                or values.get("xsrf") != xsrf
+                or type(values.get("globalPadId")) is not str
+                or re.fullmatch(r"[0-9]{1,20}\$[A-Za-z0-9_-]{1,256}",
+                                values["globalPadId"]) is None
+                or not page.isascii() or not page.isdigit()
+                or page != str(int(page))
+                or not 1 <= int(page) <= MAX_REQUESTS):
+            raise ValueError
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
+        raise SessionStopped("操作记录请求参数不可用") from None
+
+
 class _SessionClient:
     """固定一次有效身份的只读 HTTP 会话，不暴露原生传输客户端。
 
@@ -799,6 +834,9 @@ class _SessionClient:
                     session.parse_cookie_string(self._identity)))
             if target.path == "/v2/privilege/get_user":
                 _validate_member_target(target, payload, _xsrf(
+                    session.parse_cookie_string(self._identity)))
+            if target.path == "/cgi-go/padinfo/get_version_record":
+                _validate_version_record_target(target, _xsrf(
                     session.parse_cookie_string(self._identity)))
             if method == "POST":
                 if type(payload) is not dict:

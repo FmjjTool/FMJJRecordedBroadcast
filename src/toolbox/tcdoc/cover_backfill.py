@@ -54,7 +54,7 @@ _IMAGE_APPEND_REVIEWS = dispatch.PendingReviews()
 TARGET_SPECS = {
     (DOC_KEY, TAB_ID): {
         "profile": "posts", "tab_name": "官方动态", "field": "封面图",
-        "title": "作品标题", "date": "发布时间",
+        "title": "作品标题", "date": "发布时间", "platform": "发布平台",
     },
 }
 
@@ -87,6 +87,23 @@ def _day(value: object) -> str:
         return f"{int(parts[0]):04d}-{int(parts[1]):02d}-{int(parts[2]):02d}"
     except (IndexError, ValueError):
         return ""
+
+
+def _platform_key(value: object) -> str:
+    """发布平台统一为内部标识；支持中文表格值和本地平台标识。"""
+    if isinstance(value, list):
+        for part in value:
+            key = _platform_key(part)
+            if key:
+                return key
+        return ""
+    text = _cell_text(value).strip()
+    if not text:
+        return ""
+    lowered = text.lower()
+    if lowered in bridge.PLATFORM_TO_CN:
+        return lowered
+    return str(bridge._platform_of(text) or "").lower()
 
 
 def _target_spec(doc_key: str, tab_id: str) -> dict:
@@ -170,6 +187,7 @@ def _missing_row(root: Path, row: dict) -> dict:
     title = str(row.get("title") or "").strip()
     date = str(row.get("date") or "").strip()[:10]
     record_id = str(row.get("record_id") or "").strip()
+    platform = _platform_key(row.get("platform"))
     expected = row.get("expected_cloud_images")
     raw_images = row.get("images")
     mode = str(row.get("mode") or "append").strip().lower()
@@ -183,6 +201,8 @@ def _missing_row(root: Path, row: dict) -> dict:
         raise ValueError("图片追加缺少有效发布日期，无法匹配腾讯文档")
     if not record_id:
         raise ValueError("图片追加缺少云端记录ID")
+    if not platform:
+        raise ValueError("图片追加条目缺少有效发布平台，无法核对云端目标行")
     if type(expected) is not int or expected < 0:
         raise ValueError("图片追加缺少云端图片数量基线，请重新比对")
     if not isinstance(raw_images, list) or not raw_images:
@@ -202,37 +222,49 @@ def _missing_row(root: Path, row: dict) -> dict:
         raise ValueError("本地图片文件名称重复，无法安全追加")
     return {
         "video": video, "title": title, "date": date,
-        "record_id": record_id, "expected_cloud_images": expected,
+        "record_id": record_id, "platform": platform,
+        "expected_cloud_images": expected,
         "mode": mode, "relative_paths": tuple(relative_paths), "images": images,
     }
 
 
 def _missing_cloud_record(cloud: list, local_row: dict,
-                          title_title: str, date_title: str):
+                          title_title: str, date_title: str,
+                          platform_title: str):
     if not isinstance(cloud, list):
         raise ValueError("云端记录清单格式异常，请重新读取")
     normalized = _normalize_title(local_row["title"])
-    hits = []
+    expected_date = local_row["date"]
+    expected_record_id = local_row["record_id"]
+    expected_platform = local_row["platform"]
+    target = None
+    id_hits = []
     for record in cloud:
         if not isinstance(record, dict):
             continue
         values = record.get("values")
         if not isinstance(values, dict):
             continue
-        if (_normalize_title(_cell_text(values.get(title_title))),
-                _day(values.get(date_title))) == (normalized, local_row["date"]):
-            hits.append(record)
-    if len(hits) > 1:
-        return None, "ambiguous", "标题和日期匹配到多条记录"
-    if not hits:
-        return None, "unmatched", "未找到标题和日期完全匹配的记录"
-    record = hits[0]
-    rid = str(record.get("recordID") or "").strip()
-    if not rid:
-        return None, "blocked", "腾讯文档记录缺少 recordID"
-    if rid != local_row["record_id"]:
-        return None, "blocked", "云端实时匹配到的记录与当前比对结果不一致，请重新比对后再确认"
-    return record, "matched", ""
+        rid = str(record.get("recordID") or "").strip()
+        if not rid or rid != expected_record_id:
+            continue
+        id_hits.append(record)
+        if _platform_key(values.get(platform_title)) != expected_platform:
+            continue
+        if target is not None:
+            return None, "blocked", "云端存在多个相同记录ID的目标行，请重新比对后再确认"
+        target = record
+    if target is None:
+        if id_hits:
+            return None, "blocked", "云端目标行的发布平台与当前平台不一致或无法核对，请重新比对后再确认"
+        return None, "blocked", "云端实时未找到当前平台和记录ID对应的目标行，请重新比对后再确认"
+    # 平台和 recordID 共同定位目标行；同一作品同步到多个平台不算冲突记录。
+    values = target.get("values") or {}
+    actual = (_normalize_title(_cell_text(values.get(title_title))),
+              _day(values.get(date_title)))
+    if actual != (normalized, expected_date):
+        return None, "blocked", "云端目标行的标题或日期已变化，请重新比对后再确认"
+    return target, "matched", ""
 
 
 def _select_missing_indexes(images: tuple, existing_count: int,
@@ -360,13 +392,13 @@ class _CompressedCoverImage:
         return self.name or self.path.name
 
     def read_verified(self) -> bytes:
-        from toolbox.tcdoc.image_probe import ImageProbeError, probe_image
+        from toolbox.tcdoc.image_probe import ImageProbeError, MAX_SOURCE_PIXELS, probe_image
         if (len(self.data) != self.size
                 or hashlib.sha256(self.data).hexdigest() != self.digest):
             raise ImportErrorDetail("压缩后的上传图片数据不一致，请重新预览")
         try:
             metadata = probe_image(self.data, max_bytes=MAX_UPLOAD_IMAGE_BYTES,
-                                   timeout=10)
+                                   max_pixels=MAX_SOURCE_PIXELS, timeout=10)
         except ImageProbeError:
             raise ImportErrorDetail("压缩后的上传图片校验未通过，请重新预览") from None
         if metadata.get("mime") != "image/jpeg":
@@ -504,7 +536,8 @@ def _missing_append_basis(fields: list, record_id: str, field_title: str,
 
 
 def _live_missing_state(cloud: list, state: dict, title_title: str,
-                        date_title: str, field_title: str):
+                        date_title: str, field_title: str,
+                        platform_title: str):
     if not isinstance(cloud, list):
         raise ValueError("云端记录清单格式异常，请重新读取")
     hits = [
@@ -516,6 +549,8 @@ def _live_missing_state(cloud: list, state: dict, title_title: str,
     values = hits[0].get("values")
     if not isinstance(values, dict):
         raise ValueError("云端目标行内容异常，请重新比对后再确认")
+    if _platform_key(values.get(platform_title)) != state["platform"]:
+        raise ValueError("云端目标行发布平台已变化，请重新比对后再确认")
     actual = (_normalize_title(_cell_text(values.get(title_title))),
               _day(values.get(date_title)))
     expected = (_normalize_title(state["title"]), state["date"])
@@ -539,7 +574,7 @@ def preview_missing_images(root: Path, row: dict, *, doc_key: str = DOC_KEY,
                            tab_id: str = TAB_ID,
                            client_factory: Callable[[], LocalImportClient] | None = None,
                            progress=None) -> dict:
-    """单条云端缺图实时预览：按标题 + 日期唯一匹配并只选择需追加的本地图片。"""
+    """单条云端缺图实时预览：按发布平台 + recordID 定位目标行并核对标题 + 日期后选择需追加的本地图片。"""
     spec = _target_spec(doc_key, tab_id)
     root = _validate_root(root)
     local_row = _missing_row(root, row)
@@ -552,17 +587,21 @@ def preview_missing_images(root: Path, row: dict, *, doc_key: str = DOC_KEY,
     field = _field(fields, spec["field"], spec["doc_key"], spec["tab_id"])
     title_field = _field(fields, spec["title"], spec["doc_key"], spec["tab_id"])
     date_field = _field(fields, spec["date"], spec["doc_key"], spec["tab_id"])
+    platform_field = _field(fields, str(spec.get("platform") or "发布平台"),
+                            spec["doc_key"], spec["tab_id"])
     if int(field.get("fieldType") or 0) != 5:
         raise ValueError(f"腾讯文档「{field.get('fieldTitle') or spec['field']}」字段不是图片类型，已停止回填")
     field_title = str(field.get("fieldTitle"))
     title_title = str(title_field.get("fieldTitle"))
     date_title = str(date_field.get("fieldTitle"))
+    platform_title = str(platform_field.get("fieldTitle"))
     cloud = client.get_records()
     record, item_status, reason = _missing_cloud_record(
-        cloud, local_row, title_title, date_title)
+        cloud, local_row, title_title, date_title, platform_title)
     item = {
         "video": local_row["video"], "title": local_row["title"],
         "date": local_row["date"], "record_id": local_row["record_id"],
+        "platform": local_row["platform"],
         "field": field_title, "status": item_status, "reason": reason,
         "existing_images": 0, "local_images": len(local_row["images"]),
         "missing_images": 0, "missing_files": [],
@@ -604,7 +643,9 @@ def preview_missing_images(root: Path, row: dict, *, doc_key: str = DOC_KEY,
                         state = {
                             "fields": fields, "field_title": field_title,
                             "title_field": title_title, "date_field": date_title,
+                            "platform_field": platform_title,
                             "record_id": local_row["record_id"],
+                            "platform": local_row["platform"],
                             "title": local_row["title"], "date": local_row["date"],
                             "video": local_row["video"], "mode": "replace",
                             "expected_cloud_images": local_row["expected_cloud_images"],
@@ -683,7 +724,9 @@ def preview_missing_images(root: Path, row: dict, *, doc_key: str = DOC_KEY,
                         state = {
                             "fields": fields, "field_title": field_title,
                             "title_field": title_title, "date_field": date_title,
+                            "platform_field": platform_title,
                             "record_id": local_row["record_id"],
+                            "platform": local_row["platform"],
                             "title": local_row["title"], "date": local_row["date"],
                             "video": local_row["video"], "mode": "append",
                             "expected_cloud_images": local_row["expected_cloud_images"],
@@ -759,6 +802,7 @@ def apply_missing_images(root: Path, row: dict, *, doc_key: str = DOC_KEY,
             or local_row["title"] != state.get("title")
             or local_row["date"] != state.get("date")
             or local_row["record_id"] != state.get("record_id")
+            or local_row["platform"] != state.get("platform")
             or local_row["mode"] != mode
             or local_row["expected_cloud_images"] != state.get("expected_cloud_images")
             or list(local_row["relative_paths"]) != list(state.get("local_paths") or [])):
@@ -805,14 +849,18 @@ def apply_missing_images(root: Path, row: dict, *, doc_key: str = DOC_KEY,
     image_field = _field(fields, spec["field"], doc_key, tab_id)
     title_field = _field(fields, spec["title"], doc_key, tab_id)
     date_field = _field(fields, spec["date"], doc_key, tab_id)
+    platform_field = _field(fields, str(spec.get("platform") or "发布平台"),
+                            doc_key, tab_id)
     if int(image_field.get("fieldType") or 0) != 5:
         raise ValueError("回填目标不是图片列")
     field_title = str(image_field.get("fieldTitle"))
     title_title = str(title_field.get("fieldTitle"))
     date_title = str(date_field.get("fieldTitle"))
+    platform_title = str(platform_field.get("fieldTitle"))
     if (field_title != state.get("field_title")
             or title_title != state.get("title_field")
-            or date_title != state.get("date_field")):
+            or date_title != state.get("date_field")
+            or platform_title != state.get("platform_field")):
         raise ValueError("腾讯文档列已发生变化，请重新预览")
     preserve_images = []
     preserve_bytes = 0
@@ -931,7 +979,7 @@ def apply_missing_images(root: Path, row: dict, *, doc_key: str = DOC_KEY,
                 raise InterruptedError(f"{label}已取消")
             stage = "核对云端旧图与写前状态"
             latest_entries, latest_titles = _live_missing_state(
-                latest, state, title_title, date_title, field_title)
+                latest, state, title_title, date_title, field_title, platform_title)
             latest_basis = _missing_append_basis(
                 fields, state["record_id"], field_title,
                 latest_entries, latest_titles, selected_images, state["local_total"],

@@ -14,7 +14,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 from toolbox.output_privacy import clean_text, public_payload
 from toolbox.tcdoc import bridge, data_protection, field_maps, protection_rules, table_scope
-from toolbox.tcdoc.proofreading import business, candidates, matching
+from toolbox.tcdoc.proofreading import business, candidates, matching, post_fields
 from toolbox.tcdoc import import_pending as pending
 from toolbox.tcdoc.import_local import (
     ImportErrorDetail, LocalImage, LocalImportClient, ManagedAuth, validate_target,
@@ -249,19 +249,7 @@ def pick_local_images(entry: dict) -> list[Path]:
 
 def _fill_type_defaults(row: dict, item: dict, has_images: bool) -> None:
     """表里投票算不出「动态类型 / 发布位置」时按内容兜底，避免整条被卡住。"""
-    platform, kind = item["platform"], item["kind"]
-    if kind == "video" and platform != "weibo":
-        # 视频条目不能被同平台历史「图文」投票带偏；云端选项就是「视频投稿」。
-        row["动态类型"] = "视频投稿"
-    elif not row.get("动态类型"):
-        if platform == "weibo":
-            row["动态类型"] = "图文" if has_images else "文字"
-        elif kind == "video":
-            row["动态类型"] = "视频投稿"
-        else:
-            row["动态类型"] = "图文" if has_images else "动态"
-    if not row.get("发布位置"):
-        row["发布位置"] = "动态" if (kind == "dynamic" or platform == "weibo") else "主页"
+    post_fields.fill_type_defaults(row, item["platform"], item["kind"], has_images)
 
 
 def _read_cookie() -> str:
@@ -288,13 +276,11 @@ _link_key = matching.link_key
 def _entry_row(entry, index):
     item = _item_from_entry(entry)
     row = bridge._row_from_group([item], index)
-    if not any(row.get(name) for name in _LINKS):
-        row["作品链接"] = bridge._norm_url(item["raw_url"])
+    post_fields.normalize_upload_links(row, item)
     keys = []
     for name in _LINKS:
         if not row.get(name):
             continue
-        row[name] = _canonical_link(row[name])
         key = _link_key(row[name])
         if not key or key.partition(":")[0] != item["platform"]:
             raise ImportErrorDetail("原帖链接无效或与平台不一致")

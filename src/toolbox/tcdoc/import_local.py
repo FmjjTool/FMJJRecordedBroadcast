@@ -771,6 +771,103 @@ class LocalImportClient:
             raise UnknownWriteResult("官方接口未返回修改结果；未自动重试")
         return result
 
+    def update_official_text_fields(self, record_id: str, values: dict) -> dict:
+        """官方动态已有行专用文本回填：仅授权列、单条记录、严格值格式校验。"""
+        validate_target(self.doc_key, self.tab_id, self.allow_test)
+        from toolbox.tcdoc import field_maps
+
+        def mapped(name):
+            return field_maps.target(self.doc_key, self.tab_id, name) or name
+
+        text_titles = {mapped(name) for name in ("作品标题", "作品内容", "作品时长")}
+        choice_titles = {mapped(name) for name in (
+            "发布账号", "发布平台", "动态类型", "发布位置")}
+        url_titles = {mapped(name) for name in ("作品链接", "动态链接(b站)")}
+        time_title = mapped("发布时间")
+        remark_titles = {mapped("备注信息"), mapped("备注"), "备注信息", "备注"}
+        official_titles = (
+            text_titles | choice_titles | url_titles | {time_title} | remark_titles)
+        official_titles.discard("")
+        if self.doc_key != OFFICIAL_DOC or self.tab_id != OFFICIAL_COVER_APPEND_TAB:
+            raise ImportErrorDetail("字段回填仅允许官方动态表")
+        rid = str(record_id or "").strip()
+        if not rid or rid != record_id or len(rid) > 512 or any(ord(c) < 32 for c in rid):
+            raise ImportErrorDetail("字段回填缺少有效目标行 recordID")
+        if not isinstance(values, dict) or not values:
+            raise ImportErrorDetail("字段回填缺少要写入的字段")
+        if len(values) > 16:
+            raise ImportErrorDetail("字段回填单次字段数超出限制")
+        normalized = {}
+        for title, value in values.items():
+            if not isinstance(title, str) or title not in official_titles:
+                raise ImportErrorDetail("字段回填包含未授权的列")
+            if title in text_titles or title in remark_titles:
+                if (not isinstance(value, list) or len(value) != 1
+                        or not isinstance(value[0], dict)
+                        or set(value[0]) != {"type", "text"}
+                        or value[0].get("type") != "text"
+                        or not isinstance(value[0].get("text"), str)
+                        or not value[0]["text"].strip()
+                        or len(value[0]["text"]) > 20000):
+                    raise ImportErrorDetail("字段回填文本值格式无效")
+                normalized[title] = [{"type": "text", "text": value[0]["text"]}]
+            elif title in url_titles:
+                if (not isinstance(value, list) or len(value) != 1
+                        or not isinstance(value[0], dict)
+                        or not (set(value[0]) <= {"type", "text", "link"})
+                        or value[0].get("type") != "url"
+                        or not isinstance(value[0].get("link"), str)
+                        or not isinstance(value[0].get("text"), str)):
+                    raise ImportErrorDetail("字段回填链接值格式无效")
+                link = value[0]["link"]
+                if len(link) > 2048 or "\n" in link or "\r" in link:
+                    raise ImportErrorDetail("字段回填链接过长或格式无效")
+                normalized[title] = [{
+                    "type": "url", "text": value[0]["text"], "link": link}]
+            elif title == time_title:
+                if isinstance(value, str) and re.fullmatch(r"-?\d{1,16}", value):
+                    normalized[title] = value
+                elif (isinstance(value, list) and len(value) == 1
+                      and isinstance(value[0], dict)
+                      and set(value[0]) == {"type", "text"}
+                      and value[0].get("type") == "text"
+                      and isinstance(value[0].get("text"), str)
+                      and value[0]["text"].strip()):
+                    normalized[title] = [{"type": "text", "text": value[0]["text"]}]
+                else:
+                    raise ImportErrorDetail("字段回填发布时间格式无效")
+            else:  # 发布账号/发布平台/动态类型/发布位置：文本或既有选项
+                if (isinstance(value, list) and len(value) == 1
+                        and isinstance(value[0], dict)
+                        and set(value[0]) == {"type", "text"}
+                        and value[0].get("type") == "text"
+                        and isinstance(value[0].get("text"), str)
+                        and value[0]["text"].strip()):
+                    normalized[title] = [{"type": "text", "text": value[0]["text"]}]
+                elif (isinstance(value, list) and len(value) == 1
+                      and isinstance(value[0], dict)
+                      and set(value[0]) == {"id", "text"}
+                      and isinstance(value[0].get("id"), str) and value[0]["id"].strip()
+                      and isinstance(value[0].get("text"), str) and value[0]["text"].strip()):
+                    normalized[title] = [{
+                        "id": value[0]["id"].strip(), "text": value[0]["text"]}]
+                else:
+                    raise ImportErrorDetail("字段回填选项值格式无效")
+        if normalized == {}:
+            raise ImportErrorDetail("字段回填缺少要写入的字段")
+        if not self.file_id:
+            raise ImportErrorDetail("尚未核对文档身份")
+        path = (f"/smartbook/v2/files/{quote(self.file_id, safe='')}"
+                f"/sheets/{quote(self.tab_id, safe='')}")
+        payload = {"updateRecords": {"records": [{
+            "recordID": rid, "values": normalized}]}}
+        data = self._request("POST", path, payload, record_write=True)
+        result = data.get("updateRecords")
+        rows = result.get("records") if isinstance(result, dict) else None
+        if rows is not None and (not isinstance(rows, list) or len(rows) != 1):
+            return {}
+        return result if isinstance(result, dict) else {}
+
     def delete_record(self, record_id: str) -> dict:
         """按 recordID 删除白名单表的单行（行级，不碰表结构）。"""
         validate_target(self.doc_key, self.tab_id, self.allow_test)
@@ -1054,7 +1151,7 @@ class LocalImage:
     @classmethod
     def _from_bytes(cls, path, data, media_root, *, check=None):
         """Consume already bounded bytes; callers publish them via pinned IO."""
-        from .image_probe import ImageProbeError, probe_image
+        from .image_probe import ImageProbeError, MAX_SOURCE_PIXELS, probe_image
         operation = _ImageOperation(check)
         operation.check()
         path, root = _media_path(path, media_root)
@@ -1074,6 +1171,7 @@ class LocalImage:
         else:
             try:
                 metadata = probe_image(data, max_bytes=MAX_IMAGE_BYTES,
+                                       max_pixels=MAX_SOURCE_PIXELS,
                                        timeout=operation.timeout(), check=operation.check)
             except ImageProbeError:
                 raise ImportErrorDetail("本地图片校验未通过") from None
@@ -1098,9 +1196,10 @@ class LocalImage:
         if len(data) != self.size or hashlib.sha256(data).hexdigest() != self.digest:
             raise ImportErrorDetail("预览后本地图片发生变化，请重新准备")
         if not self._validated:
-            from .image_probe import ImageProbeError, probe_image
+            from .image_probe import ImageProbeError, MAX_SOURCE_PIXELS, probe_image
             try:
                 metadata = probe_image(data, max_bytes=MAX_IMAGE_BYTES,
+                                       max_pixels=MAX_SOURCE_PIXELS,
                                        timeout=operation.timeout(), check=operation.check)
             except ImageProbeError:
                 raise ImportErrorDetail("本地图片校验未通过") from None

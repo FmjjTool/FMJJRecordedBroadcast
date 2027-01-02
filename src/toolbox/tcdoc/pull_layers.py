@@ -106,6 +106,8 @@ _POLICIES: Mapping[str, PullPolicy] = MappingProxyType({
         (HTTP,), description="历史记录视图的云端身份预检：直接 HTTP"),
     "revision.collect": _policy(
         (HTTP,), description="修订记录逐页读取：直接 HTTP"),
+    "operation_log.collect": _policy(
+        (HTTP,), description="操作记录逐页读取：直接 HTTP"),
     "aio_body.collect": _policy(
         (HTTP,), description="智能文档 AIO 正文/目录/嵌入/表格读取：直接 HTTP"),
 })

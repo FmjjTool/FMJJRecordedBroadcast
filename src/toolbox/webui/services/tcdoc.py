@@ -160,6 +160,20 @@ class TCDocService:
         history_reader.check_result(result)
         return {"users": data["rows"], "total": data["total"], "meta": data["meta"]}
 
+    def operation_logs(self, doc_key: str, limit: int = 5000) -> dict:
+        """本地操作记录（只读）。"""
+        doc_key = str(doc_key or "").strip()
+        if not doc_key:
+            raise ValueError("缺少文档")
+        limit = max(1, min(20000, int(limit)))
+        from toolbox.tcdoc import operation_log_service
+        from toolbox.webui_tcdoc_docs import validate_document
+        result = operation_log_service.read_local(validate_document(doc_key), limit=limit)
+        if result is None:
+            return {"records": [], "total": 0, "meta": None}
+        return {"records": result["records"], "total": result["total"],
+                "meta": result["meta"]}
+
     def body(self, doc_key: str) -> dict:
         return _body_module().cached(doc_key)
 
@@ -250,6 +264,15 @@ class TCDocService:
             "tcdoc_revisions_fetch", lambda **callbacks: webui_tcdoc_revisions.fetch(
                 body.get("doc_key"), full=body.get("full", False),
                 confirmed=body.get("confirmed"), **callbacks), identity=True)
+
+    def start_operation_log_fetch(self, payload: dict) -> dict:
+        from toolbox import webui_tcdoc_operation_logs
+        body = self._admin_payload(payload)
+        return self._start_admin(
+            "tcdoc_operation_log_fetch",
+            lambda **callbacks: webui_tcdoc_operation_logs.fetch(
+                body.get("doc_key"), confirmed=body.get("confirmed"), **callbacks),
+            identity=True)
 
     def start_members_fetch(self, payload: dict) -> dict:
         from toolbox import webui_tcdoc_maintenance

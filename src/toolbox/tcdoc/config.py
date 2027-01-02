@@ -18,6 +18,7 @@ toolbox.config_manager.DEFAULT_CONVERT_CONFIG_DICT 里登记过，否则读取�
   download/腾讯文档数据/members.db  SQLite 文档成员名单（昵称 / 权限等级 / UID）
   download/腾讯文档数据/修订记录/*.json|*.xlsx 每文档一份全量修订记录与 Excel
   download/腾讯文档数据/成员名单/*.json|*.xlsx 每文档一份成员名单与 Excel
+  download/腾讯文档数据/操作记录/*.json|*.txt 每文档一份只读操作记录与文本列表
   download/腾讯文档数据/报表/*.xlsx   每个文档一份浏览量报表（文档名_key短哈希）
   download/腾讯文档数据/表格数据/*.xlsx  每个文档一份表格数据（每表一个 sheet）
   download/腾讯文档数据/正文存档/*.md    每个文档一份自动更新的正文快照
@@ -247,6 +248,9 @@ def members_dir() -> Path:
     return _ensure(data_dir() / "成员名单")
 
 
+def operation_logs_dir() -> Path:
+    """操作记录存档目录：每文档一份只读拉取的 JSON 与文本列表。"""
+    return _ensure(data_dir() / "操作记录")
 
 
 def docs_dir() -> Path:
