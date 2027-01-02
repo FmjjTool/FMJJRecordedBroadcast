@@ -1,16 +1,20 @@
-"""批量补封面完成后的腾讯文档回填用例（Qt-free）。
+"""腾讯文档《封茗囧菌数据汇总库》官方动态「封面图」单条回填用例（Qt-free）。
 
-目标表由上层选择，但当前授权只允许《封茗囧菌数据汇总库》的「官方动态」
-（ss_h2uh2s）「封面图」字段。只追加图片，不新增、不删除、不覆盖已有图片
-或其它字段。桌面端与 WebUI 共用本模块。
+目标固定为官方动态（ss_h2uh2s）的「封面图」字段；支持单条选择：
+- append：保留云端已有图片，只追加缺少的本地图片；
+- replace：用户明确选择覆盖时，用本地全部图片替换该行「封面图」。
+两种方式都不修改其它字段，逐条确认、实时核验、写后读回，不自动重试。
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 from typing import Callable
-
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, build_opener
 from uuid import uuid4
 
 from toolbox.tcdoc.proofreading import changes, dispatch
@@ -20,11 +24,14 @@ from toolbox.tcdoc import bridge, data_protection
 from toolbox.tcdoc import field_maps
 from toolbox.tcdoc import import_pending as pending
 from toolbox.tcdoc.import_local import (
+    MAX_IMAGE_BYTES,
     ImportErrorDetail,
     LocalImage,
     LocalImportClient,
     ManagedAuth,
+    NoRedirects,
     UnknownWriteResult,
+    image_mime,
 )
 
 DOC_KEY = "DRnd3bkhkQUR1aEJr"
@@ -34,6 +41,12 @@ TAB_NAME = "官方动态"
 FIELD_NAME = "封面图"
 MAX_ITEMS = 1000
 MAX_APPEND_IMAGES = 20
+MAX_PRESERVE_BYTES = 32 * 1024 * 1024
+# 腾讯文档普通用户单张图片上传上限约 10 MiB；超限图片在内存中
+# 保持原分辨率、从高质量档位逐档压缩后上传，不改动本地原文件。
+MAX_UPLOAD_IMAGE_BYTES = 10 * 1024 * 1024
+_UPLOAD_IMAGE_TARGET_BYTES = MAX_UPLOAD_IMAGE_BYTES - 16 * 1024
+_FITTED_UPLOAD_CACHE = {}
 _REVIEWS = dispatch.PendingReviews()
 _IMAGE_APPEND_REVIEWS = dispatch.PendingReviews()
 
@@ -159,6 +172,9 @@ def _missing_row(root: Path, row: dict) -> dict:
     record_id = str(row.get("record_id") or "").strip()
     expected = row.get("expected_cloud_images")
     raw_images = row.get("images")
+    mode = str(row.get("mode") or "append").strip().lower()
+    if mode not in ("append", "replace"):
+        raise ValueError("封面写入方式无效，请重新比对")
     if not video:
         raise ValueError("图片追加条目缺少本地标识，请重新比对")
     if not title:
@@ -187,7 +203,7 @@ def _missing_row(root: Path, row: dict) -> dict:
     return {
         "video": video, "title": title, "date": date,
         "record_id": record_id, "expected_cloud_images": expected,
-        "relative_paths": tuple(relative_paths), "images": images,
+        "mode": mode, "relative_paths": tuple(relative_paths), "images": images,
     }
 
 
@@ -241,15 +257,243 @@ def _select_missing_indexes(images: tuple, existing_count: int,
     return indexes
 
 
+def _download_cloud_image_bytes(url: str) -> bytes:
+    """只读取回云端已有图片的临时链接内容；不携带任何 Cookie，不跟随重定向。"""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("云端已有图片缺少读取链接")
+    try:
+        parsed = urlsplit(url.strip())
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        raise ValueError("云端已有图片读取链接无效") from None
+    if (parsed.scheme != "https" or parsed.username or parsed.password
+            or port not in (None, 443)
+            or not re.fullmatch(r"docimg\d*\.docs\.qq\.com", host)):
+        raise ValueError("云端已有图片读取链接不在允许的腾讯文档图片域名内")
+    request = Request(
+        url.strip(),
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Referer": "https://docs.qq.com/",
+            "Accept": "image/*",
+        },
+    )
+    opener = build_opener(NoRedirects())
+    try:
+        with opener.open(request, timeout=30) as response:
+            if getattr(response, "status", 200) != 200:
+                raise ValueError(f"读取云端已有图片失败（HTTP {getattr(response, 'status', 0)}）")
+            content_type = (response.headers.get_content_type() or "").lower()
+            if not content_type.startswith("image/"):
+                raise ValueError("读取云端已有图片失败（返回内容不是图片）")
+            data = bytearray()
+            while True:
+                chunk = response.read(min(65536, MAX_IMAGE_BYTES + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+                if len(data) > MAX_IMAGE_BYTES:
+                    raise ValueError("云端已有图片超过 20 MiB 限额")
+    except HTTPError as exc:
+        raise ValueError(f"读取云端已有图片失败（HTTP {exc.code}）") from None
+    except TimeoutError:
+        raise ValueError("读取云端已有图片失败（请求超时）") from None
+    except URLError as exc:
+        reason = "请求超时" if isinstance(getattr(exc, "reason", None), TimeoutError) else "网络请求异常"
+        raise ValueError(f"读取云端已有图片失败（{reason}）") from None
+    except OSError:
+        raise ValueError("读取云端已有图片失败（网络请求异常）") from None
+    if not data:
+        raise ValueError("云端已有图片为空")
+    return bytes(data)
+
+
+def _preserve_upload_name(title: str, index: int, mime: str) -> str:
+    base = re.sub(r'[\r\n"]', "_", str(title or "").strip())
+    base = re.split(r"[\\/]", base)[-1].strip()
+    suffix = Path(base).suffix
+    if not suffix:
+        suffix = {
+            "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
+            "image/bmp": ".bmp", "image/webp": ".webp",
+        }.get(mime, ".jpg")
+    stem = (base[:-len(suffix)] if base.endswith(suffix) else base).strip()[:80]
+    return (stem or f"preserved_{index + 1}") + suffix[:10]
+
+
+def _preserve_image_from_url(title: str, index: int, url: str) -> LocalImage:
+    data = _download_cloud_image_bytes(url)
+    try:
+        mime = image_mime(data)
+    except ImportErrorDetail as exc:
+        raise ValueError(str(exc)) from None
+    name = _preserve_upload_name(title, index, mime)
+    image = LocalImage(
+        Path(name), len(data), hashlib.sha256(data).hexdigest(), mime,
+        data=data, name=name)
+    image.read_verified()
+    return image
+
+
+class _UploadLimitError(ValueError):
+    """本地图片超过腾讯文档单张上传上限且无法自动适配。"""
+
+
+class _CompressedCoverImage:
+    """超过腾讯文档单张上传上限时，仅内存中保留压缩后的 JPEG 字节。"""
+
+    __slots__ = ("path", "size", "digest", "mime", "data", "name", "original_size")
+
+    def __init__(self, original: LocalImage, data: bytes):
+        self.path = original.path
+        self.size = len(data)
+        self.digest = hashlib.sha256(data).hexdigest()
+        self.mime = "image/jpeg"
+        self.data = data
+        self.name = original.upload_name
+        self.original_size = original.size
+
+    @property
+    def upload_name(self) -> str:
+        return self.name or self.path.name
+
+    def read_verified(self) -> bytes:
+        from toolbox.tcdoc.image_probe import ImageProbeError, probe_image
+        if (len(self.data) != self.size
+                or hashlib.sha256(self.data).hexdigest() != self.digest):
+            raise ImportErrorDetail("压缩后的上传图片数据不一致，请重新预览")
+        try:
+            metadata = probe_image(self.data, max_bytes=MAX_UPLOAD_IMAGE_BYTES,
+                                   timeout=10)
+        except ImageProbeError:
+            raise ImportErrorDetail("压缩后的上传图片校验未通过，请重新预览") from None
+        if metadata.get("mime") != "image/jpeg":
+            raise ImportErrorDetail("压缩后的上传图片格式异常，请重新预览")
+        return self.data
+
+
+def _fit_upload_image(image: LocalImage):
+    """超过腾讯文档单张 10 MiB 的 JPEG 在内存中高画质压缩；不改本地原图。"""
+    if image.size <= MAX_UPLOAD_IMAGE_BYTES:
+        return image
+    size_mib = image.size / (1024 * 1024)
+    if image.mime != "image/jpeg":
+        raise _UploadLimitError(
+            f"{image.upload_name} 大小 {size_mib:.2f} MiB，超过腾讯文档单张约 10 MiB 上传上限；"
+            "非 JPEG 图片无法自动压缩，请先手动压缩后再试")
+    try:
+        data = image.read_verified()
+    except ImportErrorDetail as exc:
+        raise _UploadLimitError(str(exc)) from None
+    cache_key = (image.digest, image.size, MAX_UPLOAD_IMAGE_BYTES, _UPLOAD_IMAGE_TARGET_BYTES)
+    cached = _FITTED_UPLOAD_CACHE.get(cache_key)
+    if cached is not None:
+        return _CompressedCoverImage(image, cached)
+    from toolbox.tcdoc.image_probe import ImageProbeError, jpeg_image
+    encoded_by_quality = {}
+
+    def encode(quality):
+        if quality in encoded_by_quality:
+            return encoded_by_quality[quality]
+        try:
+            result = jpeg_image(
+                data, max_bytes=len(data), max_pixels=160_000_000,
+                max_side=32768, max_frames=256, max_total_pixels=160_000_000,
+                width=32768, height=32768, quality=quality,
+                jpeg_bytes=_UPLOAD_IMAGE_TARGET_BYTES, preserve_size=True,
+                timeout=20)
+        except ImageProbeError as exc:
+            if exc.reason == "size":
+                result = None
+            else:
+                raise _UploadLimitError(
+                    f"{image.upload_name} 自动压缩失败（{exc.reason}），请先手动压缩后再试") from None
+        encoded_by_quality[quality] = result
+        return result
+
+    def fit_highest(qualities):
+        for quality in qualities:
+            encoded = encode(quality)
+            if encoded is not None:
+                return encoded
+        return None
+
+    encoded = None
+    # 先试接近原画质的高档位，向下找到不超上限的最高质量，避免过度压缩。
+    if encode(98) is not None:
+        encoded = (encode(100) or encode(99) or encoded_by_quality[98])
+    elif encode(95) is not None:
+        encoded = encode(97) or encode(96) or encoded_by_quality[95]
+    else:
+        low, high, best = 30, 94, None
+        while low <= high:
+            mid = (low + high) // 2
+            candidate = encode(mid)
+            if candidate is not None:
+                best, low = candidate, mid + 1
+            else:
+                high = mid - 1
+        if best is None:
+            encoded = fit_highest((20, 15, 10))
+        else:
+            encoded = best
+    if encoded is None:
+        raise _UploadLimitError(
+            f"{image.upload_name} 自动压缩后仍超过腾讯文档单张约 10 MiB 上传上限，请手动压缩后再试")
+    if len(_FITTED_UPLOAD_CACHE) >= 2:
+        _FITTED_UPLOAD_CACHE.clear()
+    _FITTED_UPLOAD_CACHE[cache_key] = encoded
+    return _CompressedCoverImage(image, encoded)
+
+
+def _cloud_preserve_specs(values: dict, field_title: str,
+                          existing_entries: list) -> list[dict]:
+    raw = values.get(field_title)
+    if not existing_entries:
+        # 云端图片列为空时，腾讯文档返回值可能是缺失键、None、"" 或 []；
+        # 与 pending._image_write_entries 的空值判定保持一致。
+        if raw in (None, "", []):
+            return []
+        raise ValueError("云端已有图片列表格式异常，无法安全保留原图")
+    if not isinstance(raw, list) or len(raw) != len(existing_entries):
+        raise ValueError("云端已有图片列表格式异常，无法安全保留原图")
+    specs = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError("云端已有图片内容格式异常，无法安全保留原图")
+        image_id = str(item.get("id") or item.get("imageID") or "").strip()
+        if not image_id or image_id != str(existing_entries[index].get("imageID") or ""):
+            raise ValueError("云端已有图片标识不一致，无法安全保留原图")
+        title = str(item.get("title") or f"preserved_{index + 1}").strip()
+        url = str(item.get("imageUrl") or "").strip()
+        if not url:
+            raise ValueError(f"云端已有第 {index + 1} 张图片缺少临时读取链接，无法安全保留原图")
+        specs.append({"id": image_id, "title": title, "imageUrl": url})
+    return specs
+
+
 def _missing_append_basis(fields: list, record_id: str, field_title: str,
                           old_entries: list, old_titles: list,
-                          images: list, local_total: int) -> dict:
+                          images: list, local_total: int,
+                          preserve: list | None = None,
+                          mode: str = "append") -> dict:
     return {
+        "mode": mode,
         "columns": changes.field_signature(fields),
         "record_id": record_id,
         "field": field_title,
         "old_entries": [{"imageID": str(entry.get("imageID") or "")} for entry in old_entries],
         "old_titles": [str(title) for title in old_titles],
+        "preserve": [
+            {
+                "title": str(item.get("title") or ""),
+                "upload_name": str(item.get("upload_name") or ""),
+                "attachment": item.get("attachment"),
+            }
+            for item in (preserve or [])
+        ],
         "local_total": int(local_total),
         "images": [
             {"path": str(image.path), "attachment": dispatch.attachment(image),
@@ -282,13 +526,27 @@ def _live_missing_state(cloud: list, state: dict, title_title: str,
     return entries, titles
 
 
+def _emit_progress(progress, **event):
+    if progress is None:
+        return
+    try:
+        progress(dict(event))
+    except Exception:
+        pass
+
+
 def preview_missing_images(root: Path, row: dict, *, doc_key: str = DOC_KEY,
                            tab_id: str = TAB_ID,
-                           client_factory: Callable[[], LocalImportClient] | None = None) -> dict:
+                           client_factory: Callable[[], LocalImportClient] | None = None,
+                           progress=None) -> dict:
     """单条云端缺图实时预览：按标题 + 日期唯一匹配并只选择需追加的本地图片。"""
     spec = _target_spec(doc_key, tab_id)
     root = _validate_root(root)
     local_row = _missing_row(root, row)
+    local_total = len(local_row["images"])
+    _emit_progress(
+        progress, phase="checking", step=1, steps=5, done=0, total=local_total,
+        message="步骤 1/5 · 正在实时核验云端该行并读取云端已有图片…")
     client = client_factory() if client_factory else _client_from_cookie(spec["doc_key"], spec["tab_id"])
     fields = client.get_fields()
     field = _field(fields, spec["field"], spec["doc_key"], spec["tab_id"])
@@ -323,7 +581,57 @@ def preview_missing_images(root: Path, row: dict, *, doc_key: str = DOC_KEY,
                         remote_title=_cell_text(values.get(title_title)),
                         remote_date=_day(values.get(date_title)),
                         existing_images=existing_count)
-            if existing_count >= len(local_row["images"]):
+            mode = local_row["mode"]
+            replace = mode == "replace"
+            item["mode"] = mode
+            if replace:
+                if existing_count != local_row["expected_cloud_images"]:
+                    item.update(
+                        status="blocked",
+                        reason=(f"云端图片数量已变化（比对时 {local_row['expected_cloud_images']} 张，"
+                                f"实时 {existing_count} 张），请重新比对后再确认"))
+                else:
+                    try:
+                        selected = [_fit_upload_image(image) for image in local_row["images"]]
+                    except _UploadLimitError as exc:
+                        item.update(status="blocked", reason=f"本地图片无法上传：{exc}")
+                    else:
+                        replacement_files = list(local_row["relative_paths"])
+                        basis = _missing_append_basis(
+                            fields, local_row["record_id"], field_title,
+                            existing, titles, selected, local_total, [], mode="replace")
+                        review_id = uuid4().hex
+                        state = {
+                            "fields": fields, "field_title": field_title,
+                            "title_field": title_title, "date_field": date_title,
+                            "record_id": local_row["record_id"],
+                            "title": local_row["title"], "date": local_row["date"],
+                            "video": local_row["video"], "mode": "replace",
+                            "expected_cloud_images": local_row["expected_cloud_images"],
+                            "local_total": local_total,
+                            "local_paths": list(local_row["relative_paths"]),
+                            "old_entries": [dict(entry) for entry in existing],
+                            "old_titles": list(titles),
+                            "preserve": [],
+                            "selected": [
+                                {"relative": relative, "upload_name": image.upload_name,
+                                 "attachment": dispatch.attachment(image)}
+                                for relative, image in zip(replacement_files, selected)
+                            ],
+                        }
+                        _IMAGE_APPEND_REVIEWS.remember(
+                            review_id, dispatch.review(doc_key, tab_id, "cover", basis),
+                            {"connection": dispatch.connection(client), "state": state})
+                        preview_id = review_id
+                        item.update(status="matched", missing_images=0,
+                                    replacement_images=len(selected),
+                                    replacement_files=replacement_files)
+                        _emit_progress(
+                            progress, phase="preview_ready", step=1, steps=5,
+                            done=0, total=local_total,
+                            message=(f"步骤 1/5 · 核验通过：云端现有 {existing_count} 张，"
+                                     f"将用本地 {len(selected)} 张覆盖并读回核对"))
+            elif existing_count >= len(local_row["images"]):
                 item.update(status="skipped", reason="云端图片数量已不少于本地，无需追加")
             elif existing_count != local_row["expected_cloud_images"]:
                 item.update(
@@ -337,35 +645,70 @@ def preview_missing_images(root: Path, row: dict, *, doc_key: str = DOC_KEY,
                 except ValueError as exc:
                     item.update(status="blocked", reason=str(exc))
                 else:
-                    selected = [local_row["images"][index] for index in indexes]
-                    missing_files = [local_row["relative_paths"][index] for index in indexes]
-                    basis = _missing_append_basis(
-                        fields, local_row["record_id"], field_title,
-                        existing, titles, selected, len(local_row["images"]))
-                    review_id = uuid4().hex
-                    state = {
-                        "fields": fields, "field_title": field_title,
-                        "title_field": title_title, "date_field": date_title,
-                        "record_id": local_row["record_id"],
-                        "title": local_row["title"], "date": local_row["date"],
-                        "video": local_row["video"],
-                        "expected_cloud_images": local_row["expected_cloud_images"],
-                        "local_total": len(local_row["images"]),
-                        "local_paths": list(local_row["relative_paths"]),
-                        "old_entries": [dict(entry) for entry in existing],
-                        "old_titles": list(titles),
-                        "selected": [
-                            {"relative": relative, "upload_name": image.upload_name,
-                             "attachment": dispatch.attachment(image)}
-                            for relative, image in zip(missing_files, selected)
-                        ],
-                    }
-                    _IMAGE_APPEND_REVIEWS.remember(
-                        review_id, dispatch.review(doc_key, tab_id, "cover", basis),
-                        {"connection": dispatch.connection(client), "state": state})
-                    preview_id = review_id
-                    item.update(status="matched", missing_images=len(selected),
-                                missing_files=missing_files)
+                    preserve = []
+                    try:
+                        selected = [_fit_upload_image(local_row["images"][index])
+                                    for index in indexes]
+                        missing_files = [local_row["relative_paths"][index] for index in indexes]
+                        preserve_specs = _cloud_preserve_specs(values, field_title, existing)
+                        preserve_bytes = 0
+                        for index, preserve_spec in enumerate(preserve_specs):
+                            _emit_progress(
+                                progress, phase="preview_preserve", step=1, steps=5,
+                                done=0, total=local_total,
+                                message=(f"步骤 1/5 · 正在读取云端已有图片 {index + 1}/"
+                                         f"{len(preserve_specs)}…"))
+                            preserve_image = _preserve_image_from_url(
+                                preserve_spec["title"], index, preserve_spec["imageUrl"])
+                            preserve_bytes += preserve_image.size
+                            if preserve_bytes > MAX_PRESERVE_BYTES:
+                                raise ValueError("云端已有图片总大小超过 32 MiB 保留限额")
+                            preserve.append({
+                                "title": preserve_spec["title"],
+                                "imageUrl": preserve_spec["imageUrl"],
+                                "upload_name": preserve_image.upload_name,
+                                "attachment": dispatch.attachment(preserve_image),
+                            })
+                            del preserve_image
+                    except _UploadLimitError as exc:
+                        item.update(status="blocked", reason=f"本地图片无法上传：{exc}")
+                    except (ValueError, ImportErrorDetail) as exc:
+                        item.update(status="blocked", reason=f"读取云端已有图片失败，无法保证保留原图：{exc}")
+                    else:
+                        basis = _missing_append_basis(
+                            fields, local_row["record_id"], field_title,
+                            existing, titles, selected, len(local_row["images"]),
+                            preserve, mode="append")
+                        review_id = uuid4().hex
+                        state = {
+                            "fields": fields, "field_title": field_title,
+                            "title_field": title_title, "date_field": date_title,
+                            "record_id": local_row["record_id"],
+                            "title": local_row["title"], "date": local_row["date"],
+                            "video": local_row["video"], "mode": "append",
+                            "expected_cloud_images": local_row["expected_cloud_images"],
+                            "local_total": len(local_row["images"]),
+                            "local_paths": list(local_row["relative_paths"]),
+                            "old_entries": [dict(entry) for entry in existing],
+                            "old_titles": list(titles),
+                            "preserve": preserve,
+                            "selected": [
+                                {"relative": relative, "upload_name": image.upload_name,
+                                 "attachment": dispatch.attachment(image)}
+                                for relative, image in zip(missing_files, selected)
+                            ],
+                        }
+                        _IMAGE_APPEND_REVIEWS.remember(
+                            review_id, dispatch.review(doc_key, tab_id, "cover", basis),
+                            {"connection": dispatch.connection(client), "state": state})
+                        preview_id = review_id
+                        item.update(status="matched", missing_images=len(selected),
+                                    missing_files=missing_files)
+                        _emit_progress(
+                            progress, phase="preview_ready", step=1, steps=5,
+                            done=0, total=local_total,
+                            message=(f"步骤 1/5 · 核验通过：云端已有 {existing_count} 张，"
+                                     f"待补 {len(selected)} 张（共上传 {local_total} 张）"))
     counts = {key: int(item.get("status") == key)
               for key in ("matched", "skipped", "ambiguous", "unmatched", "blocked")}
     return {
@@ -374,8 +717,10 @@ def preview_missing_images(root: Path, row: dict, *, doc_key: str = DOC_KEY,
         "preview_id": preview_id, "field": field_title,
         "record_id": local_row["record_id"], "items": [item],
         "local_images": len(local_row["images"]),
+        "mode": local_row["mode"],
         "existing_images": item.get("existing_images", 0),
         "missing_images": item.get("missing_images", 0),
+        "replacement_images": item.get("replacement_images", 0),
         "counts": counts,
         "ready": 1 if preview_id and item.get("status") == "matched" else 0,
         "refresh": status()["refresh"],
@@ -386,17 +731,23 @@ def apply_missing_images(root: Path, row: dict, *, doc_key: str = DOC_KEY,
                          tab_id: str = TAB_ID, confirmed: bool = False,
                          preview_id="", cancel=None,
                          client_factory: Callable[[], LocalImportClient] | None = None,
-                         reuse_preview_state: bool = False) -> dict:
-    """单条追加缺少图片：写前实时核对，只追加本地缺图并读回旧图与新图顺序。"""
+                         reuse_preview_state: bool = False, progress=None) -> dict:
+    """单条封面写入（追加或覆盖）：写前实时核对，写后读回图片数量和标题顺序。"""
     if confirmed is not True or not isinstance(preview_id, str) or not preview_id:
-        raise ValueError("请先校对并确认腾讯文档图片追加范围")
+        raise ValueError("请先校对并确认腾讯文档图片写入范围")
     checked, extra = _IMAGE_APPEND_REVIEWS.claim(preview_id)
     if not isinstance(extra, dict) or "connection" not in extra:
-        raise ValueError("图片追加确认状态无效，请重新预览")
+        raise ValueError("图片写入确认状态无效，请重新预览")
     connection = extra["connection"]
     state = extra.get("state")
     if not reuse_preview_state or not isinstance(state, dict):
-        raise ValueError("请重新预览后再确认图片追加")
+        raise ValueError("请重新预览后再确认图片写入")
+    mode = str(state.get("mode") or "append").strip().lower()
+    if mode not in ("append", "replace"):
+        raise ValueError("封面写入方式无效，请重新预览")
+    replace = mode == "replace"
+    label = "封面覆盖" if replace else "图片追加"
+    item_word = "覆盖条目" if replace else "追加条目"
     spec = _target_spec(doc_key, tab_id)
     allowed, message = sync_refresh.upload_allowed(spec["doc_key"], spec["tab_id"],
                                                    allow_live=True)
@@ -408,28 +759,48 @@ def apply_missing_images(root: Path, row: dict, *, doc_key: str = DOC_KEY,
             or local_row["title"] != state.get("title")
             or local_row["date"] != state.get("date")
             or local_row["record_id"] != state.get("record_id")
+            or local_row["mode"] != mode
             or local_row["expected_cloud_images"] != state.get("expected_cloud_images")
             or list(local_row["relative_paths"]) != list(state.get("local_paths") or [])):
-        raise ValueError("待追加条目在预览后发生变化，请重新预览")
+        raise ValueError(f"待{item_word}在预览后发生变化，请重新预览")
     by_relative = dict(zip(local_row["relative_paths"], local_row["images"]))
     selected_images = []
     for saved in state.get("selected") or []:
         if not isinstance(saved, dict):
-            raise ValueError("图片追加预览状态无效，请重新预览")
+            raise ValueError("图片写入预览状态无效，请重新预览")
         relative = saved.get("relative")
         if relative not in by_relative:
-            raise ValueError("待追加图片在预览后发生变化，请重新预览")
-        image = by_relative[relative]
+            raise ValueError("待写入图片在预览后发生变化，请重新预览")
+        try:
+            image = _fit_upload_image(by_relative[relative])
+        except _UploadLimitError as exc:
+            raise ValueError(f"本地图片无法上传：{exc}") from None
         if (dispatch.attachment(image) != saved.get("attachment")
                 or image.upload_name != saved.get("upload_name")):
             raise ValueError("本地图片在预览后发生变化，请重新预览")
         selected_images.append(image)
     if not selected_images:
-        raise ValueError("没有可追加的缺少图片，请重新预览")
+        raise ValueError("没有可覆盖的本地图片，请重新预览" if replace
+                         else "没有可追加的缺少图片，请重新预览")
+    preserve_state = state.get("preserve")
+    old_entries_state = state.get("old_entries") or []
+    if not isinstance(preserve_state, list):
+        raise ValueError("云端已有图片预览状态无效，请重新预览")
+    if replace:
+        if preserve_state:
+            raise ValueError("封面覆盖预览状态无效，请重新预览")
+    else:
+        if len(preserve_state) != len(old_entries_state):
+            raise ValueError("云端已有图片预览状态无效，请重新预览")
+        for saved in preserve_state:
+            if (not isinstance(saved, dict) or not str(saved.get("imageUrl") or "").strip()
+                    or not isinstance(saved.get("attachment"), dict)
+                    or not str(saved.get("upload_name") or "").strip()):
+                raise ValueError("云端已有图片预览状态无效，请重新预览")
     client = client_factory() if client_factory else _client_from_cookie(spec["doc_key"], spec["tab_id"])
     dispatch.check_connection(client, connection)
     if (client.doc_key, client.tab_id) != (checked.doc, checked.tab):
-        raise ValueError("图片追加目标已变化，请重新预览")
+        raise ValueError("图片写入目标已变化，请重新预览")
     fields = client.get_fields()
     image_field = _field(fields, spec["field"], doc_key, tab_id)
     title_field = _field(fields, spec["title"], doc_key, tab_id)
@@ -443,13 +814,43 @@ def apply_missing_images(root: Path, row: dict, *, doc_key: str = DOC_KEY,
             or title_title != state.get("title_field")
             or date_title != state.get("date_field")):
         raise ValueError("腾讯文档列已发生变化，请重新预览")
+    preserve_images = []
+    preserve_bytes = 0
+    total_uploads = len(preserve_state) + len(selected_images)
+    try:
+        for index, saved in enumerate(preserve_state):
+            _emit_progress(
+                progress, phase="precheck", step=2, steps=5, done=0,
+                total=total_uploads,
+                message=(f"步骤 2/5 · 正在复核云端已有图片 {index + 1}/"
+                         f"{len(preserve_state)}…"))
+            image = _preserve_image_from_url(
+                str(saved.get("title") or f"preserved_{index + 1}"),
+                index, str(saved.get("imageUrl") or ""))
+            if (dispatch.attachment(image) != saved.get("attachment")
+                    or image.upload_name != saved.get("upload_name")):
+                raise ValueError(f"云端已有第 {index + 1} 张图片在预览后发生变化，请重新预览")
+            preserve_bytes += image.size
+            if preserve_bytes > MAX_PRESERVE_BYTES:
+                raise ValueError("云端已有图片总大小超过 32 MiB 保留限额")
+            preserve_images.append(image)
+    except (ValueError, ImportErrorDetail) as exc:
+        raise ValueError(f"读取云端已有图片失败，无法保证保留原图：{exc}") from None
     current_basis = _missing_append_basis(
         fields, state["record_id"], field_title,
-        state.get("old_entries") or [], state.get("old_titles") or [],
-        selected_images, state["local_total"])
+        old_entries_state, state.get("old_titles") or [],
+        selected_images, state["local_total"], preserve_state, mode=mode)
     checked.check(current_basis)
+    _emit_progress(
+        progress, phase="precheck_ready", step=2, steps=5, done=0,
+        total=total_uploads,
+        message=f"步骤 2/5 · 写前核对通过，准备上传 {total_uploads} 张图片…")
     attempted = False
+    update_started = False
+    stage = "上传图片"
     appended_ids: list[str] = []
+    preserved_ids: list[str] = []
+    uploaded_count = 0
     try:
         permit = dispatch.review(doc_key, tab_id, "cover", current_basis)
         with pending._write_lock():
@@ -463,75 +864,184 @@ def apply_missing_images(root: Path, row: dict, *, doc_key: str = DOC_KEY,
                 doc_key, tab_id, allow_live=True)
             if not allowed:
                 raise ValueError(message)
-            sync_refresh.invalidate("图片追加即将提交")
+            sync_refresh.invalidate(f"{label}即将提交")
             if sync_refresh.is_fresh(doc_key, tab_id, allow_live=True)[0]:
-                raise ValueError("未能作废刷新凭证，已停止图片追加")
+                raise ValueError(f"未能作废刷新凭证，已停止{label}")
             attempted = True
-            for image in selected_images:
+            for index, image in enumerate(preserve_images, 1):
                 if cancel and cancel():
-                    raise InterruptedError("图片追加已取消")
+                    raise InterruptedError(f"{label}已取消")
+                stage = f"上传云端已有图片（第 {index}/{len(preserve_images)} 张：{image.upload_name}）"
+                _emit_progress(
+                    progress, phase="uploading", step=3, steps=5,
+                    done=uploaded_count, total=total_uploads,
+                    message=(f"步骤 3/5 · 正在上传第 {uploaded_count + 1}/"
+                             f"{total_uploads} 张：{image.upload_name}"))
+                image.read_verified()
+                with dispatch.sending(client, permit, current_basis,
+                                      dispatch.attachment(image), image=True):
+                    image_id = client.upload_image(image)
+                if not isinstance(image_id, str) or not image_id.strip():
+                    raise ImportErrorDetail("云端已有图片重传回执为空")
+                image_id = image_id.strip()
+                if image_id in preserved_ids or image_id in appended_ids:
+                    raise ImportErrorDetail("云端已有图片重传回执重复")
+                preserved_ids.append(image_id)
+                uploaded_count += 1
+                _emit_progress(
+                    progress, phase="uploaded", step=3, steps=5,
+                    done=uploaded_count, total=total_uploads,
+                    message=(f"步骤 3/5 · 已上传 {uploaded_count}/"
+                             f"{total_uploads} 张：{image.upload_name}"))
+            for index, image in enumerate(selected_images, 1):
+                if cancel and cancel():
+                    raise InterruptedError(f"{label}已取消")
+                upload_stage_name = "上传替换图片" if replace else "上传缺少图片"
+                stage = f"{upload_stage_name}（第 {index}/{len(selected_images)} 张：{image.upload_name}）"
+                _emit_progress(
+                    progress, phase="uploading", step=3, steps=5,
+                    done=uploaded_count, total=total_uploads,
+                    message=(f"步骤 3/5 · 正在上传第 {uploaded_count + 1}/"
+                             f"{total_uploads} 张：{image.upload_name}"))
                 image.read_verified()
                 with dispatch.sending(client, permit, current_basis,
                                       dispatch.attachment(image), image=True):
                     image_id = client.upload_image(image)
                 if (not isinstance(image_id, str) or not image_id.strip()
                         or any(entry.get("imageID") == image_id
-                               for entry in (state.get("old_entries") or []))
+                               for entry in old_entries_state)
+                        or image_id in preserved_ids
                         or image_id in appended_ids):
-                    raise UnknownWriteResult("图片回执无效或重复，请核对腾讯文档")
-                appended_ids.append(image_id)
+                    raise ImportErrorDetail("新增图片上传回执无效或重复")
+                appended_ids.append(image_id.strip())
+                uploaded_count += 1
+                _emit_progress(
+                    progress, phase="uploaded", step=3, steps=5,
+                    done=uploaded_count, total=total_uploads,
+                    message=(f"步骤 3/5 · 已上传 {uploaded_count}/"
+                             f"{total_uploads} 张：{image.upload_name}"))
+            stage = "读取云端最新图片列表"
+            _emit_progress(
+                progress, phase="write_check", step=4, steps=5,
+                done=uploaded_count, total=total_uploads,
+                message=(f"步骤 4/5 · 已上传 {uploaded_count}/{total_uploads} 张，"
+                         "正在写入前读取云端最新图片列表…"))
             latest = client.get_records()
             if cancel and cancel():
-                raise InterruptedError("图片追加已取消")
+                raise InterruptedError(f"{label}已取消")
+            stage = "核对云端旧图与写前状态"
             latest_entries, latest_titles = _live_missing_state(
                 latest, state, title_title, date_title, field_title)
             latest_basis = _missing_append_basis(
                 fields, state["record_id"], field_title,
-                latest_entries, latest_titles, selected_images, state["local_total"])
+                latest_entries, latest_titles, selected_images, state["local_total"],
+                preserve_state, mode=mode)
             permit.check(latest_basis)
-            new_entries = ([{"imageID": str(entry.get("imageID"))} for entry in latest_entries]
+            new_entries = ([{"imageID": image_id} for image_id in preserved_ids]
                            + [{"imageID": image_id} for image_id in appended_ids])
             payload = dispatch.row_update(
                 state["record_id"], {field_title: new_entries})
+            stage = "写入云端封面图字段"
             data_protection.validate_write(
                 spec["doc_key"], spec["tab_id"], payload, fields=fields)
+            _emit_progress(
+                progress, phase="writing", step=4, steps=5,
+                done=uploaded_count, total=total_uploads,
+                message=(f"步骤 4/5 · 已上传 {uploaded_count}/{total_uploads} 张，"
+                         f"正在{'覆盖' if replace else '写入'}腾讯文档「{field_title}」…"))
             with dispatch.sending(client, permit, latest_basis, payload):
-                client.update_image_field(state["record_id"], field_title, new_entries)
+                update_started = True
+                if replace:
+                    client.replace_image_field(state["record_id"], field_title, new_entries)
+                else:
+                    client.update_image_field(state["record_id"], field_title, new_entries)
+            stage = "写后读回核对"
+            _emit_progress(
+                progress, phase="readback", step=5, steps=5,
+                done=uploaded_count, total=total_uploads,
+                message=(f"步骤 5/5 · 已上传 {uploaded_count}/{total_uploads} 张，"
+                         "正在读回核对云端最新封面图…"))
             saved = client.get_records()
             saved_record = changes.unique(saved, state["record_id"])
             saved_values = saved_record.get("values") or {}
             saved_entries = pending._image_write_entries(saved_values, field_title)
             saved_titles = pending._image_titles(saved_values, field_title)
-            expected_tail = [image.upload_name for image in selected_images]
-            if (saved_entries != new_entries
-                    or len(saved_titles) != len(new_entries)
-                    or saved_titles[-len(expected_tail):] != expected_tail):
-                raise UnknownWriteResult("读回图片与已确认的旧图、新增图不一致")
+            expected_titles = ([image.upload_name for image in preserve_images]
+                               + [image.upload_name for image in selected_images])
+            # 腾讯文档写入后会把上传接口的临时 imageID 换成云端永久图片 id，
+            # 读回不能直接比较两套 ID；按数量、标题顺序和唯一非空 id 核对。
+            if len(saved_entries) != len(expected_titles) or saved_titles != expected_titles:
+                raise UnknownWriteResult(
+                    f"读回图片数量或标题顺序与预期不一致（预期 {len(expected_titles)} 张，"
+                    f"云端读回 {len(saved_entries)} 张）")
+            if replace:
+                old_ids = {str(entry.get("imageID") or "").strip()
+                           for entry in old_entries_state if entry.get("imageID")}
+                saved_ids = {str(entry.get("imageID") or "").strip()
+                             for entry in saved_entries if entry.get("imageID")}
+                if len(saved_ids) != len(saved_entries) or old_ids & saved_ids:
+                    raise UnknownWriteResult("读回仍包含覆盖前的旧图片或图片 ID 异常，未能确认覆盖结果")
     except InterruptedError:
         raise
-    except Exception as exc:
-        if attempted and not isinstance(exc, (dispatch.ProtectionError, InterruptedError)):
-            exc = UnknownWriteResult("图片追加未能确认，已停止且不会自动重试，请人工核对")
+    except dispatch.ProtectionError as exc:
         if attempted:
             exc.receipt = {"updated": 0, "record_ids": [],
-                           "unknown_record_outcome": isinstance(exc, UnknownWriteResult)}
-        raise exc from None
-    sync_refresh.invalidate("图片追加已完成，需重新刷新后再写")
+                           "unknown_record_outcome": False}
+        raise
+    except Exception as exc:
+        if attempted:
+            detail = str(exc).strip() or exc.__class__.__name__
+            if update_started:
+                wrapped = UnknownWriteResult(
+                    f"{label}未能确认（{stage}）：{detail}；已停止且不会自动重试，请人工核对")
+            else:
+                wrapped = ImportErrorDetail(
+                    f"{label}未写入（{stage}）：{detail}；云端该行图片未改动，未自动重试")
+            wrapped.receipt = {"updated": 0, "record_ids": [],
+                               "unknown_record_outcome": isinstance(wrapped, UnknownWriteResult)}
+            raise wrapped from None
+        raise
+    sync_refresh.invalidate(f"{label}已完成，需重新刷新后再写")
+    _emit_progress(
+        progress, phase="done", step=5, steps=5, done=uploaded_count,
+        total=total_uploads,
+        message=("全部完成 · 已覆盖 "
+                 if replace else "全部完成 · 已上传 ")
+                + f"{uploaded_count}/{total_uploads} 张并读回校验通过")
     item = {
         "video": state["video"], "title": state["title"], "date": state["date"],
         "record_id": state["record_id"], "field": field_title,
-        "status": "updated", "reason": "已追加缺少图片并读回核对",
-        "existing_images": len(state.get("old_entries") or []),
-        "appended_images": len(appended_ids),
+        "status": "updated",
+        "reason": ("已覆盖为本地图片并读回核对" if replace else "已追加缺少图片并读回核对"),
+        "mode": mode,
+        "existing_images": len(old_entries_state),
+        "appended_images": 0 if replace else len(appended_ids),
+        "replaced_images": len(old_entries_state) if replace else 0,
         "total_images": len(saved_entries),
-        "missing_files": [saved.get("relative") for saved in (state.get("selected") or [])],
+        "missing_files": [] if replace else [
+            saved.get("relative") for saved in (state.get("selected") or [])],
+        "replacement_files": ([saved.get("relative") for saved in (state.get("selected") or [])]
+                              if replace else []),
     }
+    if replace:
+        return {
+            "doc_name": DOC_NAME, "tab_name": spec["tab_name"],
+            "doc_key": spec["doc_key"], "tab_id": spec["tab_id"],
+            "field": field_title, "updated": 1, "skipped": 0, "failed": 0,
+            "record_ids": [state["record_id"]], "items": [item], "mode": "replace",
+            "appended_count": 0, "replaced_count": len(old_entries_state),
+            "uploaded_count": uploaded_count, "total_images": len(saved_entries),
+            "appended_files": [],
+            "replacement_files": [image.upload_name for image in selected_images],
+            "summary": f"已覆盖为本地 {len(saved_entries)} 张图片并读回核对",
+        }
     return {
         "doc_name": DOC_NAME, "tab_name": spec["tab_name"],
         "doc_key": spec["doc_key"], "tab_id": spec["tab_id"],
         "field": field_title, "updated": 1, "skipped": 0, "failed": 0,
-        "record_ids": [state["record_id"]], "items": [item],
-        "appended_count": len(appended_ids), "total_images": len(saved_entries),
+        "record_ids": [state["record_id"]], "items": [item], "mode": "append",
+        "appended_count": len(appended_ids), "replaced_count": 0,
+        "total_images": len(saved_entries),
         "appended_files": [image.upload_name for image in selected_images],
         "summary": f"已追加 {len(appended_ids)} 张图片并读回核对",
     }

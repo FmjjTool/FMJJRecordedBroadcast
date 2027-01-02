@@ -2720,8 +2720,7 @@ class AssetPage(BasePage):
         if existing is not None:
             try:
                 if existing.isVisible():
-                    existing.raise_()
-                    existing.activateWindow()
+                    existing.present()
                     return
             except RuntimeError:
                 self._tcdoc_backfill_dialog = None
@@ -2734,9 +2733,7 @@ class AssetPage(BasePage):
         self._tcdoc_backfill_dialog = dialog
         dialog.backfilled.connect(self._on_tcdoc_backfilled)
         dialog.finished.connect(lambda _result, d=dialog: self._clear_tcdoc_backfill_dialog(d))
-        dialog.show()
-        dialog.raise_()
-        dialog.activateWindow()
+        dialog.present()
 
     def _on_tcdoc_backfilled(self, _result):
         self._refresh_collected(keep_page=True)

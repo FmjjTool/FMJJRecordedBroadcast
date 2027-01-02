@@ -2026,6 +2026,15 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
                 payload, cloud_preview, fields, rows, selected_ids,
                 approved_options=approved_options, cancel=cancel)
             writing = [entry for entry in entries if entry["operation"] != "skip"]
+            total_upload_images = 0
+            for entry in writing:
+                seen_paths = set()
+                for images in (entry.get("image_groups") or {}).values():
+                    for image in images:
+                        if request['profile'] == 'merch' and image.path in seen_paths:
+                            continue
+                        seen_paths.add(image.path)
+                        total_upload_images += 1
             confirmation = {'review': basis, 'selection': [entry['source_id'] for entry in entries],
                             'options': approved_options, 'actions': [e['fingerprint'] for e in entries]}
             permit = dispatch.review(client.doc_key, client.tab_id, 'add', confirmation)
@@ -2103,7 +2112,10 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
                         is_comment = any(image is candidate for candidate in entry["comment_images"])
                         receipt["uploaded_comment_images"] += int(is_comment)
                         emit({"phase": "image_uploaded", "key": entry["key"],
-                              "name": image.upload_name, "kind": "comment" if is_comment else
+                              "name": image.upload_name,
+                              "current": receipt["uploaded_images"],
+                              "total": total_upload_images,
+                              "kind": "comment" if is_comment else
                               {"merch": "merch", "events": "promo"}.get(request["profile"], "cover")})
                     if tickets:
                         values[title] = tickets

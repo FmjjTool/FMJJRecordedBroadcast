@@ -5,7 +5,9 @@
 - 待上云：本地有、云端按同平台身份（或无身份旧行按标题/正文 + 日期 ±1 天）未匹配到；
 - 云端缺图：本地命中云端已有行，但云端「封面图」实际图片条数少于本地图片数
   （含云端为空），且本地有可上传的图片线索；
-- 云端已齐：命中云端且云端「封面图」图片条数不少于本地，不进入待处理列表。
+- 封面异常：云端图片条数已不少于本地，但云端图片标题日期与记录发布日期不符且
+  标题与作品标题不相似（只读识别，需用户显式选择覆盖修复）；
+- 云端已齐：命中云端且云端「封面图」图片条数不少于本地、未发现封面异常，不进入待处理列表。
 """
 from __future__ import annotations
 
@@ -20,16 +22,19 @@ import re
 import stat as stat_module
 from typing import Callable
 
-from toolbox.tcdoc import backfill, bridge
+from toolbox.tcdoc import backfill, bridge, field_maps
 from toolbox.utils import sanitize_filename
 
 STATUS_UPLOAD = "upload"
 STATUS_MISSING_IMAGES = "missing_images"
+# 云端图片张数与本地相同或更多，但云端图片标题显示属于其它日期/作品；只读标出，需人工选择覆盖修复。
+STATUS_COVER_MISMATCH = "cover_mismatch"
 # 兼容既有调用与筛选键：缺封面（云端 0 张）同为云端缺图的一种。
 STATUS_MISSING_COVER = STATUS_MISSING_IMAGES
 STATUS_LABELS = {
     STATUS_UPLOAD: "待上云",
     STATUS_MISSING_IMAGES: "云端缺图",
+    STATUS_COVER_MISMATCH: "封面异常",
 }
 _KIND_FROM_LOCAL = {"视频": "video", "图文": "image", "动态": "dynamic"}
 _IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
@@ -64,6 +69,8 @@ class LocalUploadCandidate:
     cloud_match_method: str = ""
     cloud_match_count: int = 0
     cloud_image_count: int = 0
+    cloud_mismatch_count: int = 0
+    cloud_mismatch_titles: tuple[str, ...] = ()
 
     @property
     def local_image_count(self) -> int:
@@ -107,6 +114,7 @@ class LocalUploadSummary:
     uploadable_with_files: int
     missing_cover_with_files: int
     missing_images: int = 0
+    cover_mismatch: int = 0
 
 
 @dataclass(frozen=True)
@@ -125,6 +133,7 @@ class LocalUploadPlan:
     total_uploadable_with_files: int
     total_missing_cover_with_files: int
     direction: str = "local_to_cloud"
+    total_cover_mismatch: int = 0
 
     @property
     def total_candidates(self) -> int:
@@ -248,7 +257,7 @@ def _owned_stems(directory: Path, stem: str, owner_ids: set[str],
     return [stem] if _safe_stem_name(stem) and stem.lower() not in registered else []
 
 
-def _owner_ids(video_id: str, keys: tuple[str, ...]) -> set[str]:
+def _owner_ids(video_id: str, keys: tuple[str, ...], item: dict | None = None) -> set[str]:
     ids = {video_id} if video_id else set()
     if video_id.startswith("dyn_"):
         ids.add(video_id[4:])
@@ -258,6 +267,15 @@ def _owner_ids(video_id: str, keys: tuple[str, ...]) -> set[str]:
             ids.add(suffix)
             if key.startswith("bilibili:dynamic:"):
                 ids.add("dyn_" + suffix)
+    # 旧版媒体下载器在没有视频 ID 时以 local_YYYYMMDDHHMMSS（发布时间到秒）登记归属。
+    # 同一目录同名 stem 的归属已按完整标题和日期校验，这里只补齐该发布时间分钟的 60 个秒值。
+    if isinstance(item, dict):
+        raw = backfill._cell_text(item.get("发布时间")).strip()
+        match = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})", raw)
+        if match:
+            year, month, day, hour, minute = (int(part) for part in match.groups())
+            prefix = f"local_{year:04d}{month:02d}{day:02d}{hour:02d}{minute:02d}"
+            ids.update(f"{prefix}{second:02d}" for second in range(60))
     return ids
 
 
@@ -290,7 +308,7 @@ def _local_image_files(export_root: Path, platform: str,
     if not cached["exists"]:
         return ()
     stem = f"{day}_{author}_{title}"
-    stems = _owned_stems(directory, stem, _owner_ids(video_id, keys), cached["owners"])
+    stems = _owned_stems(directory, stem, _owner_ids(video_id, keys, item), cached["owners"])
     if not stems:
         return ()
     by_prefix = cached["index"]["by_prefix"]
@@ -380,6 +398,89 @@ def _info_cloud_image_count(info: dict) -> int:
         if type(value) is int and value == 0:
             return fallback
     return fallback
+
+
+_IMAGE_TITLE_DATE_PATTERNS = (
+    re.compile(r"^(20\d{2})[-_/.](\d{1,2})[-_/.](\d{1,2})"),
+    re.compile(r"^(20\d{2})(\d{2})(\d{2})"),
+    re.compile(r"^(20\d{2})年(\d{1,2})月(\d{1,2})日"),
+)
+_IMAGE_TITLE_DATE_PREFIX = re.compile(
+    r"^(?:20\d{2}[-_/.]\d{1,2}[-_/.]\d{1,2}"
+    r"(?:[ _-]\d{1,2}[_:时]\d{1,2}(?:[_:分]\d{1,2}秒?)?)?"
+    r"|20\d{2}年\d{1,2}月\d{1,2}日(?:\d{1,2}时\d{1,2}分(?:\d{1,2}秒)?)?"
+    r"|20\d{2}\d{2}\d{2})[ _-]*"
+)
+
+
+def _image_title_day(title: str) -> str:
+    text = str(title or "").strip()
+    for pattern in _IMAGE_TITLE_DATE_PATTERNS:
+        match = pattern.match(text)
+        if not match:
+            continue
+        year, month, day = (int(part) for part in match.groups())
+        try:
+            return date(year, month, day).isoformat()
+        except ValueError:
+            return ""
+    return ""
+
+
+def _image_title_remainder(title: str) -> str:
+    text = _IMAGE_TITLE_DATE_PREFIX.sub("", str(title or "").strip(), count=1)
+    text = re.sub(r"^BV[0-9A-Za-z]+", "", text)
+    text = re.sub(r"\.(?:jpe?g|png|webp|gif|bmp)$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"_(?:\d+|图\d+|封面)$", "", text)
+    return text.strip(" _-")
+
+
+def _image_title_matches_record(title: str, record_norm: str) -> bool:
+    remainder = _image_title_remainder(title)
+    if not remainder:
+        return False
+    candidates = [remainder]
+    parts = remainder.split("_")
+    for index in range(1, len(parts)):
+        candidates.append("_".join(parts[index:]))
+    for candidate in candidates:
+        norm = bridge._norm_title(candidate)[:backfill._FUZZY_MAX_CHARS]
+        if norm and backfill._title_similar(norm, record_norm, ""):
+            return True
+    return False
+
+
+def _cover_mismatch_titles(image_titles, publish_date: str,
+                           record_title: str) -> tuple[str, ...]:
+    """按图片标题中的日期与作品标题，标出与记录日期不符的云端旧图。"""
+    day = str(publish_date or "").strip()
+    record_norm = bridge._norm_title(record_title)[:backfill._FUZZY_MAX_CHARS]
+    if not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", day) or not record_norm:
+        return ()
+    bad = []
+    for raw in image_titles or ():
+        title = str(raw or "").strip()
+        if not title:
+            continue
+        image_day = _image_title_day(title)
+        if not image_day or image_day == day:
+            continue
+        if _image_title_matches_record(title, record_norm):
+            continue
+        bad.append(title)
+    return tuple(bad)
+
+
+def _info_cover_mismatch(info: dict, publish_date: str,
+                         record_title: str) -> tuple[str, ...]:
+    titles_map = info.get("image_titles")
+    if not isinstance(titles_map, dict):
+        return ()
+    field_title = field_maps.target(backfill.DOC_KEY, backfill.TAB_ID, "封面图") or backfill.FIELD_NAME
+    titles = titles_map.get(field_title, ())
+    if not isinstance(titles, (list, tuple)):
+        return ()
+    return _cover_mismatch_titles(titles, publish_date, record_title)
 
 
 def _cloud_row_complete(info: dict, local_image_count: int) -> bool:
@@ -680,15 +781,21 @@ def _media_candidates_for_platform(root_resolved: Path, platform: str,
         cloud_count = _info_cloud_image_count(info)
         counts[platform]["local"] += 1
         counts[platform]["matched"] += 1
-        if cloud_count >= len(files):
-            counts[platform]["completed"] += 1
-            continue
-        counts[platform]["missing_cover"] += 1
-        counts[platform]["missing_files"] += 1
         parsed_day = backfill._parse_date(row.get("发布时间"))
         publish_date = parsed_day.isoformat() if parsed_day else ""
         title = (backfill._cell_text(row.get("作品标题")).strip()
                  or backfill._cell_text(row.get("作品内容")).strip()[:50] or "（未命名条目）")
+        mismatch = _info_cover_mismatch(info, publish_date, title)
+        if cloud_count >= len(files):
+            if not mismatch:
+                counts[platform]["completed"] += 1
+                continue
+            status = STATUS_COVER_MISMATCH
+            counts[platform]["mismatch"] += 1
+        else:
+            counts[platform]["missing_cover"] += 1
+            counts[platform]["missing_files"] += 1
+            status = STATUS_MISSING_IMAGES
         author = backfill._cell_text(row.get("发布账号") or row.get("作者")).strip()
         page_url = backfill._cell_text(row.get("作品链接")).strip()
         raw_type = backfill._cell_text(row.get("动态类型")).strip()
@@ -717,7 +824,7 @@ def _media_candidates_for_platform(root_resolved: Path, platform: str,
             kind=kind,
             page_url=page_url,
             identity_keys=keys,
-            status=STATUS_MISSING_IMAGES,
+            status=status,
             local_type=raw_type,
             local_relative_path=files[0],
             local_cover_url="",
@@ -731,6 +838,8 @@ def _media_candidates_for_platform(root_resolved: Path, platform: str,
             cloud_match_method=method,
             cloud_match_count=1,
             cloud_image_count=cloud_count,
+            cloud_mismatch_count=len(mismatch),
+            cloud_mismatch_titles=tuple(mismatch[:3]),
         ))
     return produced
 
@@ -742,7 +851,8 @@ def load_plan(*, export_root=None, client=None,
     root_resolved = root.resolve()
     counts = {p: {"local": 0, "matched": 0, "completed": 0, "upload": 0,
                   "missing_cover": 0, "missing_no_image": 0,
-                  "upload_files": 0, "missing_files": 0} for p in backfill.PLATFORMS}
+                  "upload_files": 0, "missing_files": 0, "mismatch": 0}
+              for p in backfill.PLATFORMS}
     candidates: list[LocalUploadCandidate] = []
     media_cache: dict[str, dict] = {}
     local_records: list[dict] = []
@@ -751,7 +861,8 @@ def load_plan(*, export_root=None, client=None,
     cloud_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tcdoc-cloud")
     cloud_future = cloud_pool.submit(backfill.read_live_cloud_rows,
                                      client=client, cancel=cancel,
-                                     include_image_counts=True)
+                                     include_image_counts=True,
+                                     include_image_titles=True)
     try:
         for platform in backfill.PLATFORMS:
             if cancel and cancel():
@@ -846,7 +957,10 @@ def load_plan(*, export_root=None, client=None,
         p: {} for p in backfill.PLATFORMS}
     cloud_infos: dict[str, list[dict]] = {p: [] for p in backfill.PLATFORMS}
     for entry in rows:
-        if len(entry) == 4:
+        image_titles = {}
+        if len(entry) == 5:
+            row_no, record_id, row, image_counts, image_titles = entry
+        elif len(entry) == 4:
             row_no, record_id, row, image_counts = entry
         else:
             row_no, record_id, row = entry
@@ -857,7 +971,8 @@ def load_plan(*, export_root=None, client=None,
         if platform not in cloud_keys:
             continue
         info = {"row_no": row_no, "record_id": record_id, "row": row,
-                "image_counts": image_counts if isinstance(image_counts, dict) else {}}
+                "image_counts": image_counts if isinstance(image_counts, dict) else {},
+                "image_titles": image_titles if isinstance(image_titles, dict) else {}}
         cloud_infos[platform].append(info)
         keys = backfill._row_identity_keys(platform, row)
         day = backfill._parse_date(row.get("发布时间"))
@@ -923,27 +1038,46 @@ def load_plan(*, export_root=None, client=None,
                 (int(info["row_no"]), str(info["record_id"]))
                 for info, _k, _m in matched)
             counts[platform]["matched"] += 1
-            if any(_cloud_row_complete(info, len(image_files))
-                   for info, _k, _m in matched):
+            publish_date = record["publish_date"]
+            complete_mismatch = []
+            completed = False
+            for info, match_key_item, match_method_item in matched:
+                if not _cloud_row_complete(info, len(image_files)):
+                    continue
+                mismatch = _info_cover_mismatch(info, publish_date, title)
+                if mismatch:
+                    complete_mismatch.append(
+                        (info, match_key_item, match_method_item, mismatch))
+                else:
+                    completed = True
+                    break
+            if completed:
                 counts[platform]["completed"] += 1
                 continue
-            info, match_key, match_method = matched[0]
-            if not (image_files or cover_url or image_url_count):
-                counts[platform]["missing_no_image"] += 1
-                continue
-            counts[platform]["missing_cover"] += 1
-            if image_files:
-                counts[platform]["missing_files"] += 1
+            if complete_mismatch:
+                info, match_key, match_method, mismatch = complete_mismatch[0]
+                status = STATUS_COVER_MISMATCH
+                counts[platform]["mismatch"] += 1
+            else:
+                info, match_key, match_method = matched[0]
+                mismatch = _info_cover_mismatch(info, publish_date, title)
+                if not (image_files or cover_url or image_url_count):
+                    counts[platform]["missing_no_image"] += 1
+                    continue
+                counts[platform]["missing_cover"] += 1
+                if image_files:
+                    counts[platform]["missing_files"] += 1
+                status = STATUS_MISSING_IMAGES
             candidates.append(LocalUploadCandidate(
                 platform=platform,
                 local_index=local_index,
                 title=title,
-                publish_date=record["publish_date"],
+                publish_date=publish_date,
                 video_id=record["video_id"],
                 kind=record["kind"],
                 page_url=record["page_url"],
                 identity_keys=keys,
-                status=STATUS_MISSING_IMAGES,
+                status=status,
                 local_type=record["raw_type"],
                 local_relative_path=relative_path,
                 local_cover_url=cover_url,
@@ -957,6 +1091,8 @@ def load_plan(*, export_root=None, client=None,
                 cloud_match_method=match_method,
                 cloud_match_count=len(matched),
                 cloud_image_count=_info_cloud_image_count(info),
+                cloud_mismatch_count=len(mismatch),
+                cloud_mismatch_titles=tuple(mismatch[:3]),
             ))
         else:
             counts[platform]["upload"] += 1
@@ -991,9 +1127,10 @@ def load_plan(*, export_root=None, client=None,
             media_cache, cancel))
 
     platform_order = {p: index for index, p in enumerate(backfill.PLATFORMS)}
+    status_order = {STATUS_MISSING_IMAGES: 0, STATUS_COVER_MISMATCH: 1, STATUS_UPLOAD: 2}
     candidates.sort(key=lambda c: (
         platform_order.get(c.platform, 99),
-        "" if c.status == STATUS_MISSING_COVER else "1",
+        status_order.get(c.status, 9),
         -int(c.publish_date.replace("-", "")) if c.publish_date else 0,
         c.local_index,
     ))
@@ -1010,6 +1147,7 @@ def load_plan(*, export_root=None, client=None,
         uploadable_with_files=counts[p]["upload_files"],
         missing_cover_with_files=counts[p]["missing_files"],
         missing_images=counts[p]["missing_cover"],
+        cover_mismatch=counts[p]["mismatch"],
     ) for p in backfill.PLATFORMS)
     return LocalUploadPlan(
         snapshot_time=cloud_read_time,
@@ -1024,6 +1162,7 @@ def load_plan(*, export_root=None, client=None,
         total_missing_cover_no_local_image=sum(c.missing_cover_no_local_image for c in summaries),
         total_uploadable_with_files=sum(c.uploadable_with_files for c in summaries),
         total_missing_cover_with_files=sum(c.missing_cover_with_files for c in summaries),
+        total_cover_mismatch=sum(c.cover_mismatch for c in summaries),
     )
 
 
@@ -1032,8 +1171,10 @@ def format_summary(plan: LocalUploadPlan) -> str:
         f"本地 {plan.total_local:,} 条",
         f"已匹配云端 {plan.total_matched:,} 条",
         f"云端缺图 {plan.total_missing_cover:,} 条",
-        f"待上云 {plan.total_uploadable:,} 条",
     ]
+    if getattr(plan, "total_cover_mismatch", 0):
+        parts.append(f"封面异常 {plan.total_cover_mismatch:,} 条")
+    parts.append(f"待上云 {plan.total_uploadable:,} 条")
     if plan.total_uploadable_with_files or plan.total_missing_cover_with_files:
         parts.append(
             f"有本地图片文件：待上云 {plan.total_uploadable_with_files:,}、"
@@ -1052,6 +1193,8 @@ def filter_candidates(candidates, platform: str | None, image_filter: str):
         if image_filter == "no_local_files" and candidate.has_local_image_files:
             continue
         if image_filter == "cloud_missing_cover" and candidate.status != STATUS_MISSING_COVER:
+            continue
+        if image_filter == "cover_mismatch" and candidate.status != STATUS_COVER_MISMATCH:
             continue
         if image_filter == "upload_pending" and candidate.status != STATUS_UPLOAD:
             continue

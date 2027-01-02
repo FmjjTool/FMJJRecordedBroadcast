@@ -388,22 +388,45 @@ def start_upload_review(parent, app, entries, *, check_only=False, single=False,
         if on_finished is not None and isValid(parent):
             on_finished()
 
-    def update(text):
+    def update(text, current=None, total=None):
         if not finished and not stop.is_set() and isValid(progress):
+            if (isinstance(total, int) and total > 0
+                    and isinstance(current, int)):
+                progress.setRange(0, total)
+                progress.setValue(max(0, min(current, total)))
             progress.setLabelText(text)
 
+    image_total = 0
+
     def emit(event):
-        nonlocal verified
+        nonlocal verified, image_total
         phase = event.get("phase")
         if phase == "readback" and event.get("verified"):
             verified += 1
-        messages = {"checking": "正在核验官方动态…", "preview": "正在复核云端记录…",
-                    "image_uploaded": "正在上传图片…", "record_created": "已写入，正在读回核验…",
-                    "readback": f"已核验新增 {verified} 条"}
         if phase == "preparing":
-            messages[phase] = f"正在检查作品和图片 {event['current']} / {event['total']}…"
+            post_to_main(update, f"正在检查作品和图片 {event['current']} / {event['total']}…")
+            return
+        if phase == "image_uploaded":
+            total = event.get("total")
+            if isinstance(total, int) and total > 0:
+                image_total = total
+            current = event.get("current")
+            name = str(event.get("name") or "").strip()
+            if (isinstance(current, int) and image_total > 0):
+                text = f"正在上传图片 {current} / {image_total}"
+                post_to_main(update, text + (f"：{name}" if name else "…"),
+                             current, image_total)
+            else:
+                post_to_main(update, "正在上传图片…")
+            return
+        messages = {"checking": "正在核验官方动态…", "preview": "正在复核云端记录…",
+                    "record_created": "已写入，正在读回核验…",
+                    "readback": f"已核验新增 {verified} 条"}
         if phase in messages:
-            post_to_main(update, messages[phase])
+            if phase in ("record_created", "readback") and image_total > 0:
+                post_to_main(update, messages[phase], image_total, image_total)
+            else:
+                post_to_main(update, messages[phase])
 
     def done(receipt, error):
         if on_result is not None:

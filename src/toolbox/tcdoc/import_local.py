@@ -832,6 +832,47 @@ class LocalImportClient:
             return {}
         return result if isinstance(result, dict) else {}
 
+    def replace_image_field(self, record_id: str, field_title: str,
+                            entries: list[dict]) -> None:
+        """按单条覆盖授权整列替换官方动态「封面图」，其它字段/表不开放。"""
+        validate_target(self.doc_key, self.tab_id, self.allow_test)
+        from toolbox.tcdoc import field_maps
+        official_cover_title = field_maps.target(self.doc_key, self.tab_id, "封面图")
+        if not (self.doc_key == OFFICIAL_DOC
+                and self.tab_id == OFFICIAL_COVER_APPEND_TAB
+                and official_cover_title and field_title == official_cover_title):
+            raise ImportErrorDetail("封面覆盖仅允许官方动态的「封面图」字段")
+        rid = str(record_id or "").strip()
+        if not rid:
+            raise ImportErrorDetail("封面覆盖缺少目标行 recordID")
+        if not isinstance(entries, list) or not entries:
+            raise ImportErrorDetail("封面覆盖清单不能为空")
+        seen_ids: set[str] = set()
+        normalized_entries = []
+        for entry in entries:
+            if (not isinstance(entry, dict) or set(entry) != {"imageID"}
+                    or not isinstance(entry.get("imageID"), str)
+                    or not entry["imageID"].strip()):
+                raise ImportErrorDetail("封面覆盖清单格式异常：每项仅允许一个非空 imageID")
+            image_id = entry["imageID"].strip()
+            if image_id in seen_ids:
+                raise ImportErrorDetail("封面覆盖清单包含重复 imageID")
+            seen_ids.add(image_id)
+            normalized_entries.append({"imageID": image_id})
+        if not self.file_id:
+            raise ImportErrorDetail("尚未核对文档身份")
+        path = (f"/smartbook/v2/files/{quote(self.file_id, safe='')}"
+                f"/sheets/{quote(self.tab_id, safe='')}")
+        payload = {"updateRecords": {"records": [{
+            "recordID": rid,
+            "values": {field_title: normalized_entries}}]}}
+        data = self._request("POST", path, payload, record_write=True)
+        result = data.get("updateRecords")
+        rows = result.get("records") if isinstance(result, dict) else None
+        if rows is not None and (not isinstance(rows, list) or len(rows) != 1):
+            return {}
+        return result if isinstance(result, dict) else {}
+
     def update_playlist_link(self, record_id: str, field_title: str, url: str,
                              *, field_type: int = 8, text: str = "") -> None:
         """所选已有活动的三列专用回填；执行层实时校验、互斥并逐次读回。"""

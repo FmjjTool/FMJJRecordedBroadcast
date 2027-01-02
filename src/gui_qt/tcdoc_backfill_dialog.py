@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from threading import Event
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
@@ -152,20 +153,24 @@ class TcdocBackfillDialog(QDialog):
     """非模态窗口：双向比对；上云单条核验写入，回录逐条确认。"""
 
     backfilled = Signal(object)
+    action_progress = Signal(object)
 
     def __init__(self, parent=None, *, plan_loader=None, applier=None, notice=None,
                  reverse_plan_loader=None, default_direction="local_to_cloud",
                  upload_handler=None, cover_applier=None, confirm_cover=None):
-        super().__init__(parent, Qt.WindowType.Window)
+        super().__init__(parent, Qt.WindowType.Window | Qt.WindowType.WindowMinMaxButtonsHint
+                         | Qt.WindowType.WindowCloseButtonHint)
         self.setWindowTitle("腾讯文档比对")
         self.setModal(False)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setProperty("windowSurface", True)
+        self._presented = False
         self.setMinimumSize(1080, 700)
         screen = self.screen() or QApplication.primaryScreen()
         available = screen.availableGeometry() if screen else None
         self.resize(min(1380, available.width() - 32) if available else 1380,
                     min(860, available.height() - 64) if available else 860)
+        self.action_progress.connect(self._on_action_progress)
         self._plan_loader = plan_loader or backfill.load_plan
         self._reverse_plan_loader = reverse_plan_loader
         self._direction = ("local_to_cloud"
@@ -183,6 +188,7 @@ class TcdocBackfillDialog(QDialog):
         self._closed = False
         self._platform_filter = None
         self._image_filter = "all"
+        self._cover_mode_value = "append"
         self._queue: list[backfill.BackfillCandidate] = []
         self._index = 0
         self._current_candidate = None
@@ -192,9 +198,14 @@ class TcdocBackfillDialog(QDialog):
         self._processed: set[tuple] = set()
         self._result_status: dict[tuple, str] = {}
         self._upload_results: dict[tuple, tuple[str, str]] = {}
+        self._upload_cloud_counts: dict[tuple, int] = {}
+        self._completed_cover_keys: set[tuple] = set()
+        self._cleared_cover_keys: set[tuple] = set()
         self._upload_outcome = None
         self._action_kind = ""
         self._action_candidate = None
+        self._action_progress = None
+        self._action_cover_mode = "append"
         self._completed = 0
         self._skipped_existing = 0
         self._manual_skipped = 0
@@ -203,6 +214,17 @@ class TcdocBackfillDialog(QDialog):
         self._base_note = ""
         self._build_ui()
         self._start_scan()
+
+    def present(self):
+        if not self._presented:
+            self._presented = True
+            self.showMaximized()
+        elif self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
 
     # -------------------- UI --------------------
 
@@ -265,6 +287,18 @@ class TcdocBackfillDialog(QDialog):
         self.filter_combo.currentIndexChanged.connect(self._on_filter_changed)
         self._populate_filter_combo("cloud_to_local")
         filter_row.addWidget(self.filter_combo)
+        self.cover_mode_label = QLabel("补图方式", self)
+        self.cover_mode_label.setProperty("role", "caption")
+        filter_row.addWidget(self.cover_mode_label)
+        self.cover_mode_button = QPushButton(self)
+        self.cover_mode_button.setProperty("variant", "secondary")
+        self.cover_mode_button.setAutoDefault(False)
+        self.cover_mode_button.setAccessibleName("补图方式")
+        self.cover_mode_button.clicked.connect(self._toggle_cover_mode)
+        self._update_cover_mode_button()
+        self.cover_mode_label.setVisible(False)
+        self.cover_mode_button.setVisible(False)
+        filter_row.addWidget(self.cover_mode_button)
         self.filter_info_label = QLabel("", self)
         self.filter_info_label.setProperty("role", "caption")
         filter_row.addWidget(self.filter_info_label)
@@ -394,6 +428,12 @@ class TcdocBackfillDialog(QDialog):
         self.skip_button.setProperty("variant", "secondary")
         self.skip_button.setAutoDefault(False)
         self.skip_button.clicked.connect(self._skip_current)
+        self.clear_cover_button = self.buttons.addButton(
+            "清除已补图", QDialogButtonBox.ButtonRole.ActionRole)
+        self.clear_cover_button.setProperty("variant", "secondary")
+        self.clear_cover_button.setAutoDefault(False)
+        self.clear_cover_button.setVisible(False)
+        self.clear_cover_button.clicked.connect(self._clear_completed_covers)
         self.primary_button = self.buttons.addButton("确认回录本条", QDialogButtonBox.ButtonRole.ActionRole)
         self.primary_button.setProperty("variant", "primary")
         self.primary_button.setAutoDefault(False)
@@ -438,6 +478,7 @@ class TcdocBackfillDialog(QDialog):
                 ("all", "全部"),
                 ("has_local_files", "有本地图片文件"),
                 ("cloud_missing_cover", "云端缺图"),
+                ("cover_mismatch", "封面异常"),
                 ("upload_pending", "待上云"),
                 ("image_kind", "图文 / 动态"),
                 ("no_local_files", "无本地图片文件"),
@@ -480,9 +521,16 @@ class TcdocBackfillDialog(QDialog):
         self._processed.clear()
         self._result_status.clear()
         self._upload_results.clear()
+        self._upload_cloud_counts.clear()
+        self._completed_cover_keys.clear()
+        self._cleared_cover_keys.clear()
         self._upload_outcome = None
         self._action_kind = ""
         self._action_candidate = None
+        self._action_progress = None
+        self._action_cover_mode = "append"
+        self._cover_mode_value = "append"
+        self._update_cover_mode_button()
         self._completed = 0
         self._skipped_existing = 0
         self._manual_skipped = 0
@@ -496,6 +544,8 @@ class TcdocBackfillDialog(QDialog):
         self.entry_model.reload([])
         self._populate_filter_combo(self._direction)
         upload_mode = self._direction == "local_to_cloud"
+        self.cover_mode_label.setVisible(upload_mode)
+        self.cover_mode_button.setVisible(upload_mode)
         self.setWindowTitle("腾讯文档比对（本地匹云端 · 单条核验写入）" if upload_mode
                             else "腾讯文档回录（云端匹本地 · 逐条确认）")
         self.read_only_label.setText(
@@ -639,7 +689,8 @@ class TcdocBackfillDialog(QDialog):
             tooltip = (
                 f"本地 {_format_count(summary.local_total)} 条；匹配云端 {_format_count(summary.matched_cloud)} 条"
                 f"（图片已齐 {_format_count(summary.completed)}，云端缺图可补 {_format_count(summary.missing_cover)}"
-                f"，缺图且本地无图 {_format_count(summary.missing_cover_no_local_image)}）；"
+                f"，缺图且本地无图 {_format_count(summary.missing_cover_no_local_image)}"
+                f"，封面异常 {_format_count(getattr(summary, 'cover_mismatch', 0))}）；"
                 f"待上云 {_format_count(summary.uploadable)} 条。"
                 f"有本地图片文件：待上云 {_format_count(summary.uploadable_with_files)} 条、"
                 f"云端缺图 {_format_count(summary.missing_cover_with_files)} 条")
@@ -649,13 +700,22 @@ class TcdocBackfillDialog(QDialog):
         self.platform_combo.setToolTip(self.platform_combo.currentText())
         self.platform_combo.blockSignals(False)
 
+        mismatch_total = int(getattr(plan, "total_cover_mismatch", 0) or 0)
         if plan.total_candidates == 0:
-            note = "没有待处理的上云候选：本地条目均已在云端且图片数量已齐，或没有可匹配的本地图片。"
+            note = "没有待处理的上云候选：本地条目均已在云端且图片数量与标题日期正常，或没有可匹配的本地图片。"
         else:
+            mismatch_note = (
+                f"「封面异常」为云端图片张数已齐、但图片标题显示混入其它日期/作品旧图的记录"
+                f"（共 {_format_count(mismatch_total)} 条），默认按追加方式会被拦下，"
+                "需将「补图方式」切换为覆盖修复；单条覆盖会替换该行「封面图」为本地全部图片并读回。"
+                if mismatch_total else "")
             note = (
-                "本地匹云端：右侧只列「待上云（本地有、云端无）」与「云端缺图（已有云端行，"
-                "但云端图片张数少于本地）」。点击条目查看左右差异后，可用底部按钮单条操作：待上云新增整条（先实时核验并在确认窗可补改可写字段），"
-                "或云端缺图只追加缺少的图片并读回校验；不批量写入，不修改本地已获取数据。")
+                "本地匹云端：右侧只列「待上云（本地有、云端无）」「云端缺图（已有云端行，"
+                "但云端图片张数少于本地）」"
+                + ("与「封面异常（云端混入旧图）」" if mismatch_total else "") + "。"
+                "点击条目查看左右差异后，可用底部按钮单条操作：待上云新增整条（先实时核验并在确认窗可补改可写字段），"
+                "云端缺图/封面异常可按「补图方式」追加缺少图片（保留云端已有）或覆盖为本地全部图片，并逐条确认与读回；"
+                "不批量写入，不修改本地已获取数据。" + mismatch_note)
         if self._notice:
             note = self._notice + " " + note
         self._base_note = note
@@ -677,11 +737,16 @@ class TcdocBackfillDialog(QDialog):
     def _candidate_basis_label(self, candidate) -> str:
         return _candidate_match_label(candidate)
 
-    @staticmethod
-    def _upload_image_cell(candidate) -> str:
+    def _effective_cloud_count(self, candidate) -> int:
+        key = self._upload_key(candidate)
+        if key in self._upload_cloud_counts:
+            return max(0, int(self._upload_cloud_counts[key]))
+        return max(0, int(candidate.cloud_image_count or 0))
+
+    def _upload_image_cell(self, candidate) -> str:
         local = len(candidate.local_image_files)
         if candidate.cloud_row is not None:
-            cloud = max(0, int(candidate.cloud_image_count or 0))
+            cloud = self._effective_cloud_count(candidate)
             if candidate.local_image_files:
                 return f"本地 {local} 张 / 云端 {cloud} 张"
             if candidate.local_cover_url:
@@ -712,18 +777,22 @@ class TcdocBackfillDialog(QDialog):
         return f"{summary.label} — {detail}"
 
     def _all_platform_text_upload(self, plan) -> str:
+        mismatch = int(getattr(plan, "total_cover_mismatch", 0) or 0)
         return (
             f"全部平台 — 待处理 {_format_count(plan.total_candidates)} 条"
             f"（待上云 {_format_count(plan.total_uploadable)}，"
-            f"云端缺图 {_format_count(plan.total_missing_cover)}；"
-            f"本地 {_format_count(plan.total_local)} 条）")
+            f"云端缺图 {_format_count(plan.total_missing_cover)}"
+            + (f"，封面异常 {_format_count(mismatch)}" if mismatch else "")
+            + f"；本地 {_format_count(plan.total_local)} 条）")
 
     def _platform_text_upload(self, summary) -> str:
+        mismatch = int(getattr(summary, "cover_mismatch", 0) or 0)
         return (
-            f"{summary.label} — 待处理 {_format_count(summary.uploadable + summary.missing_cover)} 条"
+            f"{summary.label} — 待处理 {_format_count(summary.uploadable + summary.missing_cover + mismatch)} 条"
             f"（待上云 {_format_count(summary.uploadable)}，"
-            f"云端缺图 {_format_count(summary.missing_cover)}；"
-            f"本地 {_format_count(summary.local_total)} 条）")
+            f"云端缺图 {_format_count(summary.missing_cover)}"
+            + (f"，封面异常 {_format_count(mismatch)}" if mismatch else "")
+            + f"；本地 {_format_count(summary.local_total)} 条）")
 
     # -------------------- Comparison rendering --------------------
 
@@ -846,6 +915,9 @@ class TcdocBackfillDialog(QDialog):
         if isinstance(self._plan, upload_plan.LocalUploadPlan):
             visible = upload_plan.filter_candidates(
                 self._plan.candidates, self._platform_filter, self._image_filter)
+            if self._cleared_cover_keys:
+                visible = [candidate for candidate in visible
+                           if self._upload_key(candidate) not in self._cleared_cover_keys]
         elif isinstance(self._plan, backfill.BackfillPlan):
             visible = [candidate for candidate in self._plan.candidates
                        if (self._platform_filter is None
@@ -950,13 +1022,14 @@ class TcdocBackfillDialog(QDialog):
                 rows.append(("本次结果", f"{result[0]}：{result[1]}"))
             return rows
         rows = []
+        cloud_n = self._effective_cloud_count(candidate)
         has_cover_row = False
         for key, value in candidate.cloud_row.items():
             text = _one_line(value, limit=200)
             if key == "封面图":
                 has_cover_row = True
                 if text == "（空）":
-                    rows.append(("封面图", f"（空，云端 {candidate.cloud_image_count} 张）"))
+                    rows.append(("封面图", f"（空，云端 {cloud_n} 张）"))
                 else:
                     rows.append((str(key), text))
             elif text != "（空）":
@@ -964,16 +1037,31 @@ class TcdocBackfillDialog(QDialog):
         if not has_cover_row:
             rows.append((
                 "封面图",
-                f"（空，云端 {candidate.cloud_image_count} 张）"
-                if candidate.cloud_image_count == 0 else "（见云端图片数量）"))
+                f"（空，云端 {cloud_n} 张）"
+                if cloud_n == 0 else "（见云端图片数量）"))
         local_n = len(candidate.local_image_files)
-        cloud_n = max(0, int(candidate.cloud_image_count or 0))
         missing_n = max(0, local_n - cloud_n)
+        mismatch_n = int(getattr(candidate, "cloud_mismatch_count", 0) or 0)
+        if result is not None and result[0] == "已覆盖":
+            comparison = f"本地 {local_n} 张 / 云端 {cloud_n} 张（本次已覆盖修复）"
+        elif mismatch_n > 0:
+            comparison = (f"本地 {local_n} 张 / 云端 {cloud_n} 张"
+                          f"（封面异常：{mismatch_n} 张图片日期/标题不符）")
+        else:
+            comparison = (f"本地 {local_n} 张 / 云端 {cloud_n} 张"
+                          + (f"（云端缺图 {missing_n} 张）" if missing_n > 0 else "（数量已齐）"))
         rows.extend([
             ("本地图片数量", f"{local_n} 张"),
             ("云端图片数量", f"{cloud_n} 张"),
-            ("图片数量比对", f"本地 {local_n} 张 / 云端 {cloud_n} 张"
-             + (f"（云端缺图 {missing_n} 张）" if missing_n > 0 else "（数量已齐）")),
+            ("图片数量比对", comparison),
+        ])
+        if mismatch_n > 0:
+            examples = "、".join(getattr(candidate, "cloud_mismatch_titles", ())[:2])
+            rows.append((
+                "封面异常图片",
+                f"{mismatch_n} 张日期/标题与本条不符"
+                + (f"：{examples}" if examples else "")))
+        rows.extend([
             ("云端行号", str(candidate.cloud_row_no)),
             ("云端记录ID", candidate.cloud_record_id),
             ("云端命中方式", candidate.cloud_match_method or "身份键匹配"),
@@ -985,10 +1073,21 @@ class TcdocBackfillDialog(QDialog):
 
     def _local_rows_upload(self, candidate) -> list:
         item = candidate.local_item or {}
-        if candidate.status == upload_plan.STATUS_MISSING_COVER:
-            local_status = (f"云端已有行，本地 {len(candidate.local_image_files)} 张 / "
-                            f"云端 {candidate.cloud_image_count} 张"
-                            f"（缺 {candidate.missing_image_count} 张）")
+        existing_row = candidate.status in (
+            upload_plan.STATUS_MISSING_COVER, upload_plan.STATUS_COVER_MISMATCH)
+        if existing_row:
+            cloud_n = self._effective_cloud_count(candidate)
+            missing_n = max(0, len(candidate.local_image_files) - cloud_n)
+            mismatch_n = int(getattr(candidate, "cloud_mismatch_count", 0) or 0)
+            if mismatch_n:
+                local_status = (f"云端已有行，本地 {len(candidate.local_image_files)} 张 / "
+                                f"云端 {cloud_n} 张（封面异常：{mismatch_n} 张旧图）")
+            elif missing_n:
+                local_status = (f"云端已有行，本地 {len(candidate.local_image_files)} 张 / "
+                                f"云端 {cloud_n} 张（缺 {missing_n} 张）")
+            else:
+                local_status = (f"云端已有行，本地 {len(candidate.local_image_files)} 张 / "
+                                f"云端 {cloud_n} 张（数量已齐）")
         else:
             local_status = "云端未找到对应记录"
         rows = [
@@ -1015,6 +1114,8 @@ class TcdocBackfillDialog(QDialog):
 
     def _difference_text_upload(self, candidate) -> str:
         plan = self._plan
+        mode = self._cover_mode()
+        replace = mode == "replace"
         label = backfill.PLATFORM_LABELS.get(candidate.platform, candidate.platform)
         lines = [
             f"【条目】本地第 {candidate.local_index} 条 · {label} · "
@@ -1022,27 +1123,82 @@ class TcdocBackfillDialog(QDialog):
             f"【本地文件】{candidate.local_relative_path}",
         ]
         result = self._upload_results.get(self._upload_key(candidate))
-        block_reason = upload_action.upload_block_reason(plan, candidate) if result is None else ""
-        if candidate.status == upload_plan.STATUS_MISSING_COVER:
+        existing_row = candidate.status in (
+            upload_plan.STATUS_MISSING_COVER, upload_plan.STATUS_COVER_MISMATCH)
+        block_reason = (upload_action.upload_block_reason(plan, candidate, mode=mode)
+                        if result is None else "")
+        if existing_row:
             local_n = len(candidate.local_image_files)
-            cloud_n = max(0, int(candidate.cloud_image_count or 0))
+            cloud_n = self._effective_cloud_count(candidate)
             missing_n = max(0, local_n - cloud_n)
+            mismatch_n = int(getattr(candidate, "cloud_mismatch_count", 0) or 0)
+            mismatch_titles = getattr(candidate, "cloud_mismatch_titles", ()) or ()
+            examples = "、".join(mismatch_titles[:2])
+            if candidate.status == upload_plan.STATUS_COVER_MISMATCH:
+                if result is not None and result[0] == "已覆盖":
+                    conclusion_tail = (f"本地 {local_n} 张 / 云端原 {candidate.cloud_image_count} 张，"
+                                       f"封面异常 → 本次已覆盖为本地全部图片并读回校验")
+                elif result is not None:
+                    conclusion_tail = (f"本地 {local_n} 张 / 云端 {cloud_n} 张，"
+                                       f"封面异常 → 本次结果：{result[0]}")
+                elif replace:
+                    conclusion_tail = (
+                        f"云端 {cloud_n} 张中 {mismatch_n} 张日期/标题不符 → "
+                        f"确认后用本地全部 {local_n} 张覆盖替换并读回校验（不改其它字段）")
+                else:
+                    conclusion_tail = (
+                        f"云端 {cloud_n} 张中 {mismatch_n} 张日期/标题不符；"
+                        "追加方式不会清除已有旧图 → 请将「补图方式」切换为覆盖后修复")
+            elif missing_n:
+                if replace:
+                    conclusion_tail = (
+                        f"本地 {local_n} 张 / 云端 {cloud_n} 张，云端缺图 {missing_n} 张 → "
+                        f"确认后用本地全部 {local_n} 张覆盖替换并读回校验（不改其它字段）")
+                else:
+                    conclusion_tail = (
+                        f"本地 {local_n} 张 / 云端 {cloud_n} 张，云端缺图 {missing_n} 张 → "
+                        f"确认后仅追加缺少的 {missing_n} 张图片并读回校验（不覆盖已有图片与其它字段）")
+            else:
+                conclusion_tail = (
+                    f"本地 {local_n} 张 / 云端 {cloud_n} 张，图片数量已齐"
+                    + ("（本次已补图并读回校验）" if result is not None else ""))
             lines.append(
                 f"【结论】云端已有对应行（第 {candidate.cloud_row_no} 行 · "
                 f"记录 {candidate.cloud_record_id}；{candidate.cloud_match_method}），"
-                f"本地 {local_n} 张 / 云端 {cloud_n} 张，云端缺图 {missing_n} 张 → "
-                f"确认后仅追加缺少的 {missing_n} 张图片并读回校验（不覆盖已有图片与其它字段）")
+                + conclusion_tail)
             lines.append("【差异】")
             lines.append(f"  - 封面图数量：本地 {local_n} 张 / 云端 {cloud_n} 张")
+            if mismatch_n:
+                lines.append(
+                    f"  - 封面图异常：云端 {cloud_n} 张中有 {mismatch_n} 张日期/标题与本条不符"
+                    + (f"（{examples}）" if examples else ""))
             if cloud_n == 0:
                 lines.append("  - 封面图：云端「空」（0 张）")
-            else:
+            elif replace:
+                lines.append(
+                    f"  - 封面图：云端已有 {cloud_n} 张，确认后整列替换为本地全部 {local_n} 张"
+                    "（不保留云端旧图，其它字段不变）")
+            elif missing_n:
                 lines.append(f"  - 封面图：云端已有 {cloud_n} 张，不覆盖、不删除")
-            lines.append(f"  - 待追加图片：{missing_n} 张"
-                         + ("（" + "、".join(candidate.local_image_files[-missing_n:]) + "）"
-                            if missing_n and candidate.local_image_files
-                            and len(candidate.local_image_files[-missing_n:]) <= 4
-                            else ""))
+            else:
+                lines.append(
+                    f"  - 封面图：云端已有 {cloud_n} 张，数量已齐，无需再追加"
+                    + ("（封面异常需切换覆盖修复）" if mismatch_n and result is None else ""))
+            if result is not None and result[0] == "已覆盖":
+                lines.append("  - 待覆盖图片：0 张（本次已覆盖并读回）")
+            elif replace:
+                lines.append(
+                    f"  - 待覆盖图片：本地全部 {local_n} 张"
+                    + ("（" + "、".join(candidate.local_image_files[:4]) + "）"
+                       if candidate.local_image_files else ""))
+            elif missing_n:
+                lines.append(f"  - 待追加图片：{missing_n} 张"
+                             + ("（" + "、".join(candidate.local_image_files[-missing_n:]) + "）"
+                                if candidate.local_image_files
+                                and len(candidate.local_image_files[-missing_n:]) <= 4
+                                else ""))
+            else:
+                lines.append("  - 待追加图片：0 张" + ("（已补齐）" if result is not None else ""))
             lines.append(f"  - 本地图片文件：{local_n} 张"
                          + ("（" + "、".join(candidate.local_image_files[:3]) + "）"
                             if candidate.local_image_files else ""))
@@ -1065,7 +1221,7 @@ class TcdocBackfillDialog(QDialog):
             ("封面URL", candidate.local_cover_url or "（空）"),
         ]
         for name, value in fields:
-            if candidate.status == upload_plan.STATUS_MISSING_COVER:
+            if existing_row:
                 lines.append(f"  · {name}：本地「{value}」 / 云端已有行")
             else:
                 lines.append(f"  + {name}：本地「{value}」 / 云端「无」")
@@ -1088,10 +1244,15 @@ class TcdocBackfillDialog(QDialog):
             lines.append(f"【本次结果】{result[0]}：{result[1]}")
         elif block_reason:
             lines.append(f"【不可执行】{block_reason}")
-        elif candidate.status == upload_plan.STATUS_MISSING_COVER:
-            lines.append(
-                "【操作】点击下方「补缺少图片到腾讯文档」：先实时核验云端并完成写前刷新，"
-                "确认后单条只追加缺少的图片并读回；不覆盖已有图片，不批量。")
+        elif existing_row:
+            if replace:
+                lines.append(
+                    "【操作】点击下方「覆盖封面为本地图片」：先实时核验云端并完成写前刷新，"
+                    "确认后单条用本地全部图片替换云端该行「封面图」并读回；不修改其它字段，不批量。")
+            else:
+                lines.append(
+                    "【操作】点击下方「补缺少图片到腾讯文档」：先实时核验云端并完成写前刷新，"
+                    "确认后单条只追加缺少的图片并读回；不覆盖已有图片，不批量。")
         else:
             lines.append("【操作】点击下方「上传本条到腾讯文档」：先实时核验官方动态，确认窗可补改可写字段，提交后上传图片并读回；不批量。")
         lines.append(
@@ -1195,6 +1356,26 @@ class TcdocBackfillDialog(QDialog):
             self.filter_info_label.setText("")
             return
         if isinstance(self._plan, upload_plan.LocalUploadPlan):
+            if (mode == "running" and self._action_kind in ("upload", "cover")
+                    and isinstance(self._action_progress, dict)):
+                progress = self._action_progress
+                done, total = progress.get("done"), progress.get("total")
+                if isinstance(total, int) and total > 0 and isinstance(done, int):
+                    self.progress_bar.setRange(0, total)
+                    self.progress_bar.setValue(max(0, min(done, total)))
+                    self.progress_bar.setFormat("%v / %m 张")
+                else:
+                    self.progress_bar.setRange(0, 0)
+                    self.progress_bar.setFormat("处理中")
+                message = str(progress.get("message") or "正在处理当前条目（单条核验/写入并读回）")
+                if self._action_kind == "cover":
+                    prefix = ("封面覆盖整体进度" if self._action_cover_mode == "replace"
+                              else "补图整体进度")
+                else:
+                    prefix = "上云整体进度"
+                self.progress_label.setText(f"{prefix}：{message}")
+                self.filter_info_label.setText("")
+                return
             total = self._plan.total_candidates
             visible = len(self._entry_candidates)
             self.progress_bar.setRange(0, max(1, total))
@@ -1206,6 +1387,9 @@ class TcdocBackfillDialog(QDialog):
                 f"待上云 {_format_count(self._plan.total_uploadable)} 条",
                 f"云端缺图 {_format_count(self._plan.total_missing_cover)} 条",
             ]
+            mismatch_total = int(getattr(self._plan, "total_cover_mismatch", 0) or 0)
+            if mismatch_total:
+                parts.append(f"封面异常 {_format_count(mismatch_total)} 条")
             if self._platform_filter is not None:
                 label = backfill.PLATFORM_LABELS.get(self._platform_filter, self._platform_filter)
                 parts.append(f"当前平台：{label}")
@@ -1213,6 +1397,10 @@ class TcdocBackfillDialog(QDialog):
                 parts.append(f"当前图片筛选：{self._filter_label()}")
             if self._upload_results:
                 parts.append(f"本次已处理 {_format_count(len(self._upload_results))} 条")
+            if self._completed_cover_keys:
+                parts.append(f"本次已补图 {_format_count(len(self._completed_cover_keys))} 条")
+            if self._cleared_cover_keys:
+                parts.append(f"已清除 {_format_count(len(self._cleared_cover_keys))} 条")
             if mode == "running" and self._action_kind in ("upload", "cover"):
                 parts.append("正在处理当前条目（单条核验/写入并读回）")
             parts.append(f"显示 {_format_count(visible)} 条（单条确认写入，不批量）")
@@ -1245,6 +1433,33 @@ class TcdocBackfillDialog(QDialog):
         pending_here = len(self._remaining_candidates(self._platform_filter)) if mode == "ready" else 0
         self.filter_info_label.setText(
             f"当前筛选待确认 {_format_count(pending_here)} 条" if mode == "ready" else "")
+
+    def _cover_mode(self) -> str:
+        return self._cover_mode_value if self._cover_mode_value in ("append", "replace") else "append"
+
+    def _update_cover_mode_button(self):
+        replace_mode = self._cover_mode_value == "replace"
+        current = "覆盖为本地全部图片" if replace_mode else "追加缺少图片（保留云端已有）"
+        target = "追加缺少图片（保留云端已有）" if replace_mode else "覆盖为本地全部图片"
+        self.cover_mode_button.setText(current)
+        self.cover_mode_button.setToolTip(
+            f"当前补图方式：{current}（点击切换为：{target}）\n"
+            "追加：保留云端已有图片，只补缺少的图片；\n"
+            "覆盖：用本地全部图片替换该行云端封面图，不修改其它字段")
+
+    def _toggle_cover_mode(self):
+        if self._mode != "ready" or not isinstance(self._plan, upload_plan.LocalUploadPlan):
+            return
+        self._cover_mode_value = "replace" if self._cover_mode_value == "append" else "append"
+        self._update_cover_mode_button()
+        self._on_cover_mode_changed()
+
+    def _on_cover_mode_changed(self, *_args):
+        if self._mode != "ready" or not isinstance(self._plan, upload_plan.LocalUploadPlan):
+            return
+        if isinstance(self._view_candidate, upload_plan.LocalUploadCandidate):
+            self._render_candidate(self._view_candidate)
+        self._sync_controls()
 
     def _on_filter_changed(self):
         if self._mode != "ready" or not isinstance(
@@ -1307,14 +1522,29 @@ class TcdocBackfillDialog(QDialog):
             "记录", "刷新", "标题", "日期", "链接", "身份", "导出目录", "核对",
             "人工", "停止", "未刷新", "目标", "阻止", "未写入", "授权",
         )
-        if text and len(text) <= 240 and any(marker in text for marker in markers):
-            return text
+        if text and any(marker in text for marker in markers):
+            if len(text) <= 240:
+                return text
+            return text[:237] + "…"
         return "操作未完成，请重新比对后再试"
+
+    def _on_action_progress(self, event):
+        if self._closed or not isinstance(event, dict):
+            return
+        if self._mode != "running" or self._action_kind != "cover":
+            return
+        self._action_progress = dict(event)
+        message = str(event.get("message") or "").strip()
+        if message:
+            self.note_label.setText(message)
+        self._update_progress()
 
     def _finish_cloud_action(self, candidate):
         self._mode = "ready" if self._plan is not None else "idle"
         self._action_kind = ""
         self._action_candidate = None
+        self._action_progress = None
+        self._action_cover_mode = "append"
         self._upload_outcome = None
         if isinstance(self._view_candidate, upload_plan.LocalUploadCandidate):
             self._render_candidate(self._view_candidate)
@@ -1331,13 +1561,15 @@ class TcdocBackfillDialog(QDialog):
             return
         if self._upload_key(candidate) in self._upload_results:
             return
+        mode = self._cover_mode()
         try:
-            reason = upload_action.upload_block_reason(self._plan, candidate)
+            reason = upload_action.upload_block_reason(self._plan, candidate, mode=mode)
             if reason:
                 raise upload_action.UploadActionError(reason)
             if candidate.status == upload_plan.STATUS_UPLOAD:
                 entry = upload_action.entry_from_candidate(self._plan, candidate)
-            elif candidate.status == upload_plan.STATUS_MISSING_COVER:
+            elif candidate.status in (upload_plan.STATUS_MISSING_COVER,
+                                      upload_plan.STATUS_COVER_MISMATCH):
                 entry = None
             else:
                 raise upload_action.UploadActionError("该条目状态不支持上云写操作")
@@ -1345,39 +1577,83 @@ class TcdocBackfillDialog(QDialog):
             self.note_label.setText("不能执行：" + self._action_error_text(err))
             self._sync_controls()
             return
-        if candidate.status == upload_plan.STATUS_MISSING_COVER:
-            if not self._ask_cover_confirm(candidate):
+        if candidate.status in (upload_plan.STATUS_MISSING_COVER,
+                                upload_plan.STATUS_COVER_MISMATCH):
+            if not self._ask_cover_confirm(candidate, mode):
                 return
-            self._begin_cover_action(candidate)
+            self._begin_cover_action(candidate, mode)
             return
         self._begin_upload_action(candidate, entry)
 
-    def _ask_cover_confirm(self, candidate) -> bool:
+    def _ask_cover_confirm(self, candidate, mode: str = "append") -> bool:
         if self._confirm_cover is not None:
             try:
+                accepts_mode = False
+                try:
+                    parameters = inspect.signature(self._confirm_cover).parameters.values()
+                    accepts_mode = any(
+                        parameter.name == "mode"
+                        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                        for parameter in parameters)
+                except (TypeError, ValueError):
+                    accepts_mode = False
+                if accepts_mode:
+                    return bool(self._confirm_cover(candidate, mode=mode))
                 return bool(self._confirm_cover(candidate))
             except Exception:
                 return False
+        replace = mode == "replace"
         local_n = len(candidate.local_image_files)
         cloud_n = max(0, int(candidate.cloud_image_count or 0))
-        missing_n = max(1, candidate.missing_image_count)
-        missing_files = candidate.local_image_files[-missing_n:]
-        files_text = "\n".join(f"  {path}" for path in missing_files[:4])
-        if len(missing_files) > 4:
-            files_text += f"\n  … 其余 {len(missing_files) - 4} 张"
         box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Question)
-        box.setWindowTitle("补缺少图片到腾讯文档")
-        box.setText(f"确认向云端已有行追加缺少的 {missing_n} 张图片，并读回校验？")
-        box.setInformativeText(
-            f"《封茗囧菌数据汇总库》官方动态 · 第 {candidate.cloud_row_no} 行\n"
-            f"记录 {candidate.cloud_record_id} · {_one_line(candidate.title, 60)}\n"
-            f"本地 {local_n} 张 / 云端 {cloud_n} 张（缺 {missing_n} 张）\n"
-            f"待追加文件：\n{files_text}\n\n"
-            "确认后先实时核验该行并登记补图校验凭证，再只追加缺少的图片到「封面图」字段"
-            "（保留已有图片与其它字段），写入后读回核对；不批量、不修改本地已获取数据。")
-        cancel_button = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
-        confirm_button = box.addButton("补缺少图片", QMessageBox.ButtonRole.AcceptRole)
+        if replace:
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("覆盖云端封面图")
+            mismatch_n = int(getattr(candidate, "cloud_mismatch_count", 0) or 0)
+            mismatch_line = ""
+            if mismatch_n:
+                examples = "、".join(getattr(candidate, "cloud_mismatch_titles", ())[:2])
+                mismatch_line = (f"封面异常：云端 {mismatch_n} 张图片日期/标题与本条不符"
+                                 + (f"（{examples}）" if examples else "") + "\n")
+            files_text = "\n".join(f"  {path}" for path in candidate.local_image_files[:4])
+            if len(candidate.local_image_files) > 4:
+                files_text += f"\n  … 其余 {len(candidate.local_image_files) - 4} 张"
+            box.setText(
+                f"确认用本地全部 {local_n} 张图片覆盖替换云端已有 {cloud_n} 张封面图，并读回校验？")
+            box.setInformativeText(
+                f"《封茗囧菌数据汇总库》官方动态 · 第 {candidate.cloud_row_no} 行\n"
+                f"记录 {candidate.cloud_record_id} · {_one_line(candidate.title, 60)}\n"
+                f"本地 {local_n} 张 / 云端 {cloud_n} 张\n{mismatch_line}"
+                f"将写入的本地文件：\n{files_text}\n\n"
+                "覆盖会整列替换该行「封面图」为本地图片，云端原图片将被替换（其它字段不变）；"
+                "此操作不会保留云端旧图。\n"
+                "单张超过约 10 MiB 的 JPEG 会在内存中保持分辨率，按不超过上限的最高质量档位"
+                "压缩后再上传（紧贴上限，不会过度压缩；不改本地原图）。\n"
+                "确认后先实时核验该行并登记覆盖校验凭证；写入后读回核对图片数量、标题顺序及"
+                "旧图已移除；不批量、不修改本地已获取数据。")
+            cancel_button = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            confirm_button = box.addButton("覆盖封面图", QMessageBox.ButtonRole.AcceptRole)
+        else:
+            missing_n = max(1, candidate.missing_image_count)
+            missing_files = candidate.local_image_files[-missing_n:]
+            files_text = "\n".join(f"  {path}" for path in missing_files[:4])
+            if len(missing_files) > 4:
+                files_text += f"\n  … 其余 {len(missing_files) - 4} 张"
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("补缺少图片到腾讯文档")
+            box.setText(f"确认向云端已有行追加缺少的 {missing_n} 张图片，并读回校验？")
+            box.setInformativeText(
+                f"《封茗囧菌数据汇总库》官方动态 · 第 {candidate.cloud_row_no} 行\n"
+                f"记录 {candidate.cloud_record_id} · {_one_line(candidate.title, 60)}\n"
+                f"本地 {local_n} 张 / 云端 {cloud_n} 张（缺 {missing_n} 张）\n"
+                f"待追加文件：\n{files_text}\n\n"
+                "单张超过约 10 MiB 的 JPEG 会在内存中保持分辨率，按不超过上限的最高质量档位"
+                "压缩后再上传（紧贴上限，不会过度压缩；不改本地原图）。\n"
+                "确认后先实时核验该行并登记补图校验凭证；为避免云端旧图片 ID 失效，"
+                "会重新上传云端已有图片，再与缺少图片一起写回「封面图」字段（保留已有图片内容和其它字段），"
+                "写入后读回核对；不批量、不修改本地已获取数据。")
+            cancel_button = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            confirm_button = box.addButton("补缺少图片", QMessageBox.ButtonRole.AcceptRole)
         box.setDefaultButton(cancel_button)
         box.exec()
         return box.clickedButton() is confirm_button
@@ -1388,6 +1664,10 @@ class TcdocBackfillDialog(QDialog):
         self._action_candidate = candidate
         self._upload_outcome = None
         self._cancel = Event()
+        self._action_progress = {
+            "phase": "checking", "done": 0, "total": None,
+            "message": "正在实时核验本条官方动态（只读云端最新记录）…",
+        }
         self.note_label.setText(
             "正在实时核验本条官方动态（只读云端最新记录）…"
             "确认窗可补改可写字段，提交后单条上传图片并读回。")
@@ -1460,21 +1740,56 @@ class TcdocBackfillDialog(QDialog):
         self.entry_model.refresh()
         self._sync_controls()
 
-    def _begin_cover_action(self, candidate):
+    def _begin_cover_action(self, candidate, mode: str = "append"):
+        replace = mode == "replace"
         self._mode = "running"
         self._action_kind = "cover"
+        self._action_cover_mode = mode
         self._action_candidate = candidate
         self._cancel = Event()
+        local_total = len(getattr(candidate, "local_image_files", ()) or ())
+        self._action_progress = {
+            "phase": "checking", "done": 0, "total": local_total or None,
+            "message": (
+                "步骤 1/5 · 正在实时核验云端该行并准备覆盖为本地全部图片…"
+                if replace else
+                "步骤 1/5 · 正在实时核验云端该行并读取云端已有图片…"),
+        }
         self.note_label.setText(
+            "正在实时核验云端该行（匹配唯一记录）并准备用本地全部图片覆盖封面…"
+            "单条写入，完成后读回校验。"
+            if replace else
             "正在实时核验云端该行（匹配唯一记录）并准备追加缺少图片…"
             "单条写入，完成后读回校验。")
         self.entry_model.refresh()
         self._sync_controls()
         plan = self._plan
 
+        def on_progress(event):
+            if self._closed:
+                return
+            try:
+                self.action_progress.emit(dict(event) if isinstance(event, dict)
+                                          else {"message": str(event)})
+            except RuntimeError:
+                pass
+
         def run_cover():
             try:
-                outcome = self._cover_applier(plan, candidate, cancel=self._cancel.is_set)
+                kwargs = {"cancel": self._cancel.is_set}
+                try:
+                    parameters = inspect.signature(self._cover_applier).parameters.values()
+                    if any(parameter.name == "progress"
+                           or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                           for parameter in parameters):
+                        kwargs["progress"] = on_progress
+                    if any(parameter.name == "mode"
+                           or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                           for parameter in parameters):
+                        kwargs["mode"] = mode
+                except (TypeError, ValueError):
+                    pass
+                outcome = self._cover_applier(plan, candidate, **kwargs)
             except Exception as exc:
                 receipt = getattr(exc, "receipt", None)
                 return {
@@ -1497,6 +1812,9 @@ class TcdocBackfillDialog(QDialog):
         if self._closed:
             return
         candidate = self._action_candidate
+        mode = getattr(self, "_action_cover_mode", "append")
+        replace = mode == "replace"
+        action_label = "封面覆盖" if replace else "图片追加"
         if not isinstance(candidate, upload_plan.LocalUploadCandidate):
             self._finish_cloud_action(None)
             return
@@ -1520,40 +1838,95 @@ class TcdocBackfillDialog(QDialog):
         self._finish_cloud_action(candidate)
         if err:
             if unknown:
-                self._upload_results[key] = ("需人工核对", "写入结果未知或回执异常；不会自动重试")
+                detail = safe_error or "写入结果未知或回执异常"
+                self._upload_results[key] = ("需人工核对", detail + "；不会自动重试")
                 self.note_label.setText(
-                    "图片追加结果未知或回执异常：请立即人工核对腾讯文档；已停止，不会自动重试。")
+                    f"{action_label}结果未知或回执异常：" + detail
+                    + "。请立即人工核对腾讯文档；已停止，不会自动重试。")
             elif cancelled:
-                self.note_label.setText("已停止：图片追加未完成，未进入下一条。")
+                self.note_label.setText(f"已停止：{action_label}未完成，未进入下一条。")
             else:
-                self.note_label.setText("补缺少图片失败：" + safe_error + "。未进入下一条，可核对后重试。")
+                failure_label = "封面覆盖失败：" if replace else "补缺少图片失败："
+                self.note_label.setText(failure_label + safe_error + "。未进入下一条，可核对后重试。")
         elif not isinstance(result, dict):
-            self.note_label.setText("补缺少图片失败：未返回可核对结果，请先核对云端；本条未标记完成。")
+            failure_label = "封面覆盖失败：" if replace else "补缺少图片失败："
+            self.note_label.setText(
+                failure_label + "未返回可核对结果，请先核对云端；本条未标记完成。")
         else:
             updated = int(result.get("updated") or 0)
             record_ids = [str(value) for value in result.get("record_ids") or []]
             skipped = int(result.get("skipped") or 0)
-            failed = int(result.get("failed") or 0)
             if updated == 1 and record_ids == [str(candidate.cloud_record_id)]:
-                appended = int(result.get("appended_count") or 0)
                 total = int(result.get("total_images") or 0)
-                detail = (f"已追加 {appended} 张图片并读回校验"
-                          f"（云端第 {candidate.cloud_row_no} 行；云端共 {total} 张）")
-                self._upload_results[key] = ("已补图", detail)
-                self.note_label.setText(
-                    f"已追加缺少的 {appended} 张图片并读回校验通过；云端共 {total} 张，已有图片与其它字段保留。")
+                if replace:
+                    replaced = int(result.get("replaced_count") or 0)
+                    detail = (f"已覆盖为本地 {total} 张图片并读回校验"
+                              f"（云端第 {candidate.cloud_row_no} 行；原 {replaced} 张已替换）")
+                    self._upload_results[key] = ("已覆盖", detail)
+                    if total >= 0:
+                        self._upload_cloud_counts[key] = total
+                        self._completed_cover_keys.add(key)
+                        self._cleared_cover_keys.discard(key)
+                    self.note_label.setText(
+                        f"已用本地 {total} 张图片覆盖云端封面并读回校验通过；"
+                        f"原 {replaced} 张已替换，其它字段未改动。")
+                else:
+                    appended = int(result.get("appended_count") or 0)
+                    detail = (f"已追加 {appended} 张图片并读回校验"
+                              f"（云端第 {candidate.cloud_row_no} 行；云端共 {total} 张）")
+                    self._upload_results[key] = ("已补图", detail)
+                    if total >= 0:
+                        self._upload_cloud_counts[key] = total
+                        self._completed_cover_keys.add(key)
+                        self._cleared_cover_keys.discard(key)
+                    self.note_label.setText(
+                        f"已追加缺少的 {appended} 张图片并读回校验通过；云端共 {total} 张，已有图片与其它字段保留。")
             elif not updated and skipped:
                 self._upload_results[key] = ("云端已有", "云端图片数量已不少于本地，未重复追加")
                 self.note_label.setText("云端图片数量已不少于本地，本次未重复追加；未修改其它内容。")
             elif updated:
                 self._upload_results[key] = ("需人工核对", "回执与目标记录不一致，已停止且不会自动重试")
                 self.note_label.setText(
-                    "图片追加回执与目标记录不一致：请立即人工核对腾讯文档；已停止，不会自动重试。")
+                    f"{action_label}回执与目标记录不一致：请立即人工核对腾讯文档；已停止，不会自动重试。")
             else:
                 summary = str(result.get("summary") or "未返回更新结果")
-                self.note_label.setText("补缺少图片未通过校验：" + summary + "。本条未标记完成，请先核对云端。")
+                failure_label = "封面覆盖" if replace else "补缺少图片"
+                self.note_label.setText(
+                    failure_label + "未通过校验：" + summary + "。本条未标记完成，请先核对云端。")
         if self._view_candidate is candidate:
             self._render_candidate(candidate)
+        self.entry_model.refresh()
+        self._sync_controls()
+
+    def _clearable_cover_keys(self) -> set[tuple]:
+        return {key for key, (status, _detail) in self._upload_results.items()
+                if status in ("已补图", "已补封面", "已覆盖")
+                and key not in self._cleared_cover_keys}
+
+    def _clear_completed_covers(self):
+        if (self._mode not in ("ready", "done")
+                or not isinstance(self._plan, upload_plan.LocalUploadPlan)):
+            return
+        keys = self._clearable_cover_keys()
+        if not keys:
+            return
+        self._cleared_cover_keys.update(keys)
+        self._refresh_visible_entries()
+        if self._entry_candidates:
+            self._view_candidate = self._entry_candidates[0]
+            self.entries_table.selectRow(0)
+            self._render_candidate(self._view_candidate)
+            self.note_label.setText(
+                f"已清除 {len(keys)} 条已补图条目（仅从当前列表移除，未改动云端或本地数据）；"
+                "请继续确认下一条。")
+        else:
+            self._view_candidate = None
+            self.entries_table.clearSelection()
+            self._render_candidate(None)
+            self.diff_box.setPlainText(
+                "已清除所有已补图条目；当前筛选下没有剩余的待处理条目。")
+            self.note_label.setText(
+                f"已清除 {len(keys)} 条已补图条目（仅从当前列表移除，未改动云端或本地数据）。")
         self.entry_model.refresh()
         self._sync_controls()
 
@@ -1605,7 +1978,9 @@ class TcdocBackfillDialog(QDialog):
         if self._mode == "scanning":
             self.note_label.setText("正在停止比对…")
         elif self._action_kind == "cover":
-            self.note_label.setText("正在等待当前图片追加收尾；若已开始写入不会自动重试。")
+            cover_mode = getattr(self, "_action_cover_mode", "append") or "append"
+            waiting = "封面覆盖" if cover_mode == "replace" else "图片追加"
+            self.note_label.setText(f"正在等待当前{waiting}收尾；若已开始写入不会自动重试。")
         else:
             self.note_label.setText("正在等待本条收尾，尚未进入下一条。")
 
@@ -1695,6 +2070,9 @@ class TcdocBackfillDialog(QDialog):
         mode = self._mode
         busy = mode in ("scanning", "running")
         upload_mode = isinstance(self._plan, upload_plan.LocalUploadPlan)
+        self.cover_mode_label.setVisible(upload_mode)
+        self.cover_mode_button.setVisible(upload_mode)
+        self.cover_mode_button.setEnabled(mode == "ready")
         self.direction_combo.setEnabled((self._reverse_plan_loader is not None) and not busy)
         self.platform_combo.setEnabled(mode == "ready")
         self.filter_combo.setEnabled(mode == "ready")
@@ -1707,12 +2085,24 @@ class TcdocBackfillDialog(QDialog):
         if upload_mode:
             self.skip_button.setVisible(False)
             self.skip_button.setEnabled(False)
+            clearable = self._clearable_cover_keys()
+            self.clear_cover_button.setVisible(True)
+            self.clear_cover_button.setEnabled(mode in ("ready", "done") and bool(clearable))
+            self.clear_cover_button.setText(
+                f"清除已补图（{len(clearable)}）" if clearable else "清除已补图")
+            self.clear_cover_button.setToolTip(
+                "仅从当前比对列表移除已补图条目，不改动腾讯文档云端数据或本地文件")
             self.primary_button.setToolTip("")
             if mode == "running" and self._action_kind in ("upload", "cover"):
                 self.primary_button.setVisible(True)
                 self.primary_button.setEnabled(False)
-                self.primary_button.setText(
-                    "核验/上传本条中…" if self._action_kind == "upload" else "补缺少图片并读回中…")
+                if self._action_kind == "upload":
+                    running_text = "核验/上传本条中…"
+                elif self._action_cover_mode == "replace":
+                    running_text = "覆盖封面并读回中…"
+                else:
+                    running_text = "补缺少图片并读回中…"
+                self.primary_button.setText(running_text)
             elif mode in ("ready", "done") and self._plan is not None:
                 self.primary_button.setVisible(True)
                 candidate = self._view_candidate
@@ -1726,6 +2116,7 @@ class TcdocBackfillDialog(QDialog):
                         "已上传": "已上传并读回",
                         "已补图": "已补图并读回",
                         "已补封面": "已补图并读回",
+                        "已覆盖": "已覆盖并读回",
                         "云端已有": "云端已有",
                         "需人工核对": "需人工核对",
                     }
@@ -1736,22 +2127,34 @@ class TcdocBackfillDialog(QDialog):
                     self.primary_button.setEnabled(False)
                     self.primary_button.setText("已完成")
                 else:
-                    reason = upload_action.upload_block_reason(self._plan, candidate)
+                    cover_mode = self._cover_mode()
+                    reason = upload_action.upload_block_reason(
+                        self._plan, candidate, mode=cover_mode)
                     if reason:
                         self.primary_button.setEnabled(False)
-                        self.primary_button.setText(
-                            "不可上传（查看差异）"
-                            if candidate.status == upload_plan.STATUS_UPLOAD
-                            else "不可补图（查看差异）")
+                        if (candidate.status == upload_plan.STATUS_COVER_MISMATCH
+                                and cover_mode == "append"):
+                            self.primary_button.setText("需切换为覆盖（查看差异）")
+                        else:
+                            self.primary_button.setText(
+                                "不可上传（查看差异）"
+                                if candidate.status == upload_plan.STATUS_UPLOAD
+                                else "不可补图（查看差异）")
                         self.primary_button.setToolTip(reason)
                     else:
                         self.primary_button.setEnabled(True)
-                        self.primary_button.setText(
-                            "上传本条到腾讯文档"
-                            if candidate.status == upload_plan.STATUS_UPLOAD
-                            else "补缺少图片到腾讯文档")
-                        self.primary_button.setToolTip(
-                            "先实时核验当前条目；确认后仅写入这一条并读回校验")
+                        if candidate.status == upload_plan.STATUS_UPLOAD:
+                            self.primary_button.setText("上传本条到腾讯文档")
+                            tip = "先实时核验当前条目；确认后仅写入这一条并读回校验"
+                        elif cover_mode == "replace":
+                            self.primary_button.setText("覆盖封面为本地图片")
+                            tip = ("先实时核验当前条目；确认后用本地全部图片替换该行「封面图」，"
+                                   "不修改其它字段，并读回校验")
+                        else:
+                            self.primary_button.setText("补缺少图片到腾讯文档")
+                            tip = ("先实时核验当前条目；确认后仅追加缺少图片并读回校验，"
+                                   "保留云端已有图片")
+                        self.primary_button.setToolTip(tip)
             else:
                 self.primary_button.setVisible(False)
                 self.primary_button.setEnabled(False)
@@ -1763,6 +2166,8 @@ class TcdocBackfillDialog(QDialog):
             return
         self.primary_button.setVisible(True)
         self.skip_button.setVisible(True)
+        self.clear_cover_button.setVisible(False)
+        self.clear_cover_button.setEnabled(False)
         action_ready = (mode == "ready" and self._current_candidate is not None
                         and self._view_candidate is self._current_candidate)
         if mode == "ready":

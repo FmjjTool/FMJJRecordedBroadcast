@@ -606,7 +606,8 @@ def _live_fields_index(fields):
 
 
 def _normalize_live_values(values, field_types: dict, id_to_title: dict,
-                           image_counts: dict[str, int] | None = None) -> dict:
+                           image_counts: dict[str, int] | None = None,
+                           image_titles: dict[str, list[str]] | None = None) -> dict:
     out: dict[str, str] = {}
     for key, raw in values.items():
         if not isinstance(key, str):
@@ -619,6 +620,8 @@ def _normalize_live_values(values, field_types: dict, id_to_title: dict,
             text = _live_image_text(raw)
             if image_counts is not None:
                 image_counts[title] = _image_value_count(raw)
+            if image_titles is not None:
+                image_titles[title] = _image_value_titles(raw)
         elif kind == 8:
             text = bridge._live_link_value(raw) or _cell_text(raw)
         else:
@@ -627,13 +630,35 @@ def _normalize_live_values(values, field_types: dict, id_to_title: dict,
     return out
 
 
+def _image_value_titles(value) -> list[str]:
+    """只读提取云端图片字段各条目标题，供比对识别历史混图；不解码图片。"""
+    if isinstance(value, list):
+        titles = []
+        for item in value:
+            if isinstance(item, dict):
+                title = item.get("title") or item.get("name") or ""
+                titles.append(str(title).strip() if isinstance(title, str) else "")
+            elif isinstance(item, str):
+                titles.append(item.strip())
+        return titles
+    if isinstance(value, dict):
+        title = value.get("title") or value.get("name") or ""
+        return [str(title).strip() if isinstance(title, str) else ""]
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    return []
+
+
 def read_live_cloud_rows(*, client=None,
                          cancel: Callable[[], bool] | None = None,
-                         include_image_counts: bool = False):
+                         include_image_counts: bool = False,
+                         include_image_titles: bool = False):
     """实时读取官方动态表（只读接口），返回（读取时间，[(行序, recordID, values)]）。
 
     include_image_counts=True 时每条记录为 (行序, recordID, values, 图片字段计数)，
     计数取云端原始图片字段条目数，供上云比对判断本地与云端图片数量差异。
+    include_image_titles=True 时每条记录额外附带图片字段标题清单，返回五元组
+    (行序, recordID, values, 图片字段计数, 图片字段标题)，供只读检查云端混图。
 
     不读取本地 tables.db 快照，也不刷新快照/同步凭证；每次比对都以云端当前记录为准。
     """
@@ -675,15 +700,19 @@ def read_live_cloud_rows(*, client=None,
             raise BackfillError("腾讯文档云端记录身份缺失或重复，已停止比对")
         seen.add(record_id)
         counts: dict[str, int] = {}
+        titles: dict[str, list[str]] = {}
         try:
             normalized = _normalize_live_values(
                 values, field_types, id_to_title,
-                image_counts=counts if include_image_counts else None)
+                image_counts=counts if (include_image_counts or include_image_titles) else None,
+                image_titles=titles if include_image_titles else None)
         except BackfillError:
             raise
         except Exception:
             raise BackfillError("腾讯文档云端记录内容无法解析，已停止比对") from None
-        if include_image_counts:
+        if include_image_titles:
+            rows.append((row_no, record_id, normalized, counts, titles))
+        elif include_image_counts:
             rows.append((row_no, record_id, normalized, counts))
         else:
             rows.append((row_no, record_id, normalized))
