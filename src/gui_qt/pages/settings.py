@@ -29,7 +29,7 @@ from toolbox.config_manager import (
 )
 from toolbox.utils import (find_ffmpeg_exe, find_ffprobe_exe, format_size,
                            invalidate_ffmpeg_cache)
-from toolbox import edition, updater
+from toolbox import edition, startup_registration, updater
 from version import APP_VERSION
 
 from gui_qt.auto_hide_label import AutoHideLabel
@@ -319,6 +319,19 @@ class GlobalSettingsPage(BasePage):
             "关闭窗口时隐藏到托盘，任务与录制继续；双击托盘恢复，右键可退出；取消勾选则直接退出")
         self.close_to_tray_cb.toggled.connect(self._on_close_to_tray_changed)
         card.content_layout.addWidget(self.close_to_tray_cb)
+        v.addWidget(card)
+
+        # ---- 开机自启（Windows 当前用户 Run 启动项） ----
+        card = self._section_card("开机自启", "rocket")
+        self.autostart_cb = QCheckBox("开机自动启动本软件（登录 Windows 后正常显示主窗口）")
+        self.autostart_cb.setToolTip(
+            "勾选后在当前用户的 Windows 启动项中登记本软件，登录 Windows 后自动打开主窗口；"
+            "取消勾选即移除该启动项，不需要管理员权限")
+        self.autostart_cb.toggled.connect(self._on_autostart_toggled)
+        card.content_layout.addWidget(self.autostart_cb)
+        self.autostart_status = QLabel("")
+        self.autostart_status.setWordWrap(True)
+        card.content_layout.addWidget(self.autostart_status)
         v.addWidget(card)
 
         # ---- WebUI 独立服务 ----
@@ -751,6 +764,8 @@ class GlobalSettingsPage(BasePage):
         self.close_to_tray_cb.blockSignals(True)
         self.close_to_tray_cb.setChecked(bool(cfg.get("close_to_tray", True)))
         self.close_to_tray_cb.blockSignals(False)
+        # 开机自启：每次回到本页按系统启动项真实状态刷新
+        self._refresh_autostart_status()
         # 软件更新：自动检查开关 + 已发现的新版本提示
         self.update_cb.blockSignals(True)
         self.update_cb.setChecked(bool(cfg.get("auto_check_update", True)))
@@ -1449,6 +1464,56 @@ class GlobalSettingsPage(BasePage):
             self.app.toast(
                 "已开启后台模式" if checked else "已取消后台模式（关闭窗口将退出）",
                 "info")
+
+    def _apply_autostart_status(self, status):
+        self.autostart_cb.blockSignals(True)
+        self.autostart_cb.setChecked(bool(status.enabled))
+        self.autostart_cb.blockSignals(False)
+        self.autostart_cb.setEnabled(bool(status.supported and status.known))
+        if status.error:
+            self._set_status(self.autostart_status, status.error, "warn")
+        elif status.enabled:
+            self._set_status(self.autostart_status,
+                "已开启：登录 Windows 后将正常显示主窗口。", "ok")
+        elif status.blocked_by_windows:
+            self._set_status(self.autostart_status,
+                "开机自启已被 Windows 启动设置禁用；重新勾选将重新启用并指向当前程序。", "warn")
+        elif status.stale:
+            self._set_status(self.autostart_status,
+                "启动项指向其它位置（可能是移动前的旧路径）；重新勾选将更新为当前程序。", "warn")
+        else:
+            self._set_status(self.autostart_status,
+                "未开启：登录 Windows 后不会自动启动本软件。", "muted")
+        self.scroll.sync_content()
+
+    def _refresh_autostart_status(self):
+        try:
+            status = startup_registration.query_status()
+        except Exception:
+            self.autostart_cb.blockSignals(True)
+            self.autostart_cb.setChecked(False)
+            self.autostart_cb.blockSignals(False)
+            self.autostart_cb.setEnabled(False)
+            self._set_status(self.autostart_status,
+                "读取开机自启状态失败：系统启动项暂时无法访问，请稍后重新进入本页重试。", "warn")
+            self.scroll.sync_content()
+            return
+        self._apply_autostart_status(status)
+
+    def _on_autostart_toggled(self, checked):
+        try:
+            ok, message = startup_registration.set_enabled(bool(checked))
+        except Exception:
+            ok, message = False, "保存开机自启设置失败：系统启动项暂时无法访问，请稍后重试。"
+        self._refresh_autostart_status()
+        if ok:
+            if self.app is not None:
+                self.app.toast(message, "success")
+        else:
+            self._set_status(self.autostart_status, message, "warn")
+            if self.app is not None:
+                self.app.toast(message, "error")
+            self.scroll.sync_content()
 
     def _open_site(self, label, url):
         """统一站点打开：所有「打开官方链接」按钮走这里，加 toast 提示。"""
